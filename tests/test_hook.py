@@ -36,6 +36,22 @@ def test_is_summary_true_for_valid_summary():
     assert is_summary(SUMMARY)
 
 
+def test_is_summary_accepts_schema2_headings():
+    text = """---
+date: 2026-12-01
+source: codex
+schema: 2
+---
+
+## 今日完成
+- 完成：装好 skill
+
+## 待办
+- [ ] 写解析器
+"""
+    assert is_summary(text)
+
+
 def test_is_summary_false_for_plain_reply():
     assert not is_summary("我帮你改好了这个函数。")
     assert not is_summary("## 今日问题清单\n- 没有 date 字段的文本")

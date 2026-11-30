@@ -1,0 +1,170 @@
+"""解析器测试：把 schema 2 总结还原成结构化对象。"""
+
+from chatsift.parse import (
+    parse_frontmatter,
+    parse_summary,
+    split_fields,
+    split_sections,
+)
+
+NOTE = """---
+date: 2026-12-01
+source: claude
+schema: 2
+kind: daily-summary
+tags:
+  - daily
+  - chatsift
+projects:
+  - chatsift
+  - CollectBox
+---
+
+## 今日完成
+
+- 完成：把输出契约升级到 schema 2｜产出：八个板块｜验证：46 个测试通过
+
+## 问题与答案
+
+- 问：这个格式能脚本解析吗？
+  答：可以，按标题切段再按竖线切字段。
+  依据：对话
+  标签：#解析 #格式
+
+## 学到的知识点
+
+- 概念：全角竖线分隔｜解释：避免与代码里的半角竖线冲突｜例：`a｜b`（待核实）
+
+## 技能与套路
+
+- 技能：契约一致性检查｜适用：改提示词后｜步骤：1) 改片段 2) 跑测试 3) 装 skill｜产出：不会漂移
+
+## 代码 / 命令 / 配置
+
+- 用途：跑测试｜位置：终端
+```bash
+uv run pytest
+```
+
+## 结论与决策
+
+- 决策：提示词用 skill 管理｜原因：单文件难改｜影响：新增 skills.py
+
+## 待办
+
+- [ ] 写解析器｜来源：二次处理需要｜优先级：高
+- [x] 升级 schema 2｜来源：用户要求｜优先级：中
+
+## 未解决 / 待确认
+
+- 问题：真实链路效果未验证｜卡点：只能在 agent 里跑｜下一步：明天验证
+"""
+
+
+def test_parse_frontmatter_reads_lists_and_scalars():
+    meta, body = parse_frontmatter(NOTE)
+    assert meta["date"] == "2026-12-01"
+    assert meta["source"] == "claude"
+    assert meta["schema"] == "2"
+    assert meta["tags"] == ["daily", "chatsift"]
+    assert meta["projects"] == ["chatsift", "CollectBox"]
+    assert body.lstrip().startswith("## 今日完成")
+
+
+def test_split_sections_returns_all_eight():
+    _, body = parse_frontmatter(NOTE)
+    sections = split_sections(body)
+    assert list(sections) == [
+        "今日完成",
+        "问题与答案",
+        "学到的知识点",
+        "技能与套路",
+        "代码 / 命令 / 配置",
+        "结论与决策",
+        "待办",
+        "未解决 / 待确认",
+    ]
+
+
+def test_split_fields_tolerant_to_missing_names():
+    assert split_fields("用途：跑测试｜位置：终端") == {"用途": "跑测试", "位置": "终端"}
+    assert split_fields("没有字段名的事项")[""] == "没有字段名的事项"
+
+
+def test_parse_summary_full():
+    summary = parse_summary(NOTE)
+
+    assert summary.date.isoformat() == "2026-12-01"
+    assert summary.source == "claude"
+    assert summary.schema_version == 2
+    assert summary.tags == ["daily", "chatsift"]
+    assert summary.projects == ["chatsift", "CollectBox"]
+
+    assert len(summary.done) == 1
+    assert summary.done[0].action.startswith("把输出契约")
+    assert "46 个测试" in summary.done[0].verify
+
+    assert len(summary.qa) == 1
+    assert summary.qa[0].question == "这个格式能脚本解析吗？"
+    assert summary.qa[0].basis == "对话"
+    assert summary.qa[0].tags == ["#解析", "#格式"]
+
+    assert len(summary.knowledge) == 1
+    assert summary.knowledge[0].concept == "全角竖线分隔"
+    assert summary.knowledge[0].example.endswith("（待核实）")
+    assert summary.knowledge[0].uncertain is True
+
+    assert len(summary.skills) == 1
+    assert summary.skills[0].name == "契约一致性检查"
+    assert summary.skills[0].steps == ["改片段", "跑测试", "装 skill"]
+    assert summary.skills[0].output == "不会漂移"
+
+    assert len(summary.code_snippets) == 1
+    assert summary.code_snippets[0].purpose == "跑测试"
+    assert summary.code_snippets[0].location == "终端"
+    assert summary.code_snippets[0].language == "bash"
+    assert summary.code_snippets[0].code == "uv run pytest"
+
+    assert len(summary.decisions) == 1
+    assert summary.decisions[0].decision == "提示词用 skill 管理"
+    assert summary.decisions[0].impact == "新增 skills.py"
+
+    assert len(summary.todos) == 2
+    assert summary.todos[0].text == "写解析器"
+    assert summary.todos[0].priority == "高"
+    assert summary.todos[0].done is False
+    assert summary.todos[1].done is True
+
+    assert len(summary.pending) == 1
+    assert summary.pending[0].question == "真实链路效果未验证"
+    assert summary.pending[0].next_step == "明天验证"
+
+
+def test_parse_summary_handles_empty_sections():
+    note = """---
+date: 2026-12-01
+source: codex
+---
+
+## 今日完成
+无
+
+## 待办
+无
+"""
+    summary = parse_summary(note)
+    assert summary.done == []
+    assert summary.todos == []
+
+
+def test_counts():
+    assert parse_summary(NOTE).counts() == {
+        "done": 1,
+        "qa": 1,
+        "knowledge": 1,
+        "skills": 1,
+        "code_snippets": 1,
+        "decisions": 1,
+        "todos": 2,
+        "pending": 1,
+    }

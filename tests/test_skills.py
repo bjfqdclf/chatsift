@@ -49,13 +49,16 @@ def test_render_body_substitutes_placeholders():
     assert "source: claude" in text
     # 片段已展开
     assert "{{include" not in text
-    # 五个板块各出现一次
+    # 八个板块各出现一次
     for heading in (
-        "## 今日问题清单",
+        "## 今日完成",
+        "## 问题与答案",
         "## 学到的知识点",
+        "## 技能与套路",
         "## 代码 / 命令 / 配置",
         "## 结论与决策",
-        "## 未解决 / 待跟进",
+        "## 待办",
+        "## 未解决 / 待确认",
     ):
         assert text.count(heading) == 1
 

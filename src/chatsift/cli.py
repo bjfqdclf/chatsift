@@ -4,11 +4,14 @@ import argparse
 import json
 import sys
 from datetime import date, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from chatsift.config import vault_path
 from chatsift.hook import extract_summary, is_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
-from chatsift.skills import get_skill, install, list_skills, render_body, render_skill_document
+from chatsift.parse import parse_summary
+from chatsift.skills import install, list_skills, render_body, render_skill_document
 from chatsift.vault import write_daily_summary
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -124,6 +127,38 @@ def cmd_setup_skills(args: argparse.Namespace) -> None:
         print("提示：安装后可在 agent 里用 `/sift-daily-summary` 触发当天总结。")
 
 
+def cmd_parse(args: argparse.Namespace) -> None:
+    """把 Daily 笔记解析成结构化数据，供建索引、检索与二次处理。"""
+    if args.path:
+        path = Path(args.path).expanduser()
+    else:
+        if not (args.date and args.source):
+            raise SystemExit("给 --path，或用 --date 与 --source 定位笔记")
+        path = vault_path() / "Daily" / f"{args.date}-{args.source}.md"
+
+    if not path.is_file():
+        raise SystemExit(f"找不到笔记：{path}")
+
+    summary = parse_summary(path.read_text(encoding="utf-8"), raw_path=str(path))
+
+    if args.json:
+        print(json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        return
+
+    counts = summary.counts()
+    print(f"{summary.date} · {summary.source} · schema {summary.schema_version} · {path.name}")
+    print("  条目：" + "  ".join(f"{k}={v}" for k, v in counts.items()))
+    if summary.tags:
+        print("  标签：" + " ".join(summary.tags))
+    if summary.projects:
+        print("  项目：" + "、".join(summary.projects))
+    if summary.todos:
+        print("  待办：")
+        for todo in summary.todos:
+            mark = "x" if todo.done else " "
+            print(f"    [{mark}] {todo.text}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sift",
@@ -177,6 +212,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup_skills.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_setup_skills.add_argument("--remove", action="store_true", help="卸载已安装的 skill")
     p_setup_skills.set_defaults(func=cmd_setup_skills)
+
+    p_parse = subparsers.add_parser("parse", help="解析 Daily 笔记为结构化数据（JSON）")
+    p_parse.add_argument("path", nargs="?", help="笔记路径；省略时按 --date/--source 定位")
+    p_parse.add_argument("--date", type=valid_date, help="日期 YYYY-MM-DD")
+    p_parse.add_argument("--source", help="来源名，如 claude / codex")
+    p_parse.add_argument("--json", action="store_true", help="输出完整 JSON")
+    p_parse.set_defaults(func=cmd_parse)
 
     return parser
 

@@ -9,7 +9,7 @@
 ```text
 用户在 agent 里说「总结今天」（提示词来自 sift prompt）
         ↓
-agent 输出结构化总结（五板块 + YAML frontmatter）
+agent 输出结构化总结（八板块 + YAML frontmatter，schema 2）
         ↓  Stop hook 触发
 sift hook 捕获总结 → 写入 Obsidian Daily/YYYY-MM-DD-<来源>.md
 ```
@@ -29,6 +29,30 @@ uv run sift prompt --source claude --date 2026-11-30
 uv run sift setup-hooks
 ```
 
+## 结构化输出（schema 2）
+
+总结不是给人看的散文，而是**可解析的当日数据**：固定八个板块，一行一条，字段用全角竖线 `｜` 分隔。
+
+| 板块 | 字段 | 用途 |
+|------|------|------|
+| 今日完成 | 完成 / 产出 / 验证 | 当天做完的事 |
+| 问题与答案 | 问 / 答 / 依据 / 标签 | 知识库最小单元 |
+| 学到的知识点 | 概念 / 解释 / 例 | 概念沉淀 |
+| 技能与套路 | 技能 / 适用 / 步骤 / 产出 | 可复用流程 |
+| 代码 / 命令 / 配置 | 用途 / 位置 + 围栏代码块 | 逐字保留的原文 |
+| 结论与决策 | 决策 / 原因 / 影响 | 定下来的事 |
+| 待办 | `[ ] 事项｜来源｜优先级` | Obsidian 任务格式，可勾选 |
+| 未解决 / 待确认 | 问题 / 卡点 / 下一步 | 只有问题、没有答案 |
+
+frontmatter 额外提供 `schema`、`kind`、`tags`、`projects`，Obsidian 里可直接用 Dataview 做聚合。
+
+```bash
+# 把笔记解析回结构化数据（建索引、检索、生成待办都能用）
+uv run sift parse --date 2026-12-01 --source claude        # 摘要视图
+uv run sift parse --date 2026-12-01 --source claude --json # 完整 JSON
+uv run sift parse path/to/note.md --json | jq '.qa'
+```
+
 ## 提示词即 skill
 
 提示词不是散落的 `.md`，而是按 skill 组织，便于升级与拆解：
@@ -37,14 +61,17 @@ uv run sift setup-hooks
 src/chatsift/skills/sift-daily-summary/
 ├── SKILL.md                        # 入口：frontmatter + 流程，用 {{include 相对路径}} 组合片段
 └── fragments/
-    ├── rules.md                    # 通用规则（时区、不编造、语言、代码逐字）
-    ├── output.md                   # 输出契约（frontmatter、标题唯一、禁止开场白…）
+    ├── rules.md                    # 通用规则（时区、不编造、语言、代码逐字、字段分隔约定）
+    ├── output.md                   # 输出契约（frontmatter、标题唯一、字段写法）
     └── sections/
-        ├── 01-questions.md         # 今日问题清单
-        ├── 02-learnings.md         # 学到的知识点
-        ├── 03-code.md              # 代码 / 命令 / 配置
-        ├── 04-decisions.md         # 结论与决策
-        └── 05-followups.md         # 未解决 / 待跟进
+        ├── 01-done.md              # 今日完成
+        ├── 02-qa.md                # 问题与答案
+        ├── 03-knowledge.md         # 学到的知识点
+        ├── 04-skills.md            # 技能与套路
+        ├── 05-code.md              # 代码 / 命令 / 配置
+        ├── 06-decisions.md         # 结论与决策
+        ├── 07-todos.md             # 待办
+        └── 08-pending.md           # 未解决 / 待确认
 ```
 
 改一个板块只改对应片段；要加板块就新建片段并在 `SKILL.md` 里 `{{include}}` 一行。片段只能引用 skill 目录内的文件，越界或循环引用会直接报错。
