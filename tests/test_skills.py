@@ -111,6 +111,14 @@ def test_install_writes_skill_to_both_agents(tmp_path):
         assert f"name: {NAME}" in _read(target)
 
 
+def test_install_reports_no_overwrite_on_first_install(tmp_path):
+    """全新安装不应谎称「覆盖旧版」，也不应产生备份。"""
+    base = tmp_path / "claude"
+    lines = install({"claude"}, roots={"claude": base})
+    assert "覆盖旧版" not in lines[0]
+    assert not (base / BACKUP_DIR_NAME).exists()
+
+
 def test_install_is_idempotent(tmp_path):
     roots = {"claude": tmp_path / "claude"}
     first = install({"claude"}, roots=roots)

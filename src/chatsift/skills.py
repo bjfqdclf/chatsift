@@ -204,18 +204,19 @@ def install(
                 continue
 
             content = render_skill_document(skill.name, source_root)
-            if dest_file.is_file() and dest_file.read_text(encoding="utf-8") == content:
+            existed = dest_file.is_file()
+            if existed and dest_file.read_text(encoding="utf-8") == content:
                 results.append(f"{dest_file}：已是最新，无变更")
                 continue
 
             if not dry_run:
-                if dest_file.is_file():
+                if existed:
                     _backup_skill(dest_file, base / BACKUP_DIR_NAME)
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 dest_file.write_text(content, encoding="utf-8")
 
             verb = "将安装" if dry_run else "已安装"
-            note = "（覆盖旧版，已备份）" if dest_file.is_file() and not dry_run else ""
+            note = "（覆盖旧版，已备份）" if existed and not dry_run else ""
             note = "（dry-run，未写盘）" if dry_run else note
             results.append(f"{dest_file}：{verb}{note}")
 
