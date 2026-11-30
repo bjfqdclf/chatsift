@@ -4,16 +4,15 @@ import argparse
 import json
 import sys
 from datetime import date, datetime
-from pathlib import Path
-from string import Template
 from zoneinfo import ZoneInfo
 
 from chatsift.hook import extract_summary, is_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
+from chatsift.skills import get_skill, install, list_skills, render_body, render_skill_document
 from chatsift.vault import write_daily_summary
 
 TZ = ZoneInfo("Asia/Shanghai")
-TEMPLATE_PATH = Path(__file__).parent / "prompts" / "session_summary.md"
+DEFAULT_SKILL = "sift-daily-summary"
 
 
 def today_shanghai() -> str:
@@ -29,11 +28,13 @@ def valid_date(value: str) -> str:
 
 
 def cmd_prompt(args: argparse.Namespace) -> None:
-    """生成「总结今天」提示词，供粘贴给 agent 使用。"""
+    """渲染指定 skill 的提示词，供粘贴给 agent 使用。"""
     source = args.source.strip().lower()
-    template_text = TEMPLATE_PATH.read_text(encoding="utf-8")
-    rendered = Template(template_text).substitute(date=args.date, source=source)
-    print(rendered)
+    try:
+        rendered = render_body(args.skill, args.date, source)
+    except KeyError as e:
+        raise SystemExit(str(e.args[0])) from e
+    print(rendered, end="")
 
 
 def cmd_hook(args: argparse.Namespace) -> None:
@@ -86,6 +87,43 @@ def cmd_setup_hooks(args: argparse.Namespace) -> None:
         print("提示：Codex 需在下次启动 `codex` 时于 /hooks 界面信任 sift hook，否则不会执行。")
 
 
+def cmd_skills_list(args: argparse.Namespace) -> None:
+    """列出内置 skill。"""
+    skills = list_skills()
+    if not skills:
+        print("没有内置 skill")
+        return
+    for skill in skills:
+        version = f"v{skill.version}" if skill.version else "无版本"
+        print(f"{skill.name}\t{version}\t{skill.description}")
+
+
+def cmd_skills_show(args: argparse.Namespace) -> None:
+    """打印某个 skill 渲染后的内容（安装到 agent 后看到的样子）。"""
+    try:
+        print(render_skill_document(args.name), end="")
+    except KeyError as e:
+        raise SystemExit(str(e.args[0])) from e
+
+
+def cmd_setup_skills(args: argparse.Namespace) -> None:
+    """把内置 skill 安装到 Claude Code / Codex 的 skills 目录。"""
+    if args.claude or args.codex:
+        agents = set()
+        if args.claude:
+            agents.add("claude")
+        if args.codex:
+            agents.add("codex")
+    else:
+        agents = {"claude", "codex"}
+
+    for line in install(agents, remove=args.remove, dry_run=args.dry_run):
+        print(line)
+
+    if not args.dry_run and not args.remove:
+        print("提示：安装后可在 agent 里用 `/sift-daily-summary` 触发当天总结。")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sift",
@@ -93,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    p_prompt = subparsers.add_parser("prompt", help="生成某一天的总结提示词（供粘贴给 agent）")
+    p_prompt = subparsers.add_parser("prompt", help="渲染某一天的总结提示词（供粘贴给 agent）")
     p_prompt.add_argument("--source", required=True, help="来源名，如 codex / claude")
     p_prompt.add_argument(
         "--date",
@@ -101,7 +139,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=today_shanghai(),
         help="日期 YYYY-MM-DD，默认今天（Asia/Shanghai）",
     )
+    p_prompt.add_argument(
+        "--skill",
+        default=DEFAULT_SKILL,
+        help=f"使用哪个 skill 渲染，默认 {DEFAULT_SKILL}",
+    )
     p_prompt.set_defaults(func=cmd_prompt)
+
+    p_skills = subparsers.add_parser("skills", help="查看内置 skill")
+    skills_sub = p_skills.add_subparsers(dest="action", required=True)
+    p_skills_list = skills_sub.add_parser("list", help="列出内置 skill")
+    p_skills_list.set_defaults(func=cmd_skills_list)
+    p_skills_show = skills_sub.add_parser("show", help="打印某个 skill 渲染后的完整内容")
+    p_skills_show.add_argument("name", help="skill 名称")
+    p_skills_show.set_defaults(func=cmd_skills_show)
 
     p_hook = subparsers.add_parser("hook", help="作为 agent 的 Stop hook：捕获总结并写入 Obsidian")
     p_hook.add_argument(
@@ -117,6 +168,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_setup.add_argument("--remove", action="store_true", help="移除已配置的 sift hook（反向操作）")
     p_setup.set_defaults(func=cmd_setup_hooks)
+
+    p_setup_skills = subparsers.add_parser(
+        "setup-skills", help="把 sift-daily-summary 等 skill 安装到 Claude Code / Codex"
+    )
+    p_setup_skills.add_argument("--claude", action="store_true", help="只安装到 Claude Code")
+    p_setup_skills.add_argument("--codex", action="store_true", help="只安装到 Codex")
+    p_setup_skills.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
+    p_setup_skills.add_argument("--remove", action="store_true", help="卸载已安装的 skill")
+    p_setup_skills.set_defaults(func=cmd_setup_skills)
 
     return parser
 

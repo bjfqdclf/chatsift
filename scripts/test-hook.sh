@@ -14,7 +14,7 @@ FAIL=0
 ok()   { echo "✅ $*"; PASS=$((PASS + 1)); }
 fail() { echo "❌ $*"; FAIL=$((FAIL + 1)); }
 
-echo "== 1/5 单元测试 =="
+echo "== 1/7 单元测试 =="
 if uv run pytest -q; then
   ok "pytest 全部通过"
 else
@@ -22,7 +22,7 @@ else
 fi
 echo
 
-echo "== 2/5 生成提示词 =="
+echo "== 2/7 生成提示词 =="
 PROMPT="$(uv run sift prompt --source claude --date 2026-11-30)"
 if grep -q "## 今日问题清单" <<<"$PROMPT"; then
   ok "提示词包含五板块"
@@ -31,7 +31,7 @@ else
 fi
 echo
 
-echo "== 3/5 总结落盘（模拟 agent Stop hook 的 JSON 输入）=="
+echo "== 3/7 总结落盘（模拟 agent Stop hook 的 JSON 输入）=="
 VAULT1="$(mktemp -d /tmp/sift-selftest.XXXXXX)"
 SIFT_VAULT="$VAULT1" uv run sift hook <<'EOF'
 {"hook_event_name":"Stop","last_assistant_message":"---\ndate: 2026-11-30\nsource: claude\n---\n\n## 今日问题清单\n- 自检\n"}
@@ -43,7 +43,7 @@ else
 fi
 echo
 
-echo "== 4/5 普通回复应被跳过 =="
+echo "== 4/7 普通回复应被跳过 =="
 VAULT2="$(mktemp -d /tmp/sift-selftest-skip.XXXXXX)"
 SIFT_VAULT="$VAULT2" uv run sift hook <<'EOF'
 {"hook_event_name":"Stop","last_assistant_message":"普通回复，不是总结。"}
@@ -55,11 +55,27 @@ else
 fi
 echo
 
-echo "== 5/5 配置预览（dry-run，不写盘）=="
+echo "== 5/7 配置预览（dry-run，不写盘）=="
 if uv run sift setup-hooks --dry-run | grep -q "sift hook"; then
   ok "可识别配置目标（Claude Code / Codex）"
 else
   fail "配置预览异常"
+fi
+echo
+
+echo "== 6/7 列出内置 skill =="
+if uv run sift skills list | grep -q "sift-daily-summary"; then
+  ok "skill 清单包含 sift-daily-summary"
+else
+  fail "skill 清单异常"
+fi
+echo
+
+echo "== 7/7 skill 安装预览（dry-run，不写盘）=="
+if uv run sift setup-skills --dry-run | grep -q "SKILL.md"; then
+  ok "可识别 skill 安装目标（Claude Code / Codex）"
+else
+  fail "skill 安装预览异常"
 fi
 echo
 

@@ -26,8 +26,43 @@ export SIFT_VAULT="/path/to/your/obsidian/vault"
 uv run sift prompt --source claude --date 2026-11-30
 
 # 2. 把 sift hook 配置为 agent 的 Stop hook，捕获总结并写入 Obsidian
-uv run sift hook
+uv run sift setup-hooks
 ```
+
+## 提示词即 skill
+
+提示词不是散落的 `.md`，而是按 skill 组织，便于升级与拆解：
+
+```text
+src/chatsift/skills/sift-daily-summary/
+├── SKILL.md                        # 入口：frontmatter + 流程，用 {{include 相对路径}} 组合片段
+└── fragments/
+    ├── rules.md                    # 通用规则（时区、不编造、语言、代码逐字）
+    ├── output.md                   # 输出契约（frontmatter、标题唯一、禁止开场白…）
+    └── sections/
+        ├── 01-questions.md         # 今日问题清单
+        ├── 02-learnings.md         # 学到的知识点
+        ├── 03-code.md              # 代码 / 命令 / 配置
+        ├── 04-decisions.md         # 结论与决策
+        └── 05-followups.md         # 未解决 / 待跟进
+```
+
+改一个板块只改对应片段；要加板块就新建片段并在 `SKILL.md` 里 `{{include}}` 一行。片段只能引用 skill 目录内的文件，越界或循环引用会直接报错。
+
+```bash
+# 查看内置 skill
+uv run sift skills list
+uv run sift skills show sift-daily-summary
+
+# 渲染成提示词（粘贴模式：日期/来源替换成具体值）
+uv run sift prompt --source claude --date 2026-11-30
+
+# 安装成 agent 可直接调用的 skill（安装模式：日期/来源保留为「今天」「本来源名」）
+uv run sift setup-skills --dry-run
+uv run sift setup-skills
+```
+
+安装后即可在 agent 里用 `/sift-daily-summary` 触发当天总结，不用再手动粘提示词。
 
 ### 接入 hook（一键配置）
 
