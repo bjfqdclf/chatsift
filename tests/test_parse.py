@@ -157,6 +157,20 @@ source: codex
     assert summary.todos == []
 
 
+def test_legacy_note_reports_schema_1():
+    """没有 schema 字段的是 v1 旧笔记，不应谎报 schema 2。"""
+    note = """---
+date: 2026-11-30
+source: claude
+---
+
+## 学到的知识点
+- **概念**：解释
+"""
+    summary = parse_summary(note)
+    assert summary.schema_version == 1
+
+
 def test_counts():
     assert parse_summary(NOTE).counts() == {
         "done": 1,

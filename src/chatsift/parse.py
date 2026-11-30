@@ -40,6 +40,14 @@ _STEP_RE = re.compile(r"\d\)\s*")
 UNKNOWN = ""
 
 
+def _schema_version(raw: object) -> int:
+    """frontmatter 里没有 schema 字段的是 v1 旧笔记，如实返回 1。"""
+    try:
+        return int(str(raw))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _strip_quotes(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
@@ -365,7 +373,7 @@ def parse_summary(markdown: str, raw_path: str | None = None) -> SessionSummary:
     data: dict[str, object] = {
         "date": parsed_date,
         "source": str(meta.get("source") or "unknown"),
-        "schema_version": int(str(meta.get("schema") or 0) or 0) or 2,
+        "schema_version": _schema_version(meta.get("schema")),
         "tags": list(meta.get("tags") or []),
         "projects": list(meta.get("projects") or []),
         "raw_path": raw_path,
