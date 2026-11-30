@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from chatsift.config import vault_path
-from chatsift.hook import extract_summary, is_summary, parse_frontmatter, today
+from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
 from chatsift.parse import parse_summary
 from chatsift.skills import install, list_skills, render_body, render_skill_document
@@ -68,7 +68,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
     target = meta_date or today()
     source = (args.source or meta_source or "unknown").strip().lower()
 
-    path = write_daily_summary(target, source, text)
+    path = write_daily_summary(target, source, normalize_summary(text))
     print(f"已写入 {path}", file=sys.stderr)
 
 

@@ -67,7 +67,14 @@ def parse_frontmatter(markdown: str) -> tuple[dict[str, object], str]:
             end = i
             break
     if end is None:
-        return {}, markdown
+        # agent 漏写结束符时，退化到「正文第一个二级标题之前」这段
+        body_start = next(
+            (i for i in range(1, len(lines)) if lines[i].startswith("## ")),
+            None,
+        )
+        if body_start is None:
+            return {}, markdown
+        end = body_start - 1
 
     meta: dict[str, object] = {}
     current_list: list[str] | None = None

@@ -129,6 +129,32 @@ def parse_frontmatter(markdown: str) -> tuple[date | None, str | None]:
     return parsed_date, parsed_source
 
 
+def normalize_summary(markdown: str) -> str:
+    """补齐缺失的 frontmatter 结束符。
+
+    agent 偶尔会漏掉结尾的 ``---``，导致 Obsidian 不认 YAML 属性、解析器也读不到
+    ``source``。这里在正文第一个 ``## `` 标题之前补一行 ``---``。
+    """
+    lines = markdown.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return markdown
+
+    # 找到正文起点（第一个二级标题），只需在它之前找结束符
+    body_start = next(
+        (i for i in range(1, len(lines)) if lines[i].startswith("## ")),
+        len(lines),
+    )
+    if any(line.strip() == "---" for line in lines[1:body_start]):
+        return markdown
+
+    # 去掉正文前多余的空行，再插入结束符
+    head = lines[:body_start]
+    while head and not head[-1].strip():
+        head.pop()
+    rest = lines[body_start:]
+    return "\n".join([*head, "---", "", *rest])
+
+
 def is_summary(markdown: str) -> bool:
     """判断一段文本是不是「当日总结」：含 date frontmatter，且至少一个板块标题。"""
     if not _FRONTMATTER_DATE.search(markdown):

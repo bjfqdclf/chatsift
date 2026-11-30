@@ -7,6 +7,7 @@ from chatsift.hook import (
     assistant_text,
     extract_summary,
     is_summary,
+    normalize_summary,
     parse_frontmatter,
 )
 
@@ -130,3 +131,31 @@ def test_parse_frontmatter_invalid_date_returns_none():
     d, s = parse_frontmatter("---\ndate: not-a-date\nsource: claude\n---\n")
     assert d is None
     assert s == "claude"
+
+
+UNCLOSED = """---
+date: 2026-11-30
+source: claude
+schema: 2
+tags:
+  - git
+
+## 今日完成
+- 完成：合并分支
+"""
+
+
+def test_normalize_summary_adds_missing_closing_delimiter():
+    fixed = normalize_summary(UNCLOSED)
+    lines = fixed.splitlines()
+    assert lines.count("---") == 2
+    # 第二个 --- 必须在正文标题之前
+    assert lines.index("---", 1) < lines.index("## 今日完成")
+
+
+def test_normalize_summary_keeps_wellformed_text_untouched():
+    assert normalize_summary(SUMMARY) == SUMMARY
+
+
+def test_normalize_summary_ignores_text_without_frontmatter():
+    assert normalize_summary("## 今日完成\n- 完成：某事") == "## 今日完成\n- 完成：某事"

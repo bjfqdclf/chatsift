@@ -182,3 +182,24 @@ def test_counts():
         "todos": 2,
         "pending": 1,
     }
+
+
+def test_parse_unclosed_frontmatter_still_reads_meta():
+    """agent 漏写结束符时，仍应读到 date / source。"""
+    note = """---
+date: 2026-11-30
+source: claude
+schema: 2
+
+## 今日完成
+- 完成：合并分支
+
+## 待办
+- [ ] 验证
+"""
+    summary = parse_summary(note)
+    assert summary.date.isoformat() == "2026-11-30"
+    assert summary.source == "claude"
+    assert summary.schema_version == 2
+    assert len(summary.done) == 1
+    assert len(summary.todos) == 1
