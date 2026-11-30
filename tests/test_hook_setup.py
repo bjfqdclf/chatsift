@@ -1,0 +1,140 @@
+"""sift setup-hooks 核心逻辑测试：合并、幂等、移除、备份、dry-run。"""
+
+import json
+
+import pytest
+
+from chatsift.hook_setup import (
+    BACKUP_DIR_NAME,
+    _claude_entry,
+    _codex_entry,
+    _configure_file,
+    _entry_has_sift,
+    _merge_stop,
+    _prune_backups,
+    resolve_sift_command,
+)
+
+CMD = "/path/to/sift hook"
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_resolve_sift_command_returns_nonempty():
+    cmd = resolve_sift_command()
+    assert "sift" in cmd
+    assert "hook" in cmd
+
+
+def test_entry_has_sift_detects():
+    assert _entry_has_sift(_claude_entry(CMD))
+    assert _entry_has_sift(_codex_entry(CMD))
+    assert not _entry_has_sift({"hooks": [{"command": "node /other/hook.js"}]})
+    assert not _entry_has_sift("not-a-dict")
+
+
+def test_merge_stop_append_and_dedupe():
+    existing = [{"hooks": [{"command": "node /other.js"}]}]
+    new_stop, changed = _merge_stop(existing, _claude_entry(CMD), remove=False)
+    assert changed
+    assert len(new_stop) == 2
+
+    # 再合并一次：已存在，不重复
+    new_stop2, changed2 = _merge_stop(new_stop, _claude_entry(CMD), remove=False)
+    assert not changed2
+    assert new_stop2 == new_stop
+
+
+def test_merge_stop_remove():
+    existing = [{"hooks": [{"command": "node /other.js"}]}, _claude_entry(CMD)]
+    new_stop, changed = _merge_stop(existing, _claude_entry(CMD), remove=True)
+    assert changed
+    assert len(new_stop) == 1
+    assert not any(_entry_has_sift(e) for e in new_stop)
+
+
+def test_configure_file_appends_claude(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps({"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "node /x.js"}]}]}}),
+        encoding="utf-8",
+    )
+
+    changed, _ = _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+    assert changed
+
+    data = _read(settings)
+    stop = data["hooks"]["Stop"]
+    assert len(stop) == 2
+    assert any(_entry_has_sift(e) for e in stop)
+
+
+def test_configure_file_is_idempotent(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+
+    changed1, _ = _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+    changed2, _ = _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+    assert changed1
+    assert not changed2
+
+    data = _read(settings)
+    assert len(data["hooks"]["Stop"]) == 1
+
+
+def test_configure_file_remove(tmp_path):
+    hooks_file = tmp_path / "hooks.json"
+    hooks_file.write_text("{}", encoding="utf-8")
+
+    _configure_file(hooks_file, _codex_entry(CMD), remove=False, dry_run=False)
+    changed, _ = _configure_file(hooks_file, _codex_entry(CMD), remove=True, dry_run=False)
+    assert changed
+
+    data = _read(hooks_file)
+    assert len(data["hooks"]["Stop"]) == 0
+
+
+def test_configure_file_dry_run_does_not_write(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+
+    changed, _ = _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=True)
+    assert changed
+    # dry-run 未写盘，文件仍是原文
+    assert settings.read_text(encoding="utf-8") == "{}"
+
+
+def test_configure_file_creates_backup(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+
+    _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+
+    backups = list((tmp_path / BACKUP_DIR_NAME).glob("settings.json.*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{}"
+
+
+def test_configure_file_invalid_json(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text("{ not valid json", encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+
+
+def test_backup_keeps_recent_20(tmp_path):
+    backup_dir = tmp_path / BACKUP_DIR_NAME
+    backup_dir.mkdir()
+    for i in range(25):
+        (backup_dir / f"settings.json.20261130-{i:02d}0000").write_text("x", encoding="utf-8")
+
+    _prune_backups(backup_dir, "settings.json")
+
+    backups = list(backup_dir.glob("settings.json.*"))
+    assert len(backups) == 20
+    # 保留的是最新的（时间戳最大的）20 份
+    assert "settings.json.20261130-040000" not in [b.name for b in backups]
+    assert "settings.json.20261130-240000" in [b.name for b in backups]

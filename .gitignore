@@ -1,0 +1,16 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+state/
+*.sqlite
+*.sqlite-*
+logs/
+*.log
+
+# 系统与工具产物
+.DS_Store
+.idea/
+.omx/
+.codex-backups/

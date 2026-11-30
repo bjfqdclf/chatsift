@@ -1,0 +1,129 @@
+"""sift hook 的核心逻辑：从 agent 的 hook 输入里提取当日总结，交给 vault 写入 Obsidian。
+
+各 agent 的 Stop hook 会在每轮回复结束后触发，把 JSON 从 stdin 传进来。
+这里只做一件事：判断这轮回复是不是「当日总结」（带 YAML frontmatter 与板块标题），
+是就写入 Obsidian，不是就静默跳过（不产生副作用）。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+# 五个板块标题之一，用于识别「这是一份总结」
+_SECTION_HEADERS = (
+    "## 今日问题清单",
+    "## 学到的知识点",
+    "## 代码 / 命令 / 配置",
+    "## 结论与决策",
+    "## 未解决 / 待跟进",
+)
+
+_FRONTMATTER_DATE = re.compile(r"^date:\s*(\S+)", re.MULTILINE)
+_FRONTMATTER_SOURCE = re.compile(r"^source:\s*(\S+)", re.MULTILINE)
+
+
+def today() -> date:
+    """今天的日期（Asia/Shanghai）。"""
+    return datetime.now(TZ).date()
+
+
+def extract_summary(payload: dict) -> str | None:
+    """从 hook 输入 JSON 里取总结文本。优先 ``last_assistant_message``，回退读 transcript。"""
+    text = payload.get("last_assistant_message")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+
+    transcript = payload.get("transcript_path")
+    if isinstance(transcript, str):
+        return last_assistant_from_transcript(transcript)
+    return None
+
+
+def last_assistant_from_transcript(path: str) -> str | None:
+    """回退方案：读 transcript 文件，取最后一条 assistant 消息文本。"""
+    p = Path(path)
+    if not p.is_file():
+        return None
+
+    last: str | None = None
+    try:
+        with p.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                text = assistant_text(item)
+                if text:
+                    last = text
+    except OSError:
+        return None
+    return last.strip() if last else None
+
+
+def assistant_text(item: dict) -> str | None:
+    """从 transcript 的一行里提取 assistant 文本，兼容 Codex / Claude Code 两种格式。"""
+    # Claude Code：{"type":"assistant","message":{"role":"assistant","content":[...]}}
+    msg = item.get("message")
+    if isinstance(msg, dict) and msg.get("role") == "assistant":
+        return _extract_text(msg.get("content")) or None
+
+    # Codex：{"type":"response_item","payload":{"type":"message","role":"assistant","content":[...]}}
+    payload = item.get("payload")
+    if (
+        isinstance(payload, dict)
+        and payload.get("type") == "message"
+        and payload.get("role") == "assistant"
+    ):
+        return _extract_text(payload.get("content")) or None
+    return None
+
+
+def _extract_text(content) -> str:
+    """content 为字符串时原样返回；为列表时拼接 text 字段。
+
+    Claude 的 ``text`` 块与 Codex 的 ``output_text`` 块都带 ``text`` 键，统一处理。
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def parse_frontmatter(markdown: str) -> tuple[date | None, str | None]:
+    """从总结的 YAML frontmatter 里取 date 与 source；解析失败返回 None。"""
+    parsed_date: date | None = None
+    m = _FRONTMATTER_DATE.search(markdown)
+    if m:
+        try:
+            parsed_date = date.fromisoformat(m.group(1).strip())
+        except ValueError:
+            parsed_date = None
+
+    parsed_source: str | None = None
+    m = _FRONTMATTER_SOURCE.search(markdown)
+    if m:
+        parsed_source = m.group(1).strip().lower()
+    return parsed_date, parsed_source
+
+
+def is_summary(markdown: str) -> bool:
+    """判断一段文本是不是「当日总结」：含 date frontmatter，且至少一个板块标题。"""
+    if not _FRONTMATTER_DATE.search(markdown):
+        return False
+    return any(header in markdown for header in _SECTION_HEADERS)

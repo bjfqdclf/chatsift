@@ -1,0 +1,130 @@
+"""sift 命令行入口：解析参数并分发到对应子命令。"""
+
+import argparse
+import json
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from string import Template
+from zoneinfo import ZoneInfo
+
+from chatsift.hook import extract_summary, is_summary, parse_frontmatter, today
+from chatsift.hook_setup import configure
+from chatsift.vault import write_daily_summary
+
+TZ = ZoneInfo("Asia/Shanghai")
+TEMPLATE_PATH = Path(__file__).parent / "prompts" / "session_summary.md"
+
+
+def today_shanghai() -> str:
+    return datetime.now(TZ).date().isoformat()
+
+
+def valid_date(value: str) -> str:
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"日期格式应为 YYYY-MM-DD，收到：{value}")
+    return value
+
+
+def cmd_prompt(args: argparse.Namespace) -> None:
+    """生成「总结今天」提示词，供粘贴给 agent 使用。"""
+    source = args.source.strip().lower()
+    template_text = TEMPLATE_PATH.read_text(encoding="utf-8")
+    rendered = Template(template_text).substitute(date=args.date, source=source)
+    print(rendered)
+
+
+def cmd_hook(args: argparse.Namespace) -> None:
+    """作为 agent 的 Stop hook 被调用：从 stdin 的 JSON 里提取当日总结并写入 Obsidian。
+
+    stdout 保持空（Claude Code 会把 stdout 当 JSON 解析），日志走 stderr。
+    每次 Stop 都会触发本命令，但绝大多数回复不是总结，此时静默跳过。
+    """
+    raw = sys.stdin.read()
+
+    payload: dict = {}
+    if raw.strip():
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            # stdin 不是 JSON（直接管道传了总结文本），当作总结处理
+            payload = {"last_assistant_message": raw}
+
+    text = extract_summary(payload)
+    if not text:
+        return
+
+    if not is_summary(text):
+        # 普通回复，不是总结，跳过
+        return
+
+    meta_date, meta_source = parse_frontmatter(text)
+    target = meta_date or today()
+    source = (args.source or meta_source or "unknown").strip().lower()
+
+    path = write_daily_summary(target, source, text)
+    print(f"已写入 {path}", file=sys.stderr)
+
+
+def cmd_setup_hooks(args: argparse.Namespace) -> None:
+    """把 sift hook 一键配置到 Claude Code / Codex 的 Stop hook。"""
+    if args.claude or args.codex:
+        agents = set()
+        if args.claude:
+            agents.add("claude")
+        if args.codex:
+            agents.add("codex")
+    else:
+        agents = {"claude", "codex"}
+
+    for line in configure(agents, args.command, args.remove, args.dry_run):
+        print(line)
+
+    if not args.dry_run and not args.remove and "codex" in agents:
+        print("提示：Codex 需在下次启动 `codex` 时于 /hooks 界面信任 sift hook，否则不会执行。")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sift",
+        description="ChatSift · 筛知：把每天和 AI 的对话沉淀成 Obsidian 笔记",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_prompt = subparsers.add_parser("prompt", help="生成某一天的总结提示词（供粘贴给 agent）")
+    p_prompt.add_argument("--source", required=True, help="来源名，如 codex / claude")
+    p_prompt.add_argument(
+        "--date",
+        type=valid_date,
+        default=today_shanghai(),
+        help="日期 YYYY-MM-DD，默认今天（Asia/Shanghai）",
+    )
+    p_prompt.set_defaults(func=cmd_prompt)
+
+    p_hook = subparsers.add_parser("hook", help="作为 agent 的 Stop hook：捕获总结并写入 Obsidian")
+    p_hook.add_argument(
+        "--source",
+        help="来源名覆盖；缺省时从总结 frontmatter 的 source 取",
+    )
+    p_hook.set_defaults(func=cmd_hook)
+
+    p_setup = subparsers.add_parser("setup-hooks", help="把 sift hook 一键配置到 Claude Code / Codex")
+    p_setup.add_argument("--claude", action="store_true", help="只配置 Claude Code")
+    p_setup.add_argument("--codex", action="store_true", help="只配置 Codex")
+    p_setup.add_argument("--command", help="自定义 hook 命令；缺省自动解析 sift 路径")
+    p_setup.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
+    p_setup.add_argument("--remove", action="store_true", help="移除已配置的 sift hook（反向操作）")
+    p_setup.set_defaults(func=cmd_setup_hooks)
+
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

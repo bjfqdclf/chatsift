@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# ChatSift 自检：从头完整跑一遍核心流程。
+# 全程使用临时库，不碰真实 Obsidian 库，也不修改真实 hook 配置。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+VAULT1=""
+VAULT2=""
+trap 'rm -rf "$VAULT1" "$VAULT2" 2>/dev/null || true' EXIT
+
+PASS=0
+FAIL=0
+ok()   { echo "✅ $*"; PASS=$((PASS + 1)); }
+fail() { echo "❌ $*"; FAIL=$((FAIL + 1)); }
+
+echo "== 1/5 单元测试 =="
+if uv run pytest -q; then
+  ok "pytest 全部通过"
+else
+  fail "pytest 有失败"
+fi
+echo
+
+echo "== 2/5 生成提示词 =="
+PROMPT="$(uv run sift prompt --source claude --date 2026-11-30)"
+if grep -q "## 今日问题清单" <<<"$PROMPT"; then
+  ok "提示词包含五板块"
+else
+  fail "提示词异常"
+fi
+echo
+
+echo "== 3/5 总结落盘（模拟 agent Stop hook 的 JSON 输入）=="
+VAULT1="$(mktemp -d /tmp/sift-selftest.XXXXXX)"
+SIFT_VAULT="$VAULT1" uv run sift hook <<'EOF'
+{"hook_event_name":"Stop","last_assistant_message":"---\ndate: 2026-11-30\nsource: claude\n---\n\n## 今日问题清单\n- 自检\n"}
+EOF
+if [ -f "$VAULT1/Daily/2026-11-30-claude.md" ]; then
+  ok "总结已写入 Daily/2026-11-30-claude.md"
+else
+  fail "总结未写入"
+fi
+echo
+
+echo "== 4/5 普通回复应被跳过 =="
+VAULT2="$(mktemp -d /tmp/sift-selftest-skip.XXXXXX)"
+SIFT_VAULT="$VAULT2" uv run sift hook <<'EOF'
+{"hook_event_name":"Stop","last_assistant_message":"普通回复，不是总结。"}
+EOF
+if [ -z "$(find "$VAULT2" -type f 2>/dev/null)" ]; then
+  ok "普通回复未落盘"
+else
+  fail "普通回复被误写"
+fi
+echo
+
+echo "== 5/5 配置预览（dry-run，不写盘）=="
+if uv run sift setup-hooks --dry-run | grep -q "sift hook"; then
+  ok "可识别配置目标（Claude Code / Codex）"
+else
+  fail "配置预览异常"
+fi
+echo
+
+echo "==============================="
+echo "结果：通过 ${PASS}，失败 ${FAIL}"
+[ "$FAIL" -eq 0 ]
