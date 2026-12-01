@@ -184,8 +184,7 @@ ChatSift · 筛知
    生成提示词           只渲染提示词，自己粘贴给 agent
    查看笔记             浏览 Daily/ 下的每日总结
    解析笔记             还原成结构化数据（摘要 / JSON）
-   配置 hook 与 skill   安装 / 移除 / 只看不写
-   体检                 库路径、hook、skill 的当前状态
+   设置                 笔记库路径、hook、skill、体检
    退出
 
  ↑↓ 选择 · Enter 确认 · q 退出
@@ -198,8 +197,32 @@ ChatSift · 筛知
 | 生成提示词 | 选来源 + 日期 → 渲染提示词并复制到剪贴板（不调 agent） |
 | 查看笔记 | 列出 `Daily/` 下的笔记，选中后用 `$PAGER` / `less` 打开 |
 | 解析笔记 | 选中一篇 → 打印条目统计与待办，可选输出完整 JSON |
-| 配置 hook 与 skill | 选类型、操作（安装 / 移除 / 预览）、目标 agent |
-| 体检 | 一次性检查库路径、agent 命令行、hook、skill 是否就绪 |
+| 设置 | 二级菜单：笔记库路径 / 配置 hook / 配置 skill / 体检 |
+
+「设置」是二级菜单，抬头会显示当前笔记库从哪来：
+
+```text
+设置
+笔记库：/Users/you/Library/.../chatsift（/Users/you/.config/chatsift/.env）
+
+ ❯ 笔记库路径           Obsidian 库放哪，写进 ~/.config/chatsift/.env
+   配置 hook            让总结自动落盘：安装 / 移除 / 预览
+   配置 skill           装提示词：安装 / 移除 / 预览
+   体检                 库目录、agent、hook、skill 的当前状态
+   返回                 回到主菜单
+
+ ↑↓ 选择 · Enter 确认 · q 退出
+```
+
+| 设置项 | 实际做的事 |
+|--------|-----------|
+| 笔记库路径 | 输入新路径（不存在可代建）→ 写进 `~/.config/chatsift/.env`，写前自动备份 |
+| 配置 hook | 选操作（安装 / 移除 / 预览）→ 选 agent → 合并写入并备份 |
+| 配置 skill | 同上，对象是提示词 skill |
+| 体检 | 一次性检查库路径、agent 命令行、hook、skill、笔记布局 |
+
+修改 hook / skill 配置前会先备份；改「笔记库路径」同样先备份 `.env`
+（放在同目录的 `.codex-backups/`，只留最近 20 份）。
 
 「总结今天」的进度长这样（终端里是原地刷新的转圈，不是刷屏）：
 
@@ -475,7 +498,12 @@ src/chatsift/
 把提示词复制到任意 agent 里自己粘。
 
 **全局安装后 `sift doctor` 说 SIFT_VAULT 未设置？**
-配置只从项目 `.env` 和 `~/.config/chatsift/.env` 读，不读当前目录的 `.env`。按「快速开始」第 1 步写一份用户级配置即可。
+配置只从项目 `.env` 和 `~/.config/chatsift/.env` 读，不读当前目录的 `.env`。
+最快的方式是跑 `sift` → 「设置」→「笔记库路径」，填一个路径就会写进用户级配置（写前自动备份）。
+
+**改了库路径，但好像没生效？**
+环境变量优先级最高。如果你在 shell 里 `export SIFT_VAULT=...` 了，那个值会盖过配置文件；
+`sift` 的设置页会显示当前值「来自哪儿」，来自「环境变量」时就说明是这种情况。
 
 **笔记必须放 iCloud 里的 Obsidian 库吗？**
 不必，`SIFT_VAULT` 指向任意目录即可，只要 Obsidian 能打开它。

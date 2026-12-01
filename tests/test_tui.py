@@ -3,6 +3,8 @@
 真正的 TTY 交互不在这里测（需要终端），这里覆盖的是容易写错的纯函数。
 """
 
+import os
+
 import pytest
 
 from chatsift import tui
@@ -116,10 +118,24 @@ def test_every_menu_item_has_action():
 
 def test_actions_do_not_include_quit():
     assert "quit" not in tui.ACTIONS
+    assert "back" not in tui.SETTINGS_ACTIONS
+
+
+def test_every_settings_item_has_action():
+    for item in tui.SETTINGS_MENU:
+        if item.key == "back":
+            continue
+        assert item.key in tui.SETTINGS_ACTIONS, f"设置项 {item.key} 没有对应动作"
+
+
+def test_main_menu_no_longer_holds_setup_or_doctor():
+    keys = {item.key for item in tui.MENU}
+    assert "settings" in keys
+    assert not {"setup", "doctor"} & keys
 
 
 @pytest.mark.parametrize(
-    "key", ["summarize", "summarize_date", "prompt", "browse", "parse", "setup", "doctor"]
+    "key", ["summarize", "summarize_date", "prompt", "browse", "parse", "settings"]
 )
 def test_menu_keys_are_unique_and_known(key):
     assert [item.key for item in tui.MENU].count(key) == 1
@@ -313,8 +329,8 @@ def test_run_quits_when_action_asks_for_quit(monkeypatch, capsys):
     def boom():
         raise tui.QuitRequested
 
-    monkeypatch.setitem(tui.ACTIONS, "doctor", boom)
-    monkeypatch.setattr(tui, "choose", lambda: "doctor")
+    monkeypatch.setitem(tui.ACTIONS, "settings", boom)
+    monkeypatch.setattr(tui, "choose", lambda: "settings")
 
     assert tui.run() == 0
     out = capsys.readouterr().out
@@ -324,8 +340,8 @@ def test_run_quits_when_action_asks_for_quit(monkeypatch, capsys):
 
 def test_run_returns_to_menu_without_confirmation(monkeypatch, capsys):
     calls = []
-    monkeypatch.setitem(tui.ACTIONS, "doctor", lambda: calls.append("ran"))
-    keys = iter(["doctor", "quit"])
+    monkeypatch.setitem(tui.ACTIONS, "settings", lambda: calls.append("ran"))
+    keys = iter(["settings", "quit"])
     monkeypatch.setattr(tui, "choose", lambda: next(keys))
 
     assert tui.run() == 0
@@ -346,8 +362,8 @@ def test_run_reports_action_error_and_continues(monkeypatch, capsys):
     def boom():
         raise RuntimeError("坏了")
 
-    monkeypatch.setitem(tui.ACTIONS, "doctor", boom)
-    keys = iter(["doctor", "quit"])
+    monkeypatch.setitem(tui.ACTIONS, "settings", boom)
+    keys = iter(["settings", "quit"])
     monkeypatch.setattr(tui, "choose", lambda: next(keys))
 
     assert tui.run() == 0
@@ -534,3 +550,131 @@ def test_note_choices_aligns_sizes(tmp_path):
     prefixes = [re.sub(r"\d+ KB$", "", choice) for choice in choices]
     assert len({tui.display_width(prefix) for prefix in prefixes}) == 1
     assert any(choice.endswith("2 KB") for choice in choices)
+
+
+# ---------------------------------------------------------------- 设置二级菜单
+
+
+def test_settings_returns_on_back(monkeypatch):
+    monkeypatch.setattr(tui, "choose", lambda *a, **k: "back")
+    tui.action_settings()  # 不抛异常、能返回就是通过
+
+
+def test_settings_quit_raises(monkeypatch):
+    monkeypatch.setattr(tui, "choose", lambda *a, **k: None)
+    with pytest.raises(tui.QuitRequested):
+        tui.action_settings()
+
+
+def test_settings_dispatches_to_submenu_action(monkeypatch):
+    calls = []
+    keys = iter(["hook", "back"])
+    monkeypatch.setattr(tui, "choose", lambda *a, **k: next(keys))
+    monkeypatch.setitem(tui.SETTINGS_ACTIONS, "hook", lambda: calls.append("hook"))
+
+    tui.action_settings()
+
+    assert calls == ["hook"]
+
+
+def test_settings_passes_title_and_vault_subtitle(monkeypatch):
+    seen = {}
+
+    def fake_choose(items=None, **kwargs):
+        seen["items"] = items or tui.MENU
+        seen.update(kwargs)
+        return "back"
+
+    monkeypatch.setattr(tui, "choose", fake_choose)
+    tui.action_settings()
+
+    assert seen["title"] == "设置"
+    assert "笔记库" in seen["subtitle"]
+    assert seen["items"] is tui.SETTINGS_MENU
+
+
+def _vault_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    before = os.environ.pop("SIFT_VAULT", None)
+    return before
+
+
+def test_action_vault_writes_new_path(tmp_path, monkeypatch):
+    _vault_env(tmp_path, monkeypatch)
+    target = tmp_path / "我的库"
+    target.mkdir()
+    monkeypatch.setattr(tui, "ask", lambda *_a, **_k: str(target))
+
+    tui.action_vault()
+
+    env_file = tmp_path / "config" / "chatsift" / ".env"
+    assert str(target.resolve()) in env_file.read_text(encoding="utf-8")
+    assert os.environ["SIFT_VAULT"] == str(target.resolve())
+
+
+def test_action_vault_keeps_current_on_empty_input(tmp_path, monkeypatch):
+    _vault_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(tui, "ask", lambda *_a, **_k: "")
+
+    tui.action_vault()
+
+    assert not (tmp_path / "config" / "chatsift" / ".env").exists()
+
+
+def test_action_vault_creates_missing_directory(tmp_path, monkeypatch):
+    _vault_env(tmp_path, monkeypatch)
+    target = tmp_path / "还不存在的库"
+    monkeypatch.setattr(tui, "ask", lambda *_a, **_k: str(target))
+    monkeypatch.setattr(tui, "confirm", lambda *_a, **_k: True)
+
+    tui.action_vault()
+
+    assert target.is_dir()
+    assert os.environ["SIFT_VAULT"] == str(target.resolve())
+
+
+def test_action_vault_aborts_when_creation_declined(tmp_path, monkeypatch):
+    _vault_env(tmp_path, monkeypatch)
+    target = tmp_path / "不想建"
+    monkeypatch.setattr(tui, "ask", lambda *_a, **_k: str(target))
+    monkeypatch.setattr(tui, "confirm", lambda *_a, **_k: False)
+
+    tui.action_vault()
+
+    assert not target.exists()
+    assert "SIFT_VAULT" not in os.environ
+
+
+def test_action_vault_rejects_file_path(tmp_path, monkeypatch):
+    _vault_env(tmp_path, monkeypatch)
+    target = tmp_path / "文件.txt"
+    target.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(tui, "ask", lambda *_a, **_k: str(target))
+
+    tui.action_vault()
+
+    assert "SIFT_VAULT" not in os.environ
+
+
+def test_run_setup_dispatches_hook_and_skill(monkeypatch):
+    from chatsift import tui as tui_module
+
+    seen = []
+
+    def fake_configure(agents, path, remove, dry_run):
+        seen.append(("hook", agents, remove, dry_run))
+        return ["hook ok"]
+
+    def fake_install(agents, remove=False, dry_run=False):
+        seen.append(("skill", agents, remove, dry_run))
+        return ["skill ok"]
+
+    monkeypatch.setattr(tui_module, "configure", fake_configure)
+    monkeypatch.setattr(tui_module, "install", fake_install)
+    answers = iter([0, 1, 0, 1])  # 两次「安装或更新」+ 两次「只做 Claude Code」
+    monkeypatch.setattr(tui_module, "choose_from", lambda *a, **k: next(answers))
+
+    tui_module.action_setup_hook()
+    tui_module.action_setup_skill()
+
+    assert seen == [("hook", {"claude"}, False, False), ("skill", {"claude"}, False, False)]

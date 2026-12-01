@@ -20,7 +20,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from chatsift import status, summarize
-from chatsift.config import vault_path
+from chatsift.config import set_vault_path, user_config_path, vault_origin, vault_path
 from chatsift.hook import today
 from chatsift.hook_setup import configure, resolve_sift_command
 from chatsift.parse import parse_summary
@@ -58,9 +58,17 @@ MENU: tuple[Item, ...] = (
     Item("prompt", "生成提示词", "只渲染提示词，自己粘贴给 agent"),
     Item("browse", "查看笔记", "浏览 Daily/ 下的每日总结"),
     Item("parse", "解析笔记", "还原成结构化数据（摘要 / JSON）"),
-    Item("setup", "配置 hook 与 skill", "安装 / 移除 / 只看不写"),
-    Item("doctor", "体检", "库路径、hook、skill 的当前状态"),
+    Item("settings", "设置", "笔记库路径、hook、skill、体检"),
     Item("quit", "退出", ""),
+)
+
+# 设置是二级菜单：改配置、装 hook / skill、体检都收在这里，主菜单只留日常操作
+SETTINGS_MENU: tuple[Item, ...] = (
+    Item("vault", "笔记库路径", "Obsidian 库放哪，写进 ~/.config/chatsift/.env"),
+    Item("hook", "配置 hook", "让总结自动落盘：安装 / 移除 / 预览"),
+    Item("skill", "配置 skill", "装提示词：安装 / 移除 / 预览"),
+    Item("doctor", "体检", "库目录、agent、hook、skill 的当前状态"),
+    Item("back", "返回", "回到主菜单"),
 )
 
 
@@ -94,13 +102,19 @@ def pad_to(text: str, column: int) -> str:
     return text + " " * max(1, column - display_width(text))
 
 
-def render_menu(selected: int, items: tuple[Item, ...] = MENU) -> list[str]:
+TITLE = "ChatSift · 筛知"
+SUBTITLE = "每天和 AI 的对话，沉淀成 Obsidian 笔记"
+
+
+def render_menu(
+    selected: int,
+    items: tuple[Item, ...] = MENU,
+    *,
+    title: str = TITLE,
+    subtitle: str = SUBTITLE,
+) -> list[str]:
     """把菜单渲染成若干行（不含 ANSI，便于测试）。"""
-    lines = [
-        "ChatSift · 筛知",
-        "每天和 AI 的对话，沉淀成 Obsidian 笔记",
-        "",
-    ]
+    lines = [title, subtitle, ""]
     for index, item in enumerate(items):
         cursor = "❯" if index == selected else " "
         line = f" {cursor} {item.label}"
@@ -274,10 +288,15 @@ def _draw(lines: list[str], previous: int) -> None:
     sys.stdout.flush()
 
 
-def choose(items: tuple[Item, ...] = MENU) -> str | None:
+def choose(
+    items: tuple[Item, ...] = MENU,
+    *,
+    title: str = TITLE,
+    subtitle: str = SUBTITLE,
+) -> str | None:
     """让用户选一项，返回 key；退出返回 None。"""
     if not sys.stdin.isatty():
-        return _choose_numbered(items)
+        return _choose_numbered(items, title=title, subtitle=subtitle)
 
     selected = 0
     drawn = 0
@@ -285,7 +304,7 @@ def choose(items: tuple[Item, ...] = MENU) -> str | None:
     with raw_keys():
         try:
             while True:
-                lines = render_menu(selected, items)
+                lines = render_menu(selected, items, title=title, subtitle=subtitle)
                 _draw(lines, drawn)
                 drawn = len(lines)
 
@@ -305,8 +324,15 @@ def choose(items: tuple[Item, ...] = MENU) -> str | None:
             return None
 
 
-def _choose_numbered(items: tuple[Item, ...]) -> str | None:
+def _choose_numbered(
+    items: tuple[Item, ...], *, title: str = "", subtitle: str = ""
+) -> str | None:
     """非 TTY 时的降级：编号选择。"""
+    if title:
+        print(title)
+        if subtitle:
+            print(subtitle)
+        print()
     for index, item in enumerate(items, start=1):
         print(f"{index}. {item.label}" + (f" — {item.hint}" if item.hint else ""))
     raw = ask("选择编号（回车退出）：")
@@ -584,10 +610,8 @@ def action_parse() -> None:
         print(json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2))
 
 
-def action_setup() -> None:
-    kind_index = choose_from(["hook（让总结能自动落盘）", "skill（省掉手动粘提示词）"], "配置什么")
-    if kind_index is None:
-        return
+def _run_setup(kind: str) -> None:
+    """hook / skill 的安装流程：做什么 → 哪些 agent。"""
     action_index = choose_from(["安装或更新", "移除", "预览（不写盘）"], "做什么")
     if action_index is None:
         return
@@ -597,7 +621,7 @@ def action_setup() -> None:
 
     remove = action_index == 1
     dry_run = action_index == 2
-    if kind_index == 0:
+    if kind == "hook":
         lines = configure(agents, None, remove, dry_run)
     else:
         lines = install(agents, remove=remove, dry_run=dry_run)
@@ -605,8 +629,74 @@ def action_setup() -> None:
     print()
     for line in lines:
         print(f"  {line}")
-    if kind_index == 0 and not remove and not dry_run:
+    if kind == "hook" and not remove and not dry_run:
         print("\n  提示：Codex 首次配置后需重启，并在 /hooks 界面信任 sift hook。")
+
+
+def action_setup_hook() -> None:
+    _run_setup("hook")
+
+
+def action_setup_skill() -> None:
+    _run_setup("skill")
+
+
+def vault_status_line() -> str:
+    """一行说明当前库路径与来源，给设置页当副标题。"""
+    try:
+        current = vault_path()
+    except SystemExit:
+        return "笔记库未设置"
+    return f"笔记库：{current}（{vault_origin()}）"
+
+
+def action_vault() -> None:
+    print()
+    print(f"  当前：{vault_status_line()}")
+    print(f"  配置：{user_config_path()}")
+    if vault_origin() == "环境变量":
+        print("  注意：当前值来自 shell 环境变量，优先级高于配置文件；")
+        print("        如果一直 export 旧路径，改了这里也不会生效。")
+    print()
+
+    raw = ask("新的库路径（回车保持不变）：")
+    if not raw:
+        return
+
+    target = Path(raw).expanduser()
+    if not target.exists():
+        if not confirm(f"{target} 不存在，创建这个目录吗？", default=True):
+            return
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"创建失败：{exc}")
+            return
+    if not target.is_dir():
+        print("这不是目录，换一个。")
+        return
+    if not os.access(target, os.W_OK):
+        print("目录不可写，换一个。")
+        return
+
+    config_file = set_vault_path(target)
+    print()
+    print(f"  已写入：{config_file}")
+    print(f"  库路径：{target}")
+    print("  之后写入的笔记会放到这个库的 Daily/<日期>/<来源>.md。")
+
+
+def action_settings() -> None:
+    """设置二级菜单：改配置、装 hook / skill、体检。"""
+    while True:
+        print()
+        key = choose(SETTINGS_MENU, title="设置", subtitle=vault_status_line())
+        if key is None:  # 在设置里按 q 也是直接退出整个程序
+            raise QuitRequested
+        if key == "back":
+            return
+        SETTINGS_ACTIONS[key]()
+        print()
 
 
 def action_doctor() -> None:
@@ -617,7 +707,7 @@ def action_doctor() -> None:
         if check.detail:
             print(f"     {check.detail}")
     if status.has_problem(checks):
-        print("\n  有需要处理的项目，可以用「配置 hook 与 skill」修掉。")
+        print("\n  有需要处理的项目，回「设置」里修（笔记库路径 / 配置 hook / 配置 skill）。")
     else:
         print("\n  一切正常。")
 
@@ -628,7 +718,13 @@ ACTIONS = {
     "prompt": action_prompt,
     "browse": action_browse,
     "parse": action_parse,
-    "setup": action_setup,
+    "settings": action_settings,
+}
+
+SETTINGS_ACTIONS = {
+    "vault": action_vault,
+    "hook": action_setup_hook,
+    "skill": action_setup_skill,
     "doctor": action_doctor,
 }
 
