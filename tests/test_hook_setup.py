@@ -138,3 +138,56 @@ def test_backup_keeps_recent_20(tmp_path):
     # 保留的是最新的（时间戳最大的）20 份
     assert "settings.json.20261130-040000" not in [b.name for b in backups]
     assert "settings.json.20261130-240000" in [b.name for b in backups]
+
+
+OLD_CMD = "/old/path/.venv/bin/sift hook"
+
+
+def test_merge_stop_updates_command_in_place():
+    """命令变了要原地更新，不能因为「已有 sift」就跳过，也不能改变数组位置。"""
+    existing = [{"hooks": [{"type": "command", "command": "other"}]}, _claude_entry(OLD_CMD)]
+    new_stop, changed = _merge_stop(existing, _claude_entry(CMD), remove=False)
+
+    assert changed is True
+    assert len(new_stop) == 2
+    assert new_stop[0]["hooks"][0]["command"] == "other"
+    assert new_stop[1]["hooks"][0]["command"] == CMD
+
+
+def test_merge_stop_keeps_other_hooks_in_same_entry():
+    entry = {
+        "matcher": "",
+        "hooks": [
+            {"type": "command", "command": "clawd-hook"},
+            {"type": "command", "command": OLD_CMD},
+        ],
+    }
+    new_stop, changed = _merge_stop([entry], _claude_entry(CMD), remove=False)
+
+    assert changed is True
+    hooks = new_stop[0]["hooks"]
+    assert hooks[0]["command"] == "clawd-hook"
+    assert hooks[1]["command"] == CMD
+    assert new_stop[0]["matcher"] == ""
+
+
+def test_configure_file_reports_command_update(tmp_path):
+    settings = tmp_path / "settings.json"
+    _configure_file(settings, _claude_entry(OLD_CMD), remove=False, dry_run=False)
+
+    changed, msg = _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+
+    assert changed is True
+    assert "已更新" in msg
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["hooks"]["Stop"][0]["hooks"][0]["command"] == CMD
+
+
+def test_configure_file_update_is_idempotent(tmp_path):
+    settings = tmp_path / "settings.json"
+    _configure_file(settings, _claude_entry(OLD_CMD), remove=False, dry_run=False)
+    _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+
+    changed, msg = _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
+    assert changed is False
+    assert "无变更" in msg

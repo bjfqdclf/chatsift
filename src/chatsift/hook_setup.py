@@ -74,15 +74,57 @@ def _entry_has_sift(entry) -> bool:
     )
 
 
+def _sift_command(entry: dict) -> str:
+    """取出条目里 sift hook 的命令。"""
+    for hook in entry.get("hooks") or []:
+        if isinstance(hook, dict) and "sift" in hook.get("command", ""):
+            return hook.get("command", "")
+    return ""
+
+
+def _resync_entry(entry: dict, command: str) -> tuple[dict, bool]:
+    """把条目内 sift hook 的命令改成 ``command``，结构不变。返回 (新条目, 是否变更)。"""
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return entry, False
+
+    changed = False
+    new_hooks = []
+    for hook in hooks:
+        if (
+            isinstance(hook, dict)
+            and "sift" in hook.get("command", "")
+            and "hook" in hook.get("command", "")
+            and hook.get("command") != command
+        ):
+            hook = {**hook, "command": command}
+            changed = True
+        new_hooks.append(hook)
+    return ({**entry, "hooks": new_hooks}, changed) if changed else (entry, False)
+
+
 def _merge_stop(stop: list, new_entry: dict, remove: bool) -> tuple[list, bool]:
-    """在 Stop 数组里增删 sift 条目，返回 (新数组, 是否变更)。"""
+    """在 Stop 数组里增删 sift 条目，返回 (新数组, 是否变更)。
+
+    已存在时**原地更新命令**（不改变数组位置）：这样 sift 从仓库 venv 换成
+    全局安装后，跑一次 setup-hooks 就能同步路径，也不会打乱 Codex 的信任键
+    （信任键按数组位置计算）。
+    """
     has_sift = any(_entry_has_sift(e) for e in stop)
     if remove:
         if not has_sift:
             return stop, False
         return [e for e in stop if not _entry_has_sift(e)], True
     if has_sift:
-        return stop, False
+        command = _sift_command(new_entry)
+        changed = False
+        updated: list = []
+        for entry in stop:
+            if _entry_has_sift(entry):
+                entry, touched = _resync_entry(entry, command)
+                changed = changed or touched
+            updated.append(entry)
+        return updated, changed
     return stop + [new_entry], True
 
 
@@ -111,6 +153,7 @@ def _configure_file(
     if not isinstance(stop, list):
         stop = []
 
+    had_sift = any(_entry_has_sift(e) for e in stop)
     new_stop, changed = _merge_stop(stop, new_entry, remove)
     if not changed:
         state = "已移除" if remove else "已配置"
@@ -121,12 +164,16 @@ def _configure_file(
     if not dry_run:
         _write_json(path, data)
 
-    if dry_run:
-        verb = "将移除" if remove else "将追加"
+    if remove:
+        verb = "将移除" if dry_run else "已移除"
+    elif had_sift:
+        verb = "将更新" if dry_run else "已更新"
+        verb += " sift hook 命令"
     else:
-        verb = "已移除" if remove else "已追加"
+        verb = "将追加" if dry_run else "已追加"
     note = "（dry-run，未写盘）" if dry_run else ""
-    return True, f"{path}：{verb} sift hook{note}"
+    text = verb if "sift hook" in verb else f"{verb} sift hook"
+    return True, f"{path}：{text}{note}"
 
 
 def configure(agents: set[str], command: str | None, remove: bool, dry_run: bool) -> list[str]:
