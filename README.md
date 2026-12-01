@@ -1,128 +1,322 @@
-# ChatSift（筛知）
+<div align="center">
 
-把每天和 AI 工具的对话，沉淀成 Obsidian 笔记。
+# ChatSift · 筛知
 
-不扫盘、不 load 会话文件——借各 agent 工具的 hooks，用提示词让 agent **自己总结当天内容**，chatsift 只负责把总结写入同一个 Obsidian 库。
+**把每天和 AI 的对话，沉淀成可检索的 Obsidian 知识库。**
 
-## 原理
+不扫盘、不读会话文件、不额外调用大模型 —— 借 agent 自己的 hook 与提示词，让 agent 自己总结，ChatSift 只负责落盘。
+
+![Python](https://img.shields.io/badge/python-3.12%2B-blue)
+![Schema](https://img.shields.io/badge/schema-2-informational)
+![Tests](https://img.shields.io/badge/tests-57%20passed-brightgreen)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
+
+[为什么](#为什么) · [特性](#特性) · [工作原理](#工作原理) · [安装](#安装) · [快速开始](#快速开始) · [命令参考](#命令参考) · [输出格式](#输出格式) · [常见问题](#常见问题)
+
+</div>
+
+---
+
+## 为什么
+
+每天和 AI 的对话里藏着大量可复用的东西：踩过的坑、查清楚的命令、定下来的方案、答应自己要跟进的事。但它们散落在各个工具的会话记录里，过两天就再也找不到了。
+
+常见的做法有两种，都不太理想：
+
+- **让工具扫盘采集**：把会话文件全量读一遍。文件可能有几十上百 MB，慢，而且读完之后还是需要 LLM 再总结一遍。
+- **人肉记笔记**：靠自觉，通常坚持不过三天。
+
+ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把今天总结掉**。总结由 agent 自己的模型产出（上下文最全、质量最好），ChatSift 只做两件事 —— 给它一份严格的输出契约，以及把产物写进 Obsidian。
+
+## 特性
+
+- **零额外成本**：不调用第二个模型，不产生额外 API 费用，总结用的是你已经在付费的那个会话。
+- **不扫盘**：不遍历、不加载会话文件，只在 Stop 事件里读 agent 主动交过来的那句总结。
+- **结构化而非散文**：固定八个板块、一行一条、字段名固定，既能人读，也能被脚本解析。
+- **一处沉淀，多工具汇聚**：Claude Code、Codex 的总结写进同一个 Obsidian 库，按 `日期-来源` 归档。
+- **提示词即 skill**：提示词按 `SKILL.md` + 片段组织，改一个板块只动一个文件，也能一键装进 agent 当斜杠命令用。
+- **配置幂等**：`setup-hooks` / `setup-skills` 自动合并进已有配置，不覆盖第三方 hook，写盘前备份。
+- **可补跑**：某天漏了或格式旧了，拿当天真实记录重跑即可，不需要重新对话。
+
+## 工作原理
 
 ```text
-用户在 agent 里说「总结今天」（提示词来自 sift prompt）
-        ↓
-agent 输出结构化总结（八板块 + YAML frontmatter，schema 2）
-        ↓  Stop hook 触发
-sift hook 捕获总结 → 写入 Obsidian Daily/YYYY-MM-DD-<来源>.md
+┌──────────────────────────────────────────────────────────────┐
+│  Claude Code / Codex 会话                                     │
+│                                                              │
+│   用户：总结今天        ← 提示词来自 sift prompt              │
+│        │                   或 /sift-daily-summary 斜杠命令    │
+│        ▼                                                     │
+│   agent 用自己的模型输出结构化总结（八板块 + YAML）           │
+└────────────────────────────┬─────────────────────────────────┘
+                             │ Stop hook（每轮回复结束都会触发）
+                             ▼
+┌──────────────────────────────────────────────────────────────┐
+│  sift hook                                                   │
+│                                                              │
+│   不是总结？ ── 静默退出，零副作用                            │
+│   是总结？   ── 补齐 frontmatter → 写入 Obsidian              │
+│                  Daily/YYYY-MM-DD-<来源>.md                   │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-## 使用
+三条原则决定了它的形状：
+
+| 原则 | 含义 |
+|------|------|
+| **靠格式识别，不靠指令** | hook 每轮都触发，只有同时含 `date:` frontmatter 和板块标题的回复才落盘，其余静默跳过 |
+| **agent 写内容，ChatSift 写文件** | agent 只输出文字，不碰文件系统；写入由 hook 脚本完成，路径与覆盖策略只有一个实现 |
+| **同一天同来源后写覆盖** | 重跑、修正都不会堆出重复笔记 |
+
+## 安装
+
+需要 Python 3.12+。
 
 ```bash
+git clone ssh://git@192.168.100.248:2224/fq_dev/chatsift.git
+cd chatsift
 uv sync
-
-# 指定笔记输出的 Obsidian 库（或写入 .env，见 .env.example）
-export SIFT_VAULT="/path/to/your/obsidian/vault"
-
-# 1. 生成「总结今天」提示词，粘贴给 agent
-uv run sift prompt --source claude --date 2026-11-30
-
-# 2. 把 sift hook 配置为 agent 的 Stop hook，捕获总结并写入 Obsidian
-uv run sift setup-hooks
 ```
 
-## 结构化输出（schema 2）
+## 快速开始
 
-总结不是给人看的散文，而是**可解析的当日数据**：固定八个板块，一行一条，字段用全角竖线 `｜` 分隔。
-
-| 板块 | 字段 | 用途 |
-|------|------|------|
-| 今日完成 | 完成 / 产出 / 验证 | 当天做完的事 |
-| 问题与答案 | 问 / 答 / 依据 / 标签 | 知识库最小单元 |
-| 学到的知识点 | 概念 / 解释 / 例 | 概念沉淀 |
-| 技能与套路 | 技能 / 适用 / 步骤 / 产出 | 可复用流程 |
-| 代码 / 命令 / 配置 | 用途 / 位置 + 围栏代码块 | 逐字保留的原文 |
-| 结论与决策 | 决策 / 原因 / 影响 | 定下来的事 |
-| 待办 | `[ ] 事项｜来源｜优先级` | Obsidian 任务格式，可勾选 |
-| 未解决 / 待确认 | 问题 / 卡点 / 下一步 | 只有问题、没有答案 |
-
-frontmatter 额外提供 `schema`、`kind`、`tags`、`projects`，Obsidian 里可直接用 Dataview 做聚合。
+### 1. 指向你的 Obsidian 库
 
 ```bash
-# 把笔记解析回结构化数据（建索引、检索、生成待办都能用）
-uv run sift parse --date 2026-12-01 --source claude        # 摘要视图
-uv run sift parse --date 2026-12-01 --source claude --json # 完整 JSON
-uv run sift parse path/to/note.md --json | jq '.qa'
+export SIFT_VAULT="$HOME/Documents/我的知识库"
 ```
 
-## 提示词即 skill
+也可以写进项目根目录的 `.env`（参考 `.env.example`），省得每次 export。
 
-提示词不是散落的 `.md`，而是按 skill 组织，便于升级与拆解：
-
-```text
-src/chatsift/skills/sift-daily-summary/
-├── SKILL.md                        # 入口：frontmatter + 流程，用 {{include 相对路径}} 组合片段
-└── fragments/
-    ├── rules.md                    # 通用规则（时区、不编造、语言、代码逐字、字段分隔约定）
-    ├── output.md                   # 输出契约（frontmatter、标题唯一、字段写法）
-    └── sections/
-        ├── 01-done.md              # 今日完成
-        ├── 02-qa.md                # 问题与答案
-        ├── 03-knowledge.md         # 学到的知识点
-        ├── 04-skills.md            # 技能与套路
-        ├── 05-code.md              # 代码 / 命令 / 配置
-        ├── 06-decisions.md         # 结论与决策
-        ├── 07-todos.md             # 待办
-        └── 08-pending.md           # 未解决 / 待确认
-```
-
-改一个板块只改对应片段；要加板块就新建片段并在 `SKILL.md` 里 `{{include}}` 一行。片段只能引用 skill 目录内的文件，越界或循环引用会直接报错。
+### 2. 配置 hook（让 agent 的总结能落盘）
 
 ```bash
-# 查看内置 skill
-uv run sift skills list
-uv run sift skills show sift-daily-summary
+uv run sift setup-hooks --dry-run   # 先看清楚会改什么
+uv run sift setup-hooks             # 写入 Claude Code + Codex
+```
 
-# 渲染成提示词（粘贴模式：日期/来源替换成具体值）
-uv run sift prompt --source claude --date 2026-11-30
+它会自动合并进已有配置、保留第三方 hook、写前备份。
 
-# 安装成 agent 可直接调用的 skill（安装模式：日期/来源保留为「今天」「本来源名」）
-uv run sift setup-skills --dry-run
+> **Codex 用户注意**：Codex 的 hook 有信任机制，首次写入后需要重启 `codex`，在 `/hooks` 界面里信任 sift hook，否则不会执行。
+
+### 3. 安装 skill（省掉手动粘提示词）
+
+```bash
 uv run sift setup-skills
 ```
 
-安装后即可在 agent 里用 `/sift-daily-summary` 触发当天总结，不用再手动粘提示词。
+装完就可以直接在 agent 里输入：
 
-### 接入 hook（一键配置）
-
-```bash
-# 预览将写入的配置（不写盘）
-uv run sift setup-hooks --dry-run
-
-# 一键把 sift hook 配置到 Claude Code + Codex 的 Stop hook（自动合并，不覆盖已有配置，写前自动备份）
-uv run sift setup-hooks
-
-# 只配置某个 agent / 移除
-uv run sift setup-hooks --claude
-uv run sift setup-hooks --remove
+```
+/sift-daily-summary
 ```
 
-`sift setup-hooks` 会：
-- 把 `sift hook` 追加到 `~/.claude/settings.json` 和 `~/.codex/hooks.json` 的 `Stop` 事件，保留已有 hook。
-- 写盘前备份原文件到同目录 `.codex-backups/`（保留最近 20 份）。
+生成完的总结会在会话结束时自动出现在 `$SIFT_VAULT/Daily/` 下。
 
-> 注意：Codex 的 hook 有信任机制，写入后需在下次启动 `codex` 时于 `/hooks` 界面信任 sift hook 才会执行。
-
-`sift hook` 只在收到「当日总结」（含 `date:` frontmatter 与五板块标题之一）时才写入，其余回复静默跳过。
-
-## 测试
+### 不想装 skill？也可以手动粘
 
 ```bash
-# 一键自检：从头跑一遍核心流程（用临时库，不碰真实库/配置）
-./scripts/test-hook.sh
-
-# 只跑单元测试
-uv run pytest
+uv run sift prompt --source claude            # 默认今天
+uv run sift prompt --source codex --date 2026-11-30
 ```
+
+把输出复制给 agent，再让它「按上面格式总结今天的对话」。
+
+## 支持的工具
+
+| 工具 | hook | skill | 状态 |
+|------|------|-------|------|
+| Claude Code | `~/.claude/settings.json` | `~/.claude/skills/` | ✅ 已验证 |
+| Codex | `~/.codex/hooks.json` | `~/.codex/skills/` | ✅ 已验证（需手动信任 hook） |
+| 其他（Cursor / Gemini CLI …） | — | — | 计划中，格式识别是通用的 |
+
+## 输出格式
+
+笔记是「人可读的日记 + 机器可解析的数据」二合一。正文固定八个板块：
+
+| 板块 | 条目格式 | 用途 |
+|------|---------|------|
+| 今日完成 | `完成：<做了什么>｜产出：<文件/结果>｜验证：<怎么确认>` | 当天真正做完的事 |
+| 问题与答案 | `问：…` + 缩进子行 `答：…｜依据：…｜标签：#…` | 知识库最小单元 |
+| 学到的知识点 | `概念：…｜解释：…｜例：…` | 概念沉淀 |
+| 技能与套路 | `技能：…｜适用：…｜步骤：1) 2) 3)｜产出：…` | 可复用的流程 |
+| 代码 / 命令 / 配置 | `用途：…｜位置：…` + 围栏代码块 | 逐字保留的原文 |
+| 结论与决策 | `决策：…｜原因：…｜影响：…` | 定下来的事 |
+| 待办 | `- [ ] 事项｜来源：…｜优先级：高/中/低` | Obsidian 任务，可勾选 |
+| 未解决 / 待确认 | `问题：…｜卡点：…｜下一步：…` | 只有问题、没有答案 |
+
+几条硬约定，都是为了让解析不出错：
+
+- 一条事实只占一行，以 `- ` 开头，字段用全角竖线 `｜` 分隔；
+- 没有内容的字段整段省略，不写「无」「空」「略」；整节没有内容才写一行「无」；
+- 问答用两空格缩进的子行承载答案，保证一条问答不会被字段切分打散；
+- 禁止 Markdown 表格。
+
+真实笔记长这样：
+
+```markdown
+---
+date: 2026-11-30
+source: claude
+schema: 2
+kind: daily-summary
+tags:
+  - ios
+  - git
+projects:
+  - CollectBox
+---
+
+## 今日完成
+
+- 完成：合并 feature-1.05 到 feature-1.06｜产出：提交 e9a3a44｜验证：编译通过，双推成功
+
+## 问题与答案
+
+- 问：project.pbxproj 是跟着 git 走的吗
+  答：是，属于版本控制内容，不需要额外备份。
+  依据：对话
+  标签：#ios #git
+
+## 待办
+
+- [ ] 真机验证全屏图片浏览的手感｜来源：功能刚合入未上真机｜优先级：高
+```
+
+## 命令参考
+
+| 命令 | 作用 |
+|------|------|
+| `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
+| `sift hook [--source <名>]` | 作为 agent 的 Stop hook：识别并写入总结 |
+| `sift setup-hooks [--claude] [--codex] [--dry-run] [--remove]` | 把 hook 合并进 agent 配置（含备份） |
+| `sift setup-skills [--claude] [--codex] [--dry-run] [--remove]` | 把 skill 安装到 agent 的 skills 目录 |
+| `sift skills list` | 列出内置 skill |
+| `sift skills show <名>` | 打印某个 skill 渲染后的完整内容 |
+| `sift parse <路径> [--date] [--source] [--json]` | 把笔记解析回结构化数据 |
+
+在仓库里用 `uv run sift ...`；也可以用 `uv tool install .` 装成全局命令后直接用 `sift ...`。
+
+## 解析与二次处理
+
+笔记是给未来用的，所以能被脚本消费：
+
+```bash
+# 摘要视图
+uv run sift parse --date 2026-11-30 --source claude
+# 2026-11-30 · claude · schema 2 · 2026-11-30-claude.md
+#   条目：done=12  qa=6  knowledge=4  skills=4  code_snippets=2 …
+#   待办：
+#     [ ] 真机验证全屏图片浏览的手感
+
+# 完整 JSON，接 jq / 自己的脚本
+uv run sift parse --date 2026-11-30 --source claude --json | jq '.qa[]'
+
+# 也能直接读任意路径
+uv run sift parse path/to/note.md --json
+```
+
+frontmatter 里的 `tags`、`projects`、`date`、`source` 都很适合在 Obsidian 里用 Dataview 聚合，例如列出某个项目所有未完成的待办。
+
+## 补跑历史日期
+
+某天漏了，或者想把旧格式的笔记重跑成 schema 2：
+
+1. 从会话记录里提取「用户输入 + 助手文字回复」，丢弃工具调用与工具输出；
+2. 用 `sift prompt --date <那一天> --source <来源>` 渲染当天的提示词；
+3. 把素材拼在提示词后面交给 agent，生成完成后 Stop hook 会自动覆盖同名笔记。
+
+> 素材体量请控制在 **10 万字符以内**：保留用户原话，助手回复可以截到 500 字/条。实测超过 15 万字符时，模型容易在超时前生成不完。
+
+## 自定义提示词
+
+提示词不是一个大文件，而是按 skill 拆开的：
+
+```text
+src/chatsift/skills/sift-daily-summary/
+├── SKILL.md                    # 入口：frontmatter + 流程，用 {{include 相对路径}} 组合片段
+└── fragments/
+    ├── rules.md                # 通用规则（时区、不编造、语言、代码逐字、字段分隔约定）
+    ├── output.md               # 输出契约（frontmatter、标题唯一、字段写法）
+    └── sections/
+        ├── 01-done.md          # 今日完成
+        ├── 02-qa.md            # 问题与答案
+        ├── 03-knowledge.md     # 学到的知识点
+        ├── 04-skills.md        # 技能与套路
+        ├── 05-code.md          # 代码 / 命令 / 配置
+        ├── 06-decisions.md     # 结论与决策
+        ├── 07-todos.md         # 待办
+        └── 08-pending.md       # 未解决 / 待确认
+```
+
+- 改某个板块：只改 `fragments/sections/` 里对应文件；
+- 加板块：新建片段，在 `SKILL.md` 里加一行 `{{include}}`；
+- 换整体语气：只改 `rules.md` / `output.md`，板块要求不动。
+
+片段只能引用 skill 目录内的文件，越界路径和循环引用会直接报错。改完重新安装即可：
+
+```bash
+uv run sift setup-skills
+```
+
+两种渲染模式共用同一份片段：`sift prompt` 把日期/来源替换成具体值（粘贴模式），`setup-skills` 保留为「今天」「本来源名」交给 agent 运行时填充（安装模式）。
+
+## 开发
+
+```bash
+uv run pytest                 # 单元测试
+./scripts/test-hook.sh        # 一键自检：核心链路走一遍，用临时库，不碰真实配置
+uv build                      # 打包，验证 skill 资产是否随 wheel 一起发布
+```
+
+目录结构：
+
+```text
+src/chatsift/
+├── cli.py            # 命令入口：prompt / hook / setup-hooks / setup-skills / skills / parse
+├── config.py         # 唯一读环境变量与 .env 的地方
+├── schemas.py        # 数据契约（schema 2 的八个板块）
+├── hook.py           # 识别总结、提取文本、补齐 frontmatter
+├── hook_setup.py     # hook 合并写入（备份 + 幂等）
+├── skills.py         # skill 加载 / 片段展开 / 渲染 / 安装
+├── parse.py          # 笔记 → 结构化对象
+├── vault.py          # 唯一写笔记的地方
+└── skills/           # 提示词资产（见上一节）
+```
+
+`tests/test_contract.py` 校验片段标题与 `schemas.SECTION_FIELDS` 完全一致，防止提示词和解析器各改一半。
+
+## Roadmap
+
+- [x] hook 驱动、agent 自总结
+- [x] 提示词 skill 化（入口 + 片段）
+- [x] schema 2 结构化输出 + `sift parse`
+- [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
+- [ ] `sift-daily-merge`：多来源同日汇总去重
+- [ ] `sift resummarize --date --source`：补跑历史日期的一键命令
+- [ ] 更多来源：Cursor、Gemini CLI
+
+## 常见问题
+
+**会不会重复写？**
+同一天同一来源覆盖写入，后写生效。
+
+**每条回复都会触发吗？会不会刷屏？**
+会触发，但不是总结就静默退出（stdout 保持空，不干扰 agent）。判断依据是 `date:` frontmatter + 板块标题。
+
+**需要额外配置 API Key 吗？**
+不需要。总结用的是 agent 自己的模型，ChatSift 不调用任何模型。
+
+**笔记必须放 iCloud 里的 Obsidian 库吗？**
+不必，`SIFT_VAULT` 指向任意目录即可，只要 Obsidian 能打开它。
+
+**Codex 那边没反应？**
+先确认在 `/hooks` 界面信任了 sift hook —— Codex 的信任是人工的。
 
 ## 文档
 
-项目文档放在 Obsidian 库中（本仓库之外），入口见 `<SIFT_VAULT>/00-项目总览.md`，含架构设计、数据源调研与开发计划。
+更细的设计文档（架构、数据源调研、决策记录、开发日志）放在 Obsidian 库里，入口是 `<SIFT_VAULT>/00-项目总览.md`。
+
+## License
+
+尚未指定开源许可证。如果要公开发布，建议补一个（例如 MIT）。
