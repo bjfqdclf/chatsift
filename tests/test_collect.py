@@ -38,10 +38,19 @@ def _codex_line(role: str, ts: str, text: str, *, mid: str = "msg_1") -> str:
     )
 
 
-def _write(tmp_path, name: str, lines: list[str]):
+def _write(tmp_path, name: str, lines: list[str], *, mtime: datetime | None = None):
+    """写一个假会话文件。
+
+    mtime 固定落在 DAY 当天：``_session_files`` 按 mtime 粗筛，直接用「现在」
+    会让测试随日期漂移（过了 12-01 就跑不过）。需要验证窗口的用例自己传 ``mtime``。
+    """
+    import os
+
     path = tmp_path / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    stamp = (mtime or datetime(DAY.year, DAY.month, DAY.day, 12)).timestamp()
+    os.utime(path, (stamp, stamp))
     return path
 
 

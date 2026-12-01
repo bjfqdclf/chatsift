@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -93,6 +94,52 @@ def move_selection(selected: int, delta: int, total: int) -> int:
     return (selected + delta) % total
 
 
+_cbreak = {"depth": 0, "fd": None, "saved": None}
+
+
+@contextlib.contextmanager
+def raw_keys():
+    """整段读键期间保持 cbreak 模式，退出时恢复。
+
+    每读一个键就切一次终端模式会有代价：切回 canonical 时，那些「还没遇到
+    换行」的行缓冲内容会被内核丢掉。按住方向键连发时，两次按键之间的字节
+    就落在切换窗口里，表现为偶尔少走一格。
+
+    因此菜单、确认提示这类连续读键的地方用 ``raw_keys()`` 把整段包起来；
+    嵌套调用只计数，不会重复切换。非 TTY 下什么都不做。
+    """
+    if not sys.stdin.isatty():
+        yield False
+        return
+
+    import termios
+    import tty
+
+    if _cbreak["depth"] == 0:
+        fd = sys.stdin.fileno()
+        try:
+            saved = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except (OSError, termios.error):
+            # 说自己是终端却拿不到 termios（伪终端、被重定向）就别硬来
+            yield False
+            return
+        _cbreak["fd"] = fd
+        _cbreak["saved"] = saved
+    _cbreak["depth"] += 1
+    try:
+        yield True
+    finally:
+        _cbreak["depth"] -= 1
+        if _cbreak["depth"] == 0:
+            fd, saved = _cbreak["fd"], _cbreak["saved"]
+            _cbreak["fd"] = _cbreak["saved"] = None
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, saved)
+            except (OSError, termios.error):
+                pass
+
+
 def read_key() -> str:
     """读一个按键，返回 up / down / enter / yes / no / quit / other。
 
@@ -102,38 +149,37 @@ def read_key() -> str:
     if not sys.stdin.isatty():
         return "enter"
 
+    # 已经处在 raw_keys() 里（菜单、确认提示）就不再切换终端模式
+    with raw_keys():
+        return _read_key_now()
+
+
+def _read_key_now() -> str:
     import select
-    import termios
-    import tty
 
     fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)
-        first = os.read(fd, 1)
-        if not first:
-            return "enter"
-        char = first.decode("utf-8", "ignore")
+    first = os.read(fd, 1)
+    if not first:
+        return "enter"
+    char = first.decode("utf-8", "ignore")
 
-        if char == "\x1b":
-            # 等一小会儿，避免单独按 Esc 时卡住
-            if not select.select([fd], [], [], 0.05)[0]:
-                return "other"
-            seq = os.read(fd, 2).decode("utf-8", "ignore")
-            return {"[A": "up", "[B": "down"}.get(seq, "other")
-        if char in ("\r", "\n"):
-            return "enter"
-        if char in ("q", "Q"):
-            return "quit"
-        if char in ("y", "Y"):
-            return "yes"
-        if char in ("n", "N"):
-            return "no"
-        if char == "\x03":
-            raise KeyboardInterrupt
-        return "other"
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    if char == "\x1b":
+        # 等一小会儿，避免单独按 Esc 时卡住
+        if not select.select([fd], [], [], 0.05)[0]:
+            return "other"
+        seq = os.read(fd, 2).decode("utf-8", "ignore")
+        return {"[A": "up", "[B": "down"}.get(seq, "other")
+    if char in ("\r", "\n"):
+        return "enter"
+    if char in ("q", "Q"):
+        return "quit"
+    if char in ("y", "Y"):
+        return "yes"
+    if char in ("n", "N"):
+        return "no"
+    if char == "\x03":
+        raise KeyboardInterrupt
+    return "other"
 
 
 def ask(prompt: str, default: str = "") -> str:
@@ -160,21 +206,22 @@ def confirm(prompt: str, default: bool = False) -> bool:
 
     sys.stdout.write(f"{prompt} {suffix} ")
     sys.stdout.flush()
-    while True:
-        key = read_key()
-        if key == "quit":
-            sys.stdout.write("\n")
-            raise QuitRequested
-        if key == "enter":
-            sys.stdout.write("\n")
-            return default
-        if key == "yes":
-            sys.stdout.write("y\n")
-            return True
-        if key == "no":
-            sys.stdout.write("n\n")
-            return False
-        # 其他键忽略，继续等，避免误触直接跳过
+    with raw_keys():
+        while True:
+            key = read_key()
+            if key == "quit":
+                sys.stdout.write("\n")
+                raise QuitRequested
+            if key == "enter":
+                sys.stdout.write("\n")
+                return default
+            if key == "yes":
+                sys.stdout.write("y\n")
+                return True
+            if key == "no":
+                sys.stdout.write("n\n")
+                return False
+            # 其他键忽略，继续等，避免误触直接跳过
 
 
 def discard_pending_input() -> None:
@@ -210,26 +257,28 @@ def choose(items: tuple[Item, ...] = MENU) -> str | None:
 
     selected = 0
     drawn = 0
-    try:
-        while True:
-            lines = render_menu(selected, items)
-            _draw(lines, drawn)
-            drawn = len(lines)
+    # 整段菜单期间保持 cbreak：连按方向键时不会有字节漏在模式切换窗口里
+    with raw_keys():
+        try:
+            while True:
+                lines = render_menu(selected, items)
+                _draw(lines, drawn)
+                drawn = len(lines)
 
-            key = read_key()
-            if key == "up":
-                selected = move_selection(selected, -1, len(items))
-            elif key == "down":
-                selected = move_selection(selected, 1, len(items))
-            elif key == "quit":
-                sys.stdout.write("\n")
-                return None
-            elif key == "enter":
-                sys.stdout.write("\n")
-                return items[selected].key
-    except KeyboardInterrupt:
-        sys.stdout.write("\n")
-        return None
+                key = read_key()
+                if key == "up":
+                    selected = move_selection(selected, -1, len(items))
+                elif key == "down":
+                    selected = move_selection(selected, 1, len(items))
+                elif key == "quit":
+                    sys.stdout.write("\n")
+                    return None
+                elif key == "enter":
+                    sys.stdout.write("\n")
+                    return items[selected].key
+        except KeyboardInterrupt:
+            sys.stdout.write("\n")
+            return None
 
 
 def _choose_numbered(items: tuple[Item, ...]) -> str | None:

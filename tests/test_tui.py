@@ -354,3 +354,124 @@ def test_run_reports_action_error_and_continues(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "出错了：坏了" in out
     assert "再见" in out
+
+
+# ---------------------------------------------------------------- raw_keys / 连发按键
+
+
+def test_raw_keys_is_noop_without_tty(monkeypatch):
+    import termios
+
+    touched = []
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: touched.append(fd))
+
+    with tui.raw_keys() as active:
+        assert active is False
+
+    assert touched == []
+
+
+def test_raw_keys_switches_once_and_restores(monkeypatch):
+    import termios
+    import tty
+
+    _pretend_tty(monkeypatch)
+    log = []
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: log.append(("get", fd)) or ["saved"])
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: log.append(("cbreak", fd)))
+    monkeypatch.setattr(
+        termios, "tcsetattr", lambda fd, how, attrs: log.append(("restore", fd, attrs))
+    )
+
+    with tui.raw_keys() as active:
+        assert active is True
+        with tui.raw_keys() as nested:
+            assert nested is True
+        assert log == [("get", 0), ("cbreak", 0)]
+
+    assert log == [("get", 0), ("cbreak", 0), ("restore", 0, ["saved"])]
+    assert tui._cbreak["depth"] == 0
+    assert tui._cbreak["fd"] is None
+
+
+def test_raw_keys_restores_even_if_body_raises(monkeypatch):
+    import termios
+    import tty
+
+    _pretend_tty(monkeypatch)
+    restored = []
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: ["saved"])
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: None)
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, how, attrs: restored.append(fd))
+
+    with pytest.raises(RuntimeError):
+        with tui.raw_keys():
+            raise RuntimeError("boom")
+
+    assert restored == [0]
+    assert tui._cbreak["depth"] == 0
+
+
+def test_raw_keys_gives_up_when_termios_unavailable(monkeypatch):
+    import termios
+
+    _pretend_tty(monkeypatch)
+    monkeypatch.setattr(
+        termios, "tcgetattr", lambda fd: (_ for _ in ()).throw(termios.error(25, "not a tty"))
+    )
+
+    with tui.raw_keys() as active:
+        assert active is False
+
+    assert tui._cbreak["depth"] == 0
+
+
+def test_read_key_switches_mode_once_when_nested(monkeypatch):
+    import termios
+    import tty
+
+    _pretend_tty(monkeypatch)
+    switched = []
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: ["saved"])
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: switched.append(fd))
+    monkeypatch.setattr(termios, "tcsetattr", lambda *args: None)
+    monkeypatch.setattr(tui, "_read_key_now", lambda: "other")
+
+    with tui.raw_keys():
+        for _ in range(5):
+            tui.read_key()
+
+    assert switched == [0]
+
+
+def test_read_key_restores_when_called_alone(monkeypatch):
+    import termios
+    import tty
+
+    _pretend_tty(monkeypatch)
+    switched = []
+    restored = []
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: ["saved"])
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: switched.append(fd))
+    monkeypatch.setattr(termios, "tcsetattr", lambda fd, how, attrs: restored.append(fd))
+    monkeypatch.setattr(tui, "_read_key_now", lambda: "no")
+
+    assert tui.read_key() == "no"
+    assert switched == [0]
+    assert restored == [0]
+
+
+def test_choose_keeps_cbreak_for_the_whole_menu(monkeypatch):
+    import termios
+    import tty
+
+    _pretend_tty(monkeypatch)
+    switched = []
+    monkeypatch.setattr(termios, "tcgetattr", lambda fd: ["saved"])
+    monkeypatch.setattr(tty, "setcbreak", lambda fd: switched.append(fd))
+    monkeypatch.setattr(termios, "tcsetattr", lambda *args: None)
+    keys = iter(["down", "down", "down", "enter"])
+    monkeypatch.setattr(tui, "read_key", lambda: next(keys))
+
+    assert tui.choose(tui.MENU) == tui.MENU[3].key
+    assert switched == [0]
