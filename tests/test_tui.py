@@ -475,3 +475,62 @@ def test_choose_keeps_cbreak_for_the_whole_menu(monkeypatch):
 
     assert tui.choose(tui.MENU) == tui.MENU[3].key
     assert switched == [0]
+
+
+# ---------------------------------------------------------------- 对齐（中文按两列算）
+
+
+def test_display_width_counts_wide_chars():
+    assert tui.display_width("总结今天") == 8
+    assert tui.display_width("abc") == 3
+    assert tui.display_width("""总结abc""") == 7
+    assert tui.display_width("") == 0
+
+
+def test_pad_to_uses_display_columns():
+    padded = tui.pad_to("总结", 10)
+    assert tui.display_width(padded) == 10
+    # 已经够宽时至少留一列，不粘连
+    assert tui.pad_to("很长很长很长的标签", 4) == "很长很长很长的标签 "
+
+
+def test_render_menu_aligns_all_hints():
+    lines = tui.render_menu(0)
+    heads = []
+    for item in tui.MENU:
+        if not item.hint:
+            continue
+        line = next(line for line in lines if line.endswith(item.hint))
+        heads.append(tui.display_width(line[: -len(item.hint)]))
+
+    assert heads
+    assert set(heads) == {tui.HINT_COLUMN}
+
+
+def test_render_menu_aligns_custom_items():
+    items = (
+        tui.Item("a", "短", "提示一"),
+        tui.Item("b", "很长很长的标签名字", "提示二"),
+    )
+    lines = tui.render_menu(0, items)
+    widths = {tui.display_width(line[: -len(item.hint)]) for line, item in zip(lines[3:], items)}
+    assert widths == {tui.HINT_COLUMN}
+
+
+def test_note_choices_aligns_sizes(tmp_path):
+    import re
+
+    from chatsift import vault
+
+    day1 = tmp_path / "Daily" / "2026-11-30"
+    day2 = tmp_path / "Daily" / "2026-12-01"
+    day1.mkdir(parents=True)
+    day2.mkdir(parents=True)
+    (day1 / "claude.md").write_text("x" * 2048, encoding="utf-8")
+    (day2 / "a-rather-long-source-name.md").write_text("x", encoding="utf-8")
+
+    choices = tui.note_choices(vault.iter_notes(tmp_path))
+
+    prefixes = [re.sub(r"\d+ KB$", "", choice) for choice in choices]
+    assert len({tui.display_width(prefix) for prefix in prefixes}) == 1
+    assert any(choice.endswith("2 KB") for choice in choices)

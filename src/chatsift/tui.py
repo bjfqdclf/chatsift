@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -69,6 +70,29 @@ class QuitRequested(Exception):
 
 # ---------------------------------------------------------------- 渲染与输入
 
+# 提示文字统一从这一「显示列」开始。中文是全角，一个字符占两列，
+# 所以不能直接用 str.ljust / f"{:<22}"（那是按字符数补空格）。
+HINT_COLUMN = 24
+
+
+def display_width(text: str) -> int:
+    """字符串在终端里占的列数：全角/宽字符算 2，其余算 1。
+
+    ``❯`` ``·`` ``…`` 这类「歧义宽度」(A) 按 1 算——等宽 CJK 字体下它们
+    通常就是占一格。
+    """
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def pad_to(text: str, column: int) -> str:
+    """按显示列补空格，至少留一列间隔。"""
+    return text + " " * max(1, column - display_width(text))
+
 
 def render_menu(selected: int, items: tuple[Item, ...] = MENU) -> list[str]:
     """把菜单渲染成若干行（不含 ANSI，便于测试）。"""
@@ -81,7 +105,7 @@ def render_menu(selected: int, items: tuple[Item, ...] = MENU) -> list[str]:
         cursor = "❯" if index == selected else " "
         line = f" {cursor} {item.label}"
         if item.hint:
-            line = f"{line:<22} {item.hint}"
+            line = pad_to(line, HINT_COLUMN) + item.hint
         lines.append(line)
     lines.extend(["", " ↑↓ 选择 · Enter 确认 · q 退出"])
     return lines
@@ -509,14 +533,23 @@ def action_prompt(preset_date: str | None = None) -> None:
         page(text)
 
 
+def note_choices(notes: list[Path]) -> list[str]:
+    """笔记列表的显示文本：``日期 · 来源`` 右边统一对齐文件大小。"""
+    limited = notes[:30]
+    labels = [note_label(p) for p in limited]
+    width = max((display_width(label) for label in labels), default=0) + 4
+    return [
+        f"{pad_to(label, width)}{p.stat().st_size // 1024 or 1} KB"
+        for label, p in zip(labels, limited)
+    ]
+
+
 def action_browse() -> None:
     notes = note_paths()
     if not notes:
         print("还没有笔记。先在 agent 里说「总结今天」。")
         return
-    index = choose_from(
-        [f"{note_label(p)}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记"
-    )
+    index = choose_from(note_choices(notes), "笔记")
     if index is None:
         return
     path = notes[index]
@@ -528,9 +561,7 @@ def action_parse() -> None:
     if not notes:
         print("还没有笔记，没什么可解析的。")
         return
-    index = choose_from(
-        [f"{note_label(p)}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记"
-    )
+    index = choose_from(note_choices(notes), "笔记")
     if index is None:
         return
     path = notes[index]
