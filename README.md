@@ -78,15 +78,28 @@ cd chatsift
 uv sync
 ```
 
+装成全局命令（之后在任何目录直接用 `sift`）：
+
+```bash
+uv tool install .        # 装到 ~/.local/bin/sift
+uv tool install --force .   # 代码更新后重装
+```
+
+> `uv` 的默认 `~/.local/bin` 通常在 PATH 里；不在的话把
+> `export PATH="$HOME/.local/bin:$PATH"` 加进 `~/.zshrc`。
+
 ## 快速开始
 
 ### 1. 指向你的 Obsidian 库
 
+全局安装后用用户级配置，任何目录都能读到：
+
 ```bash
-export SIFT_VAULT="$HOME/Documents/我的知识库"
+mkdir -p ~/.config/chatsift
+echo 'SIFT_VAULT="$HOME/Documents/我的知识库"' > ~/.config/chatsift/.env
 ```
 
-也可以写进项目根目录的 `.env`（参考 `.env.example`），省得每次 export。
+在仓库里开发时也可以写项目根目录的 `.env`（参考 `.env.example`）。读取优先级：**环境变量 > 项目 `.env` > `~/.config/chatsift/.env`**。
 
 ### 2. 配置 hook（让 agent 的总结能落盘）
 
@@ -319,7 +332,7 @@ uv build                      # 打包，验证 skill 资产是否随 wheel 一�
 ```text
 src/chatsift/
 ├── cli.py            # 命令入口：prompt / hook / setup-hooks / setup-skills / skills / parse
-├── config.py         # 唯一读环境变量与 .env 的地方
+├── config.py         # 唯一读配置的地方：环境变量 / 项目 .env / ~/.config/chatsift/.env
 ├── schemas.py        # 数据契约（schema 2 的八个板块）
 ├── hook.py           # 识别总结、提取文本、补齐 frontmatter
 ├── hook_setup.py     # hook 合并写入（备份 + 幂等）
@@ -354,6 +367,9 @@ src/chatsift/
 
 **需要额外配置 API Key 吗？**
 不需要。总结用的是 agent 自己的模型，ChatSift 不调用任何模型。
+
+**全局安装后 `sift doctor` 说 SIFT_VAULT 未设置？**
+配置只从项目 `.env` 和 `~/.config/chatsift/.env` 读，不读当前目录的 `.env`。按「快速开始」第 1 步写一份用户级配置即可。
 
 **笔记必须放 iCloud 里的 Obsidian 库吗？**
 不必，`SIFT_VAULT` 指向任意目录即可，只要 Obsidian 能打开它。

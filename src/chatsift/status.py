@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from chatsift.config import vault_path
+from chatsift.config import user_config_path, vault_path
 from chatsift.hook_setup import CLAUDE_SETTINGS, CODEX_HOOKS, _entry_has_sift
 from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, render_skill_document
 from chatsift.vault import DAILY_DIR
@@ -59,7 +59,11 @@ def check_vault(root: Path | None = None) -> Check:
         try:
             root = vault_path()
         except SystemExit:
-            return Check(FAIL, "SIFT_VAULT 未设置", "在 .env 或环境变量里指向你的 Obsidian 库")
+            return Check(
+                FAIL,
+                "SIFT_VAULT 未设置",
+                f"写入 {user_config_path()}，或设置同名环境变量",
+            )
     if not root.is_dir():
         return Check(FAIL, f"库目录不存在：{root}", "检查路径是否拼错，或 Obsidian 库是否已同步")
 
