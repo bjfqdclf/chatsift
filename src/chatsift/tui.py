@@ -68,6 +68,7 @@ SETTINGS_MENU: tuple[Item, ...] = (
     Item("hook", "配置 hook", "让总结自动落盘：安装 / 移除 / 预览"),
     Item("skill", "配置 skill", "装提示词：安装 / 移除 / 预览"),
     Item("doctor", "体检", "库目录、agent、hook、skill 的当前状态"),
+    Item("uninstall", "卸载 sift", "移除 hook 与 skill，笔记和配置都保留"),
     Item("back", "返回", "回到主菜单"),
 )
 
@@ -686,6 +687,35 @@ def action_vault() -> None:
     print("  之后写入的笔记会放到这个库的 Daily/<日期>/<来源>.md。")
 
 
+def action_uninstall() -> None:
+    """卸载 sift 写进 agent 的那部分：hook + skill。笔记与配置一律不动。"""
+    print()
+    print("  即将移除：")
+    print("    · Claude Code 与 Codex 的 sift hook")
+    print("    · Claude Code 与 Codex 的 sift-daily-summary skill")
+    print()
+    print("  会保留：Obsidian 笔记、~/.config/chatsift/.env、sift 命令本身")
+    print()
+    if not confirm("确定卸载吗？"):
+        print("  已取消。")
+        return
+
+    agents = {"claude", "codex"}
+    lines = configure(agents, None, True, False)
+    lines += install(agents, remove=True)
+
+    print()
+    for line in lines:
+        print(f"  {line}")
+
+    print()
+    print("  已移除 sift 在 agent 里的 hook 与 skill。")
+    print("  笔记与配置都没有动，重新安装只需回设置里点「配置 hook」「配置 skill」。")
+    print()
+    print("  想把命令本身也删掉，在终端运行：")
+    print("    uv tool uninstall chatsift")
+
+
 def action_settings() -> None:
     """设置二级菜单：改配置、装 hook / skill、体检。"""
     while True:
@@ -726,6 +756,7 @@ SETTINGS_ACTIONS = {
     "hook": action_setup_hook,
     "skill": action_setup_skill,
     "doctor": action_doctor,
+    "uninstall": action_uninstall,
 }
 
 

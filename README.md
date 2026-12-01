@@ -209,6 +209,7 @@ ChatSift · 筛知
    配置 hook            让总结自动落盘：安装 / 移除 / 预览
    配置 skill           装提示词：安装 / 移除 / 预览
    体检                 库目录、agent、hook、skill 的当前状态
+   卸载 sift            移除 hook 与 skill，笔记和配置都保留
    返回                 回到主菜单
 
  ↑↓ 选择 · Enter 确认 · q 退出
@@ -220,9 +221,17 @@ ChatSift · 筛知
 | 配置 hook | 选操作（安装 / 移除 / 预览）→ 选 agent → 合并写入并备份 |
 | 配置 skill | 同上，对象是提示词 skill |
 | 体检 | 一次性检查库路径、agent 命令行、hook、skill、笔记布局 |
+| 卸载 sift | 二次确认后移除两个 agent 的 hook 与 skill，**笔记和配置不动** |
 
 修改 hook / skill 配置前会先备份；改「笔记库路径」同样先备份 `.env`
 （放在同目录的 `.codex-backups/`，只留最近 20 份）。
+
+「卸载 sift」只清掉 sift 写进 agent 配置的东西（hook + skill），**不删笔记、不删配置**，
+想重新用回来点一次「配置 hook」「配置 skill」即可。要把命令本身也卸掉，它会提示你运行：
+
+```bash
+uv tool uninstall chatsift
+```
 
 「总结今天」的进度长这样（终端里是原地刷新的转圈，不是刷屏）：
 

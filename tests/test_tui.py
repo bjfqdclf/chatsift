@@ -678,3 +678,66 @@ def test_run_setup_dispatches_hook_and_skill(monkeypatch):
     tui_module.action_setup_skill()
 
     assert seen == [("hook", {"claude"}, False, False), ("skill", {"claude"}, False, False)]
+
+
+# ---------------------------------------------------------------- 卸载
+
+
+def test_settings_menu_has_uninstall():
+    keys = [item.key for item in tui.SETTINGS_MENU]
+    assert "uninstall" in keys
+
+
+def test_uninstall_removes_hook_and_skill_for_both_agents(monkeypatch, capsys):
+    from chatsift import tui as tui_module
+
+    seen = []
+    monkeypatch.setattr(tui_module, "confirm", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        tui_module,
+        "configure",
+        lambda agents, path, remove, dry_run: seen.append(("hook", agents, remove, dry_run))
+        or ["hook 已移除"],
+    )
+    monkeypatch.setattr(
+        tui_module,
+        "install",
+        lambda agents, remove=False, dry_run=False: seen.append(("skill", agents, remove, dry_run))
+        or ["skill 已移除"],
+    )
+
+    tui_module.action_uninstall()
+
+    assert seen == [
+        ("hook", {"claude", "codex"}, True, False),
+        ("skill", {"claude", "codex"}, True, False),
+    ]
+    out = capsys.readouterr().out
+    assert "hook 已移除" in out and "skill 已移除" in out
+    assert "uv tool uninstall chatsift" in out
+    assert "笔记与配置都没有动" in out
+
+
+def test_uninstall_cancels_without_touching_configs(monkeypatch, capsys):
+    from chatsift import tui as tui_module
+
+    called = []
+    monkeypatch.setattr(tui_module, "confirm", lambda *_a, **_k: False)
+    monkeypatch.setattr(tui_module, "configure", lambda *a, **k: called.append("hook") or [])
+    monkeypatch.setattr(tui_module, "install", lambda *a, **k: called.append("skill") or [])
+
+    tui_module.action_uninstall()
+
+    assert called == []
+    assert "已取消" in capsys.readouterr().out
+
+
+def test_uninstall_says_what_will_be_kept(monkeypatch, capsys):
+    from chatsift import tui as tui_module
+
+    monkeypatch.setattr(tui_module, "confirm", lambda *_a, **_k: False)
+    tui_module.action_uninstall()
+
+    out = capsys.readouterr().out
+    assert "Obsidian 笔记" in out
+    assert "~/.config/chatsift/.env" in out
