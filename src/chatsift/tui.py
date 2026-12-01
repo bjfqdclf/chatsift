@@ -17,11 +17,12 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from chatsift import status
+from chatsift import status, summarize
 from chatsift.config import vault_path
 from chatsift.hook import today
 from chatsift.hook_setup import configure, resolve_sift_command
 from chatsift.parse import parse_summary
+from chatsift.progress import Spinner
 from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, install, render_body
 from chatsift.vault import DAILY_DIR
 
@@ -50,8 +51,9 @@ class Item:
 
 
 MENU: tuple[Item, ...] = (
-    Item("prompt", "总结今天", "渲染提示词并复制，粘贴给 agent"),
-    Item("prompt_date", "指定日期提示词", "补某一天漏掉的总结"),
+    Item("summarize", "总结今天", "直接调 agent 跑完并写入笔记，带进度"),
+    Item("summarize_date", "按日期总结", "补某一天漏掉的总结（同样直接跑）"),
+    Item("prompt", "生成提示词", "只渲染提示词，自己粘贴给 agent"),
     Item("browse", "查看笔记", "浏览 Daily/ 下的每日总结"),
     Item("parse", "解析笔记", "还原成结构化数据（摘要 / JSON）"),
     Item("setup", "配置 hook 与 skill", "安装 / 移除 / 只看不写"),
@@ -266,6 +268,28 @@ def pick_source() -> str | None:
     return sources[index]
 
 
+def pick_summarize_source() -> str | None:
+    """选一个能直接跑的 agent；没装命令行的会被标出来，选中时给提示。"""
+    keys = list(summarize.AGENTS)
+    options = []
+    for key in keys:
+        agent = summarize.AGENTS[key]
+        if summarize.agent_available(key):
+            options.append(f"{agent.label}（{agent.executable} 已就绪）")
+        else:
+            options.append(f"{agent.label}（没找到 {agent.executable}）")
+
+    index = choose_from(options, "用哪个 agent 总结")
+    if index is None:
+        return None
+
+    key = keys[index]
+    if not summarize.agent_available(key):
+        print(f"没找到 {summarize.AGENTS[key].executable} 命令。装好它，或改用「生成提示词」自己粘贴。")
+        return None
+    return key
+
+
 def parse_date(value: str) -> str | None:
     try:
         return date.fromisoformat(value.strip()).isoformat()
@@ -311,6 +335,57 @@ def pick_agent() -> set[str] | None:
 
 
 # ---------------------------------------------------------------- 各个动作
+
+
+def run_summary(source: str, day_iso: str) -> None:
+    """调 agent 跑一次总结，全程打进度。"""
+    spinner = Spinner()
+    try:
+        result = summarize.summarize(
+            source,
+            date.fromisoformat(day_iso),
+            on_stage=spinner.stage,
+            on_progress=lambda elapsed, chars: spinner.tick(elapsed, chars),
+        )
+    except summarize.SummarizeError as exc:
+        spinner.done()
+        print(f"\n没成功：{exc}")
+        return
+    except KeyboardInterrupt:
+        spinner.done()
+        print("\n已中断（已写入的部分不受影响：写盘是最后一步，中断时还没写）。")
+        return
+    finally:
+        spinner.done()
+
+    counts = result.counts
+    print()
+    print(f"  笔记：{result.path}")
+    if counts:
+        print("  条目：" + "  ".join(f"{key}={value}" for key, value in counts.items()))
+
+    if confirm("现在打开这篇笔记吗？"):
+        try:
+            page(result.path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            print(f"读取失败：{exc}")
+
+
+def action_summarize() -> None:
+    source = pick_summarize_source()
+    if not source:
+        return
+    run_summary(source, today().isoformat())
+
+
+def action_summarize_date() -> None:
+    source = pick_summarize_source()
+    if not source:
+        return
+    day_iso = pick_date()
+    if not day_iso:
+        return
+    run_summary(source, day_iso)
 
 
 def action_prompt(preset_date: str | None = None) -> None:
@@ -419,8 +494,9 @@ def action_doctor() -> None:
 
 
 ACTIONS = {
-    "prompt": lambda: action_prompt(today().isoformat()),
-    "prompt_date": action_prompt,
+    "summarize": action_summarize,
+    "summarize_date": action_summarize_date,
+    "prompt": action_prompt,
     "browse": action_browse,
     "parse": action_parse,
     "setup": action_setup,

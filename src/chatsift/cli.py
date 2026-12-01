@@ -7,11 +7,12 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import status
+from chatsift import status, summarize
 from chatsift.config import vault_path
 from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
 from chatsift.parse import parse_summary
+from chatsift.progress import Spinner
 from chatsift.skills import install, list_skills, render_body, render_skill_document
 from chatsift.vault import write_daily_summary
 
@@ -160,6 +161,32 @@ def cmd_parse(args: argparse.Namespace) -> None:
             print(f"    [{mark}] {todo.text}")
 
 
+def cmd_summarize(args: argparse.Namespace) -> None:
+    """立即总结：读当天会话 → 调 agent → 写笔记，全程打进度。"""
+    spinner = Spinner()
+    try:
+        result = summarize.summarize(
+            args.source,
+            date.fromisoformat(args.date),
+            model=args.model,
+            on_stage=spinner.stage,
+            on_progress=lambda elapsed, chars: spinner.tick(elapsed, chars),
+            timeout=args.timeout,
+            write=not args.no_write,
+        )
+    except summarize.SummarizeError as exc:
+        spinner.done()
+        raise SystemExit(str(exc)) from exc
+    finally:
+        spinner.done()
+
+    print()
+    print(f"笔记：{result.path or '（未写盘）'}")
+    print(f"耗时：{result.elapsed:.1f} 秒 · 输出 {result.output_chars:,} 字符")
+    if result.counts:
+        print("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items()))
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     """打印体检结果；有 fail 时以非零退出码结束，便于脚本判断。"""
     checks = status.collect()
@@ -199,6 +226,23 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"使用哪个 skill 渲染，默认 {DEFAULT_SKILL}",
     )
     p_prompt.set_defaults(func=cmd_prompt)
+
+    p_sum = subparsers.add_parser("summarize", help="立即总结：调 agent 跑完当天对话并写入笔记")
+    p_sum.add_argument(
+        "--source",
+        default="claude",
+        help="用哪个 agent 总结（claude / codex），默认 claude",
+    )
+    p_sum.add_argument(
+        "--date",
+        type=valid_date,
+        default=today_shanghai(),
+        help="日期 YYYY-MM-DD，默认今天（Asia/Shanghai）",
+    )
+    p_sum.add_argument("--model", help="覆盖模型，如 sonnet / gpt-5.6-sol；缺省用 agent 默认")
+    p_sum.add_argument("--timeout", type=float, default=summarize.DEFAULT_TIMEOUT, help="超时秒数，默认 900")
+    p_sum.add_argument("--no-write", action="store_true", help="只跑一遍，不写笔记（调试用）")
+    p_sum.set_defaults(func=cmd_summarize)
 
     p_skills = subparsers.add_parser("skills", help="查看内置 skill")
     skills_sub = p_skills.add_subparsers(dest="action", required=True)

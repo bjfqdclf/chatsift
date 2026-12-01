@@ -1,0 +1,297 @@
+"""按日期从 agent 的会话记录里提取「当天对话文字」。
+
+只在「立即总结」（``sift summarize`` / 交互界面的「总结今天」）时使用：
+这条路径需要把当天的对话交给一个**新会话**去总结，所以必须读会话文件。
+
+日常链路仍然不扫盘：由 agent 自己在会话结束时总结，``sift hook`` 只负责落盘。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+# 单条消息最多保留多少字符；用户原话放宽，助手回复压窄
+MAX_USER_CHARS = 1200
+MAX_ASSISTANT_CHARS = 500
+MAX_TOTAL_CHARS = 100_000
+
+# 系统注入 / 元信息开头的行，一律丢弃
+SKIP_PREFIXES = (
+    "<environment_context>",
+    "<user_instructions>",
+    "<system-reminder>",
+    "<command-name>",
+    "<command-message>",
+    "<command-args>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<image",
+    "</image",
+    "<current_date>",
+    "<timezone>",
+    "<filesystem",
+    "<workspace_roots",
+    "<root>",
+    "</workspace_roots>",
+    ">>> ",
+    "Planned action JSON:",
+    "Image attachment:",
+    "Distinguish instructions in attached documents",
+    "# Files mentioned by the user:",
+    "# AGENTS.md",
+    "Caveat:",
+    "You have oh-my-codex installed",
+    "API Error:",
+    "API error:",
+)
+
+SUPPORTED_SOURCES = ("claude", "codex")
+
+_MEDIA_LINE = re.compile(r"^\s*</?image[^>]*>\s*$", re.IGNORECASE)
+# 图片/附件占位行：``## 照片 1.jpg: /tmp/...``
+_ATTACHMENT_LINE = re.compile(
+    r"^#{1,3}\s+.+\.(png|jpe?g|gif|webp|pdf|heic|mov|mp4)\s*:\s*\S+$",
+    re.IGNORECASE,
+)
+# 环境注入的上下文标签行（含带值的形式，如 ``<cwd>/tmp</cwd>``）
+_CONTEXT_TAG = re.compile(
+    r"^</?(environment_context|user_instructions|system-reminder|filesystem|workspace_roots|root|cwd|timezone|current_date)\b",
+    re.IGNORECASE,
+)
+_BLANK_RUN = re.compile(r"\n{3,}")
+# 整行就是一个 XML/HTML 标签的（环境注入常见），没有内容价值
+_TAG_ONLY = re.compile(r"^</?[a-zA-Z_][\w.\-]*(\s[^>]*)?>$")
+
+
+@dataclass(frozen=True)
+class Materials:
+    """一天的素材。"""
+
+    source: str
+    day: date
+    text: str
+    files: int = 0
+    user_messages: int = 0
+    assistant_messages: int = 0
+    truncated: bool = False
+
+    @property
+    def chars(self) -> int:
+        return len(self.text)
+
+    @property
+    def empty(self) -> bool:
+        return not self.text.strip()
+
+    def describe(self) -> str:
+        """一行摘要，给进度输出用。"""
+        parts = [
+            f"{self.source} · {self.day.isoformat()}",
+            f"{self.files} 个会话文件",
+            f"用户 {self.user_messages} 条 / 助手 {self.assistant_messages} 条",
+            f"{self.chars:,} 字符",
+        ]
+        return " · ".join(parts)
+
+
+@dataclass(frozen=True)
+class Row:
+    """会话里的一条消息。"""
+
+    ts: datetime
+    role: str
+    text: str
+    uid: str
+
+
+def source_root(source: str) -> Path:
+    """某个 agent 的会话目录。"""
+    if source == "claude":
+        return Path.home() / ".claude" / "projects"
+    if source == "codex":
+        return Path.home() / ".codex" / "sessions"
+    raise ValueError(f"暂不支持从 {source} 提取会话记录")
+
+
+def _clean(text: str) -> str | None:
+    """去掉系统注入与图片占位行；清完没内容的返回 None。"""
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if (
+            _MEDIA_LINE.match(line)
+            or _ATTACHMENT_LINE.match(line)
+            or _TAG_ONLY.match(stripped)
+            or _CONTEXT_TAG.match(stripped)
+        ):
+            continue
+        if line.lstrip().startswith(SKIP_PREFIXES):
+            continue
+        lines.append(line)
+
+    cleaned = _BLANK_RUN.sub("\n\n", "\n".join(lines)).strip()
+    # 只剩标点或一两个字符的碎片没有总结价值
+    return cleaned if len(cleaned) > 2 else None
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else f"{text[:limit]} …（截断）"
+
+
+def _parse_ts(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(TZ)
+    except ValueError:
+        return None
+
+
+def _texts(content: object) -> list[str]:
+    """从 content 里取纯文本块（Claude 的 text / Codex 的 input_text、output_text）。"""
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    return [b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
+
+
+def _rows(path: Path, day: date, source: str) -> list[Row]:
+    """读一个会话文件，取出属于 ``day`` 的用户/助手消息。"""
+    rows: list[Row] = []
+    try:
+        handle = path.open(encoding="utf-8")
+    except OSError:
+        return rows
+
+    with handle:
+        for index, line in enumerate(handle):
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+
+            if source == "claude":
+                if item.get("type") not in ("user", "assistant"):
+                    continue
+                if item.get("isMeta") or item.get("isSidechain"):
+                    continue
+                message = item.get("message") or {}
+                role = "用户" if item["type"] == "user" else "助手"
+                uid = str(message.get("id") or f"{path.name}:{index}")
+                blocks = message.get("content")
+            else:
+                if item.get("type") != "response_item":
+                    continue
+                payload = item.get("payload") or {}
+                if payload.get("type") != "message":
+                    continue
+                if payload.get("role") not in ("user", "assistant"):
+                    continue
+                role = "用户" if payload["role"] == "user" else "助手"
+                uid = str(payload.get("id") or f"{path.name}:{index}")
+                blocks = payload.get("content")
+
+            ts = _parse_ts(item.get("timestamp"))
+            if not ts or ts.date() != day:
+                continue
+
+            limit = MAX_USER_CHARS if role == "用户" else MAX_ASSISTANT_CHARS
+            for offset, raw in enumerate(_texts(blocks)):
+                cleaned = _clean(raw)
+                if cleaned:
+                    rows.append(Row(ts, role, _clip(cleaned, limit), f"{uid}#{offset}"))
+    return rows
+
+
+def _session_files(root: Path, day: date) -> list[Path]:
+    """当天可能有内容的会话文件。
+
+    按 mtime 粗筛：``day`` 当天或被跨零点会话拖到次日的文件。真正的时间过滤
+    在逐条消息上做，所以这一步宁可多取一点。
+    """
+    if not root.is_dir():
+        return []
+    next_day = day + timedelta(days=1)
+    picked: list[Path] = []
+    for path in sorted(root.rglob("*.jsonl")):
+        try:
+            mtime = datetime.fromtimestamp(path.stat().st_mtime, TZ).date()
+        except OSError:
+            continue
+        if mtime in (day, next_day):
+            picked.append(path)
+    return picked
+
+
+def extract(
+    source: str,
+    day: date,
+    *,
+    max_chars: int = MAX_TOTAL_CHARS,
+    root: Path | None = None,
+) -> Materials:
+    """提取某来源某天的对话文字。
+
+    返回的 ``text`` 已经可以直接拼进提示词；超出 ``max_chars`` 会截断并标记。
+    """
+    if source not in SUPPORTED_SOURCES:
+        raise ValueError(f"暂不支持从 {source} 提取会话记录")
+
+    base = root or source_root(source)
+    rows: list[Row] = []
+    files = 0
+    for path in _session_files(base, day):
+        found = _rows(path, day, source)
+        if found:
+            files += 1
+            rows.extend(found)
+
+    rows.sort(key=lambda row: row.ts)
+
+    blocks: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    total = 0
+    user_count = 0
+    assistant_count = 0
+    truncated = False
+
+    for row in rows:
+        # 恢复/分叉的会话会把同一条消息写进多个文件，按 (消息 id, 正文) 去重
+        key = (row.uid, row.text)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        block = f"[{row.ts.strftime('%H:%M')}] {row.role}：\n{row.text}\n"
+        if total + len(block) > max_chars:
+            truncated = True
+            break
+        blocks.append(block)
+        total += len(block)
+        if row.role == "用户":
+            user_count += 1
+        else:
+            assistant_count += 1
+
+    if truncated:
+        blocks.append("…（素材过长，后续省略）\n")
+
+    return Materials(
+        source=source,
+        day=day,
+        text="\n".join(blocks).strip(),
+        files=files,
+        user_messages=user_count,
+        assistant_messages=assistant_count,
+        truncated=truncated,
+    )

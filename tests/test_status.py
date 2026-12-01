@@ -131,10 +131,36 @@ def test_recent_notes_orders_newest_first(tmp_path):
     assert names == ["2026-11-30-b.md", "2026-11-15-c.md"]
 
 
-def test_collect_returns_six_checks():
+def test_collect_returns_seven_checks():
     checks = status.collect()
-    assert len(checks) == 6
+    assert len(checks) == 7
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
+
+
+def test_check_agents_ok_when_both_installed(monkeypatch):
+    from chatsift import summarize
+
+    monkeypatch.setattr(summarize, "agent_available", lambda source: True)
+    check = status.check_agents()
+    assert check.level == status.OK
+    assert "Claude Code" in check.title and "Codex" in check.title
+
+
+def test_check_agents_warns_when_one_missing(monkeypatch):
+    from chatsift import summarize
+
+    monkeypatch.setattr(summarize, "agent_available", lambda source: source == "claude")
+    check = status.check_agents()
+    assert check.level == status.WARN
+    assert "没找到" in check.detail
+
+
+def test_check_agents_fails_when_none_installed(monkeypatch):
+    from chatsift import summarize
+
+    monkeypatch.setattr(summarize, "agent_available", lambda source: False)
+    check = status.check_agents()
+    assert check.level == status.FAIL
 
 
 def test_check_line_includes_detail():

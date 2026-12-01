@@ -67,6 +67,7 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 | **靠格式识别，不靠指令** | hook 每轮都触发，只有同时含 `date:` frontmatter 和板块标题的回复才落盘，其余静默跳过 |
 | **agent 写内容，ChatSift 写文件** | agent 只输出文字，不碰文件系统；写入由 hook 脚本完成，路径与覆盖策略只有一个实现 |
 | **同一天同来源后写覆盖** | 重跑、修正都不会堆出重复笔记 |
+| **被动链路不扫盘** | 只有用户主动要求「立即总结」时才读会话文件，日常零成本 |
 
 ## 安装
 
@@ -147,8 +148,9 @@ sift
 ChatSift · 筛知
 每天和 AI 的对话，沉淀成 Obsidian 笔记
 
- ❯ 总结今天                渲染提示词并复制，粘贴给 agent
-   指定日期提示词             补某一天漏掉的总结
+ ❯ 总结今天                直接调 agent 跑完并写入笔记，带进度
+   按日期总结              补某一天漏掉的总结（同样直接跑）
+   生成提示词              只渲染提示词，自己粘贴给 agent
    查看笔记                浏览 Daily/ 下的每日总结
    解析笔记                还原成结构化数据（摘要 / JSON）
    配置 hook 与 skill     安装 / 移除 / 只看不写
@@ -160,12 +162,28 @@ ChatSift · 筛知
 
 | 菜单 | 实际做的事 |
 |------|-----------|
-| 总结今天 | 选来源 → 渲染今天的提示词 → 自动复制到剪贴板 |
-| 指定日期提示词 | 同上，但可选「今天 / 昨天 / 手动输入日期」 |
+| 总结今天 | 选 agent → 读当天会话 → 调 agent 总结 → 写入笔记，全程显示进度 |
+| 按日期总结 | 同上，日期可选「今天 / 昨天 / 手动输入」 |
+| 生成提示词 | 选来源 + 日期 → 渲染提示词并复制到剪贴板（不调 agent） |
 | 查看笔记 | 列出 `Daily/` 下的笔记，选中后用 `$PAGER` / `less` 打开 |
 | 解析笔记 | 选中一篇 → 打印条目统计与待办，可选输出完整 JSON |
 | 配置 hook 与 skill | 选类型、操作（安装 / 移除 / 预览）、目标 agent |
-| 体检 | 一次性检查库路径、两个 hook、两个 skill 是否就绪 |
+| 体检 | 一次性检查库路径、agent 命令行、hook、skill 是否就绪 |
+
+「总结今天」的进度长这样（终端里是原地刷新的转圈，不是刷屏）：
+
+```text
+读取 claude 在 2026-12-01 的会话记录…
+素材：claude · 2026-12-01 · 14 个会话文件 · 用户 56 条 / 助手 139 条 · 45,362 字符
+提示词：48,019 字符
+启动 Claude Code（sonnet）…
+  ⠹ 生成中… 34s · 已收到 16,474 字符
+已写入 /path/to/vault/Daily/2026-12-01-claude.md
+完成：82.7 秒 · 8,523 字符 · 8 个板块
+
+  笔记：/path/to/vault/Daily/2026-12-01-claude.md
+  条目：done=9  qa=5  knowledge=7  skills=3  code_snippets=4  decisions=5  todos=5  pending=3
+```
 
 体检也能单独跑，适合脚本判断（有 `fail` 时退出码非 0）：
 
@@ -177,6 +195,33 @@ sift doctor
 ```
 
 > 管道、CI 等非终端环境会自动退化成编号选择；`sift` 不带参数且没有终端时直接打印帮助，不会卡住。
+
+## 立即总结
+
+默认链路是「agent 自己总结，hook 只负责落盘」——不读会话文件、不跑 LLM。想在终端里
+一把跑完（不想切到 agent 里说那句话），用 `sift summarize`：
+
+```bash
+sift summarize --source claude            # 今天，Claude Code
+sift summarize --source codex --date 2026-11-30
+sift summarize --source claude --model haiku --timeout 600
+sift summarize --source codex --no-write  # 只跑一遍不写盘，调提示词时用
+```
+
+它会依次做四件事，并把每一步打在屏幕上：
+
+1. **读素材**：按时间戳提取当天该 agent 的会话记录，去掉系统注入与附件占位，按消息 id 去重，
+   单条截断（用户 1200 字 / 助手 500 字），总量超过 10 万字符停止；
+2. **拼提示词**：内置 skill 正文 + 当天素材；
+3. **调 agent**：`claude -p`（默认 `sonnet`）或 `codex exec`（默认用 `config.toml` 的模型），
+   提示词走 stdin，不占命令行参数；
+4. **校验并落盘**：去掉整体包裹的代码围栏、补齐 frontmatter 结束符、校正 `date` / `source`，
+   确认是总结才写入 `Daily/`，否则把原文存到临时文件并报错。
+
+模型可以用环境变量改，不必每次带参数：`SIFT_CLAUDE_MODEL` / `SIFT_CODEX_MODEL`。
+
+> ⚠️ 立即总结是**唯一会读会话文件**的路径（必须把当天对话喂给新会话）。日常的 hook 链路
+> 依然不扫盘。两条路写的是同一个文件，重复跑就是覆盖，后写的生效。
 
 ## 支持的工具
 
@@ -244,6 +289,7 @@ projects:
 | 命令 | 作用 |
 |------|------|
 | `sift` / `sift ui` | 进交互式界面（不带子命令时默认进入） |
+| `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
 | `sift hook [--source <名>]` | 作为 agent 的 Stop hook：识别并写入总结 |
@@ -331,14 +377,17 @@ uv build                      # 打包，验证 skill 资产是否随 wheel 一�
 
 ```text
 src/chatsift/
-├── cli.py            # 命令入口：prompt / hook / setup-hooks / setup-skills / skills / parse
+├── cli.py            # 命令入口：summarize / prompt / hook / setup-* / skills / parse / doctor / ui
 ├── config.py         # 唯一读配置的地方：环境变量 / 项目 .env / ~/.config/chatsift/.env
 ├── schemas.py        # 数据契约（schema 2 的八个板块）
 ├── hook.py           # 识别总结、提取文本、补齐 frontmatter
 ├── hook_setup.py     # hook 合并写入（备份 + 幂等）
 ├── skills.py         # skill 加载 / 片段展开 / 渲染 / 安装
 ├── parse.py          # 笔记 → 结构化对象
-├── status.py         # 体检：只读检查库路径 / hook / skill
+├── collect.py        # 从会话文件按日期提取素材（仅「立即总结」用）
+├── summarize.py      # 立即总结：读素材 → 调 agent → 校验 → 写笔记
+├── progress.py       # 终端进度：阶段日志 + 原地刷新的转圈
+├── status.py         # 体检：只读检查库路径 / agent / hook / skill
 ├── tui.py            # 交互式界面（方向键菜单，非 TTY 退化为编号）
 ├── vault.py          # 唯一写笔记的地方
 └── skills/           # 提示词资产（见上一节）
@@ -352,9 +401,9 @@ src/chatsift/
 - [x] 提示词 skill 化（入口 + 片段）
 - [x] schema 2 结构化输出 + `sift parse`
 - [x] 交互式界面 + `sift doctor` 体检
+- [x] `sift summarize`：终端里直接调 agent 跑完并写笔记（带进度）
 - [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
 - [ ] `sift-daily-merge`：多来源同日汇总去重
-- [ ] `sift resummarize --date --source`：补跑历史日期的一键命令
 - [ ] 更多来源：Cursor、Gemini CLI
 
 ## 常见问题
@@ -366,7 +415,19 @@ src/chatsift/
 会触发，但不是总结就静默退出（stdout 保持空，不干扰 agent）。判断依据是 `date:` frontmatter + 板块标题。
 
 **需要额外配置 API Key 吗？**
-不需要。总结用的是 agent 自己的模型，ChatSift 不调用任何模型。
+不需要。总结用的是 agent 自己的模型，ChatSift 不调用任何模型——`sift summarize` 只是把提示词交给
+`claude` / `codex` 命令行，用的还是你已登录的凭据。
+
+**「总结今天」跑很久是什么情况？**
+素材大、输出长，几分钟是正常的（实测 4.5 万字符素材约 80 秒）。默认超时 900 秒，可用 `--timeout` 调；
+超时会把子进程杀掉，不会写出半成品笔记。
+
+**立即总结会不会把刚写的笔记又读进去？**
+不会。`codex exec` 用 `--ephemeral`，不落自己的会话文件；并按时段与消息 id 去重，重复跑结果稳定。
+
+**一个来源都没检测到 / 提示「没有找到 claude 命令」？**
+界面只会列出装了命令行的 agent。装好 `claude` 或 `codex` 后重开 `sift`；不装也能用「生成提示词」
+把提示词复制到任意 agent 里自己粘。
 
 **全局安装后 `sift doctor` 说 SIFT_VAULT 未设置？**
 配置只从项目 `.env` 和 `~/.config/chatsift/.env` 读，不读当前目录的 `.env`。按「快速开始」第 1 步写一份用户级配置即可。

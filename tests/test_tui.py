@@ -9,10 +9,10 @@ from chatsift import tui
 
 
 def test_render_menu_marks_only_selected_item():
-    lines = tui.render_menu(2)
+    lines = tui.render_menu(4)
     marked = [line for line in lines if line.startswith(" ❯")]
     assert len(marked) == 1
-    assert "查看笔记" in marked[0]
+    assert "解析笔记" in marked[0]
 
     # 每一项在菜单区出现且只出现一次（页脚的「退出」不算）
     items = lines[3 : 3 + len(tui.MENU)]
@@ -39,7 +39,7 @@ def test_move_selection_handles_empty_menu():
 
 
 def test_choose_numbered_returns_key(monkeypatch, capsys):
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "3")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "4")
     assert tui._choose_numbered(tui.MENU) == "browse"
     assert "查看笔记" in capsys.readouterr().out
 
@@ -118,7 +118,9 @@ def test_actions_do_not_include_quit():
     assert "quit" not in tui.ACTIONS
 
 
-@pytest.mark.parametrize("key", ["prompt", "prompt_date", "browse", "parse", "setup", "doctor"])
+@pytest.mark.parametrize(
+    "key", ["summarize", "summarize_date", "prompt", "browse", "parse", "setup", "doctor"]
+)
 def test_menu_keys_are_unique_and_known(key):
     assert [item.key for item in tui.MENU].count(key) == 1
 
@@ -131,3 +133,99 @@ class _NotATty:
 def test_read_key_falls_back_to_enter_without_tty(monkeypatch):
     monkeypatch.setattr(tui.sys, "stdin", _NotATty())
     assert tui.read_key() == "enter"
+
+
+# ---------------------------------------------------------------- 立即总结相关
+
+
+def test_pick_summarize_source_returns_choice(monkeypatch):
+    from chatsift import summarize
+
+    monkeypatch.setattr(summarize, "agent_available", lambda source: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
+    assert tui.pick_summarize_source() == "codex"
+
+
+def test_pick_summarize_source_hints_when_not_installed(monkeypatch, capsys):
+    from chatsift import summarize
+
+    monkeypatch.setattr(summarize, "agent_available", lambda source: False)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+    assert tui.pick_summarize_source() is None
+    out = capsys.readouterr().out
+    assert "没找到 claude" in out
+    assert "生成提示词" in out
+
+
+def test_run_summary_prints_path_and_counts(monkeypatch, tmp_path, capsys):
+    from datetime import date
+
+    from chatsift import summarize
+
+    note = tmp_path / "2026-12-01-claude.md"
+    note.write_text("# 笔记", encoding="utf-8")
+    result = summarize.SummaryResult(
+        source="claude",
+        day=date(2026, 12, 1),
+        path=note,
+        materials=summarize.collect.Materials(source="claude", day=date(2026, 12, 1), text="素材"),
+        prompt_chars=100,
+        output_chars=200,
+        elapsed=12.5,
+        counts={"done": 3, "todos": 1},
+    )
+    monkeypatch.setattr(summarize, "summarize", lambda *a, **k: result)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+
+    tui.run_summary("claude", "2026-12-01")
+
+    out = capsys.readouterr().out
+    assert str(note) in out
+    assert "done=3" in out
+
+
+def test_run_summary_handles_failure(monkeypatch, capsys):
+    from chatsift import summarize
+
+    def boom(*args, **kwargs):
+        raise summarize.SummarizeError("没有找到 claude 的对话记录")
+
+    monkeypatch.setattr(summarize, "summarize", boom)
+
+    tui.run_summary("claude", "2026-12-01")
+
+    assert "没成功" in capsys.readouterr().out
+
+
+def test_action_summarize_uses_today(monkeypatch):
+    from chatsift.hook import today
+
+    called = {}
+    monkeypatch.setattr(tui, "pick_summarize_source", lambda: "codex")
+    monkeypatch.setattr(tui, "run_summary", lambda source, day: called.update(source=source, day=day))
+
+    tui.action_summarize()
+
+    assert called == {"source": "codex", "day": today().isoformat()}
+
+
+def test_action_summarize_date_asks_date(monkeypatch):
+    called = {}
+    monkeypatch.setattr(tui, "pick_summarize_source", lambda: "claude")
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(tui, "run_summary", lambda source, day: called.update(source=source, day=day))
+
+    tui.action_summarize_date()
+
+    assert called == {"source": "claude", "day": "2026-11-30"}
+
+
+def test_action_summarize_date_cancelled_does_nothing(monkeypatch):
+    called = {}
+    monkeypatch.setattr(tui, "pick_summarize_source", lambda: "claude")
+    monkeypatch.setattr(tui, "pick_date", lambda: None)
+    monkeypatch.setattr(tui, "run_summary", lambda source, day: called.update(source=source))
+
+    tui.action_summarize_date()
+
+    assert called == {}

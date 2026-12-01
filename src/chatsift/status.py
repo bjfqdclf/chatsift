@@ -115,6 +115,27 @@ def check_skill(agent: str, base: Path, name: str = DEFAULT_SKILL) -> Check:
     return Check(OK, f"{label} skill 已安装且最新", str(dest.parent))
 
 
+def check_agents() -> Check:
+    """能直接跑「总结今天」的 agent 命令行是否就位。"""
+    from chatsift.summarize import AGENTS, agent_available
+
+    ready = [agent.label for key, agent in AGENTS.items() if agent_available(key)]
+    missing = [f"{agent.label}（{agent.executable}）" for key, agent in AGENTS.items() if not agent_available(key)]
+
+    if not ready:
+        return Check(
+            FAIL,
+            "没有可用的 agent 命令行",
+            "装好 claude 或 codex 才能直接跑总结；否则只能用「生成提示词」手动粘贴",
+        )
+
+    detail = "可直接跑「总结今天」"
+    if missing:
+        detail += "；没找到：" + "、".join(missing)
+        return Check(WARN, f"可用 agent：{'、'.join(ready)}", detail)
+    return Check(OK, f"可用 agent：{'、'.join(ready)}", detail)
+
+
 def recent_notes(root: Path | None = None, limit: int = 3) -> list[Path]:
     """Daily/ 下最近的笔记，按文件名倒序（文件名以日期开头）。"""
     if root is None:
@@ -141,6 +162,7 @@ def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
         check_vault(root),
+        check_agents(),
         check_hook("claude", CLAUDE_SETTINGS),
         check_codex_trust(),
         check_skill("claude", CLAUDE_SKILLS),

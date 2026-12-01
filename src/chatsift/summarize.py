@@ -1,0 +1,446 @@
+"""立即总结：把某天的对话交给一个新会话跑完，边跑边报进度。
+
+与 hook 链路的区别：
+
+* **hook 链路**（日常）：agent 自己总结，``sift hook`` 只落盘，不读会话文件。
+* **立即总结**（这里）：用户主动要求，需要先读会话文件凑素材，再起一个
+  ``claude -p`` / ``codex exec`` 子进程把素材总结成笔记。
+
+子进程的 stdout/stderr 各起一个线程抽干，避免管道写满导致死锁；同时按固定
+间隔回调进度（已用时 + 已收到的字符数），交互界面靠它画转圈动画。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+from chatsift import collect
+from chatsift.hook import is_summary, normalize_summary
+from chatsift.skills import render_body
+from chatsift.vault import write_daily_summary
+
+DEFAULT_SKILL = "sift-daily-summary"
+DEFAULT_TIMEOUT = 900.0  # 15 分钟；中文长素材实测 3~6 分钟
+
+# 进度回调：(已用秒数, 已收到字符数)
+ProgressFn = "callable[[float, int], None]"
+
+
+@dataclass(frozen=True)
+class Agent:
+    """一个可被 sift 驱动的 agent 命令行。"""
+
+    key: str
+    label: str
+    executable: str
+    default_model: str | None = None
+    model_env: str = ""
+
+    def model(self, override: str | None = None) -> str | None:
+        if override:
+            return override
+        if self.model_env and os.getenv(self.model_env):
+            return os.getenv(self.model_env)
+        return self.default_model
+
+
+AGENTS: dict[str, Agent] = {
+    "claude": Agent(
+        key="claude",
+        label="Claude Code",
+        executable="claude",
+        default_model="sonnet",
+        model_env="SIFT_CLAUDE_MODEL",
+    ),
+    "codex": Agent(
+        key="codex",
+        label="Codex",
+        executable="codex",
+        default_model=None,  # 交给 ~/.codex/config.toml
+        model_env="SIFT_CODEX_MODEL",
+    ),
+}
+
+
+class SummarizeError(RuntimeError):
+    """总结失败（缺素材、agent 不可用、输出不是总结等）。"""
+
+
+@dataclass
+class RunResult:
+    """一次子进程执行的结果。"""
+
+    text: str
+    returncode: int
+    stderr: str
+    elapsed: float
+    chars_streamed: int = 0
+    _transcript: list[str] = field(default_factory=list)
+
+
+def agent_available(source: str) -> bool:
+    agent = AGENTS.get(source)
+    return bool(agent and shutil.which(agent.executable))
+
+
+def available_agents() -> list[str]:
+    return [key for key in AGENTS if agent_available(key)]
+
+
+def build_command(
+    source: str,
+    *,
+    model: str | None = None,
+    last_message_file: Path | None = None,
+) -> list[str]:
+    """拼出子进程命令；提示词一律从 stdin 传入，避免超长参数。"""
+    agent = AGENTS.get(source)
+    if not agent:
+        raise SummarizeError(f"未知来源：{source}")
+
+    exe = shutil.which(agent.executable) or agent.executable
+    chosen = agent.model(model)
+
+    if source == "claude":
+        cmd = [exe, "-p"]
+        if chosen:
+            cmd += ["--model", chosen]
+        return cmd
+
+    cmd = [
+        exe,
+        "exec",
+        "--ephemeral",  # 不落自己的会话文件，免得被下次总结重复读到
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "--color",
+        "never",
+    ]
+    if chosen:
+        cmd += ["-m", chosen]
+    if last_message_file:
+        cmd += ["-o", str(last_message_file)]
+    cmd.append("-")  # 从 stdin 读提示词
+    return cmd
+
+
+def _drain(stream, sink: list[str], counter: list[int]) -> None:
+    """把管道抽干并计数；sink 只在最后一并拼回，避免频繁加锁。"""
+    try:
+        for chunk in iter(stream.readline, ""):
+            sink.append(chunk)
+            counter[0] += len(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _short(text: str, limit: int = 600) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else f"{text[:limit]}…"
+
+
+def _exec(
+    agent: Agent,
+    source: str,
+    prompt: str,
+    *,
+    model: str | None,
+    on_progress: ProgressFn | None,
+    timeout: float,
+    poll: float,
+    workdir: Path,
+) -> RunResult:
+    """在 ``workdir`` 里真正跑一次子进程。"""
+    last_message = workdir / "last-message.md" if source == "codex" else None
+    cmd = build_command(source, model=model, last_message_file=last_message)
+
+    started = time.monotonic()
+    out: list[str] = []
+    err: list[str] = []
+    counter = [0]
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(workdir),
+        )
+    except OSError as exc:
+        raise SummarizeError(f"启动 {agent.label} 失败：{exc}") from exc
+
+    readers = [
+        threading.Thread(target=_drain, args=(proc.stdout, out, counter), daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, err, counter), daemon=True),
+    ]
+    for thread in readers:
+        thread.start()
+
+    def feed() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            elapsed = time.monotonic() - started
+            if on_progress:
+                on_progress(elapsed, counter[0])
+            if timeout and elapsed > timeout:
+                timed_out = True
+                proc.kill()
+                break
+            time.sleep(poll)
+    finally:
+        writer.join(timeout=2)
+        for thread in readers:
+            thread.join(timeout=5)
+        if proc.poll() is None:  # 兜底：别留下僵尸进程
+            proc.kill()
+        proc.wait()
+
+    elapsed = time.monotonic() - started
+    transcript = "".join(out)
+    stderr = "".join(err)
+
+    if timed_out:
+        raise SummarizeError(f"{agent.label} 超过 {timeout:.0f} 秒没跑完，已终止（素材过大或网络问题）")
+
+    text = ""
+    if last_message is not None and last_message.is_file():
+        text = last_message.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        text = transcript
+
+    if proc.returncode != 0 and not text.strip():
+        raise SummarizeError(f"{agent.label} 退出码 {proc.returncode}：\n{_short(stderr)}")
+
+    return RunResult(
+        text=text.strip(),
+        returncode=proc.returncode or 0,
+        stderr=stderr,
+        elapsed=elapsed,
+        chars_streamed=counter[0],
+    )
+
+
+def run(
+    source: str,
+    prompt: str,
+    *,
+    model: str | None = None,
+    on_progress: ProgressFn | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    poll: float = 0.2,
+    cwd: str | Path | None = None,
+) -> RunResult:
+    """起子进程跑提示词，返回最终文本。
+
+    ``claude`` 的总结就是 stdout；``codex`` 用 ``-o`` 落一份「最后消息」文件，
+    避免把 ``hook: ...`` / ``tokens used`` 之类的进度行混进笔记。
+
+    不传 ``cwd`` 时在临时目录里跑：避免 agent 读到项目里的 AGENTS.md / CLAUDE.md，
+    跑完顺手删掉（Codex 可能在里面写日志，留着会越堆越多）。
+    """
+    agent = AGENTS.get(source)
+    if not agent:
+        raise SummarizeError(f"未知来源：{source}")
+    if not shutil.which(agent.executable):
+        raise SummarizeError(
+            f"没有找到 {agent.executable} 命令，先安装 {agent.label}，或改用「生成提示词」手动粘贴"
+        )
+
+    kwargs = dict(model=model, on_progress=on_progress, timeout=timeout, poll=poll)
+    if cwd:
+        workdir = Path(cwd)
+        workdir.mkdir(parents=True, exist_ok=True)
+        return _exec(agent, source, prompt, workdir=workdir, **kwargs)
+
+    workdir = Path(tempfile.mkdtemp(prefix="sift-run-"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _exec(agent, source, prompt, workdir=workdir, **kwargs)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+_FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+_DATE_LINE = re.compile(r"^date:\s*\S+", re.MULTILINE)
+_SOURCE_LINE = re.compile(r"^source:\s*\S+", re.MULTILINE)
+
+
+def clean_output(text: str, day: date, source: str) -> str:
+    """把 agent 的输出收拾成可落盘的总结。
+
+    做三件事：去掉整体包裹的代码围栏、补齐 frontmatter 结束符、校正
+    ``date`` / ``source`` 与本次请求一致（agent 偶尔会写成自己以为的日期）。
+    """
+    text = text.strip()
+    fenced = _FENCE.match(text)
+    if fenced:
+        text = fenced.group(1).strip()
+
+    text = normalize_summary(text)
+
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---":
+        # 只改 frontmatter 区内、且顶格的 date/source 行
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), len(lines))
+        for i in range(1, end):
+            if _DATE_LINE.match(lines[i]):
+                lines[i] = f"date: {day.isoformat()}"
+            elif _SOURCE_LINE.match(lines[i]):
+                lines[i] = f"source: {source}"
+        text = "\n".join(lines)
+
+    return text.rstrip() + "\n"
+
+
+@dataclass
+class SummaryResult:
+    """一次立即总结的结果。"""
+
+    source: str
+    day: date
+    path: Path
+    materials: collect.Materials
+    prompt_chars: int
+    output_chars: int
+    elapsed: float
+    counts: dict[str, int] = field(default_factory=dict)
+
+
+def build_prompt(
+    source: str,
+    day: date,
+    materials: collect.Materials,
+    skill_name: str = DEFAULT_SKILL,
+) -> str:
+    """skill 提示词 + 当天素材。"""
+    body = render_body(skill_name, day.isoformat(), source)
+    return f"{body}\n{_materials_instructions()}\n<materials>\n{materials.text}\n</materials>\n"
+
+
+def summarize(
+    source: str,
+    day: date,
+    *,
+    model: str | None = None,
+    on_stage=None,
+    on_progress: ProgressFn | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    write: bool = True,
+    skill_name: str = DEFAULT_SKILL,
+) -> SummaryResult:
+    """读素材 → 跑 agent → 校验 → 写笔记。
+
+    ``on_stage(text)`` 报告阶段变化（读素材、跑 agent、写笔记、完成），
+    交给交互界面打日志；``on_progress`` 用于转圈动画。
+    """
+    def stage(message: str) -> None:
+        if on_stage:
+            on_stage(message)
+
+    if source not in collect.SUPPORTED_SOURCES:
+        raise SummarizeError(f"暂不支持 {source}，可选：{'、'.join(collect.SUPPORTED_SOURCES)}")
+
+    stage(f"读取 {source} 在 {day.isoformat()} 的会话记录…")
+    materials = collect.extract(source, day)
+    if materials.empty:
+        raise SummarizeError(
+            f"{day.isoformat()} 没有找到 {source} 的对话记录，换个来源或日期试试"
+        )
+    stage(f"素材：{materials.describe()}")
+
+    prompt = build_prompt(source, day, materials, skill_name)
+    stage(f"提示词：{len(prompt):,} 字符")
+
+    agent = AGENTS[source]
+    chosen = agent.model(model)
+    stage(f"启动 {agent.label}" + (f"（{chosen}）" if chosen else "（默认模型）") + "…")
+
+    result = run(
+        source,
+        prompt,
+        model=model,
+        on_progress=on_progress,
+        timeout=timeout,
+    )
+
+    text = clean_output(result.text, day, source)
+    if not is_summary(text):
+        raise SummarizeError(_not_summary_hint(agent.label, result, text))
+
+    from chatsift.parse import parse_summary
+
+    parsed = parse_summary(text, raw_path="")
+    counts = parsed.counts()
+
+    path = Path("")  # 占位，write=False 时不写盘
+    if write:
+        path = write_daily_summary(day, source, text)
+        stage(f"已写入 {path}")
+    else:
+        stage("已生成（未写盘）")
+
+    stage(f"完成：{result.elapsed:.1f} 秒 · {len(text):,} 字符 · 8 个板块")
+    return SummaryResult(
+        source=source,
+        day=day,
+        path=path,
+        materials=materials,
+        prompt_chars=len(prompt),
+        output_chars=len(text),
+        elapsed=result.elapsed,
+        counts=counts,
+    )
+
+
+def _materials_instructions() -> str:
+    return (
+        "下面是当天与用户的对话记录（不同会话按时间合并，已去重并按时间排序）。"
+        "请**只根据这些记录**总结，不要编造；记录里没有的板块写「无」。"
+    )
+
+
+def _not_summary_hint(label: str, result: RunResult, text: str) -> str:
+    """输出不是总结时，尽量给出可操作的原因，并把原文留下来。"""
+    saved = Path(tempfile.gettempdir()) / f"sift-last-{int(time.time())}.md"
+    try:
+        saved.write_text(text or result.stderr, encoding="utf-8")
+    except OSError:
+        saved = Path("")
+
+    head = _short(text or result.stderr, 300).replace("\n", " ")
+    hint = f"{label} 的输出不像总结（缺 date frontmatter 或板块标题），没有写盘。"
+    if result.returncode != 0:
+        hint += f"\n退出码 {result.returncode}，stderr：{_short(result.stderr, 300)}"
+    if saved:
+        hint += f"\n完整输出已保存：{saved}"
+    return f"{hint}\n开头是：{head}"

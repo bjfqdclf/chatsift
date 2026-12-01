@@ -1,0 +1,222 @@
+"""立即总结的测试：命令拼装、输出清洗、子进程驱动、失败处理。
+
+子进程部分用一个假的可执行脚本，不真的调 claude / codex。
+"""
+
+import sys
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from chatsift import collect, summarize
+
+DAY = date(2026, 11, 30)
+
+
+@pytest.fixture
+def fake_agent(tmp_path, monkeypatch):
+    """把 claude 换成一个可指定行为的假命令。"""
+    def make(script_body: str) -> Path:
+        script = tmp_path / "fake-claude"
+        script.write_text(f"#!{sys.executable}\n{script_body}\n", encoding="utf-8")
+        script.chmod(0o755)
+        monkeypatch.setitem(
+            summarize.AGENTS,
+            "claude",
+            summarize.Agent(key="claude", label="Claude Code", executable=str(script), default_model="sonnet"),
+        )
+        monkeypatch.setattr(summarize.shutil, "which", lambda name: str(script) if "fake" in str(name) else None)
+        return script
+
+    return make
+
+
+def test_build_command_claude_uses_stdin_and_model():
+    cmd = summarize.build_command("claude", model="haiku")
+    assert cmd[1] == "-p"
+    assert cmd[-2:] == ["--model", "haiku"]  # 提示词不进参数，走 stdin
+    assert "exec" not in cmd
+
+
+def test_build_command_codex_writes_last_message():
+    out = Path("/tmp/last.md")
+    cmd = summarize.build_command("codex", model="gpt-5.6-sol", last_message_file=out)
+    assert cmd[1] == "exec"
+    assert "-o" in cmd and str(out) in cmd
+    assert cmd[-1] == "-"
+    assert "--ephemeral" in cmd
+    assert "-m" in cmd and "gpt-5.6-sol" in cmd
+
+
+def test_build_command_codex_without_model_uses_config():
+    cmd = summarize.build_command("codex")
+    assert "-m" not in cmd
+
+
+def test_build_command_rejects_unknown_source():
+    with pytest.raises(summarize.SummarizeError):
+        summarize.build_command("cursor")
+
+
+def test_agent_model_env_override(monkeypatch):
+    monkeypatch.setenv("SIFT_CODEX_MODEL", "gpt-x")
+    assert summarize.AGENTS["codex"].model() == "gpt-x"
+    monkeypatch.setenv("SIFT_CLAUDE_MODEL", "haiku")
+    assert summarize.AGENTS["claude"].model() == "haiku"
+    assert summarize.AGENTS["claude"].model("opus") == "opus"
+
+
+def test_clean_output_unwraps_code_fence():
+    text = "```markdown\n---\ndate: 2020-01-01\nsource: x\n---\n\n## 今日完成\n- a\n```"
+    out = summarize.clean_output(text, DAY, "claude")
+    assert out.startswith("---")
+    assert "```" not in out
+
+
+def test_clean_output_fixes_date_and_source():
+    text = "---\ndate: 2020-01-01\nsource: codex\n---\n\n## 今日完成\n- a"
+    out = summarize.clean_output(text, DAY, "claude")
+    assert "date: 2026-11-30" in out
+    assert "source: claude" in out
+
+
+def test_clean_output_repairs_missing_frontmatter_end():
+    text = "---\ndate: 2026-11-30\nsource: claude\n\n## 今日完成\n- a"
+    out = summarize.clean_output(text, DAY, "claude")
+    assert out.splitlines()[3] == "---"
+
+
+def test_run_streams_stdout(fake_agent):
+    fake_agent("import sys\ndata = sys.stdin.read()\nsys.stdout.write('收到 ' + str(len(data)))")
+
+    result = summarize.run("claude", "提示词内容", timeout=30)
+
+    assert result.returncode == 0
+    assert result.text.startswith("收到 5")
+
+
+def test_run_reports_progress(fake_agent):
+    fake_agent("import sys, time\nsys.stdin.read()\nprint('输出')\ntime.sleep(0.4)")
+    seen = []
+
+    summarize.run("claude", "x", timeout=30, on_progress=lambda e, c: seen.append(c), poll=0.05)
+
+    assert seen  # 至少回调一次
+
+
+def test_run_times_out(fake_agent):
+    fake_agent("import sys, time\nsys.stdin.read()\ntime.sleep(5)")
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.run("claude", "x", timeout=0.3, poll=0.05)
+    assert "没跑完" in str(excinfo.value)
+
+
+def test_run_fails_when_agent_missing(monkeypatch):
+    monkeypatch.setattr(summarize.shutil, "which", lambda _name: None)
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.run("claude", "x")
+    assert "没有找到 claude" in str(excinfo.value)
+
+
+def test_run_raises_on_nonzero_without_output(fake_agent):
+    fake_agent("import sys\nsys.stdin.read()\nsys.stderr.write('boom')\nsys.exit(3)")
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.run("claude", "x", timeout=30)
+    assert "boom" in str(excinfo.value)
+
+
+def test_summarize_writes_note(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    materials = collect.Materials(source="claude", day=DAY, text="[10:00] 用户：\n你好", files=1, user_messages=1)
+    monkeypatch.setattr(summarize.collect, "extract", lambda *a, **k: materials)
+    note = "---\ndate: 2026-11-30\nsource: claude\nschema: 2\n---\n\n## 今日完成\n- 做完了｜验证：测试\n\n## 待办\n- [ ] 明天继续\n"
+    monkeypatch.setattr(
+        summarize,
+        "run",
+        lambda *a, **k: summarize.RunResult(text=note, returncode=0, stderr="", elapsed=1.5),
+    )
+
+    stages = []
+    result = summarize.summarize("claude", DAY, on_stage=stages.append)
+
+    assert result.path == tmp_path / "Daily" / "2026-11-30-claude.md"
+    assert result.path.read_text(encoding="utf-8").strip().endswith("- [ ] 明天继续")
+    assert result.counts["done"] == 1
+    assert any("已写入" in line for line in stages)
+
+
+def test_summarize_no_write_keeps_vault_untouched(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    materials = collect.Materials(source="claude", day=DAY, text="素材", files=1)
+    monkeypatch.setattr(summarize.collect, "extract", lambda *a, **k: materials)
+    note = "---\ndate: 2026-11-30\nsource: claude\n---\n\n## 今日完成\n- a\n"
+    monkeypatch.setattr(
+        summarize, "run", lambda *a, **k: summarize.RunResult(note, 0, "", 1.0)
+    )
+
+    result = summarize.summarize("claude", DAY, write=False)
+
+    assert result.path == Path("")
+    assert not (tmp_path / "Daily").exists()
+
+
+def test_summarize_errors_when_no_materials(monkeypatch):
+    monkeypatch.setattr(
+        summarize.collect, "extract", lambda *a, **k: collect.Materials(source="claude", day=DAY, text="  ")
+    )
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.summarize("claude", DAY)
+    assert "没有找到" in str(excinfo.value)
+
+
+def test_summarize_errors_when_output_is_not_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    monkeypatch.setattr(
+        summarize.collect, "extract", lambda *a, **k: collect.Materials(source="claude", day=DAY, text="素材")
+    )
+    monkeypatch.setattr(summarize, "run", lambda *a, **k: summarize.RunResult("我拒绝总结", 0, "", 1.0))
+
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.summarize("claude", DAY)
+    assert "不像总结" in str(excinfo.value)
+    assert not (tmp_path / "Daily").exists()
+
+
+def test_summarize_rejects_unsupported_source():
+    with pytest.raises(summarize.SummarizeError):
+        summarize.summarize("cursor", DAY)
+
+
+def test_available_agents_reflects_path(monkeypatch):
+    monkeypatch.setattr(summarize.shutil, "which", lambda name: "/usr/bin/" + name if name == "claude" else None)
+    assert summarize.available_agents() == ["claude"]
+    assert summarize.agent_available("codex") is False
+
+
+def test_prompt_contains_materials(monkeypatch):
+    materials = collect.Materials(source="claude", day=DAY, text="[10:00] 用户：\n素材正文")
+    prompt = summarize.build_prompt("claude", DAY, materials)
+    assert "<materials>" in prompt
+    assert "素材正文" in prompt
+    assert "2026-11-30" in prompt
+    assert "不要编造" in prompt
+
+
+def test_run_cleans_temp_workdir(fake_agent, tmp_path, monkeypatch):
+    work = tmp_path / "scratch"
+    monkeypatch.setattr(summarize.tempfile, "mkdtemp", lambda prefix="": str(work))
+    fake_agent("import sys\nsys.stdin.read()\nprint('ok')")
+
+    summarize.run("claude", "x", timeout=30)
+
+    assert not work.exists()
+
+
+def test_run_keeps_explicit_workdir(fake_agent, tmp_path):
+    work = tmp_path / "keep"
+    fake_agent("import sys\nsys.stdin.read()\nprint('ok')")
+
+    summarize.run("claude", "x", timeout=30, cwd=work)
+
+    assert work.is_dir()
