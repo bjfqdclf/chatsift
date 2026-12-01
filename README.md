@@ -122,6 +122,49 @@ uv run sift prompt --source codex --date 2026-11-30
 
 把输出复制给 agent，再让它「按上面格式总结今天的对话」。
 
+## 交互式界面
+
+记不住参数不用查文档，直接跑 `sift`（不带子命令）：
+
+```bash
+sift
+```
+
+```text
+ChatSift · 筛知
+每天和 AI 的对话，沉淀成 Obsidian 笔记
+
+ ❯ 总结今天                渲染提示词并复制，粘贴给 agent
+   指定日期提示词             补某一天漏掉的总结
+   查看笔记                浏览 Daily/ 下的每日总结
+   解析笔记                还原成结构化数据（摘要 / JSON）
+   配置 hook 与 skill     安装 / 移除 / 只看不写
+   体检                  库路径、hook、skill 的当前状态
+   退出
+
+ ↑↓ 选择 · Enter 确认 · q 退出
+```
+
+| 菜单 | 实际做的事 |
+|------|-----------|
+| 总结今天 | 选来源 → 渲染今天的提示词 → 自动复制到剪贴板 |
+| 指定日期提示词 | 同上，但可选「今天 / 昨天 / 手动输入日期」 |
+| 查看笔记 | 列出 `Daily/` 下的笔记，选中后用 `$PAGER` / `less` 打开 |
+| 解析笔记 | 选中一篇 → 打印条目统计与待办，可选输出完整 JSON |
+| 配置 hook 与 skill | 选类型、操作（安装 / 移除 / 预览）、目标 agent |
+| 体检 | 一次性检查库路径、两个 hook、两个 skill 是否就绪 |
+
+体检也能单独跑，适合脚本判断（有 `fail` 时退出码非 0）：
+
+```bash
+sift doctor
+# ✅ 库目录可用：/path/to/vault
+# ✅ Claude Code hook 已配置
+# ⚠️  Codex hook 尚未信任
+```
+
+> 管道、CI 等非终端环境会自动退化成编号选择；`sift` 不带参数且没有终端时直接打印帮助，不会卡住。
+
 ## 支持的工具
 
 | 工具 | hook | skill | 状态 |
@@ -187,7 +230,9 @@ projects:
 
 | 命令 | 作用 |
 |------|------|
+| `sift` / `sift ui` | 进交互式界面（不带子命令时默认进入） |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
+| `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
 | `sift hook [--source <名>]` | 作为 agent 的 Stop hook：识别并写入总结 |
 | `sift setup-hooks [--claude] [--codex] [--dry-run] [--remove]` | 把 hook 合并进 agent 配置（含备份） |
 | `sift setup-skills [--claude] [--codex] [--dry-run] [--remove]` | 把 skill 安装到 agent 的 skills 目录 |
@@ -280,6 +325,8 @@ src/chatsift/
 ├── hook_setup.py     # hook 合并写入（备份 + 幂等）
 ├── skills.py         # skill 加载 / 片段展开 / 渲染 / 安装
 ├── parse.py          # 笔记 → 结构化对象
+├── status.py         # 体检：只读检查库路径 / hook / skill
+├── tui.py            # 交互式界面（方向键菜单，非 TTY 退化为编号）
 ├── vault.py          # 唯一写笔记的地方
 └── skills/           # 提示词资产（见上一节）
 ```
@@ -291,6 +338,7 @@ src/chatsift/
 - [x] hook 驱动、agent 自总结
 - [x] 提示词 skill 化（入口 + 片段）
 - [x] schema 2 结构化输出 + `sift parse`
+- [x] 交互式界面 + `sift doctor` 体检
 - [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
 - [ ] `sift-daily-merge`：多来源同日汇总去重
 - [ ] `sift resummarize --date --source`：补跑历史日期的一键命令

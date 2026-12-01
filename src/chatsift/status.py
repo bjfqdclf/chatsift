@@ -1,0 +1,149 @@
+"""体检：检查库路径、hook 与 skill 的配置状态。
+
+供 ``sift doctor`` 与交互界面共用。所有检查都是只读的，只回答「现在是什么样」，
+不做任何修改；修复动作交给 ``setup-hooks`` / ``setup-skills``。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from chatsift.config import vault_path
+from chatsift.hook_setup import CLAUDE_SETTINGS, CODEX_HOOKS, _entry_has_sift
+from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, render_skill_document
+from chatsift.vault import DAILY_DIR
+
+CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
+DEFAULT_SKILL = "sift-daily-summary"
+
+OK = "ok"
+WARN = "warn"
+FAIL = "fail"
+
+_ICONS = {OK: "✅", WARN: "⚠️ ", FAIL: "❌"}
+
+
+@dataclass(frozen=True)
+class Check:
+    """一条体检结果。"""
+
+    level: str  # ok / warn / fail
+    title: str
+    detail: str = ""
+
+    @property
+    def icon(self) -> str:
+        return _ICONS.get(self.level, "•")
+
+    def line(self) -> str:
+        return f"{self.icon} {self.title}" + (f"\n   {self.detail}" if self.detail else "")
+
+
+def _stop_entries(path: Path) -> list:
+    """读出某个配置文件里的 Stop 事件数组；读不到就返回空。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    stop = hooks.get("Stop") if isinstance(hooks, dict) else None
+    return stop if isinstance(stop, list) else []
+
+
+def check_vault(root: Path | None = None) -> Check:
+    """SIFT_VAULT 是否设置、目录是否存在、已有多少篇笔记。"""
+    if root is None:
+        try:
+            root = vault_path()
+        except SystemExit:
+            return Check(FAIL, "SIFT_VAULT 未设置", "在 .env 或环境变量里指向你的 Obsidian 库")
+    if not root.is_dir():
+        return Check(FAIL, f"库目录不存在：{root}", "检查路径是否拼错，或 Obsidian 库是否已同步")
+
+    daily = root / DAILY_DIR
+    count = len(list(daily.glob("*.md"))) if daily.is_dir() else 0
+    if not count:
+        return Check(WARN, f"库目录可用：{root}", "Daily/ 下还没有笔记，先跑一次总结")
+    return Check(OK, f"库目录可用：{root}", f"Daily/ 下已有 {count} 篇笔记")
+
+
+def check_hook(agent: str, path: Path) -> Check:
+    """某个 agent 的 Stop hook 里是否已有 sift。"""
+    label = {"claude": "Claude Code", "codex": "Codex"}.get(agent, agent)
+    entries = _stop_entries(path)
+    if any(_entry_has_sift(entry) for entry in entries):
+        return Check(OK, f"{label} hook 已配置", str(path))
+    if not path.is_file():
+        return Check(WARN, f"{label} hook 未配置", f"{path} 不存在，运行 sift setup-hooks")
+    return Check(WARN, f"{label} hook 未配置", "运行 sift setup-hooks 写入")
+
+
+def check_codex_trust(config: Path | None = None) -> Check:
+    """Codex 的 hook 需要人工在 /hooks 界面信任，这里只能粗略判断。"""
+    config = config or CODEX_CONFIG
+    try:
+        text = config.read_text(encoding="utf-8")
+    except OSError:
+        return Check(WARN, "Codex hook 信任状态未知", f"未找到 {config}")
+
+    if not re.search(r"^\[hooks\.state\.", text, re.MULTILINE):
+        return Check(WARN, "Codex hook 尚未信任", "重启 codex 后运行 /hooks，信任 sift hook 才会执行")
+    return Check(OK, "Codex hook 已信任", "config.toml 里有 hooks.state 记录")
+
+
+def check_skill(agent: str, base: Path, name: str = DEFAULT_SKILL) -> Check:
+    """skill 是否安装，以及是否与仓库里的版本一致。"""
+    label = {"claude": "Claude Code", "codex": "Codex"}.get(agent, agent)
+    dest = base / name / "SKILL.md"
+    if not dest.is_file():
+        return Check(WARN, f"{label} skill 未安装", "运行 sift setup-skills")
+
+    try:
+        expected = render_skill_document(name)
+    except (KeyError, OSError):
+        return Check(WARN, f"{label} skill 无法比对", f"读取内置 skill {name} 失败")
+
+    if dest.read_text(encoding="utf-8") != expected:
+        return Check(WARN, f"{label} skill 已过期", "运行 sift setup-skills 更新到最新")
+    return Check(OK, f"{label} skill 已安装且最新", str(dest.parent))
+
+
+def recent_notes(root: Path | None = None, limit: int = 3) -> list[Path]:
+    """Daily/ 下最近的笔记，按文件名倒序（文件名以日期开头）。"""
+    if root is None:
+        try:
+            root = vault_path()
+        except SystemExit:
+            return []
+    daily = root / DAILY_DIR
+    if not daily.is_dir():
+        return []
+    return sorted(daily.glob("*.md"), reverse=True)[:limit]
+
+
+def check_recent(root: Path | None = None) -> Check:
+    """最近有没有产出笔记，提醒链路是否真的跑通过。"""
+    notes = recent_notes(root, limit=1)
+    if not notes:
+        return Check(WARN, "还没有任何每日笔记", "在 agent 里说「总结今天」试试")
+    newest = notes[0]
+    return Check(OK, f"最近一篇：{newest.stem}", f"{newest}")
+
+
+def collect(root: Path | None = None) -> list[Check]:
+    """跑一遍全部检查。"""
+    return [
+        check_vault(root),
+        check_hook("claude", CLAUDE_SETTINGS),
+        check_codex_trust(),
+        check_skill("claude", CLAUDE_SKILLS),
+        check_skill("codex", CODEX_SKILLS),
+        check_recent(root),
+    ]
+
+
+def has_problem(checks: list[Check]) -> bool:
+    return any(check.level in (WARN, FAIL) for check in checks)

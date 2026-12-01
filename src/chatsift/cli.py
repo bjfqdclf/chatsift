@@ -7,6 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from chatsift import status
 from chatsift.config import vault_path
 from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
@@ -83,7 +84,7 @@ def cmd_setup_hooks(args: argparse.Namespace) -> None:
     else:
         agents = {"claude", "codex"}
 
-    for line in configure(agents, args.command, args.remove, args.dry_run):
+    for line in configure(agents, args.hook_command, args.remove, args.dry_run):
         print(line)
 
     if not args.dry_run and not args.remove and "codex" in agents:
@@ -159,12 +160,30 @@ def cmd_parse(args: argparse.Namespace) -> None:
             print(f"    [{mark}] {todo.text}")
 
 
+def cmd_doctor(args: argparse.Namespace) -> None:
+    """打印体检结果；有 fail 时以非零退出码结束，便于脚本判断。"""
+    checks = status.collect()
+    for check in checks:
+        print(f"{check.icon} {check.title}")
+        if check.detail:
+            print(f"   {check.detail}")
+    if any(check.level == status.FAIL for check in checks):
+        raise SystemExit(1)
+
+
+def cmd_ui(args: argparse.Namespace) -> None:
+    """进入交互式界面。"""
+    from chatsift.tui import run
+
+    raise SystemExit(run())
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sift",
         description="ChatSift · 筛知：把每天和 AI 的对话沉淀成 Obsidian 笔记",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command", required=False)
 
     p_prompt = subparsers.add_parser("prompt", help="渲染某一天的总结提示词（供粘贴给 agent）")
     p_prompt.add_argument("--source", required=True, help="来源名，如 codex / claude")
@@ -199,7 +218,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup = subparsers.add_parser("setup-hooks", help="把 sift hook 一键配置到 Claude Code / Codex")
     p_setup.add_argument("--claude", action="store_true", help="只配置 Claude Code")
     p_setup.add_argument("--codex", action="store_true", help="只配置 Codex")
-    p_setup.add_argument("--command", help="自定义 hook 命令；缺省自动解析 sift 路径")
+    # dest 必须不同于 "command"：那是子命令名，会被这里的默认值 None 覆盖
+    p_setup.add_argument(
+        "--command",
+        dest="hook_command",
+        help="自定义 hook 命令；缺省自动解析 sift 路径",
+    )
     p_setup.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_setup.add_argument("--remove", action="store_true", help="移除已配置的 sift hook（反向操作）")
     p_setup.set_defaults(func=cmd_setup_hooks)
@@ -220,11 +244,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_parse.add_argument("--json", action="store_true", help="输出完整 JSON")
     p_parse.set_defaults(func=cmd_parse)
 
+    p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_ui = subparsers.add_parser("ui", help="交互式界面（等价于不带子命令运行 sift）")
+    p_ui.set_defaults(func=cmd_ui)
+
     return parser
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.command is None:
+        # 不带子命令：TTY 进交互界面，非 TTY 打帮助（避免 hook 之类的调用卡住）
+        if not sys.stdin.isatty():
+            parser.print_help()
+            raise SystemExit(2)
+        from chatsift.tui import run
+
+        raise SystemExit(run())
+
     args.func(args)
 
 

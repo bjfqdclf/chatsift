@@ -1,0 +1,452 @@
+"""交互式界面：不带子命令运行 ``sift`` 时进入。
+
+纯标准库实现。TTY 下是方向键菜单，非 TTY（管道、CI）退化为编号选择，
+任何环境都不会卡住。所有能力都能用普通子命令完成，这里只是把常用操作
+摆到桌面上，省掉记参数。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+
+from chatsift import status
+from chatsift.config import vault_path
+from chatsift.hook import today
+from chatsift.hook_setup import configure, resolve_sift_command
+from chatsift.parse import parse_summary
+from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, install, render_body
+from chatsift.vault import DAILY_DIR
+
+DEFAULT_SKILL = "sift-daily-summary"
+
+# 用来猜「你装了哪些 agent」，找不到就退回常见两项
+SOURCE_MARKERS: tuple[tuple[str, Path], ...] = (
+    ("claude", Path.home() / ".claude"),
+    ("codex", Path.home() / ".codex"),
+    ("opencode", Path.home() / ".local" / "share" / "opencode"),
+)
+
+AGENT_TARGETS = {
+    "claude": CLAUDE_SKILLS,
+    "codex": CODEX_SKILLS,
+}
+
+
+@dataclass(frozen=True)
+class Item:
+    """一个菜单项。"""
+
+    key: str
+    label: str
+    hint: str = ""
+
+
+MENU: tuple[Item, ...] = (
+    Item("prompt", "总结今天", "渲染提示词并复制，粘贴给 agent"),
+    Item("prompt_date", "指定日期提示词", "补某一天漏掉的总结"),
+    Item("browse", "查看笔记", "浏览 Daily/ 下的每日总结"),
+    Item("parse", "解析笔记", "还原成结构化数据（摘要 / JSON）"),
+    Item("setup", "配置 hook 与 skill", "安装 / 移除 / 只看不写"),
+    Item("doctor", "体检", "库路径、hook、skill 的当前状态"),
+    Item("quit", "退出", ""),
+)
+
+
+# ---------------------------------------------------------------- 渲染与输入
+
+
+def render_menu(selected: int, items: tuple[Item, ...] = MENU) -> list[str]:
+    """把菜单渲染成若干行（不含 ANSI，便于测试）。"""
+    lines = [
+        "ChatSift · 筛知",
+        "每天和 AI 的对话，沉淀成 Obsidian 笔记",
+        "",
+    ]
+    for index, item in enumerate(items):
+        cursor = "❯" if index == selected else " "
+        line = f" {cursor} {item.label}"
+        if item.hint:
+            line = f"{line:<22} {item.hint}"
+        lines.append(line)
+    lines.extend(["", " ↑↓ 选择 · Enter 确认 · q 退出"])
+    return lines
+
+
+def move_selection(selected: int, delta: int, total: int) -> int:
+    """上下移动选择，到头循环。"""
+    if total <= 0:
+        return 0
+    return (selected + delta) % total
+
+
+def read_key() -> str:
+    """读一个按键，返回 up / down / enter / quit / other。
+
+    必须用 ``os.read`` 直接读 fd：``sys.stdin.read`` 会把整块输入预读进
+    Python 自己的缓冲区，之后的 ``select`` 就看不到剩余字节，方向键会被吞掉。
+    """
+    if not sys.stdin.isatty():
+        return "enter"
+
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        first = os.read(fd, 1)
+        if not first:
+            return "enter"
+        char = first.decode("utf-8", "ignore")
+
+        if char == "\x1b":
+            # 等一小会儿，避免单独按 Esc 时卡住
+            if not select.select([fd], [], [], 0.05)[0]:
+                return "other"
+            seq = os.read(fd, 2).decode("utf-8", "ignore")
+            return {"[A": "up", "[B": "down"}.get(seq, "other")
+        if char in ("\r", "\n"):
+            return "enter"
+        if char in ("q", "Q"):
+            return "quit"
+        if char == "\x03":
+            raise KeyboardInterrupt
+        return "other"
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def ask(prompt: str, default: str = "") -> str:
+    """普通文本输入；EOF 时返回默认值。"""
+    try:
+        raw = input(prompt)
+    except EOFError:
+        return default
+    return raw.strip() or default
+
+
+def confirm(prompt: str, default: bool = False) -> bool:
+    suffix = "[Y/n]" if default else "[y/N]"
+    answer = ask(f"{prompt} {suffix} ").lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes", "是")
+
+
+# ---------------------------------------------------------------- 菜单循环
+
+
+def _draw(lines: list[str], previous: int) -> None:
+    if previous:
+        sys.stdout.write(f"\033[{previous}F\033[J")
+    sys.stdout.write("\n".join(lines) + "\n")
+    sys.stdout.flush()
+
+
+def choose(items: tuple[Item, ...] = MENU) -> str | None:
+    """让用户选一项，返回 key；退出返回 None。"""
+    if not sys.stdin.isatty():
+        return _choose_numbered(items)
+
+    selected = 0
+    drawn = 0
+    try:
+        while True:
+            lines = render_menu(selected, items)
+            _draw(lines, drawn)
+            drawn = len(lines)
+
+            key = read_key()
+            if key == "up":
+                selected = move_selection(selected, -1, len(items))
+            elif key == "down":
+                selected = move_selection(selected, 1, len(items))
+            elif key == "quit":
+                sys.stdout.write("\n")
+                return None
+            elif key == "enter":
+                sys.stdout.write("\n")
+                return items[selected].key
+    except KeyboardInterrupt:
+        sys.stdout.write("\n")
+        return None
+
+
+def _choose_numbered(items: tuple[Item, ...]) -> str | None:
+    """非 TTY 时的降级：编号选择。"""
+    for index, item in enumerate(items, start=1):
+        print(f"{index}. {item.label}" + (f" — {item.hint}" if item.hint else ""))
+    raw = ask("选择编号（回车退出）：")
+    if not raw:
+        return None
+    if not raw.isdigit() or not 1 <= int(raw) <= len(items):
+        print("编号不对，已退出。")
+        return None
+    return items[int(raw) - 1].key
+
+
+def choose_from(options: list[str], title: str) -> int | None:
+    """从一组文本里选一个，返回下标；取消返回 None。"""
+    if not options:
+        return None
+    items = tuple(Item(str(i), text) for i, text in enumerate(options))
+    key = choose(items)
+    return None if key is None else int(key)
+
+
+# ---------------------------------------------------------------- 剪贴板与分页
+
+
+def clipboard_command() -> list[str] | None:
+    """挑一个可用的剪贴板命令（macOS / Wayland / X11）。"""
+    for name, args in (
+        ("pbcopy", ["pbcopy"]),
+        ("wl-copy", ["wl-copy"]),
+        ("xclip", ["xclip", "-selection", "clipboard"]),
+    ):
+        if shutil.which(name):
+            return args
+    return None
+
+
+def copy_to_clipboard(text: str) -> bool:
+    cmd = clipboard_command()
+    if not cmd:
+        return False
+    try:
+        subprocess.run(cmd, input=text, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+def page(text: str) -> None:
+    """有分页器就交给它，否则直接打印。"""
+    if not sys.stdout.isatty():
+        print(text)
+        return
+    pager = os.environ.get("PAGER") or ("less" if shutil.which("less") else "")
+    if not pager:
+        print(text)
+        return
+    try:
+        subprocess.run([*shlex.split(pager), "-R"], input=text, text=True)
+    except OSError:
+        print(text)
+
+
+# ---------------------------------------------------------------- 选择器
+
+
+def detect_sources() -> list[str]:
+    found = [name for name, path in SOURCE_MARKERS if path.exists()]
+    return found or ["claude", "codex"]
+
+
+def pick_source() -> str | None:
+    """选来源；「其他」允许手输。"""
+    sources = detect_sources()
+    options = [f"{name}（已检测到）" for name in sources]
+    options.append("其他（手动输入）")
+    index = choose_from(options, "来源")
+    if index is None:
+        return None
+    if index == len(sources):
+        return ask("来源名（如 cursor）：").lower() or None
+    return sources[index]
+
+
+def parse_date(value: str) -> str | None:
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        return None
+
+
+def pick_date() -> str | None:
+    today_iso = today().isoformat()
+    yesterday = (today() - timedelta(days=1)).isoformat()
+    index = choose_from([f"今天（{today_iso}）", f"昨天（{yesterday}）", "指定日期…"], "日期")
+    if index is None:
+        return None
+    if index == 0:
+        return today_iso
+    if index == 1:
+        return yesterday
+    raw = ask("日期 YYYY-MM-DD：")
+    iso = parse_date(raw)
+    if not iso:
+        print(f"日期格式不对：{raw}")
+    return iso
+
+
+def note_paths() -> list[Path]:
+    """Daily/ 下的笔记，新的在前。"""
+    try:
+        root = vault_path()
+    except SystemExit:
+        return []
+    daily = root / DAILY_DIR
+    if not daily.is_dir():
+        return []
+    return sorted(daily.glob("*.md"), reverse=True)
+
+
+def pick_agent() -> set[str] | None:
+    options = ["两个都做（Claude Code + Codex）", "只做 Claude Code", "只做 Codex"]
+    index = choose_from(options, "目标")
+    if index is None:
+        return None
+    return ({"claude", "codex"}, {"claude"}, {"codex"})[index]
+
+
+# ---------------------------------------------------------------- 各个动作
+
+
+def action_prompt(preset_date: str | None = None) -> None:
+    source = pick_source()
+    if not source:
+        return
+    iso = preset_date or pick_date()
+    if not iso:
+        return
+
+    try:
+        text = render_body(DEFAULT_SKILL, iso, source)
+    except KeyError as e:
+        print(f"渲染失败：{e.args[0]}")
+        return
+
+    print()
+    if copy_to_clipboard(text):
+        print(f"已复制 {len(text)} 字符的提示词到剪贴板（{iso} · {source}）。")
+        print("去 agent 里粘贴，让它按上面格式总结当天对话即可。")
+        if confirm("要顺便在终端里看一遍吗？"):
+            print()
+            page(text)
+    else:
+        print(f"没找到可用的剪贴板命令，下面是提示词（{iso} · {source}）：")
+        print()
+        page(text)
+
+
+def action_browse() -> None:
+    notes = note_paths()
+    if not notes:
+        print("还没有笔记。先在 agent 里说「总结今天」。")
+        return
+    index = choose_from([f"{p.stem}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记")
+    if index is None:
+        return
+    path = notes[index]
+    page(path.read_text(encoding="utf-8"))
+
+
+def action_parse() -> None:
+    notes = note_paths()
+    if not notes:
+        print("还没有笔记，没什么可解析的。")
+        return
+    index = choose_from([f"{p.stem}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记")
+    if index is None:
+        return
+    path = notes[index]
+    summary = parse_summary(path.read_text(encoding="utf-8"), raw_path=str(path))
+
+    print()
+    print(f"{summary.date} · {summary.source} · schema {summary.schema_version}")
+    counts = summary.counts()
+    print("  " + "  ".join(f"{k}={v}" for k, v in counts.items()))
+    if summary.tags:
+        print("  标签：" + " ".join(summary.tags))
+    if summary.projects:
+        print("  项目：" + "、".join(summary.projects))
+    if summary.todos:
+        print("  待办：")
+        for todo in summary.todos:
+            print(f"    [{'x' if todo.done else ' '}] {todo.text}")
+
+    if confirm("\n看完整 JSON 吗？"):
+        print(json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2))
+
+
+def action_setup() -> None:
+    kind_index = choose_from(["hook（让总结能自动落盘）", "skill（省掉手动粘提示词）"], "配置什么")
+    if kind_index is None:
+        return
+    action_index = choose_from(["安装或更新", "移除", "预览（不写盘）"], "做什么")
+    if action_index is None:
+        return
+    agents = pick_agent()
+    if not agents:
+        return
+
+    remove = action_index == 1
+    dry_run = action_index == 2
+    if kind_index == 0:
+        lines = configure(agents, None, remove, dry_run)
+    else:
+        lines = install(agents, remove=remove, dry_run=dry_run)
+
+    print()
+    for line in lines:
+        print(f"  {line}")
+    if kind_index == 0 and not remove and not dry_run:
+        print("\n  提示：Codex 首次配置后需重启，并在 /hooks 界面信任 sift hook。")
+
+
+def action_doctor() -> None:
+    print()
+    checks = status.collect()
+    for check in checks:
+        print(f"  {check.icon} {check.title}")
+        if check.detail:
+            print(f"     {check.detail}")
+    if status.has_problem(checks):
+        print("\n  有需要处理的项目，可以用「配置 hook 与 skill」修掉。")
+    else:
+        print("\n  一切正常。")
+
+
+ACTIONS = {
+    "prompt": lambda: action_prompt(today().isoformat()),
+    "prompt_date": action_prompt,
+    "browse": action_browse,
+    "parse": action_parse,
+    "setup": action_setup,
+    "doctor": action_doctor,
+}
+
+
+# ---------------------------------------------------------------- 入口
+
+
+def run() -> int:
+    """交互主循环。"""
+    print(f"sift hook 将使用命令：{resolve_sift_command()}")
+    while True:
+        key = choose()
+        if key is None or key == "quit":
+            print("再见。")
+            return 0
+
+        try:
+            ACTIONS[key]()
+        except KeyboardInterrupt:
+            print("\n已取消。")
+        except Exception as exc:  # 单个动作出错不该踢出整个界面
+            print(f"\n出错了：{exc}")
+
+        if not confirm("\n回到菜单？", default=True):
+            print("再见。")
+            return 0

@@ -1,0 +1,148 @@
+"""体检模块测试：只读检查，不修改任何文件。"""
+
+import json
+
+from chatsift import status
+
+
+def test_check_vault_fails_when_missing(tmp_path):
+    check = status.check_vault(tmp_path / "nope")
+    assert check.level == status.FAIL
+    assert "不存在" in check.title
+
+
+def test_check_vault_warns_when_no_notes(tmp_path):
+    (tmp_path / "Daily").mkdir()
+    check = status.check_vault(tmp_path)
+    assert check.level == status.WARN
+    assert "还没有笔记" in check.detail
+
+
+def test_check_vault_ok_and_counts_notes(tmp_path):
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    (daily / "2026-11-30-claude.md").write_text("x", encoding="utf-8")
+    (daily / "2026-12-01-codex.md").write_text("x", encoding="utf-8")
+    check = status.check_vault(tmp_path)
+    assert check.level == status.OK
+    assert "2 篇" in check.detail
+
+
+def test_check_hook_detects_configured(tmp_path):
+    path = tmp_path / "hooks.json"
+    path.write_text(
+        json.dumps(
+            {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/usr/bin/sift hook"}]}]}}
+        ),
+        encoding="utf-8",
+    )
+    check = status.check_hook("codex", path)
+    assert check.level == status.OK
+
+
+def test_check_hook_warns_when_file_missing(tmp_path):
+    check = status.check_hook("claude", tmp_path / "settings.json")
+    assert check.level == status.WARN
+    assert "不存在" in check.detail
+
+
+def test_check_hook_warns_when_other_hooks_only(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "other-tool"}]}]}}),
+        encoding="utf-8",
+    )
+    check = status.check_hook("claude", path)
+    assert check.level == status.WARN
+    assert "setup-hooks" in check.detail
+
+
+def test_check_hook_tolerates_broken_json(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text("{ 不是 json", encoding="utf-8")
+    assert status.check_hook("claude", path).level == status.WARN
+
+
+def test_check_codex_trust_warns_without_state(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text('model = "gpt-5.6-sol"\n', encoding="utf-8")
+    check = status.check_codex_trust(config)
+    assert check.level == status.WARN
+    assert "/hooks" in check.detail
+
+
+def test_check_codex_trust_ok_with_state(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text('[hooks.state."/x/hooks.json:stop:2:0"]\ntrusted = true\n', encoding="utf-8")
+    assert status.check_codex_trust(config).level == status.OK
+
+
+def test_check_codex_trust_warns_when_config_missing(tmp_path):
+    assert status.check_codex_trust(tmp_path / "config.toml").level == status.WARN
+
+
+def test_check_skill_warns_when_not_installed(tmp_path):
+    check = status.check_skill("claude", tmp_path / "skills")
+    assert check.level == status.WARN
+    assert "未安装" in check.title
+
+
+def test_check_skill_ok_when_matches_repo(tmp_path):
+    from chatsift.skills import render_skill_document
+
+    base = tmp_path / "skills"
+    dest = base / status.DEFAULT_SKILL
+    dest.mkdir(parents=True)
+    (dest / "SKILL.md").write_text(render_skill_document(status.DEFAULT_SKILL), encoding="utf-8")
+    assert status.check_skill("claude", base).level == status.OK
+
+
+def test_check_skill_warns_when_outdated(tmp_path):
+    base = tmp_path / "skills"
+    dest = base / status.DEFAULT_SKILL
+    dest.mkdir(parents=True)
+    (dest / "SKILL.md").write_text("旧版本", encoding="utf-8")
+    check = status.check_skill("codex", base)
+    assert check.level == status.WARN
+    assert "过期" in check.title
+
+
+def test_check_recent_reports_newest(tmp_path):
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    (daily / "2026-11-29-claude.md").write_text("x", encoding="utf-8")
+    (daily / "2026-11-30-codex.md").write_text("x", encoding="utf-8")
+    check = status.check_recent(tmp_path)
+    assert check.level == status.OK
+    assert "2026-11-30-codex" in check.title
+
+
+def test_check_recent_warns_when_empty(tmp_path):
+    (tmp_path / "Daily").mkdir()
+    assert status.check_recent(tmp_path).level == status.WARN
+
+
+def test_recent_notes_orders_newest_first(tmp_path):
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    for name in ("2026-11-01-a.md", "2026-11-30-b.md", "2026-11-15-c.md"):
+        (daily / name).write_text("x", encoding="utf-8")
+    names = [p.name for p in status.recent_notes(tmp_path, limit=2)]
+    assert names == ["2026-11-30-b.md", "2026-11-15-c.md"]
+
+
+def test_collect_returns_six_checks():
+    checks = status.collect()
+    assert len(checks) == 6
+    assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
+
+
+def test_check_line_includes_detail():
+    check = status.Check(status.OK, "标题", "细节")
+    assert check.line().splitlines() == ["✅ 标题", "   细节"]
+
+
+def test_has_problem_flags_warn_and_fail():
+    assert status.has_problem([status.Check(status.OK, "a")]) is False
+    assert status.has_problem([status.Check(status.WARN, "a")]) is True
+    assert status.has_problem([status.Check(status.FAIL, "a")]) is True
