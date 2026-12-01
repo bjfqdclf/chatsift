@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from importlib.metadata import PackageNotFoundError, version
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,6 +19,14 @@ from chatsift.vault import write_daily_summary
 
 TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_SKILL = "sift-daily-summary"
+
+
+def package_version() -> str:
+    """安装后的版本号；源码目录未安装时退回 pyproject 里的值。"""
+    try:
+        return version("chatsift")
+    except PackageNotFoundError:
+        return "0.0.0+dev"
 
 
 def today_shanghai() -> str:
@@ -209,6 +218,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sift",
         description="ChatSift · 筛知：把每天和 AI 的对话沉淀成 Obsidian 笔记",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {package_version()}",
+        help="打印版本号并退出",
     )
     subparsers = parser.add_subparsers(dest="command", required=False)
 

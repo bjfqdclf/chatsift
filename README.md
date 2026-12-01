@@ -71,23 +71,40 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 
 ## 安装
 
-需要 Python 3.12+。
+需要 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)（macOS：`brew install uv`）。
 
 ```bash
 git clone ssh://git@192.168.100.248:2224/fq_dev/chatsift.git
 cd chatsift
-uv sync
+./scripts/install.sh
 ```
 
-装成全局命令（之后在任何目录直接用 `sift`）：
+一行搞定：拉最新代码 → 装成全局命令 → 校验版本。之后再也不用记安装参数。
 
-```bash
-uv tool install .        # 装到 ~/.local/bin/sift
-uv tool install --force .   # 代码更新后重装
+```text
+→ git pull --ff-only
+Already up to date.
+→ uv tool install --force .
+Installed 1 executable: sift
+
+✅ sift 0.1.0 → 0.2.0
+   命令：/Users/you/.local/bin/sift
+
+下一步：
+  sift doctor   体检（库路径 / agent / hook / skill）
+  sift          交互界面
 ```
 
+| 场景 | 命令 |
+|------|------|
+| 安装 / 更新 | `./scripts/install.sh` |
+| 正在改代码，不想被 pull 覆盖 | `./scripts/install.sh --no-pull` |
+| 只想要仓库环境（不装全局） | `uv sync` + `uv run sift ...` |
+| 卸载 | `uv tool uninstall chatsift` |
+
+> 脚本按「总是拉最新」设计：工作区有未提交改动会直接停下并列出文件，不会悄悄合并。
 > `uv` 的默认 `~/.local/bin` 通常在 PATH 里；不在的话把
-> `export PATH="$HOME/.local/bin:$PATH"` 加进 `~/.zshrc`。
+> `export PATH="$HOME/.local/bin:$PATH"` 加进 `~/.zshrc`（脚本也会提示）。
 
 ## 快速开始
 
@@ -289,6 +306,7 @@ projects:
 | 命令 | 作用 |
 |------|------|
 | `sift` / `sift ui` | 进交互式界面（不带子命令时默认进入） |
+| `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
@@ -370,6 +388,7 @@ uv run sift setup-skills
 ```bash
 uv run pytest                 # 单元测试
 ./scripts/test-hook.sh        # 一键自检：核心链路走一遍，用临时库，不碰真实配置
+./scripts/test-install.sh     # 安装脚本自检：装到临时目录，不碰真实 ~/.local
 uv build                      # 打包，验证 skill 资产是否随 wheel 一起发布
 ```
 

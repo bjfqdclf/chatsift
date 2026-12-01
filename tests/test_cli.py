@@ -38,3 +38,21 @@ def test_vault_path_error_mentions_user_config(monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         config.vault_path()
     assert "chatsift" in str(excinfo.value)
+
+
+def test_version_flag_prints_version(capsys):
+    import pytest
+
+    from chatsift.cli import build_parser
+
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args(["--version"])
+
+    assert excinfo.value.code == 0
+    assert capsys.readouterr().out.strip().startswith("sift ")
+
+
+def test_package_version_never_empty():
+    from chatsift.cli import package_version
+
+    assert package_version().strip()
