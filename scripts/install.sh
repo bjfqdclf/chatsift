@@ -75,6 +75,10 @@ OLD=""
 if [ -x "$SIFT_BIN" ]; then
   OLD="$("$SIFT_BIN" --version 2>/dev/null | awk '{print $2}')" || OLD=""
 fi
+# 老版本没有 --version，退回 uv tool list（输出形如 "chatsift v0.1.0"）
+if [ -z "$OLD" ]; then
+  OLD="$(uv tool list 2>/dev/null | awk '$1=="chatsift"{print $2; exit}' | sed 's/^v//')" || OLD=""
+fi
 
 # 4) 安装 / 更新 --------------------------------------------------------------
 step "uv tool install --force ."
