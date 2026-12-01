@@ -15,7 +15,7 @@ from chatsift.hook_setup import configure
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner
 from chatsift.skills import install, list_skills, render_body, render_skill_document
-from chatsift.vault import write_daily_summary
+from chatsift.vault import migrate_flat_notes, note_path, write_daily_summary
 
 TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_SKILL = "sift-daily-summary"
@@ -145,7 +145,12 @@ def cmd_parse(args: argparse.Namespace) -> None:
     else:
         if not (args.date and args.source):
             raise SystemExit("给 --path，或用 --date 与 --source 定位笔记")
-        path = vault_path() / "Daily" / f"{args.date}-{args.source}.md"
+        target = datetime.strptime(args.date, "%Y-%m-%d").date()
+        path = note_path(target, args.source)
+        if not path.is_file():  # 旧版扁平布局
+            legacy = vault_path() / "Daily" / f"{args.date}-{args.source}.md"
+            if legacy.is_file():
+                path = legacy
 
     if not path.is_file():
         raise SystemExit(f"找不到笔记：{path}")
@@ -194,6 +199,28 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     print(f"耗时：{result.elapsed:.1f} 秒 · 输出 {result.output_chars:,} 字符")
     if result.counts:
         print("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items()))
+
+
+def cmd_migrate(args: argparse.Namespace) -> None:
+    """把旧版扁平笔记搬进日期文件夹。"""
+    moves = migrate_flat_notes(dry_run=args.dry_run)
+    if not moves:
+        print("没有需要迁移的笔记：Daily/ 已经是按日期分文件夹的布局。")
+        return
+
+    for move in moves:
+        if move.done:
+            prefix = "会移动" if args.dry_run else "已移动"
+            print(f"{prefix}：{move.src.name} → {move.dst.parent.name}/{move.dst.name}")
+        else:
+            print(f"跳过：{move.src.name}（{move.reason}）")
+
+    moved = sum(1 for move in moves if move.done)
+    skipped = len(moves) - moved
+    if args.dry_run:
+        print(f"\n预览：{moved} 篇会移动，{skipped} 篇跳过。去掉 --dry-run 才真的动。")
+    else:
+        print(f"\n完成：{moved} 篇已移动" + (f"，{skipped} 篇跳过" if skipped else "") + "。")
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
@@ -302,6 +329,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_parse.add_argument("--source", help="来源名，如 claude / codex")
     p_parse.add_argument("--json", action="store_true", help="输出完整 JSON")
     p_parse.set_defaults(func=cmd_parse)
+
+    p_migrate = subparsers.add_parser(
+        "migrate", help="把旧版 Daily/日期-来源.md 搬进 Daily/日期/来源.md"
+    )
+    p_migrate.add_argument("--dry-run", action="store_true", help="只预览，不移动文件")
+    p_migrate.set_defaults(func=cmd_migrate)
 
     p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
     p_doctor.set_defaults(func=cmd_doctor)

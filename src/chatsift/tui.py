@@ -25,7 +25,7 @@ from chatsift.hook_setup import configure, resolve_sift_command
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner
 from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, install, render_body
-from chatsift.vault import DAILY_DIR
+from chatsift.vault import iter_notes, note_label
 
 DEFAULT_SKILL = "sift-daily-summary"
 
@@ -412,15 +412,12 @@ def pick_date() -> str | None:
 
 
 def note_paths() -> list[Path]:
-    """Daily/ 下的笔记，新的在前。"""
+    """Daily/ 下的笔记，新的在前（兼容旧的扁平布局）。"""
     try:
-        root = vault_path()
+        vault_path()
     except SystemExit:
         return []
-    daily = root / DAILY_DIR
-    if not daily.is_dir():
-        return []
-    return sorted(daily.glob("*.md"), reverse=True)
+    return iter_notes()
 
 
 def pick_agent() -> set[str] | None:
@@ -517,7 +514,9 @@ def action_browse() -> None:
     if not notes:
         print("还没有笔记。先在 agent 里说「总结今天」。")
         return
-    index = choose_from([f"{p.stem}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记")
+    index = choose_from(
+        [f"{note_label(p)}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记"
+    )
     if index is None:
         return
     path = notes[index]
@@ -529,7 +528,9 @@ def action_parse() -> None:
     if not notes:
         print("还没有笔记，没什么可解析的。")
         return
-    index = choose_from([f"{p.stem}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记")
+    index = choose_from(
+        [f"{note_label(p)}    {p.stat().st_size // 1024 or 1} KB" for p in notes[:30]], "笔记"
+    )
     if index is None:
         return
     path = notes[index]

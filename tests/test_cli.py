@@ -56,3 +56,78 @@ def test_package_version_never_empty():
     from chatsift.cli import package_version
 
     assert package_version().strip()
+
+
+def test_migrate_command_moves_legacy_notes(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, config
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    (daily / "2026-11-30-claude.md").write_text("x", encoding="utf-8")
+
+    args = cli.build_parser().parse_args(["migrate"])
+    args.func(args)
+
+    assert (daily / "2026-11-30" / "claude.md").is_file()
+    assert "已移动" in capsys.readouterr().out
+    assert config.vault_path() == tmp_path
+
+
+def test_migrate_dry_run_reports_without_moving(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    (daily / "2026-11-30-claude.md").write_text("x", encoding="utf-8")
+
+    args = cli.build_parser().parse_args(["migrate", "--dry-run"])
+    args.func(args)
+
+    assert (daily / "2026-11-30-claude.md").is_file()
+    assert "预览" in capsys.readouterr().out
+
+
+def test_migrate_reports_nothing_to_do(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    (tmp_path / "Daily").mkdir()
+
+    args = cli.build_parser().parse_args(["migrate"])
+    args.func(args)
+
+    assert "没有需要迁移" in capsys.readouterr().out
+
+
+def test_parse_locates_note_in_date_folder(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    day = tmp_path / "Daily" / "2026-11-30"
+    day.mkdir(parents=True)
+    (day / "claude.md").write_text(
+        "---\ndate: 2026-11-30\nsource: claude\n---\n\n## 今日完成\n- 做完了\n", encoding="utf-8"
+    )
+
+    args = cli.build_parser().parse_args(["parse", "--date", "2026-11-30", "--source", "claude"])
+    args.func(args)
+
+    assert "2026-11-30" in capsys.readouterr().out
+
+
+def test_parse_falls_back_to_legacy_path(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    (daily / "2026-11-30-claude.md").write_text(
+        "---\ndate: 2026-11-30\nsource: claude\n---\n\n## 今日完成\n- 做完了\n", encoding="utf-8"
+    )
+
+    args = cli.build_parser().parse_args(["parse", "--date", "2026-11-30", "--source", "claude"])
+    args.func(args)
+
+    assert "2026-11-30" in capsys.readouterr().out

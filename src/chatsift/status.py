@@ -14,10 +14,12 @@ from pathlib import Path
 from chatsift.config import user_config_path, vault_path
 from chatsift.hook_setup import CLAUDE_SETTINGS, CODEX_HOOKS, _entry_has_sift
 from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, render_skill_document
-from chatsift.vault import DAILY_DIR
+from chatsift.vault import DAILY_DIR, iter_notes, note_label
 
 CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
 DEFAULT_SKILL = "sift-daily-summary"
+
+LEGACY_NOTE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+\.md$")
 
 OK = "ok"
 WARN = "warn"
@@ -67,8 +69,7 @@ def check_vault(root: Path | None = None) -> Check:
     if not root.is_dir():
         return Check(FAIL, f"库目录不存在：{root}", "检查路径是否拼错，或 Obsidian 库是否已同步")
 
-    daily = root / DAILY_DIR
-    count = len(list(daily.glob("*.md"))) if daily.is_dir() else 0
+    count = len(iter_notes(root))
     if not count:
         return Check(WARN, f"库目录可用：{root}", "Daily/ 下还没有笔记，先跑一次总结")
     return Check(OK, f"库目录可用：{root}", f"Daily/ 下已有 {count} 篇笔记")
@@ -137,16 +138,8 @@ def check_agents() -> Check:
 
 
 def recent_notes(root: Path | None = None, limit: int = 3) -> list[Path]:
-    """Daily/ 下最近的笔记，按文件名倒序（文件名以日期开头）。"""
-    if root is None:
-        try:
-            root = vault_path()
-        except SystemExit:
-            return []
-    daily = root / DAILY_DIR
-    if not daily.is_dir():
-        return []
-    return sorted(daily.glob("*.md"), reverse=True)[:limit]
+    """Daily/ 下最近的笔记，新的在前（按日期文件夹排序）。"""
+    return iter_notes(root, limit=limit)
 
 
 def check_recent(root: Path | None = None) -> Check:
@@ -155,7 +148,29 @@ def check_recent(root: Path | None = None) -> Check:
     if not notes:
         return Check(WARN, "还没有任何每日笔记", "在 agent 里说「总结今天」试试")
     newest = notes[0]
-    return Check(OK, f"最近一篇：{newest.stem}", f"{newest}")
+    return Check(OK, f"最近一篇：{note_label(newest)}", f"{newest}")
+
+
+def check_layout(root: Path | None = None) -> Check:
+    """旧版扁平笔记是否还散在 Daily/ 根目录。"""
+    if root is None:
+        try:
+            root = vault_path()
+        except SystemExit:
+            return Check(WARN, "笔记布局未知", "SIFT_VAULT 未设置，无法检查")
+    daily = root / DAILY_DIR
+    if not daily.is_dir():
+        return Check(OK, "笔记布局：按日期分文件夹", "还没有笔记")
+
+    # 只关心长得像旧命名的：YYYY-MM-DD-来源.md
+    old = [p for p in daily.glob("*.md") if LEGACY_NOTE.match(p.name)]
+    if not old:
+        return Check(OK, "笔记布局：按日期分文件夹", "Daily/日期/来源.md")
+    return Check(
+        WARN,
+        f"有 {len(old)} 篇笔记还是旧布局",
+        "运行 sift migrate 搬进日期文件夹",
+    )
 
 
 def collect(root: Path | None = None) -> list[Check]:
@@ -167,6 +182,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_codex_trust(),
         check_skill("claude", CLAUDE_SKILLS),
         check_skill("codex", CODEX_SKILLS),
+        check_layout(root),
         check_recent(root),
     ]
 

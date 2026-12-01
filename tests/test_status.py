@@ -114,12 +114,55 @@ def test_check_recent_reports_newest(tmp_path):
     (daily / "2026-11-30-codex.md").write_text("x", encoding="utf-8")
     check = status.check_recent(tmp_path)
     assert check.level == status.OK
-    assert "2026-11-30-codex" in check.title
+    assert "2026-11-30" in check.title and "codex" in check.title
 
 
 def test_check_recent_warns_when_empty(tmp_path):
     (tmp_path / "Daily").mkdir()
     assert status.check_recent(tmp_path).level == status.WARN
+
+
+def test_recent_notes_reads_date_folders(tmp_path):
+    day = tmp_path / "Daily" / "2026-11-30"
+    day.mkdir(parents=True)
+    (day / "claude.md").write_text("x", encoding="utf-8")
+    (day / "codex.md").write_text("x", encoding="utf-8")
+
+    notes = status.recent_notes(tmp_path)
+    assert [p.name for p in notes] == ["codex.md", "claude.md"]
+
+
+def test_recent_notes_mixes_new_and_legacy_layouts(tmp_path):
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    (daily / "2026-11-29-claude.md").write_text("x", encoding="utf-8")
+    day = daily / "2026-11-30"
+    day.mkdir()
+    (day / "codex.md").write_text("x", encoding="utf-8")
+
+    notes = status.recent_notes(tmp_path, limit=2)
+    assert notes[0].parent.name == "2026-11-30"
+    assert notes[1].name == "2026-11-29-claude.md"
+
+
+def test_check_layout_warns_on_legacy_names(tmp_path):
+    daily = tmp_path / "Daily"
+    daily.mkdir()
+    (daily / "2026-11-30-claude.md").write_text("x", encoding="utf-8")
+
+    check = status.check_layout(tmp_path)
+    assert check.level == status.WARN
+    assert "1 篇" in check.title
+    assert "sift migrate" in check.detail
+
+
+def test_check_layout_ok_for_date_folders(tmp_path):
+    day = tmp_path / "Daily" / "2026-11-30"
+    day.mkdir(parents=True)
+    (day / "claude.md").write_text("x", encoding="utf-8")
+
+    check = status.check_layout(tmp_path)
+    assert check.level == status.OK
 
 
 def test_recent_notes_orders_newest_first(tmp_path):
@@ -131,9 +174,9 @@ def test_recent_notes_orders_newest_first(tmp_path):
     assert names == ["2026-11-30-b.md", "2026-11-15-c.md"]
 
 
-def test_collect_returns_seven_checks():
+def test_collect_returns_eight_checks():
     checks = status.collect()
-    assert len(checks) == 7
+    assert len(checks) == 8
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 

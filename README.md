@@ -56,7 +56,7 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 │                                                              │
 │   不是总结？ ── 静默退出，零副作用                            │
 │   是总结？   ── 补齐 frontmatter → 写入 Obsidian              │
-│                  Daily/YYYY-MM-DD-<来源>.md                   │
+│                  Daily/YYYY-MM-DD/<来源>.md                   │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -67,6 +67,7 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 | **靠格式识别，不靠指令** | hook 每轮都触发，只有同时含 `date:` frontmatter 和板块标题的回复才落盘，其余静默跳过 |
 | **agent 写内容，ChatSift 写文件** | agent 只输出文字，不碰文件系统；写入由 hook 脚本完成，路径与覆盖策略只有一个实现 |
 | **同一天同来源后写覆盖** | 重跑、修正都不会堆出重复笔记 |
+| **一天一个文件夹** | `Daily/<日期>/<来源>.md`，按天归档，翻起来不混在一起 |
 | **被动链路不扫盘** | 只有用户主动要求「立即总结」时才读会话文件，日常零成本 |
 
 ## 安装
@@ -142,7 +143,20 @@ uv run sift setup-skills
 /sift-daily-summary
 ```
 
-生成完的总结会在会话结束时自动出现在 `$SIFT_VAULT/Daily/` 下。
+生成完的总结会在会话结束时自动出现在 `$SIFT_VAULT/Daily/<日期>/<来源>.md`，
+一天一个文件夹，比如：
+
+```text
+Daily/
+├── 2026-12-01/
+│   ├── claude.md
+│   └── codex.md
+└── 2026-12-02/
+    └── claude.md
+```
+
+> 更早的版本用扁平命名 `Daily/2026-12-01-claude.md`。读取（查看笔记、解析、体检）两种都认；
+> 想把旧的搬进新布局，跑一次 `sift migrate`（先加 `--dry-run` 看清单）。
 
 ### 不想装 skill？也可以手动粘
 
@@ -195,10 +209,10 @@ ChatSift · 筛知
 提示词：48,019 字符
 启动 Claude Code（sonnet）…
   ⠹ 生成中… 34s · 已收到 16,474 字符
-已写入 /path/to/vault/Daily/2026-12-01-claude.md
+已写入 /path/to/vault/Daily/2026-12-01/claude.md
 完成：82.7 秒 · 8,523 字符 · 8 个板块
 
-  笔记：/path/to/vault/Daily/2026-12-01-claude.md
+  笔记：/path/to/vault/Daily/2026-12-01/claude.md
   条目：done=9  qa=5  knowledge=7  skills=3  code_snippets=4  decisions=5  todos=5  pending=3
 ```
 
@@ -321,6 +335,7 @@ projects:
 | `sift skills list` | 列出内置 skill |
 | `sift skills show <名>` | 打印某个 skill 渲染后的完整内容 |
 | `sift parse <路径> [--date] [--source] [--json]` | 把笔记解析回结构化数据 |
+| `sift migrate [--dry-run]` | 把旧版扁平笔记搬进 `Daily/<日期>/` |
 
 在仓库里用 `uv run sift ...`；也可以用 `uv tool install .` 装成全局命令后直接用 `sift ...`。
 
@@ -426,6 +441,7 @@ src/chatsift/
 - [x] schema 2 结构化输出 + `sift parse`
 - [x] 交互式界面 + `sift doctor` 体检
 - [x] `sift summarize`：终端里直接调 agent 跑完并写笔记（带进度）
+- [x] 笔记按日期分文件夹（`Daily/<日期>/<来源>.md`）+ `sift migrate` 迁移旧布局
 - [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
 - [ ] `sift-daily-merge`：多来源同日汇总去重
 - [ ] 更多来源：Cursor、Gemini CLI
@@ -433,7 +449,12 @@ src/chatsift/
 ## 常见问题
 
 **会不会重复写？**
-同一天同一来源覆盖写入，后写生效。
+同一天同一来源覆盖写入，后写生效。路径是 `Daily/<日期>/<来源>.md`，所以同一天多个 agent
+各写各的文件，不会互相覆盖。
+
+**旧版笔记会被自动搬走吗？**
+不会自动动你的文件。跑 `sift migrate --dry-run` 先看清单，确认后去掉 `--dry-run` 再执行；
+目标已存在时会保留旧文件不覆盖。
 
 **每条回复都会触发吗？会不会刷屏？**
 会触发，但不是总结就静默退出（stdout 保持空，不干扰 agent）。判断依据是 `date:` frontmatter + 板块标题。

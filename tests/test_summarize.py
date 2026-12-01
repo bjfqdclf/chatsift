@@ -140,7 +140,7 @@ def test_summarize_writes_note(monkeypatch, tmp_path):
     stages = []
     result = summarize.summarize("claude", DAY, on_stage=stages.append)
 
-    assert result.path == tmp_path / "Daily" / "2026-11-30-claude.md"
+    assert result.path == tmp_path / "Daily" / "2026-11-30" / "claude.md"
     assert result.path.read_text(encoding="utf-8").strip().endswith("- [ ] 明天继续")
     assert result.counts["done"] == 1
     assert any("已写入" in line for line in stages)
