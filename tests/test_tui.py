@@ -229,3 +229,128 @@ def test_action_summarize_date_cancelled_does_nothing(monkeypatch):
     tui.action_summarize_date()
 
     assert called == {}
+
+
+# ---------------------------------------------------------------- q 全局退出
+
+
+def test_confirm_quit_raises(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "q")
+    with pytest.raises(tui.QuitRequested):
+        tui.confirm("继续？")
+
+
+def test_ask_quit_raises(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _prompt="": " Q ")
+    with pytest.raises(tui.QuitRequested):
+        tui.ask("日期：")
+
+
+def test_choose_numbered_quit_raises(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "q")
+    with pytest.raises(tui.QuitRequested):
+        tui._choose_numbered(tui.MENU)
+
+
+class _Tty:
+    def isatty(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return 0
+
+
+def _pretend_tty(monkeypatch):
+    monkeypatch.setattr(tui.sys, "stdin", _Tty())
+
+
+def test_confirm_single_key_yes(monkeypatch, capsys):
+    _pretend_tty(monkeypatch)
+    monkeypatch.setattr(tui, "read_key", lambda: "yes")
+
+    assert tui.confirm("继续？") is True
+    assert "y\n" in capsys.readouterr().out
+
+
+def test_confirm_single_key_no(monkeypatch, capsys):
+    _pretend_tty(monkeypatch)
+    monkeypatch.setattr(tui, "read_key", lambda: "no")
+
+    assert tui.confirm("继续？", default=True) is False
+    assert "n\n" in capsys.readouterr().out
+
+
+def test_confirm_single_key_enter_uses_default(monkeypatch):
+    _pretend_tty(monkeypatch)
+    monkeypatch.setattr(tui, "read_key", lambda: "enter")
+
+    assert tui.confirm("继续？", default=True) is True
+    assert tui.confirm("继续？", default=False) is False
+
+
+def test_confirm_single_key_quit(monkeypatch):
+    _pretend_tty(monkeypatch)
+    monkeypatch.setattr(tui, "read_key", lambda: "quit")
+
+    with pytest.raises(tui.QuitRequested):
+        tui.confirm("继续？")
+
+
+def test_confirm_ignores_unknown_keys(monkeypatch):
+    _pretend_tty(monkeypatch)
+    keys = iter(["other", "up", "no"])
+    monkeypatch.setattr(tui, "read_key", lambda: next(keys))
+
+    assert tui.confirm("继续？", default=True) is False
+
+
+def test_discard_pending_input_is_safe_without_tty():
+    # pytest 下 stdin 不是终端，应当直接返回而不是抛异常
+    tui.discard_pending_input()
+
+
+def test_run_quits_when_action_asks_for_quit(monkeypatch, capsys):
+    def boom():
+        raise tui.QuitRequested
+
+    monkeypatch.setitem(tui.ACTIONS, "doctor", boom)
+    monkeypatch.setattr(tui, "choose", lambda: "doctor")
+
+    assert tui.run() == 0
+    out = capsys.readouterr().out
+    assert "再见" in out
+    assert "出错了" not in out
+
+
+def test_run_returns_to_menu_without_confirmation(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setitem(tui.ACTIONS, "doctor", lambda: calls.append("ran"))
+    keys = iter(["doctor", "quit"])
+    monkeypatch.setattr(tui, "choose", lambda: next(keys))
+
+    assert tui.run() == 0
+    out = capsys.readouterr().out
+    assert calls == ["ran"]
+    assert "回到菜单" not in out
+    assert "再见" in out
+
+
+def test_run_quits_from_menu(monkeypatch, capsys):
+    monkeypatch.setattr(tui, "choose", lambda: None)
+
+    assert tui.run() == 0
+    assert "再见" in capsys.readouterr().out
+
+
+def test_run_reports_action_error_and_continues(monkeypatch, capsys):
+    def boom():
+        raise RuntimeError("坏了")
+
+    monkeypatch.setitem(tui.ACTIONS, "doctor", boom)
+    keys = iter(["doctor", "quit"])
+    monkeypatch.setattr(tui, "choose", lambda: next(keys))
+
+    assert tui.run() == 0
+    out = capsys.readouterr().out
+    assert "出错了：坏了" in out
+    assert "再见" in out

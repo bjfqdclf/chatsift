@@ -62,6 +62,10 @@ MENU: tuple[Item, ...] = (
 )
 
 
+class QuitRequested(Exception):
+    """用户在提示符下按了 q：立刻退出，不再二次确认。"""
+
+
 # ---------------------------------------------------------------- 渲染与输入
 
 
@@ -90,7 +94,7 @@ def move_selection(selected: int, delta: int, total: int) -> int:
 
 
 def read_key() -> str:
-    """读一个按键，返回 up / down / enter / quit / other。
+    """读一个按键，返回 up / down / enter / yes / no / quit / other。
 
     必须用 ``os.read`` 直接读 fd：``sys.stdin.read`` 会把整块输入预读进
     Python 自己的缓冲区，之后的 ``select`` 就看不到剩余字节，方向键会被吞掉。
@@ -121,6 +125,10 @@ def read_key() -> str:
             return "enter"
         if char in ("q", "Q"):
             return "quit"
+        if char in ("y", "Y"):
+            return "yes"
+        if char in ("n", "N"):
+            return "no"
         if char == "\x03":
             raise KeyboardInterrupt
         return "other"
@@ -129,20 +137,60 @@ def read_key() -> str:
 
 
 def ask(prompt: str, default: str = "") -> str:
-    """普通文本输入；EOF 时返回默认值。"""
+    """普通文本输入；输入 q 表示退出，EOF 时返回默认值。"""
     try:
         raw = input(prompt)
     except EOFError:
         return default
-    return raw.strip() or default
+    text = raw.strip()
+    if text.lower() == "q":
+        raise QuitRequested
+    return text or default
 
 
 def confirm(prompt: str, default: bool = False) -> bool:
+    """确认；终端里单键生效（y / n / 回车），任何提示下按 q 直接退出。"""
     suffix = "[Y/n]" if default else "[y/N]"
-    answer = ask(f"{prompt} {suffix} ").lower()
-    if not answer:
-        return default
-    return answer in ("y", "yes", "是")
+
+    if not sys.stdin.isatty():
+        answer = ask(f"{prompt} {suffix} ")
+        if not answer:
+            return default
+        return answer.lower() in ("y", "yes", "是")
+
+    sys.stdout.write(f"{prompt} {suffix} ")
+    sys.stdout.flush()
+    while True:
+        key = read_key()
+        if key == "quit":
+            sys.stdout.write("\n")
+            raise QuitRequested
+        if key == "enter":
+            sys.stdout.write("\n")
+            return default
+        if key == "yes":
+            sys.stdout.write("y\n")
+            return True
+        if key == "no":
+            sys.stdout.write("n\n")
+            return False
+        # 其他键忽略，继续等，避免误触直接跳过
+
+
+def discard_pending_input() -> None:
+    """丢掉任务执行期间缓冲的按键。
+
+    等 agent 跑总结时用户可能按了 q，退出子进程后这些字节还在终端缓冲里；
+    不清掉的话，下一个提示会莫名其妙地立刻退出。
+    """
+    if not sys.stdin.isatty():
+        return
+    import termios
+
+    try:
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (OSError, termios.error):
+        pass
 
 
 # ---------------------------------------------------------------- 菜单循环
@@ -510,19 +558,29 @@ ACTIONS = {
 def run() -> int:
     """交互主循环。"""
     print(f"sift hook 将使用命令：{resolve_sift_command()}")
-    while True:
-        key = choose()
-        if key is None or key == "quit":
-            print("再见。")
-            return 0
+    print("提示：任何提示符下按 q 直接退出（任务执行中除外）。")
 
-        try:
-            ACTIONS[key]()
-        except KeyboardInterrupt:
-            print("\n已取消。")
-        except Exception as exc:  # 单个动作出错不该踢出整个界面
-            print(f"\n出错了：{exc}")
+    try:
+        while True:
+            key = choose()
+            if key is None or key == "quit":
+                break
 
-        if not confirm("\n回到菜单？", default=True):
-            print("再见。")
-            return 0
+            try:
+                ACTIONS[key]()
+            except KeyboardInterrupt:
+                print("\n已取消。")
+            except QuitRequested:
+                raise
+            except Exception as exc:  # 单个动作出错不该踢出整个界面
+                print(f"\n出错了：{exc}")
+            finally:
+                # 任务期间按的键一律作废，别让迟到的 q 在下个提示里引爆
+                discard_pending_input()
+
+            print()
+    except QuitRequested:
+        print()
+
+    print("再见。")
+    return 0
