@@ -20,7 +20,7 @@ from datetime import date, timedelta
 from threading import Event
 from pathlib import Path
 
-from chatsift import api, digest, status, summarize
+from chatsift import api, digest, status, style, summarize
 from chatsift import compile as wiki_compile
 from chatsift.config import (
     set_api_config,
@@ -144,15 +144,19 @@ def render_menu(
     title: str = TITLE,
     subtitle: str = SUBTITLE,
 ) -> list[str]:
-    """把菜单渲染成若干行（不含 ANSI，便于测试）。"""
-    lines = [title, subtitle, ""]
+    """把菜单渲染成若干行；非 TTY 不加色，方便测试与管道。"""
+    lines = [style.title(title), style.dim(subtitle), ""]
     for index, item in enumerate(items):
         cursor = "❯" if index == selected else " "
         line = f" {cursor} {item.label}"
         if item.hint:
-            line = pad_to(line, HINT_COLUMN) + item.hint
+            line = pad_to(line, HINT_COLUMN)
+        if index == selected:
+            line = style.title(line)
+        if item.hint:
+            line += style.dim(item.hint)
         lines.append(line)
-    lines.extend(["", " ↑↓ 选择 · Enter 确认 · q 退出"])
+    lines.extend(["", style.dim(" ↑↓ 选择 · Enter 确认 · q 退出")])
     return lines
 
 
@@ -362,17 +366,20 @@ def _choose_numbered(
 ) -> str | None:
     """非 TTY 时的降级：编号选择。"""
     if title:
-        print(title)
+        print(style.title(title))
         if subtitle:
-            print(subtitle)
+            print(style.dim(subtitle))
         print()
     for index, item in enumerate(items, start=1):
-        print(f"{index}. {item.label}" + (f" — {item.hint}" if item.hint else ""))
+        line = style.info(f"{index}. {item.label}")
+        if item.hint:
+            line += style.dim(f" — {item.hint}")
+        print(line)
     raw = ask("选择编号（回车退出）：")
     if not raw:
         return None
     if not raw.isdigit() or not 1 <= int(raw) <= len(items):
-        print("编号不对，已退出。")
+        print(style.error("编号不对，已退出。"))
         return None
     return items[int(raw) - 1].key
 
@@ -395,19 +402,20 @@ def render_many(
     confirm_label: str = "确认开始",
     warn: bool = False,
 ) -> list[str]:
-    """多选清单的渲染（不含 ANSI，便于测试）。"""
-    lines = [title, ""]
+    """多选清单的渲染；非 TTY 不加色，方便测试与管道。"""
+    lines = [style.title(title), ""]
     for index, text in enumerate(options):
         pointer = "❯" if index == cursor else " "
         box = "[x]" if index in chosen else "[ ]"
-        lines.append(f" {pointer} {box} {text}")
+        line = f" {pointer} {box} {text}"
+        lines.append(style.ok(line) if index in chosen else line)
     pointer = "❯" if cursor == len(options) else " "
-    lines.append(f" {pointer}   {confirm_label}")
+    lines.append(style.accent(f" {pointer}   {confirm_label}"))
     lines.append("")
     if warn:
-        lines.append(" 至少选择一个（空格打勾，q 退出）")
+        lines.append(style.warn(" 至少选择一个（空格打勾，q 退出）"))
     else:
-        lines.append(" ↑↓ 移动 · 空格 选择 / 取消 · Enter 确认 · q 退出")
+        lines.append(style.dim(" ↑↓ 移动 · 空格 选择 / 取消 · Enter 确认 · q 退出"))
     return lines
 
 
@@ -416,11 +424,11 @@ def _choose_many_numbered(
 ) -> list[int] | None:
     """非 TTY 时的降级：输入编号，逗号分隔多选。"""
     if title:
-        print(title)
+        print(style.title(title))
         print()
     for index, text in enumerate(options, start=1):
-        print(f"{index}. [ ] {text}")
-    print(f"确认后执行：{confirm_label}")
+        print(style.info(f"{index}. [ ] {text}"))
+    print(style.accent(f"确认后执行：{confirm_label}"))
     raw = ask("选择编号（逗号分隔，回车退出）：")
     if not raw:
         return None
@@ -430,7 +438,7 @@ def _choose_many_numbered(
         if not chunk:
             continue
         if not chunk.isdigit() or not 1 <= int(chunk) <= len(options):
-            print(f"编号不对：{chunk}")
+            print(style.error(f"编号不对：{chunk}"))
             return None
         picked.add(int(chunk) - 1)
     if not picked:
@@ -583,9 +591,9 @@ def pick_summarize_sources() -> list[str] | None:
             usable.append(key)
         else:
             agent = summarize.AGENTS[key]
-            print(f"跳过 {agent.label}：没找到 {agent.executable} 命令。")
+            print(style.warn(f"跳过 {agent.label}：没找到 {agent.executable} 命令。"))
     if not usable:
-        print("选中的 agent 都不可用。装好命令，或改用「生成提示词」自己粘贴。")
+        print(style.error("选中的 agent 都不可用。装好命令，或改用「生成提示词」自己粘贴。"))
         return None
     return usable
 
@@ -610,7 +618,7 @@ def pick_date() -> str | None:
     raw = ask("日期 YYYY-MM-DD：")
     iso = parse_date(raw)
     if not iso:
-        print(f"日期格式不对：{raw}")
+        print(style.error(f"日期格式不对：{raw}"))
     return iso
 
 
@@ -647,26 +655,26 @@ def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> str:
         )
     except summarize.SummarizeError as exc:
         spinner.done()
-        print(f"\n没成功：{exc}")
+        print(style.error(f"\n没成功：{exc}"))
         return "failed"
     except KeyboardInterrupt:
         spinner.done()
-        print("\n已中断（已写入的部分不受影响：写盘是最后一步，中断时还没写）。")
+        print(style.warn("\n已中断（已写入的部分不受影响：写盘是最后一步，中断时还没写）。"))
         return "interrupted"
     finally:
         spinner.done()
 
     counts = result.counts
     print()
-    print(f"  笔记：{result.path}")
+    print(style.ok(f"  笔记：{result.path}"))
     if counts:
-        print("  条目：" + "  ".join(f"{key}={value}" for key, value in counts.items()))
+        print(style.info("  条目：" + "  ".join(f"{key}={value}" for key, value in counts.items())))
 
     if ask_open and confirm("现在打开这篇笔记吗？"):
         try:
             page(result.path.read_text(encoding="utf-8"))
         except OSError as exc:
-            print(f"读取失败：{exc}")
+            print(style.warn(f"读取失败：{exc}"))
     return "ok"
 
 
@@ -720,21 +728,21 @@ def action_summarize_all() -> None:
 
     done, failed, interrupted = _summarize_many(sources, day_iso)
     if interrupted:
-        print("\n已中断：后面的汇总与编译不再执行。")
+        print(style.warn("\n已中断：后面的汇总与编译不再执行。"))
         return
     if not done:
-        print("\n没有成功的总结，汇总与编译已取消。")
+        print(style.error("\n没有成功的总结，汇总与编译已取消。"))
         return
     if failed:
-        print(f"\n没成功：{'、'.join(failed)}（继续用已完成的总结）。")
+        print(style.warn(f"\n没成功：{'、'.join(failed)}（继续用已完成的总结）。"))
 
     print()
-    print("── 自动汇总当天 ──")
+    print(style.accent("── 自动汇总当天 ──"))
     if run_digest(day_iso) == "failed":
-        print("\n汇总没成功，编译已取消。")
+        print(style.error("\n汇总没成功，编译已取消。"))
         return
     print()
-    print("── 自动编译 Wiki ──")
+    print(style.accent("── 自动编译 Wiki ──"))
     run_compile(day_iso)
 
 
@@ -751,24 +759,24 @@ def run_compile(day_iso: str) -> None:
             spinner=spinner,
         )
     except wiki_compile.CompileError as exc:
-        print(f"\n没成功：{exc}")
+        print(style.error(f"\n没成功：{exc}"))
         return
     except KeyboardInterrupt:
         abort.set()
-        print("\n已中断：不等模型了，返回后也不会写盘。")
+        print(style.warn("\n已中断：不等模型了，返回后也不会写盘。"))
         return
 
     if result.skipped:
-        print(f"{day_iso} 没有变化，跳过（想重跑用 sift compile --force）")
+        print(style.warn(f"{day_iso} 没有变化，跳过（想重跑用 sift compile --force）"))
         return
     if not result.pages:
-        print(f"{day_iso} 没有需要沉淀的页面")
+        print(style.dim(f"{day_iso} 没有需要沉淀的页面"))
         return
 
     print()
-    print(f"  页面：{len(result.pages)}")
+    print(style.ok(f"  页面：{len(result.pages)}"))
     for path in result.pages:
-        print(f"    {path}")
+        print(style.info(f"    {path}"))
 
 
 def run_digest(day_iso: str) -> str:
@@ -784,21 +792,21 @@ def run_digest(day_iso: str) -> str:
             spinner=spinner,
         )
     except digest.DigestError as exc:
-        print(f"\n没成功：{exc}")
+        print(style.error(f"\n没成功：{exc}"))
         return "failed"
     except KeyboardInterrupt:
         abort.set()
-        print("\n已中断：不等模型了，返回后也不会写盘。")
+        print(style.warn("\n已中断：不等模型了，返回后也不会写盘。"))
         return "failed"
 
     if result.skipped:
-        print(f"{day_iso} 没有变化，跳过（想重跑用 sift digest --force）")
+        print(style.warn(f"{day_iso} 没有变化，跳过（想重跑用 sift digest --force）"))
         return "skipped"
 
     print()
-    print(f"  Wiki：{result.wiki_path}")
-    print(f"  TODO：{result.todo_path}")
-    print(f"  来源：{'、'.join(result.sources)}")
+    print(style.ok(f"  Wiki：{result.wiki_path}"))
+    print(style.ok(f"  TODO：{result.todo_path}"))
+    print(style.info(f"  来源：{'、'.join(result.sources)}"))
     return "ok"
 
 
@@ -828,18 +836,18 @@ def action_prompt(preset_date: str | None = None) -> None:
     try:
         text = render_body(DEFAULT_SKILL, iso, source)
     except KeyError as e:
-        print(f"渲染失败：{e.args[0]}")
+        print(style.error(f"渲染失败：{e.args[0]}"))
         return
 
     print()
     if copy_to_clipboard(text):
-        print(f"已复制 {len(text)} 字符的提示词到剪贴板（{iso} · {source}）。")
-        print("去 agent 里粘贴，让它按上面格式总结当天对话即可。")
+        print(style.ok(f"已复制 {len(text)} 字符的提示词到剪贴板（{iso} · {source}）。"))
+        print(style.dim("去 agent 里粘贴，让它按上面格式总结当天对话即可。"))
         if confirm("要顺便在终端里看一遍吗？"):
             print()
             page(text)
     else:
-        print(f"没找到可用的剪贴板命令，下面是提示词（{iso} · {source}）：")
+        print(style.warn(f"没找到可用的剪贴板命令，下面是提示词（{iso} · {source}）："))
         print()
         page(text)
 
@@ -858,7 +866,7 @@ def note_choices(notes: list[Path]) -> list[str]:
 def action_browse() -> None:
     notes = note_paths()
     if not notes:
-        print("还没有笔记。先在 agent 里说「总结今天」。")
+        print(style.warn("还没有笔记。先在 agent 里说「总结今天」。"))
         return
     index = choose_from(note_choices(notes), "笔记")
     if index is None:
@@ -870,7 +878,7 @@ def action_browse() -> None:
 def action_parse() -> None:
     notes = note_paths()
     if not notes:
-        print("还没有笔记，没什么可解析的。")
+        print(style.warn("还没有笔记，没什么可解析的。"))
         return
     index = choose_from(note_choices(notes), "笔记")
     if index is None:
@@ -879,15 +887,15 @@ def action_parse() -> None:
     summary = parse_summary(path.read_text(encoding="utf-8"), raw_path=str(path))
 
     print()
-    print(f"{summary.date} · {summary.source} · schema {summary.schema_version}")
+    print(style.title(f"{summary.date} · {summary.source} · schema {summary.schema_version}"))
     counts = summary.counts()
-    print("  " + "  ".join(f"{k}={v}" for k, v in counts.items()))
+    print(style.info("  " + "  ".join(f"{k}={v}" for k, v in counts.items())))
     if summary.tags:
-        print("  标签：" + " ".join(summary.tags))
+        print(style.info("  标签：" + " ".join(summary.tags)))
     if summary.projects:
-        print("  项目：" + "、".join(summary.projects))
+        print(style.info("  项目：" + "、".join(summary.projects)))
     if summary.todos:
-        print("  待办：")
+        print(style.accent("  待办："))
         for todo in summary.todos:
             print(f"    [{'x' if todo.done else ' '}] {todo.text}")
 
@@ -913,9 +921,9 @@ def _run_setup(kind: str) -> None:
 
     print()
     for line in lines:
-        print(f"  {line}")
+        print(style.info(f"  {line}"))
     if kind == "hook" and not remove and not dry_run:
-        print("\n  提示：Codex 首次配置后需重启，并在 /hooks 界面信任 sift hook。")
+        print(style.dim("\n  提示：Codex 首次配置后需重启，并在 /hooks 界面信任 sift hook。"))
 
 
 def action_setup_hook() -> None:
@@ -937,11 +945,11 @@ def vault_status_line() -> str:
 
 def action_vault() -> None:
     print()
-    print(f"  当前：{vault_status_line()}")
-    print(f"  配置：{user_config_path()}")
+    print(style.info(f"  当前：{vault_status_line()}"))
+    print(style.dim(f"  配置：{user_config_path()}"))
     if vault_origin() == "环境变量":
-        print("  注意：当前值来自 shell 环境变量，优先级高于配置文件；")
-        print("        如果一直 export 旧路径，改了这里也不会生效。")
+        print(style.warn("  注意：当前值来自 shell 环境变量，优先级高于配置文件；"))
+        print(style.warn("        如果一直 export 旧路径，改了这里也不会生效。"))
     print()
 
     raw = ask("新的库路径（回车保持不变）：")
@@ -955,37 +963,37 @@ def action_vault() -> None:
         try:
             target.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            print(f"创建失败：{exc}")
+            print(style.error(f"创建失败：{exc}"))
             return
     if not target.is_dir():
-        print("这不是目录，换一个。")
+        print(style.warn("这不是目录，换一个。"))
         return
     if not os.access(target, os.W_OK):
-        print("目录不可写，换一个。")
+        print(style.warn("目录不可写，换一个。"))
         return
 
     config_file = set_vault_path(target)
     print()
-    print(f"  已写入：{config_file}")
-    print(f"  库路径：{target}")
-    print("  之后写入的笔记会放到这个库的 Daily/<日期>/<来源>.md。")
+    print(style.ok(f"  已写入：{config_file}"))
+    print(style.info(f"  库路径：{target}"))
+    print(style.dim("  之后写入的笔记会放到这个库的 Daily/<日期>/<来源>.md。"))
 
 
 def pick_model(base_url: str, api_key: str, *, current: str = "") -> str | None:
     """拉模型列表让用户选；拉不到就退回手输。"""
     print()
-    print("  正在拉取模型列表…")
+    print(style.info("  正在拉取模型列表…"))
     try:
         models = api.list_models(base_url, api_key)
     except api.ApiError as exc:
-        print(f"  拉取失败：{exc}")
+        print(style.error(f"  拉取失败：{exc}"))
         models = []
 
     if not models:
         fallback = f"（回车沿用 {current}）" if current else "（留空则不保存）"
         return ask(f"  模型名{fallback}：") or current or None
 
-    print(f"  拉取到 {len(models)} 个模型。")
+    print(style.ok(f"  拉取到 {len(models)} 个模型。"))
     index = choose_from(models + ["手动输入模型名…"], "模型")
     if index is None:
         return None
@@ -998,22 +1006,22 @@ def action_model() -> None:
     """配置 OpenAI 兼容接口：地址 + Key → 拉模型列表 → 选一个存下来。"""
     info = api.current()
     print()
-    print(f"  当前地址：{info['base_url'] or '（未设置）'}")
-    print(f"  当前 Key：{api.mask_key(info['api_key']) or '（未设置）'}")
-    print(f"  当前模型：{info['model'] or '（未设置）'}")
-    print(f"  配置：{user_config_path()}")
+    print(style.info(f"  当前地址：{info['base_url'] or '（未设置）'}"))
+    print(style.info(f"  当前 Key：{api.mask_key(info['api_key']) or '（未设置）'}"))
+    print(style.info(f"  当前模型：{info['model'] or '（未设置）'}"))
+    print(style.dim(f"  配置：{user_config_path()}"))
     print()
-    print("  这里只保存接口信息，供之后把所有 agent 的总结放在一起做整体总结。")
+    print(style.dim("  这里只保存接口信息，供之后把所有 agent 的总结放在一起做整体总结。"))
     print()
 
     base_url = ask("接口地址（如 https://api.openai.com/v1，回车保持不变）：") or info["base_url"]
     if not base_url:
-        print("  没填地址，先不保存。")
+        print(style.warn("  没填地址，先不保存。"))
         return
 
     api_key = ask("API Key（回车保持不变）：") or info["api_key"]
     if not api_key:
-        print("  没填 Key，先不保存。")
+        print(style.warn("  没填 Key，先不保存。"))
         return
 
     model = pick_model(base_url, api_key, current=info["model"])
@@ -1026,37 +1034,37 @@ def action_model() -> None:
     if changed:
         config_file = set_api_config(base_url, api_key, model)
         print()
-        print(f"  已写入：{config_file}")
-        print(f"  地址：{api.normalize_base(base_url)}")
-        print(f"  模型：{model}")
-        print("  Key 已按 0600 权限保存，只会在本机配置文件里出现。")
+        print(style.ok(f"  已写入：{config_file}"))
+        print(style.info(f"  地址：{api.normalize_base(base_url)}"))
+        print(style.info(f"  模型：{model}"))
+        print(style.dim("  Key 已按 0600 权限保存，只会在本机配置文件里出现。"))
     else:
         print()
-        print("  配置没有变化，直接测试当前连接。")
+        print(style.dim("  配置没有变化，直接测试当前连接。"))
 
     print()
-    print("  正在测试模型连接…")
+    print(style.info("  正在测试模型连接…"))
     try:
         elapsed = api.test_connection(base_url, api_key, model)
     except api.ApiError as exc:
-        print(f"  ❌ 连接失败：{exc}")
-        print("     配置已保存；检查地址 / Key / 模型名后，可再进来测一次。")
+        print(style.error(f"  ❌ 连接失败：{exc}"))
+        print(style.dim("     配置已保存；检查地址 / Key / 模型名后，可再进来测一次。"))
     else:
-        print(f"  ✅ 连接成功：{model} 可用（{elapsed:.1f} 秒）")
-    print("  已返回设置。")
+        print(style.ok(f"  ✅ 连接成功：{model} 可用（{elapsed:.1f} 秒）"))
+    print(style.dim("  已返回设置。"))
 
 
 def action_uninstall() -> None:
     """卸载 sift 写进 agent 的那部分：hook + skill。笔记与配置一律不动。"""
     print()
-    print("  即将移除：")
-    print("    · Claude Code、Codex、OpenCode 与 Gemini CLI 的 sift hook")
-    print("    · 四个 agent 的 sift-daily-summary skill")
+    print(style.warn("  即将移除："))
+    print(style.info("    · Claude Code、Codex、OpenCode 与 Gemini CLI 的 sift hook"))
+    print(style.info("    · 四个 agent 的 sift-daily-summary skill"))
     print()
-    print("  会保留：Obsidian 笔记、~/.config/chatsift/.env、sift 命令本身")
+    print(style.info("  会保留：Obsidian 笔记、~/.config/chatsift/.env、sift 命令本身"))
     print()
     if not confirm("确定卸载吗？"):
-        print("  已取消。")
+        print(style.dim("  已取消。"))
         return
 
     agents = set(AGENT_KEYS)
@@ -1065,14 +1073,14 @@ def action_uninstall() -> None:
 
     print()
     for line in lines:
-        print(f"  {line}")
+        print(style.info(f"  {line}"))
 
     print()
-    print("  已移除 sift 在 agent 里的 hook 与 skill。")
-    print("  笔记与配置都没有动，重新安装只需回设置里点「配置 hook」「配置 skill」。")
+    print(style.ok("  已移除 sift 在 agent 里的 hook 与 skill。"))
+    print(style.dim("  笔记与配置都没有动，重新安装只需回设置里点「配置 hook」「配置 skill」。"))
     print()
-    print("  想把命令本身也删掉，在终端运行：")
-    print("    uv tool uninstall chatsift")
+    print(style.dim("  想把命令本身也删掉，在终端运行："))
+    print(style.dim("    uv tool uninstall chatsift"))
 
 
 def action_settings() -> None:
@@ -1092,13 +1100,19 @@ def action_doctor() -> None:
     print()
     checks = status.collect()
     for check in checks:
-        print(f"  {check.icon} {check.title}")
+        if check.level == status.OK:
+            head = style.ok(f"  {check.icon} {check.title}")
+        elif check.level == status.FAIL:
+            head = style.error(f"  {check.icon} {check.title}")
+        else:
+            head = style.warn(f"  {check.icon} {check.title}")
+        print(head)
         if check.detail:
-            print(f"     {check.detail}")
+            print(style.dim(f"     {check.detail}"))
     if status.has_problem(checks):
-        print("\n  有需要处理的项目，回「设置」里修（笔记库路径 / 配置 hook / 配置 skill）。")
+        print(style.warn("\n  有需要处理的项目，回「设置」里修（笔记库路径 / 配置 hook / 配置 skill）。"))
     else:
-        print("\n  一切正常。")
+        print(style.ok("\n  一切正常。"))
 
 
 ACTIONS = {
@@ -1128,8 +1142,8 @@ SETTINGS_ACTIONS = {
 
 def run() -> int:
     """交互主循环。"""
-    print(f"sift hook 将使用命令：{resolve_sift_command()}")
-    print("提示：任何提示符下按 q 直接退出（任务执行中除外）。")
+    print(style.dim(f"sift hook 将使用命令：{resolve_sift_command()}"))
+    print(style.dim("提示：任何提示符下按 q 直接退出（任务执行中除外）。"))
 
     try:
         while True:
@@ -1140,11 +1154,11 @@ def run() -> int:
             try:
                 ACTIONS[key]()
             except KeyboardInterrupt:
-                print("\n已取消。")
+                print(style.warn("\n已取消。"))
             except QuitRequested:
                 raise
             except Exception as exc:  # 单个动作出错不该踢出整个界面
-                print(f"\n出错了：{exc}")
+                print(style.error(f"\n出错了：{exc}"))
             finally:
                 # 任务期间按的键一律作废，别让迟到的 q 在下个提示里引爆
                 discard_pending_input()
@@ -1153,5 +1167,5 @@ def run() -> int:
     except QuitRequested:
         print()
 
-    print("再见。")
+    print(style.dim("再见。"))
     return 0

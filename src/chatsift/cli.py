@@ -8,7 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import api, compile as wiki_compile, digest, status, summarize
+from chatsift import api, compile as wiki_compile, digest, status, style, summarize
 from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
 from chatsift.hook import (
     extract_summary,
@@ -91,7 +91,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
     source = (args.source or meta_source or "unknown").strip().lower()
 
     path = write_daily_summary(target, source, normalize_summary(text))
-    print(f"已写入 {path}", file=sys.stderr)
+    print(style.ok(f"已写入 {path}", stream=sys.stderr), file=sys.stderr)
 
 
 def _selected_agents(args: argparse.Namespace) -> set[str]:
@@ -109,10 +109,10 @@ def cmd_setup_hooks(args: argparse.Namespace) -> None:
     agents = _selected_agents(args)
 
     for line in configure(agents, args.hook_command, args.remove, args.dry_run):
-        print(line)
+        print(style.info(line))
 
     if not args.dry_run and not args.remove and "codex" in agents:
-        print("提示：Codex 需在下次启动 `codex` 时于 /hooks 界面信任 sift hook，否则不会执行。")
+        print(style.dim("提示：Codex 需在下次启动 `codex` 时于 /hooks 界面信任 sift hook，否则不会执行。"))
 
 
 def cmd_skills_list(args: argparse.Namespace) -> None:
@@ -139,10 +139,10 @@ def cmd_setup_skills(args: argparse.Namespace) -> None:
     agents = _selected_agents(args)
 
     for line in install(agents, remove=args.remove, dry_run=args.dry_run):
-        print(line)
+        print(style.info(line))
 
     if not args.dry_run and not args.remove:
-        print("提示：安装后可在 agent 里用 `/sift-daily-summary` 触发当天总结。")
+        print(style.dim("提示：安装后可在 agent 里用 `/sift-daily-summary` 触发当天总结。"))
 
 
 def cmd_parse(args: argparse.Namespace) -> None:
@@ -202,10 +202,10 @@ def cmd_summarize(args: argparse.Namespace) -> None:
         spinner.done()
 
     print()
-    print(f"笔记：{result.path or '（未写盘）'}")
-    print(f"耗时：{result.elapsed:.1f} 秒 · 输出 {result.output_chars:,} 字符")
+    print(style.ok(f"笔记：{result.path or '（未写盘）'}"))
+    print(style.info(f"耗时：{result.elapsed:.1f} 秒 · 输出 {result.output_chars:,} 字符"))
     if result.counts:
-        print("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items()))
+        print(style.info("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items())))
 
 
 def _run_staged(run, *, label: str, quiet: bool):
@@ -261,13 +261,13 @@ def cmd_digest(args: argparse.Namespace) -> None:
         return
 
     if result.skipped:
-        print(f"{target.isoformat()} 没有变化，跳过（--force 可强制重跑）")
+        print(style.warn(f"{target.isoformat()} 没有变化，跳过（--force 可强制重跑）"))
         return
 
-    print(f"Wiki：{result.wiki_path}")
-    print(f"TODO：{result.todo_path}")
-    print(f"来源：{'、'.join(result.sources)}")
-    print(f"素材：{result.input_chars:,} 字符 · 输出 {result.output_chars:,} 字符")
+    print(style.ok(f"Wiki：{result.wiki_path}"))
+    print(style.ok(f"TODO：{result.todo_path}"))
+    print(style.info(f"来源：{'、'.join(result.sources)}"))
+    print(style.info(f"素材：{result.input_chars:,} 字符 · 输出 {result.output_chars:,} 字符"))
 
 
 def cmd_compile(args: argparse.Namespace) -> None:
@@ -311,20 +311,20 @@ def cmd_compile(args: argparse.Namespace) -> None:
         return
 
     if result.skipped:
-        print(f"{target.isoformat()} 没有变化，跳过（--force 可强制重跑）")
+        print(style.warn(f"{target.isoformat()} 没有变化，跳过（--force 可强制重跑）"))
         return
 
     if not result.pages:
-        print(f"{target.isoformat()} 没有需要沉淀的页面")
+        print(style.dim(f"{target.isoformat()} 没有需要沉淀的页面"))
         if result.log:
-            print(f"说明：{result.log}")
+            print(style.dim(f"说明：{result.log}"))
         return
 
-    print(f"页面：{len(result.pages)}")
+    print(style.ok(f"页面：{len(result.pages)}"))
     for path in result.pages:
-        print(f"  {path}")
+        print(style.info(f"  {path}"))
     if result.log:
-        print(f"日志：{result.log}")
+        print(style.dim(f"日志：{result.log}"))
 
 
 def cmd_pipeline(args: argparse.Namespace) -> None:
@@ -355,10 +355,10 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
         }
         if not args.json:
             if summary.skipped:
-                print(f"汇总：{target.isoformat()} 没有变化，跳过")
+                print(style.warn(f"汇总：{target.isoformat()} 没有变化，跳过"))
             else:
-                print(f"汇总：{summary.wiki_path}")
-                print(f"      {summary.todo_path}")
+                print(style.ok(f"汇总：{summary.wiki_path}"))
+                print(style.info(f"      {summary.todo_path}"))
 
     if not args.skip_compile:
         try:
@@ -382,13 +382,13 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
         }
         if not args.json:
             if compiled.skipped:
-                print(f"编译：{target.isoformat()} 没有变化，跳过")
+                print(style.warn(f"编译：{target.isoformat()} 没有变化，跳过"))
             elif not compiled.pages:
-                print(f"编译：没有需要沉淀的页面（{compiled.log or '空'}）")
+                print(style.dim(f"编译：没有需要沉淀的页面（{compiled.log or '空'}）"))
             else:
-                print(f"编译：{len(compiled.pages)} 页")
+                print(style.ok(f"编译：{len(compiled.pages)} 页"))
                 for path in compiled.pages:
-                    print(f"      {path}")
+                    print(style.info(f"      {path}"))
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -398,38 +398,39 @@ def cmd_migrate(args: argparse.Namespace) -> None:
     """把旧版扁平笔记搬进日期文件夹。"""
     moves = migrate_flat_notes(dry_run=args.dry_run)
     if not moves:
-        print("没有需要迁移的笔记：Daily/ 已经是按日期分文件夹的布局。")
+        print(style.dim("没有需要迁移的笔记：Daily/ 已经是按日期分文件夹的布局。"))
         return
 
     for move in moves:
         if move.done:
             prefix = "会移动" if args.dry_run else "已移动"
-            print(f"{prefix}：{move.src.name} → {move.dst.parent.name}/{move.dst.name}")
+            print(style.info(f"{prefix}：{move.src.name} → {move.dst.parent.name}/{move.dst.name}"))
         else:
-            print(f"跳过：{move.src.name}（{move.reason}）")
+            print(style.warn(f"跳过：{move.src.name}（{move.reason}）"))
 
     moved = sum(1 for move in moves if move.done)
     skipped = len(moves) - moved
     if args.dry_run:
-        print(f"\n预览：{moved} 篇会移动，{skipped} 篇跳过。去掉 --dry-run 才真的动。")
+        print(style.warn(f"\n预览：{moved} 篇会移动，{skipped} 篇跳过。去掉 --dry-run 才真的动。"))
     else:
-        print(f"\n完成：{moved} 篇已移动" + (f"，{skipped} 篇跳过" if skipped else "") + "。")
+        tail = f"，{skipped} 篇跳过" if skipped else ""
+        print(style.ok(f"\n完成：{moved} 篇已移动{tail}。"))
 
 
 def cmd_model_show(args: argparse.Namespace) -> None:
     """显示当前 OpenAI 兼容接口配置。"""
     info = api.current()
     if not any(info.values()):
-        print("还没配置大模型接口。")
-        print(f"配置文件：{user_config_path()}")
-        print("配置：sift model set --base-url https://api.openai.com/v1 --api-key sk-...")
-        print("或运行 sift → 设置 → 大模型接口（会拉取模型列表供选择）。")
+        print(style.warn("还没配置大模型接口。"))
+        print(style.dim(f"配置文件：{user_config_path()}"))
+        print(style.dim("配置：sift model set --base-url https://api.openai.com/v1 --api-key sk-..."))
+        print(style.dim("或运行 sift → 设置 → 大模型接口（会拉取模型列表供选择）。"))
         return
 
-    print(f"接口地址：{info['base_url'] or '（未设置）'}")
-    print(f"API Key：{api.mask_key(info['api_key']) or '（未设置）'}")
-    print(f"模型：{info['model'] or '（未设置）'}")
-    print(f"配置文件：{user_config_path()}")
+    print(style.info(f"接口地址：{info['base_url'] or '（未设置）'}"))
+    print(style.info(f"API Key：{api.mask_key(info['api_key']) or '（未设置）'}"))
+    print(style.info(f"模型：{info['model'] or '（未设置）'}"))
+    print(style.dim(f"配置文件：{user_config_path()}"))
 
 
 def _model_credentials(args: argparse.Namespace) -> tuple[str, str]:
@@ -458,10 +459,10 @@ def _report_connection(base_url: str, api_key: str, model: str) -> bool:
     try:
         elapsed = api.test_connection(base_url, api_key, model)
     except api.ApiError as exc:
-        print(f"连接失败：{exc}")
-        print("配置已保存，可检查地址 / Key / 模型名，再用 sift model test 重试。")
+        print(style.error(f"连接失败：{exc}"))
+        print(style.dim("配置已保存，可检查地址 / Key / 模型名，再用 sift model test 重试。"))
         return False
-    print(f"连接成功：{model} 可用（{elapsed:.1f} 秒）")
+    print(style.ok(f"连接成功：{model} 可用（{elapsed:.1f} 秒）"))
     return True
 
 
@@ -499,9 +500,9 @@ def cmd_model_set(args: argparse.Namespace) -> None:
             model = raw
 
     config_file = set_api_config(base_url, api_key, model)
-    print(f"已写入 {config_file}")
-    print(f"地址：{api.normalize_base(base_url)}")
-    print(f"模型：{model}")
+    print(style.ok(f"已写入 {config_file}"))
+    print(style.info(f"地址：{api.normalize_base(base_url)}"))
+    print(style.info(f"模型：{model}"))
     _report_connection(base_url, api_key, model)
 
 
@@ -515,22 +516,28 @@ def cmd_model_test(args: argparse.Namespace) -> None:
         elapsed = api.test_connection(base_url, api_key, model)
     except api.ApiError as exc:
         raise SystemExit(f"连接失败：{exc}") from exc
-    print(f"连接成功：{model} 可用（{elapsed:.1f} 秒）")
+    print(style.ok(f"连接成功：{model} 可用（{elapsed:.1f} 秒）"))
 
 
 def cmd_model_clear(args: argparse.Namespace) -> None:
     """删掉三项接口配置（其他配置保留）。"""
     config_file = clear_api_config()
-    print(f"已清除大模型接口配置：{config_file}")
+    print(style.ok(f"已清除大模型接口配置：{config_file}"))
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
     """打印体检结果；有 fail 时以非零退出码结束，便于脚本判断。"""
     checks = status.collect()
     for check in checks:
-        print(f"{check.icon} {check.title}")
+        if check.level == status.OK:
+            head = style.ok(f"{check.icon} {check.title}")
+        elif check.level == status.FAIL:
+            head = style.error(f"{check.icon} {check.title}")
+        else:
+            head = style.warn(f"{check.icon} {check.title}")
+        print(head)
         if check.detail:
-            print(f"   {check.detail}")
+            print(style.dim(f"   {check.detail}"))
     if any(check.level == status.FAIL for check in checks):
         raise SystemExit(1)
 

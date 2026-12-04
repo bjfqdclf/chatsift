@@ -15,6 +15,8 @@ import time
 from collections.abc import Callable
 from typing import TypeVar
 
+from chatsift import style
+
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 T = TypeVar("T")
@@ -58,7 +60,7 @@ class Spinner:
         """打一条终态日志，并清掉正在转圈的行。"""
         with self._lock:
             self._clear()
-            self._write(f"{message}\n")
+            self._write(f"{style.info(message, stream=self.stream)}\n")
 
     def tick(self, elapsed: float, chars: int | None = None, label: str = "生成中") -> None:
         """刷新转圈行。
@@ -69,23 +71,26 @@ class Spinner:
         with self._lock:
             if not self.enabled:
                 if not self._active:
-                    self._write(f"  {label}…（完成后一次性输出）\n")
+                    line = style.dim(
+                        f"  {label}…（完成后一次性输出）", stream=self.stream
+                    )
+                    self._write(f"{line}\n")
                     self._active = True
                 return
 
             frame = FRAMES[self._frame % len(FRAMES)]
             self._frame += 1
-            line = f"\r\033[K  {frame} {label}… {elapsed:.0f}s"
+            line = f"  {frame} {label}… {elapsed:.0f}s"
             if chars is not None:
                 line += f" · 已收到 {chars:,} 字符"
-            self._write(line)
+            self._write(f"\r\033[K{style.info(line, stream=self.stream)}")
             self._active = True
 
     def done(self, message: str = "") -> None:
         with self._lock:
             self._clear()
             if message:
-                self._write(f"{message}\n")
+                self._write(f"{style.ok(message, stream=self.stream)}\n")
 
     def __enter__(self) -> "Spinner":
         return self

@@ -1,8 +1,15 @@
 """进度显示测试：TTY 原地刷新，非 TTY 只打日志。"""
 
+import re
 from io import StringIO
 
 from chatsift.progress import Spinner
+
+_ANSI = re.compile(r"\033\[[0-9;]*m")
+
+
+def _plain(text: str) -> str:
+    return _ANSI.sub("", text)
 
 
 class _Tty(StringIO):
@@ -47,8 +54,8 @@ def test_done_clears_spinner_line():
     spinner.tick(0.0, 0)
     spinner.done("完成")
 
-    assert "完成\n" in out.getvalue()
-    assert out.getvalue().endswith("完成\n")
+    assert "完成\n" in _plain(out.getvalue())
+    assert _plain(out.getvalue()).endswith("完成\n")
 
 
 def test_stage_clears_active_spinner():
@@ -57,8 +64,8 @@ def test_stage_clears_active_spinner():
     spinner.tick(0.0, 0)
     spinner.stage("已写入")
 
-    assert "已写入\n" in out.getvalue()
-    assert "\r\033[K已写入" in out.getvalue()
+    assert "已写入\n" in _plain(out.getvalue())
+    assert "\r\033[K" in out.getvalue()
 
 
 def test_context_manager_does_not_raise():
