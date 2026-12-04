@@ -741,3 +741,101 @@ def test_uninstall_says_what_will_be_kept(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Obsidian 笔记" in out
     assert "~/.config/chatsift/.env" in out
+
+
+# ---------------------------------------------------------------- 大模型接口配置
+
+
+def test_settings_menu_has_model():
+    assert "model" in [item.key for item in tui.SETTINGS_MENU]
+    assert "model" in tui.SETTINGS_ACTIONS
+
+
+def test_pick_model_returns_selected(monkeypatch):
+    monkeypatch.setattr(tui.api, "list_models", lambda base, key: ["甲", "乙"])
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 1)
+    assert tui.pick_model("https://x/v1", "sk") == "乙"
+
+
+def test_pick_model_manual_entry(monkeypatch):
+    monkeypatch.setattr(tui.api, "list_models", lambda base, key: ["甲"])
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 1)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "自填模型")
+    assert tui.pick_model("https://x/v1", "sk") == "自填模型"
+
+
+def test_pick_model_falls_back_when_fetch_fails(monkeypatch, capsys):
+    def boom(base, key):
+        raise tui.api.ApiError("401 认证失败")
+
+    monkeypatch.setattr(tui.api, "list_models", boom)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "手输模型")
+
+    assert tui.pick_model("https://x/v1", "sk") == "手输模型"
+    assert "拉取失败" in capsys.readouterr().out
+
+
+def test_pick_model_keeps_current_on_empty_input(monkeypatch):
+    monkeypatch.setattr(
+        tui.api,
+        "list_models",
+        lambda base, key: (_ for _ in ()).throw(tui.api.ApiError("断了")),
+    )
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "")
+
+    assert tui.pick_model("https://x/v1", "sk", current="旧模型") == "旧模型"
+
+
+def test_action_model_saves_config(monkeypatch, tmp_path):
+    from chatsift import tui as tui_module
+
+    monkeypatch.setattr(
+        tui_module.api,
+        "current",
+        lambda: {"base_url": "", "api_key": "", "model": ""},
+    )
+    answers = iter(["https://x/v1", "sk-secret"])
+    monkeypatch.setattr(tui_module, "ask", lambda *_a, **_k: next(answers))
+    monkeypatch.setattr(tui_module, "pick_model", lambda *a, **k: "gpt-4o-mini")
+    saved = {}
+    monkeypatch.setattr(
+        tui_module,
+        "set_api_config",
+        lambda base, key, model: saved.update(base=base, key=key, model=model) or tmp_path / ".env",
+    )
+
+    tui_module.action_model()
+
+    assert saved == {"base": "https://x/v1", "key": "sk-secret", "model": "gpt-4o-mini"}
+
+
+def test_action_model_aborts_without_address(monkeypatch, capsys):
+    from chatsift import tui as tui_module
+
+    monkeypatch.setattr(
+        tui_module.api,
+        "current",
+        lambda: {"base_url": "", "api_key": "", "model": ""},
+    )
+    monkeypatch.setattr(tui_module, "ask", lambda *_a, **_k: "")
+    called = []
+    monkeypatch.setattr(tui_module, "set_api_config", lambda *a: called.append(a))
+
+    tui_module.action_model()
+
+    assert called == []
+    assert "没填地址" in capsys.readouterr().out
+
+
+def test_choose_from_passes_title(monkeypatch):
+    seen = {}
+
+    def fake_choose(items=None, **kwargs):
+        seen.update(kwargs)
+        return "1"
+
+    monkeypatch.setattr(tui, "choose", fake_choose)
+
+    assert tui.choose_from(["甲", "乙"], "模型") == 1
+    assert seen["title"] == "模型"
+    assert seen["subtitle"] == ""

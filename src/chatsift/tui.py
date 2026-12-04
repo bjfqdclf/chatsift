@@ -19,8 +19,14 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from chatsift import status, summarize
-from chatsift.config import set_vault_path, user_config_path, vault_origin, vault_path
+from chatsift import api, status, summarize
+from chatsift.config import (
+    set_api_config,
+    set_vault_path,
+    user_config_path,
+    vault_origin,
+    vault_path,
+)
 from chatsift.hook import today
 from chatsift.hook_setup import configure, resolve_sift_command
 from chatsift.parse import parse_summary
@@ -58,7 +64,7 @@ MENU: tuple[Item, ...] = (
     Item("prompt", "生成提示词", "只渲染提示词，自己粘贴给 agent"),
     Item("browse", "查看笔记", "浏览 Daily/ 下的每日总结"),
     Item("parse", "解析笔记", "还原成结构化数据（摘要 / JSON）"),
-    Item("settings", "设置", "笔记库路径、hook、skill、体检"),
+    Item("settings", "设置", "笔记库路径、hook、skill、大模型接口、体检"),
     Item("quit", "退出", ""),
 )
 
@@ -67,6 +73,7 @@ SETTINGS_MENU: tuple[Item, ...] = (
     Item("vault", "笔记库路径", "Obsidian 库放哪，写进 ~/.config/chatsift/.env"),
     Item("hook", "配置 hook", "让总结自动落盘：安装 / 移除 / 预览"),
     Item("skill", "配置 skill", "装提示词：安装 / 移除 / 预览"),
+    Item("model", "大模型接口", "OpenAI 兼容：自动拉模型列表并选一个"),
     Item("doctor", "体检", "库目录、agent、hook、skill 的当前状态"),
     Item("uninstall", "卸载 sift", "移除 hook 与 skill，笔记和配置都保留"),
     Item("back", "返回", "回到主菜单"),
@@ -350,7 +357,7 @@ def choose_from(options: list[str], title: str) -> int | None:
     if not options:
         return None
     items = tuple(Item(str(i), text) for i, text in enumerate(options))
-    key = choose(items)
+    key = choose(items, title=title, subtitle="")
     return None if key is None else int(key)
 
 
@@ -687,6 +694,63 @@ def action_vault() -> None:
     print("  之后写入的笔记会放到这个库的 Daily/<日期>/<来源>.md。")
 
 
+def pick_model(base_url: str, api_key: str, *, current: str = "") -> str | None:
+    """拉模型列表让用户选；拉不到就退回手输。"""
+    print()
+    print("  正在拉取模型列表…")
+    try:
+        models = api.list_models(base_url, api_key)
+    except api.ApiError as exc:
+        print(f"  拉取失败：{exc}")
+        models = []
+
+    if not models:
+        fallback = f"（回车沿用 {current}）" if current else "（留空则不保存）"
+        return ask(f"  模型名{fallback}：") or current or None
+
+    print(f"  拉取到 {len(models)} 个模型。")
+    index = choose_from(models + ["手动输入模型名…"], "模型")
+    if index is None:
+        return None
+    if index == len(models):
+        return ask("  模型名：") or None
+    return models[index]
+
+
+def action_model() -> None:
+    """配置 OpenAI 兼容接口：地址 + Key → 拉模型列表 → 选一个存下来。"""
+    info = api.current()
+    print()
+    print(f"  当前地址：{info['base_url'] or '（未设置）'}")
+    print(f"  当前 Key：{api.mask_key(info['api_key']) or '（未设置）'}")
+    print(f"  当前模型：{info['model'] or '（未设置）'}")
+    print(f"  配置：{user_config_path()}")
+    print()
+    print("  这里只保存接口信息，供之后把所有 agent 的总结放在一起做整体总结。")
+    print()
+
+    base_url = ask("接口地址（如 https://api.openai.com/v1，回车保持不变）：") or info["base_url"]
+    if not base_url:
+        print("  没填地址，先不保存。")
+        return
+
+    api_key = ask("API Key（回车保持不变）：") or info["api_key"]
+    if not api_key:
+        print("  没填 Key，先不保存。")
+        return
+
+    model = pick_model(base_url, api_key, current=info["model"])
+    if not model:
+        return
+
+    config_file = set_api_config(base_url, api_key, model)
+    print()
+    print(f"  已写入：{config_file}")
+    print(f"  地址：{api.normalize_base(base_url)}")
+    print(f"  模型：{model}")
+    print("  Key 已按 0600 权限保存，只会在本机配置文件里出现。")
+
+
 def action_uninstall() -> None:
     """卸载 sift 写进 agent 的那部分：hook + skill。笔记与配置一律不动。"""
     print()
@@ -755,6 +819,7 @@ SETTINGS_ACTIONS = {
     "vault": action_vault,
     "hook": action_setup_hook,
     "skill": action_setup_skill,
+    "model": action_model,
     "doctor": action_doctor,
     "uninstall": action_uninstall,
 }

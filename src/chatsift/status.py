@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from chatsift.config import user_config_path, vault_path
-from chatsift.hook_setup import CLAUDE_SETTINGS, CODEX_HOOKS, _entry_has_sift
+from chatsift.hook_setup import CLAUDE_SETTINGS, _entry_has_sift
 from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, render_skill_document
 from chatsift.vault import DAILY_DIR, iter_notes, note_label
 
@@ -137,6 +137,37 @@ def check_agents() -> Check:
     return Check(OK, f"可用 agent：{'、'.join(ready)}", detail)
 
 
+def check_api() -> Check:
+    """OpenAI 兼容接口是否配齐（可选：给跨 agent 的整体总结用）。"""
+    from chatsift import api
+
+    info = api.current()
+    if not any(info.values()):
+        return Check(
+            OK,
+            "大模型接口未配置",
+            "可选：设置 → 大模型接口，填地址 / Key 并选一个模型",
+        )
+
+    missing = {
+        "base_url": "接口地址",
+        "api_key": "API Key",
+        "model": "模型",
+    }
+    absent = [label for key, label in missing.items() if not info[key]]
+    if absent:
+        return Check(
+            WARN,
+            "大模型接口没配齐",
+            "缺：" + "、".join(absent) + "；到设置 → 大模型接口补上",
+        )
+    return Check(
+        OK,
+        f"大模型接口已配置：{info['model']}",
+        f"{info['base_url']} · Key {api.mask_key(info['api_key'])}",
+    )
+
+
 def recent_notes(root: Path | None = None, limit: int = 3) -> list[Path]:
     """Daily/ 下最近的笔记，新的在前（按日期文件夹排序）。"""
     return iter_notes(root, limit=limit)
@@ -178,6 +209,7 @@ def collect(root: Path | None = None) -> list[Check]:
     return [
         check_vault(root),
         check_agents(),
+        check_api(),
         check_hook("claude", CLAUDE_SETTINGS),
         check_codex_trust(),
         check_skill("claude", CLAUDE_SKILLS),

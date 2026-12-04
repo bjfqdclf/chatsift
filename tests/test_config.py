@@ -12,9 +12,10 @@ from chatsift import config
 
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
-    """把用户级配置指到临时目录，并清掉环境里的 SIFT_VAULT。"""
+    """把用户级配置指到临时目录，并清掉环境里的库路径与接口配置。"""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.delenv("SIFT_VAULT", raising=False)
+    for key in ("SIFT_VAULT", "SIFT_API_BASE_URL", "SIFT_API_KEY", "SIFT_API_MODEL"):
+        monkeypatch.delenv(key, raising=False)
     return tmp_path / "config" / "chatsift" / ".env"
 
 
@@ -137,3 +138,90 @@ def test_vault_origin_falls_back_to_environment(cfg, tmp_path, monkeypatch):
     monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "只在 shell 里"))
 
     assert config.vault_origin() == "环境变量"
+
+
+# ---------------------------------------------------------------- 大模型接口配置
+
+
+def test_set_api_config_writes_three_keys(cfg):
+    written = config.set_api_config("https://x/v1", "sk-secret", "gpt-4o-mini")
+
+    assert written == cfg
+    lines = cfg.read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        'SIFT_API_BASE_URL="https://x/v1"',
+        'SIFT_API_KEY="sk-secret"',
+        'SIFT_API_MODEL="gpt-4o-mini"',
+    ]
+    assert (cfg.stat().st_mode & 0o777) == 0o600
+    assert os.environ["SIFT_API_MODEL"] == "gpt-4o-mini"
+
+
+def test_set_api_config_keeps_vault_and_comments(cfg):
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('SIFT_VAULT="/库"\n# 注释留着\n', encoding="utf-8")
+
+    config.set_api_config("https://x/v1", "sk-secret", "m")
+
+    text = cfg.read_text(encoding="utf-8")
+    assert 'SIFT_VAULT="/库"' in text
+    assert "# 注释留着" in text
+    assert 'SIFT_API_MODEL="m"' in text
+
+
+def test_set_api_config_replaces_existing_keys_in_place(cfg):
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'SIFT_API_KEY="old"\nSIFT_VAULT="/库"\nSIFT_API_BASE_URL="https://old/v1"\n',
+        encoding="utf-8",
+    )
+
+    config.set_api_config("https://new/v1", "new-key", "new-model")
+
+    lines = [line for line in cfg.read_text(encoding="utf-8").splitlines() if line]
+    assert lines[0] == 'SIFT_API_KEY="new-key"'
+    assert lines[1] == 'SIFT_VAULT="/库"'
+    assert lines[2] == 'SIFT_API_BASE_URL="https://new/v1"'
+    assert lines[3] == 'SIFT_API_MODEL="new-model"'
+    assert sum(line.startswith("SIFT_API_KEY=") for line in lines) == 1
+
+
+def test_set_api_config_backs_up_previous_file(cfg):
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('SIFT_API_KEY="old"\n', encoding="utf-8")
+
+    config.set_api_config("https://x/v1", "new", "m")
+
+    backups = sorted((cfg.parent / ".codex-backups").glob(".env.*"))
+    assert len(backups) == 1
+    assert 'SIFT_API_KEY="old"' in backups[0].read_text(encoding="utf-8")
+
+
+def test_clear_api_config_removes_only_api_keys(cfg):
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'SIFT_VAULT="/库"\nSIFT_API_KEY="sk"\nSIFT_API_BASE_URL="https://x/v1"\nSIFT_API_MODEL="m"\n',
+        encoding="utf-8",
+    )
+    os.environ["SIFT_API_KEY"] = "sk"
+
+    config.clear_api_config()
+
+    text = cfg.read_text(encoding="utf-8")
+    assert 'SIFT_VAULT="/库"' in text
+    assert "SIFT_API_" not in text
+    assert "SIFT_API_KEY" not in os.environ
+
+
+def test_clear_api_config_does_not_create_empty_file(cfg):
+    config.clear_api_config()
+
+    assert not cfg.exists()
+    assert "SIFT_API_KEY" not in os.environ
+
+
+def test_update_env_escapes_quotes_and_backslashes(cfg):
+    config.update_env({"SIFT_API_KEY": 'a"b\\c'})
+
+    assert 'SIFT_API_KEY="a\\"b\\\\c"' in cfg.read_text(encoding="utf-8")
+    assert os.environ["SIFT_API_KEY"] == 'a"b\\c'

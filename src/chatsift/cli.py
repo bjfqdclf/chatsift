@@ -8,8 +8,8 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import status, summarize
-from chatsift.config import vault_path
+from chatsift import api, status, summarize
+from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
 from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
 from chatsift.parse import parse_summary
@@ -223,6 +223,88 @@ def cmd_migrate(args: argparse.Namespace) -> None:
         print(f"\n完成：{moved} 篇已移动" + (f"，{skipped} 篇跳过" if skipped else "") + "。")
 
 
+def cmd_model_show(args: argparse.Namespace) -> None:
+    """显示当前 OpenAI 兼容接口配置。"""
+    info = api.current()
+    if not any(info.values()):
+        print("还没配置大模型接口。")
+        print(f"配置文件：{user_config_path()}")
+        print("配置：sift model set --base-url https://api.openai.com/v1 --api-key sk-...")
+        print("或运行 sift → 设置 → 大模型接口（会拉取模型列表供选择）。")
+        return
+
+    print(f"接口地址：{info['base_url'] or '（未设置）'}")
+    print(f"API Key：{api.mask_key(info['api_key']) or '（未设置）'}")
+    print(f"模型：{info['model'] or '（未设置）'}")
+    print(f"配置文件：{user_config_path()}")
+
+
+def _model_credentials(args: argparse.Namespace) -> tuple[str, str]:
+    """取命令行或已保存的地址与 Key；缺了直接报错。"""
+    info = api.current()
+    base_url = (args.base_url or info["base_url"]).strip()
+    api_key = (args.api_key or info["api_key"]).strip()
+    if not base_url or not api_key:
+        raise SystemExit("先给 --base-url 与 --api-key，或先用 sift model set 保存一份配置")
+    return base_url, api_key
+
+
+def cmd_model_list(args: argparse.Namespace) -> None:
+    """拉取并打印接口支持的模型。"""
+    base_url, api_key = _model_credentials(args)
+    try:
+        models = api.list_models(base_url, api_key)
+    except api.ApiError as exc:
+        raise SystemExit(f"拉取模型列表失败：{exc}") from exc
+    for name in models:
+        print(name)
+
+
+def cmd_model_set(args: argparse.Namespace) -> None:
+    """保存接口配置；没给 --model 时拉列表让用户选一个。"""
+    info = api.current()
+    base_url = (args.base_url or info["base_url"]).strip()
+    api_key = (args.api_key or info["api_key"]).strip()
+    model = (args.model or "").strip()
+    if not base_url or not api_key:
+        raise SystemExit("地址与 Key 不能为空：给 --base-url 与 --api-key")
+
+    if not model:
+        try:
+            models = api.list_models(base_url, api_key)
+        except api.ApiError as exc:
+            raise SystemExit(f"拉取模型列表失败：{exc}\n可直接加 --model <模型名> 保存") from exc
+        if not models:
+            raise SystemExit("接口没返回模型列表，请用 --model <模型名> 直接指定")
+        if not sys.stdin.isatty():
+            print("接口返回的模型：")
+            for index, name in enumerate(models, start=1):
+                print(f"{index}. {name}")
+            raise SystemExit("非交互模式不会替你选，请加 --model <模型名> 再保存")
+
+        print("接口返回的模型：")
+        for index, name in enumerate(models, start=1):
+            print(f"  {index}. {name}")
+        raw = input("选择编号，或直接输入模型名（回车取消）：").strip()
+        if not raw:
+            raise SystemExit("已取消，没有保存")
+        if raw.isdigit() and 1 <= int(raw) <= len(models):
+            model = models[int(raw) - 1]
+        else:
+            model = raw
+
+    config_file = set_api_config(base_url, api_key, model)
+    print(f"已写入 {config_file}")
+    print(f"地址：{api.normalize_base(base_url)}")
+    print(f"模型：{model}")
+
+
+def cmd_model_clear(args: argparse.Namespace) -> None:
+    """删掉三项接口配置（其他配置保留）。"""
+    config_file = clear_api_config()
+    print(f"已清除大模型接口配置：{config_file}")
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     """打印体检结果；有 fail 时以非零退出码结束，便于脚本判断。"""
     checks = status.collect()
@@ -335,6 +417,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_migrate.add_argument("--dry-run", action="store_true", help="只预览，不移动文件")
     p_migrate.set_defaults(func=cmd_migrate)
+
+    p_model = subparsers.add_parser(
+        "model", help="配置 OpenAI 兼容模型接口（地址 / Key / 模型）"
+    )
+    p_model.set_defaults(func=cmd_model_show)
+    model_sub = p_model.add_subparsers(dest="action")
+    p_model_show = model_sub.add_parser("show", help="显示当前配置（默认）")
+    p_model_show.set_defaults(func=cmd_model_show)
+
+    p_model_list = model_sub.add_parser("list", help="拉取接口支持的模型列表")
+    p_model_list.add_argument("--base-url", help="接口地址，缺省用已保存的")
+    p_model_list.add_argument("--api-key", help="API Key，缺省用已保存的")
+    p_model_list.set_defaults(func=cmd_model_list)
+
+    p_model_set = model_sub.add_parser("set", help="保存地址 / Key / 模型")
+    p_model_set.add_argument("--base-url", help="接口地址，如 https://api.openai.com/v1")
+    p_model_set.add_argument("--api-key", help="API Key")
+    p_model_set.add_argument("--model", help="模型名；省略则拉列表交互选择")
+    p_model_set.set_defaults(func=cmd_model_set)
+
+    p_model_clear = model_sub.add_parser("clear", help="删除已保存的接口配置")
+    p_model_clear.set_defaults(func=cmd_model_clear)
 
     p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
     p_doctor.set_defaults(func=cmd_doctor)

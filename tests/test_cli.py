@@ -131,3 +131,109 @@ def test_parse_falls_back_to_legacy_path(tmp_path, monkeypatch, capsys):
     args.func(args)
 
     assert "2026-11-30" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 大模型接口子命令
+
+
+def _clear_api_env(monkeypatch):
+    """接口配置的测试一律从「没配过」开始，避免测试之间互相污染。"""
+    for key in ("SIFT_API_BASE_URL", "SIFT_API_KEY", "SIFT_API_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_model_without_subcommand_shows_config(monkeypatch, capsys):
+    from chatsift import api, cli
+
+    monkeypatch.setenv("SIFT_API_BASE_URL", "https://x/v1")
+    monkeypatch.setenv("SIFT_API_KEY", "sk-1234567890abcd")
+    monkeypatch.setenv("SIFT_API_MODEL", "gpt-4o-mini")
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["model"])
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "gpt-4o-mini" in out
+    assert "sk-…abcd" in out
+    assert "sk-1234567890abcd" not in out
+    assert api.current()["model"] == "gpt-4o-mini"
+
+
+def test_model_set_saves_with_explicit_model(tmp_path, monkeypatch, capsys):
+    from chatsift import api, cli
+
+    cfg = tmp_path / "config" / "chatsift" / ".env"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _clear_api_env(monkeypatch)
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["model", "set", "--base-url", "https://x/v1/chat/completions", "--api-key", "sk", "--model", "m1"]
+    )
+    args.func(args)
+
+    text = cfg.read_text(encoding="utf-8")
+    assert 'SIFT_API_MODEL="m1"' in text
+    assert 'SIFT_API_BASE_URL="https://x/v1/chat/completions"' in text
+    assert "已写入" in capsys.readouterr().out
+    assert api.current()["model"] == "m1"
+
+
+def test_model_set_fetches_and_prompts_for_model(tmp_path, monkeypatch, capsys):
+    from chatsift import api, cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _clear_api_env(monkeypatch)
+    monkeypatch.setattr(api, "list_models", lambda base, key: ["a", "b"])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["model", "set", "--base-url", "https://x/v1", "--api-key", "sk"])
+    args.func(args)
+
+    assert 'SIFT_API_MODEL="b"' in (tmp_path / "config" / "chatsift" / ".env").read_text(encoding="utf-8")
+
+
+def test_model_set_requires_credentials(monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli
+
+    _clear_api_env(monkeypatch)
+    parser = cli.build_parser()
+    args = parser.parse_args(["model", "set", "--model", "m"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert "地址与 Key" in str(excinfo.value)
+
+
+def test_model_list_prints_models(monkeypatch, capsys):
+    from chatsift import api, cli
+
+    monkeypatch.setenv("SIFT_API_BASE_URL", "https://x/v1")
+    monkeypatch.setenv("SIFT_API_KEY", "sk")
+    monkeypatch.setattr(api, "list_models", lambda base, key: ["a", "b"])
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["model", "list"])
+    args.func(args)
+
+    assert capsys.readouterr().out.splitlines() == ["a", "b"]
+
+
+def test_model_clear_removes_keys(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, config
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _clear_api_env(monkeypatch)
+    config.set_api_config("https://x/v1", "sk", "m")
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["model", "clear"])
+    args.func(args)
+
+    text = (tmp_path / "config" / "chatsift" / ".env").read_text(encoding="utf-8")
+    assert "SIFT_API_" not in text
+    assert "已清除" in capsys.readouterr().out

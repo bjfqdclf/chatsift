@@ -104,6 +104,61 @@ def _backup_config(path: Path, keep: int = 20) -> Path | None:
     return target
 
 
+def _render_env(key: str, value: str) -> str:
+    """渲染一行 ``KEY="值"``，转义引号与反斜杠，避免值里的符号破坏 .env。"""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{key}="{escaped}"'
+
+
+def update_env(values: dict[str, str] | None = None, *, remove: tuple[str, ...] = ()) -> Path:
+    """按需增删改用户级 .env 里的键，返回配置文件路径。
+
+    保留文件里的其他行与注释，已有键原地替换（顺序不变），缺的键追加到末尾；
+    ``remove`` 里的键整行删掉。写之前备份、写完权限 0600，并同步 ``os.environ``，
+    于是同一进程里后续读取立即生效。
+    """
+    config_file = user_config_path()
+    if not (values or remove) or (not config_file.is_file() and not values):
+        # 没有要写的值（例如对空配置执行 clear）：不必凭空造一个空文件
+        return config_file
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    _backup_config(config_file)
+
+    pending = dict(values or {})
+    dropped = set(remove)
+    lines: list[str] = []
+    if config_file.is_file():
+        for line in config_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                lines.append(line)
+                continue
+            key = stripped.partition("=")[0].strip()
+            if key in dropped:
+                continue
+            if key in pending:
+                lines.append(_render_env(key, pending.pop(key)))
+                continue
+            lines.append(line)
+
+    if pending:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(_render_env(key, value) for key, value in pending.items())
+
+    config_file.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+    try:
+        config_file.chmod(0o600)
+    except OSError:
+        pass
+
+    for key in dropped:
+        os.environ.pop(key, None)
+    for key, value in (values or {}).items():
+        os.environ[key] = value
+    return config_file
+
+
 def set_vault_path(path: str | Path) -> Path:
     """把 ``SIFT_VAULT`` 写进用户级 .env，返回配置文件路径。
 
@@ -111,28 +166,26 @@ def set_vault_path(path: str | Path) -> Path:
     进程的 ``os.environ``，于是同一进程里后续操作立即生效。
     """
     target = Path(path).expanduser().resolve()
-    config_file = user_config_path()
-    config_file.parent.mkdir(parents=True, exist_ok=True)
-    _backup_config(config_file)
+    return update_env({"SIFT_VAULT": str(target)})
 
-    lines = config_file.read_text(encoding="utf-8").splitlines() if config_file.is_file() else []
-    rendered = f'SIFT_VAULT="{target}"'
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        if stripped.partition("=")[0].strip() == "SIFT_VAULT":
-            lines[index] = rendered
-            break
-    else:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.append(rendered)
 
-    config_file.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
-    try:
-        config_file.chmod(0o600)
-    except OSError:
-        pass
-    os.environ["SIFT_VAULT"] = str(target)
-    return config_file
+# OpenAI 兼容接口的三项配置：地址 / Key / 模型。
+API_BASE_URL_ENV = "SIFT_API_BASE_URL"
+API_KEY_ENV = "SIFT_API_KEY"
+API_MODEL_ENV = "SIFT_API_MODEL"
+
+
+def set_api_config(base_url: str, api_key: str, model: str) -> Path:
+    """保存 OpenAI 兼容接口配置（写进用户级 .env，Key 只有本人可读）。"""
+    return update_env(
+        {
+            API_BASE_URL_ENV: base_url.strip(),
+            API_KEY_ENV: api_key.strip(),
+            API_MODEL_ENV: model.strip(),
+        }
+    )
+
+
+def clear_api_config() -> Path:
+    """删掉三项接口配置（其他键与注释都保留）。"""
+    return update_env(remove=(API_BASE_URL_ENV, API_KEY_ENV, API_MODEL_ENV))

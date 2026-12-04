@@ -174,10 +174,45 @@ def test_recent_notes_orders_newest_first(tmp_path):
     assert names == ["2026-11-30-b.md", "2026-11-15-c.md"]
 
 
-def test_collect_returns_eight_checks():
+def test_collect_returns_nine_checks():
     checks = status.collect()
-    assert len(checks) == 8
+    assert len(checks) == 9
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
+
+
+def test_check_api_ok_when_unset(monkeypatch):
+    monkeypatch.delenv("SIFT_API_BASE_URL", raising=False)
+    monkeypatch.delenv("SIFT_API_KEY", raising=False)
+    monkeypatch.delenv("SIFT_API_MODEL", raising=False)
+
+    check = status.check_api()
+
+    assert check.level == status.OK
+    assert "未配置" in check.title
+
+
+def test_check_api_warns_when_incomplete(monkeypatch):
+    monkeypatch.setenv("SIFT_API_BASE_URL", "https://x/v1")
+    monkeypatch.delenv("SIFT_API_KEY", raising=False)
+    monkeypatch.setenv("SIFT_API_MODEL", "m")
+
+    check = status.check_api()
+
+    assert check.level == status.WARN
+    assert "API Key" in check.detail
+
+
+def test_check_api_reports_model_and_masks_key(monkeypatch):
+    monkeypatch.setenv("SIFT_API_BASE_URL", "https://x/v1")
+    monkeypatch.setenv("SIFT_API_KEY", "sk-1234567890abcd")
+    monkeypatch.setenv("SIFT_API_MODEL", "gpt-4o-mini")
+
+    check = status.check_api()
+
+    assert check.level == status.OK
+    assert "gpt-4o-mini" in check.title
+    assert "sk-1234567890abcd" not in check.detail
+    assert "sk-…abcd" in check.detail
 
 
 def test_check_agents_ok_when_both_installed(monkeypatch):
