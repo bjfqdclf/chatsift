@@ -1,0 +1,475 @@
+"""SiftWiki 本地索引：把编译层页面读进内存，提供词法检索与双链查询。
+
+只读：不写文件、不调模型、不依赖 MCP，供 ``sift mcp`` 以及其他前端复用。
+
+页面布局由 ``compile.py`` 保证：
+
+```text
+SiftWiki/
+├── concepts/*.md
+├── skills/*.md
+├── index.md        # 跳过
+└── log.md          # 跳过
+```
+
+frontmatter 至少含 ``title`` / ``type`` / ``updated``，正文用 ``## 一句话`` /
+``## 要点`` / ``## 常见问题`` 组织，页间以 ``[[页面名]]`` 互链。
+
+检索是纯词法的：标签精确匹配、标题 / 路径 / 正文子串、中文二元组兜底。
+不引入向量库，也不额外调用任何模型。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+
+from chatsift.parse import parse_frontmatter
+from chatsift.vault import compiled_dir
+
+ALLOWED_PREFIXES = ("concepts/", "skills/")
+SKIP_FILES = {"index.md", "log.md"}
+BACKUP_DIR = ".backups"
+
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+_SPLIT_RE = re.compile(r"[\s,，、;；]+")
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+
+KIND_ALIASES = {
+    "concept": "concept",
+    "concepts": "concept",
+    "概念": "concept",
+    "skill": "skill",
+    "skills": "skill",
+    "技能": "skill",
+    "other": "other",
+    "其他": "other",
+}
+
+MAX_SNIPPET_WIDTH = 60
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+
+def wiki_root() -> Path:
+    """编译层根目录：``SIFT_WIKI_DIR`` 优先，否则 ``$SIFT_VAULT/SiftWiki``。"""
+    raw = os.getenv("SIFT_WIKI_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return compiled_dir()
+
+
+# ---------------------------------------------------------------------------
+# 数据结构
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Page:
+    """一页编译结果。"""
+
+    relative: str
+    title: str
+    kind: str
+    tags: tuple[str, ...]
+    updated: str
+    sources: tuple[str, ...]
+    text: str
+    body: str
+    links: tuple[str, ...]
+
+    @property
+    def stem(self) -> str:
+        return Path(self.relative).stem
+
+    @property
+    def folder(self) -> str:
+        return str(Path(self.relative).parent).replace("\\", "/")
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """一条检索结果。"""
+
+    relative: str
+    title: str
+    kind: str
+    tags: tuple[str, ...]
+    updated: str
+    score: int
+    snippet: str
+
+
+@dataclass(frozen=True)
+class Links:
+    """一页的关系网：出链 / 反链 / 来源日页。"""
+
+    page: Page
+    out: tuple[Page, ...] = ()
+    back: tuple[Page, ...] = ()
+    sources: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Stats:
+    """索引概览。"""
+
+    total: int
+    concepts: int
+    skills: int
+    tags: tuple[tuple[str, int], ...] = ()
+    latest: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 工具函数
+# ---------------------------------------------------------------------------
+
+
+def _norm(value: str) -> str:
+    return value.strip().lower().lstrip("#")
+
+
+def _norm_kind(value: object) -> str:
+    return KIND_ALIASES.get(str(value or "").strip().lower(), "")
+
+
+def _as_tuple(value: object) -> tuple[str, ...]:
+    """frontmatter 里的 tags / sources 可能是列表，也可能是逗号分隔字符串。"""
+    if isinstance(value, list):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    if isinstance(value, str) and value.strip():
+        return tuple(part.strip() for part in _SPLIT_RE.split(value) if part.strip())
+    return ()
+
+
+def _bigrams(text: str) -> tuple[str, ...]:
+    """中文按字符二元组切；英文 / 数字按词切。返回去重后的片段。"""
+    text = _norm(text)
+    grams: list[str] = []
+    for token in _SPLIT_RE.split(text):
+        if not token:
+            continue
+        if _CJK_RE.search(token):
+            chars = [c for c in token if not c.isspace()]
+            grams.extend(chars[i] + chars[i + 1] for i in range(len(chars) - 1))
+        elif len(token) > 1:
+            grams.append(token)
+    return tuple(dict.fromkeys(grams))
+
+
+def _snippet(body: str, needles: list[str], width: int = MAX_SNIPPET_WIDTH) -> str:
+    """取命中位置前后一段，避免把整页塞给模型。"""
+    flat = re.sub(r"\s+", " ", body).strip()
+    if not flat:
+        return ""
+    lower = flat.lower()
+    pos = -1
+    for needle in needles:
+        if not needle:
+            continue
+        pos = lower.find(needle.lower())
+        if pos >= 0:
+            break
+    if pos < 0:
+        return flat[: width * 2] + ("…" if len(flat) > width * 2 else "")
+    start = max(0, pos - width)
+    end = min(len(flat), pos + width)
+    text = flat[start:end].strip()
+    return ("…" if start > 0 else "") + text + ("…" if end < len(flat) else "")
+
+
+# ---------------------------------------------------------------------------
+# 索引
+# ---------------------------------------------------------------------------
+
+
+class WikiIndex:
+    """编译层页面的内存索引，按 mtime 增量刷新。"""
+
+    def __init__(self, root: Path | None = None):
+        self._root = Path(root) if root is not None else None
+        self._pages: dict[str, Page] = {}
+        self._files: dict[str, tuple[float, int]] = {}
+
+    @property
+    def root(self) -> Path:
+        if self._root is None:
+            self._root = wiki_root()
+        return self._root
+
+    # -- 刷新 ---------------------------------------------------------
+
+    def _scan(self) -> dict[str, tuple[float, int]]:
+        root = self.root
+        if not root.is_dir():
+            return {}
+        found: dict[str, tuple[float, int]] = {}
+        for path in root.rglob("*.md"):
+            try:
+                relative = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if relative.startswith(f"{BACKUP_DIR}/") or relative in SKIP_FILES:
+                continue
+            if not relative.startswith(ALLOWED_PREFIXES):
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            found[relative] = (stat.st_mtime, stat.st_size)
+        return found
+
+    def refresh(self) -> None:
+        """stat 一遍目录，只重读新增或改动的页面。"""
+        found = self._scan()
+        for relative in list(self._pages):
+            if relative not in found:
+                self._pages.pop(relative, None)
+        for relative, stamp in found.items():
+            if self._files.get(relative) == stamp and relative in self._pages:
+                continue
+            page = self._load(relative)
+            if page is None:
+                self._pages.pop(relative, None)
+            else:
+                self._pages[relative] = page
+        self._files = found
+
+    def _load(self, relative: str) -> Page | None:
+        path = self.root / relative
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        meta, body = parse_frontmatter(text)
+        kind = _norm_kind(meta.get("type")) or "other"
+        title = str(meta.get("title") or Path(relative).stem).strip()
+        links = tuple(
+            dict.fromkeys(match.group(1).strip() for match in _WIKILINK_RE.finditer(text))
+        )
+        return Page(
+            relative=relative,
+            title=title,
+            kind=kind,
+            tags=_as_tuple(meta.get("tags")),
+            updated=str(meta.get("updated") or "").strip(),
+            sources=_as_tuple(meta.get("sources")),
+            text=text,
+            body=body,
+            links=tuple(link for link in links if link),
+        )
+
+    # -- 查询 ---------------------------------------------------------
+
+    def pages(self) -> list[Page]:
+        self.refresh()
+        return sorted(self._pages.values(), key=lambda page: page.relative)
+
+    def get(self, ref: str) -> Page | None:
+        """按 ``concepts/x.md``、``x`` 或 ``[[x]]`` 取页；越界或不存在返回 None。"""
+        self.refresh()
+        key = _clean_ref(ref)
+        if not key:
+            return None
+        if key in self._pages:
+            return self._pages[key]
+        # 只给文件名时：先按 stem，再按标题；多条同名时优先 concepts/。
+        wanted = Path(key).stem.lower()
+        candidates = [
+            page
+            for page in self._pages.values()
+            if page.stem.lower() == wanted or page.title.lower() == wanted
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda page: (page.kind != "concept", page.kind != "skill", page.relative))
+        return candidates[0]
+
+    def listing(self, *, kind: str | None = None, tag: str | None = None) -> list[Page]:
+        self.refresh()
+        kind_filter = _norm_kind(kind) if kind else ""
+        tag_filter = _norm(tag) if tag else ""
+        result = []
+        for page in self._pages.values():
+            if kind_filter and page.kind != kind_filter:
+                continue
+            if tag_filter and tag_filter not in {_norm(t) for t in page.tags}:
+                continue
+            result.append(page)
+        return sorted(result, key=lambda page: (page.kind, page.relative))
+
+    def search(
+        self,
+        query: str,
+        *,
+        tags: list[str] | None = None,
+        kind: str | None = None,
+        limit: int = 8,
+    ) -> list[SearchHit]:
+        """词法检索：标签 > 标题 > 路径 > 正文，中文用二元组兜底。"""
+        self.refresh()
+        raw = (query or "").strip()
+        if not raw:
+            return []
+        normalized = _norm(raw)
+        terms = [term for term in _SPLIT_RE.split(normalized) if term]
+        terms = list(dict.fromkeys([normalized, *terms]))
+        grams = _bigrams(normalized)
+        tag_filter = {_norm(tag) for tag in (tags or []) if tag}
+        kind_filter = _norm_kind(kind) if kind else ""
+
+        hits: list[SearchHit] = []
+        for page in self._pages.values():
+            if kind_filter and page.kind != kind_filter:
+                continue
+            page_tags = {_norm(tag) for tag in page.tags}
+            if tag_filter and not (tag_filter & page_tags):
+                continue
+            title = page.title.lower()
+            relative = page.relative.lower()
+            body = page.body.lower()
+            tag_text = " ".join(page_tags)
+
+            score = 0
+            for term in terms:
+                if term in page_tags:
+                    score += 8
+                elif tag_text and (term in tag_text or tag_text in term):
+                    score += 3
+                if term in title:
+                    score += 6
+                if term in relative:
+                    score += 3
+                if term in body:
+                    score += 2 + min(body.count(term) - 1, 3)
+
+            if grams:
+                gram_score = 0
+                for gram in grams:
+                    if gram in title:
+                        gram_score += 2
+                    elif gram in body or gram in tag_text:
+                        gram_score += 1
+                score += min(gram_score, 8)
+
+            if score <= 0:
+                continue
+            hits.append(
+                SearchHit(
+                    relative=page.relative,
+                    title=page.title,
+                    kind=page.kind,
+                    tags=page.tags,
+                    updated=page.updated,
+                    score=score,
+                    snippet=_snippet(page.body, [normalized, *terms, *grams]),
+                )
+            )
+
+        hits.sort(key=lambda hit: (-hit.score, hit.relative))
+        return hits[: max(1, min(limit, 50))]
+
+    def links(self, ref: str) -> Links | None:
+        """一页的出链、反链与来源日页；页面不存在返回 None。"""
+        page = self.get(ref)
+        if page is None:
+            return None
+        out: list[Page] = []
+        missing: list[str] = []
+        for link in page.links:
+            target = self.get(link)
+            if target is not None and target.relative != page.relative:
+                out.append(target)
+            elif target is None:
+                missing.append(link)
+
+        wanted = page.stem.lower()
+        back = sorted(
+            (
+                candidate
+                for candidate in self._pages.values()
+                if candidate.relative != page.relative
+                and any(link.split("/")[-1].lower() == wanted for link in candidate.links)
+            ),
+            key=lambda candidate: candidate.relative,
+        )
+        return Links(
+            page=page,
+            out=tuple(dict.fromkeys(out)),
+            back=tuple(back),
+            sources=page.sources,
+            missing=tuple(dict.fromkeys(missing)),
+        )
+
+    def recent(
+        self,
+        *,
+        days: int = 7,
+        limit: int = 20,
+        today: date | None = None,
+    ) -> list[Page]:
+        """最近 ``days`` 天内更新的页面，新的在前。"""
+        self.refresh()
+        anchor = today or date.today()
+        earliest = anchor - timedelta(days=max(days, 0))
+        fresh: list[tuple[date, Page]] = []
+        for page in self._pages.values():
+            try:
+                stamp = date.fromisoformat(page.updated[:10])
+            except (ValueError, TypeError):
+                continue
+            if stamp >= earliest:
+                fresh.append((stamp, page))
+        fresh.sort(key=lambda item: (item[0], item[1].relative), reverse=True)
+        return [page for _, page in fresh[: max(1, limit)]]
+
+    def stats(self) -> Stats:
+        """页数、类型分布、标签频次与最新更新日。"""
+        self.refresh()
+        pages = list(self._pages.values())
+        concepts = sum(1 for page in pages if page.kind == "concept")
+        skills = sum(1 for page in pages if page.kind == "skill")
+        counter: dict[str, int] = {}
+        for page in pages:
+            for tag in page.tags:
+                key = tag.lstrip("#")
+                if key:
+                    counter[key] = counter.get(key, 0) + 1
+        tags = tuple(sorted(counter.items(), key=lambda item: (-item[1], item[0])))
+        latest = max((page.updated for page in pages if page.updated), default="")
+        return Stats(
+            total=len(pages),
+            concepts=concepts,
+            skills=skills,
+            tags=tags,
+            latest=latest,
+        )
+
+
+def _clean_ref(ref: str) -> str:
+    """把用户 / 模型给的各种写法收敛成索引里的相对路径。"""
+    text = (ref or "").strip()
+    if not text:
+        return ""
+    if text.startswith("[[") and text.endswith("]]"):
+        text = text[2:-2]
+    text = text.split("|", 1)[0].split("#", 1)[0].strip()
+    if text.startswith("SiftWiki/"):
+        text = text[len("SiftWiki/") :]
+    text = text.lstrip("/")
+    if not text:
+        return ""
+    if ".." in Path(text).parts:
+        return ""
+    if not text.endswith(".md"):
+        text += ".md"
+    return text
