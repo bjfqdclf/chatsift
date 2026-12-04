@@ -33,7 +33,7 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 - **零额外成本**：不调用第二个模型，不产生额外 API 费用，总结用的是你已经在付费的那个会话。
 - **不扫盘**：不遍历、不加载会话文件，只在 Stop 事件里读 agent 主动交过来的那句总结。
 - **结构化而非散文**：固定八个板块、一行一条、字段名固定，既能人读，也能被脚本解析。
-- **一处沉淀，多工具汇聚**：Claude Code、Codex 的总结写进同一个 Obsidian 库，按 `日期-来源` 归档。
+- **一处沉淀，多工具汇聚**：Claude Code、Codex、OpenCode、Gemini CLI 的总结写进同一个 Obsidian 库，按 `日期-来源` 归档。
 - **提示词即 skill**：提示词按 `SKILL.md` + 片段组织，改一个板块只动一个文件，也能一键装进 agent 当斜杠命令用。
 - **配置幂等**：`setup-hooks` / `setup-skills` 自动合并进已有配置，不覆盖第三方 hook，写盘前备份。
 - **可补跑**：某天漏了或格式旧了，拿当天真实记录重跑即可，不需要重新对话。
@@ -42,14 +42,14 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
-│  Claude Code / Codex 会话                                    │
+│  Claude Code / Codex / OpenCode / Gemini CLI 会话            │
 │                                                              │
 │   用户：总结今天        ← 提示词来自 sift prompt             │
 │        │                   或 /sift-daily-summary 斜杠命令   │
 │        ▼                                                     │
 │   agent 用自己的模型输出结构化总结（八板块 + YAML）          │
 └────────────────────────────┬─────────────────────────────────┘
-                             │ Stop hook（每轮回复结束都会触发）
+                             │ hook：Stop / AfterAgent / session.idle
                              ▼
 ┌──────────────────────────────────────────────────────────────┐
 │  sift hook                                                   │
@@ -124,17 +124,23 @@ echo 'SIFT_VAULT="$HOME/Documents/我的知识库"' > ~/.config/chatsift/.env
 
 ```bash
 uv run sift setup-hooks --dry-run   # 先看清楚会改什么
-uv run sift setup-hooks             # 写入 Claude Code + Codex
+uv run sift setup-hooks             # 写入 Claude Code / Codex / OpenCode / Gemini CLI
 ```
 
 它会自动合并进已有配置、保留第三方 hook、写前备份。
 
 > **Codex 用户注意**：Codex 的 hook 有信任机制，首次写入后需要重启 `codex`，在 `/hooks` 界面里信任 sift hook，否则不会执行。
+>
+> **OpenCode 用户注意**：OpenCode 没有 shell hook，`setup-hooks` 会在 `~/.config/opencode/plugins/chatsift-hook.js`
+> 写一个自动加载的插件，监听 `session.idle`，把最后一轮助手回复交给 `sift hook`。
+>
+> **Gemini CLI 用户注意**：hook 写在 `~/.gemini/settings.json` 的 `hooks.AfterAgent`，和已有 hook 合并。
 
 ### 3. 安装 skill（省掉手动粘提示词）
 
 ```bash
-uv run sift setup-skills
+uv run sift setup-skills            # 默认装到四个 agent
+uv run sift setup-skills --opencode --gemini   # 也可以只装其中几个
 ```
 
 装完就可以直接在 agent 里输入：
@@ -312,6 +318,8 @@ sift doctor
 ```bash
 sift summarize --source claude            # 今天，Claude Code
 sift summarize --source codex --date 2026-11-30
+sift summarize --source opencode          # 用 OpenCode 跑
+sift summarize --source gemini            # 用 Gemini CLI 跑
 sift summarize --source claude --model haiku --timeout 600
 sift summarize --source codex --no-write  # 只跑一遍不写盘，调提示词时用
 ```
@@ -321,12 +329,14 @@ sift summarize --source codex --no-write  # 只跑一遍不写盘，调提示词
 1. **读素材**：按时间戳提取当天该 agent 的会话记录，去掉系统注入与附件占位，按消息 id 去重，
    单条截断（用户 1200 字 / 助手 500 字），总量超过 10 万字符停止；
 2. **拼提示词**：内置 skill 正文 + 当天素材；
-3. **调 agent**：`claude -p`（默认 `sonnet`）或 `codex exec`（默认用 `config.toml` 的模型），
-   提示词走 stdin，不占命令行参数；
+3. **调 agent**：`claude -p`（默认 `sonnet`）、`codex exec`（默认用 `config.toml` 的模型）、
+   `opencode run --format json --agent plan`、`gemini -p ... --output-format json --approval-mode plan`；
+   `claude` / `codex` 的提示词走 stdin，`opencode` / `gemini` 走位置参数；
 4. **校验并落盘**：去掉整体包裹的代码围栏、补齐 frontmatter 结束符、校正 `date` / `source`，
    确认是总结才写入 `Daily/`，否则把原文存到临时文件并报错。
 
-模型可以用环境变量改，不必每次带参数：`SIFT_CLAUDE_MODEL` / `SIFT_CODEX_MODEL`。
+模型可以用环境变量改，不必每次带参数：`SIFT_CLAUDE_MODEL` / `SIFT_CODEX_MODEL` /
+`SIFT_OPENCODE_MODEL` / `SIFT_GEMINI_MODEL`。
 
 > ⚠️ 立即总结是**唯一会读会话文件**的路径（必须把当天对话喂给新会话）。日常的 hook 链路
 > 依然不扫盘。两条路写的是同一个文件，重复跑就是覆盖，后写的生效。
@@ -337,7 +347,9 @@ sift summarize --source codex --no-write  # 只跑一遍不写盘，调提示词
 |------|------|-------|------|
 | Claude Code | `~/.claude/settings.json` | `~/.claude/skills/` | ✅ 已验证 |
 | Codex | `~/.codex/hooks.json` | `~/.codex/skills/` | ✅ 已验证（需手动信任 hook） |
-| 其他（Cursor / Gemini CLI …） | — | — | 计划中，格式识别是通用的 |
+| OpenCode | `~/.config/opencode/plugins/chatsift-hook.js` | `~/.config/opencode/skills/` | ✅ 已验证（插件监听 `session.idle`） |
+| Gemini CLI | `~/.gemini/settings.json`（`hooks.AfterAgent`） | `~/.gemini/skills/` | ✅ 格式已按 CLI 文档对齐 |
+| 其他（Cursor …） | — | — | 计划中，格式识别是通用的 |
 
 ## 汇总（sift digest）
 
@@ -461,9 +473,9 @@ projects:
 | `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile]` | 一条龙：汇总 + 编译 |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
-| `sift hook [--source <名>]` | 作为 agent 的 Stop hook：识别并写入总结 |
-| `sift setup-hooks [--claude] [--codex] [--dry-run] [--remove]` | 把 hook 合并进 agent 配置（含备份） |
-| `sift setup-skills [--claude] [--codex] [--dry-run] [--remove]` | 把 skill 安装到 agent 的 skills 目录 |
+| `sift hook [--source <名>]` | 作为 agent 的 Stop / AfterAgent hook：识别并写入总结 |
+| `sift setup-hooks [--claude] [--codex] [--opencode] [--gemini] [--dry-run] [--remove]` | 把 hook 合并进 agent 配置（含备份） |
+| `sift setup-skills [--claude] [--codex] [--opencode] [--gemini] [--dry-run] [--remove]` | 把 skill 安装到 agent 的 skills 目录 |
 | `sift skills list` | 列出内置 skill |
 | `sift skills show <名>` | 打印某个 skill 渲染后的完整内容 |
 | `sift parse <路径> [--date] [--source] [--json]` | 把笔记解析回结构化数据 |
@@ -600,18 +612,20 @@ src/chatsift/
 
 **需要额外配置 API Key 吗？**
 不需要。总结用的是 agent 自己的模型，ChatSift 不调用任何模型——`sift summarize` 只是把提示词交给
-`claude` / `codex` 命令行，用的还是你已登录的凭据。
+`claude` / `codex` / `opencode` / `gemini` 命令行，用的还是你已登录的凭据。
 
 **「总结今天」跑很久是什么情况？**
 素材大、输出长，几分钟是正常的（实测 4.5 万字符素材约 80 秒）。默认超时 900 秒，可用 `--timeout` 调；
 超时会把子进程杀掉，不会写出半成品笔记。
 
 **立即总结会不会把刚写的笔记又读进去？**
-不会。`codex exec` 用 `--ephemeral`，不落自己的会话文件；并按时段与消息 id 去重，重复跑结果稳定。
+不会。`codex exec` 用 `--ephemeral`，不落自己的会话文件；`opencode` 的总结会话标题固定为
+`sift-summarize`，采集时跳过；`gemini` 的提示词末尾带内部标记，采集时整段跳过。
+再按时段与消息 id 去重，重复跑结果稳定。
 
 **一个来源都没检测到 / 提示「没有找到 claude 命令」？**
-界面只会列出装了命令行的 agent。装好 `claude` 或 `codex` 后重开 `sift`；不装也能用「生成提示词」
-把提示词复制到任意 agent 里自己粘。
+界面只会列出装了命令行的 agent。装好 `claude`、`codex`、`opencode` 或 `gemini` 后重开 `sift`；
+不装也能用「生成提示词」把提示词复制到任意 agent 里自己粘。
 
 **全局安装后 `sift doctor` 说 SIFT_VAULT 未设置？**
 配置只从项目 `.env` 和 `~/.config/chatsift/.env` 读，不读当前目录的 `.env`。
@@ -621,7 +635,7 @@ src/chatsift/
 环境变量优先级最高。如果你在 shell 里 `export SIFT_VAULT=...` 了，那个值会盖过配置文件；
 `sift` 的设置页会显示当前值「来自哪儿」，来自「环境变量」时就说明是这种情况。
 
-**配了大模型接口，为什么总结还是 claude / codex 做的？**
+**配了大模型接口，为什么总结还是 claude / codex / opencode / gemini 做的？**
 目前先把配置做好：地址、Key、模型列表拉取与选择，保存后还会自动测一次连接。
 每个 agent 的当天总结仍交给它自己，这个模型留给之后的「把多份总结再整体总结一次」。
 也可以不走界面，直接存配置：
@@ -639,6 +653,14 @@ sift model clear  # 删掉这三项
 
 **Codex 那边没反应？**
 先确认在 `/hooks` 界面信任了 sift hook —— Codex 的信任是人工的。
+
+**OpenCode 那边没反应？**
+确认 `~/.config/opencode/plugins/chatsift-hook.js` 存在且 `sift doctor` 显示已配置；
+插件在每轮 `session.idle` 时调用 `sift hook`，标题以 `sift-summarize` 开头的会跳过（避免自我污染）。
+
+**Gemini CLI 那边没反应？**
+确认 `~/.gemini/settings.json` 的 `hooks.AfterAgent` 里有 sift 条目（`sift doctor` 会检查）；
+Gemini 的 hook 超时单位是毫秒，默认给了 60 秒。若 CLI 本身报账号/客户端错误，hook 自然也不会触发。
 
 ## 文档
 

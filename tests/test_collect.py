@@ -195,3 +195,168 @@ def test_materials_describe_is_one_line(tmp_path):
     line = materials.describe()
     assert "2026-11-30" in line and "字符" in line
     assert "\n" not in line
+
+
+def _epoch_ms(day, hour=10, minute=0):
+    from datetime import datetime
+
+    from chatsift.collect import TZ
+
+    return int(datetime(day.year, day.month, day.day, hour, minute, tzinfo=TZ).timestamp() * 1000)
+
+
+def _opencode_db(root, day):
+    import json
+    import sqlite3
+
+    root.mkdir(parents=True, exist_ok=True)
+    db = root / "opencode.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT);
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+            time_created INTEGER, data TEXT
+        );
+        CREATE TABLE session_part (
+            message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+            time_created INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal)
+        );
+        """
+    )
+    conn.execute("INSERT INTO session_v2 VALUES (?, ?)", ("ses_a", "正常会话"))
+    conn.execute("INSERT INTO session_v2 VALUES (?, ?)", ("ses_sift", "sift-summarize"))
+    ts = _epoch_ms(day)
+    conn.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+        ("msg_u1", "ses_a", "user", ts, json.dumps({"text": "今天的提问"}, ensure_ascii=False)),
+    )
+    conn.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+        ("msg_a1", "ses_a", "assistant", ts + 1000, json.dumps({"content": []})),
+    )
+    conn.execute(
+        "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?)",
+        ("msg_a1", "ses_a", 0, "text", ts + 1000, json.dumps({"type": "text", "text": "今天的回答"}, ensure_ascii=False)),
+    )
+    conn.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+        ("msg_u2", "ses_sift", "user", ts + 2000, json.dumps({"text": "sift 自己的素材"}, ensure_ascii=False)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_extract_opencode_reads_sqlite_and_skips_internal_session(tmp_path):
+    _opencode_db(tmp_path, DAY)
+
+    materials = collect.extract("opencode", DAY, root=tmp_path)
+
+    assert "今天的提问" in materials.text
+    assert "今天的回答" in materials.text
+    assert "sift 自己的素材" not in materials.text
+    assert materials.files == 1
+    assert materials.user_messages == 1
+    assert materials.assistant_messages == 1
+
+
+def test_extract_gemini_reads_session_json(tmp_path):
+    import json
+    import os
+
+    from chatsift.collect import TZ
+
+    chats = tmp_path / "tmp" / "proj" / "chats"
+    chats.mkdir(parents=True)
+    path = chats / "session-2026-11-30T10-00-abc.json"
+    path.write_text(
+        json.dumps(
+            {
+                "sessionId": "s1",
+                "messages": [
+                    {
+                        "id": "m1",
+                        "timestamp": "2026-11-30T02:00:00.000Z",
+                        "type": "user",
+                        "content": [{"text": "Gemini 的问题"}],
+                    },
+                    {
+                        "id": "m2",
+                        "timestamp": "2026-11-30T02:00:05.000Z",
+                        "type": "gemini",
+                        "content": "Gemini 的回答",
+                    },
+                    {
+                        "id": "m3",
+                        "timestamp": "2026-11-29T02:00:00.000Z",
+                        "type": "user",
+                        "content": "昨天的话",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    from datetime import datetime
+
+    stamp = datetime(DAY.year, DAY.month, DAY.day, 12, tzinfo=TZ).timestamp()
+    os.utime(path, (stamp, stamp))
+
+    materials = collect.extract("gemini", DAY, root=tmp_path)
+
+    assert "Gemini 的问题" in materials.text
+    assert "Gemini 的回答" in materials.text
+    assert "昨天的话" not in materials.text
+    assert materials.files == 1
+
+
+def test_source_root_supports_four_agents():
+    for source in ("claude", "codex", "opencode", "gemini"):
+        assert collect.source_root(source)
+
+
+def test_extract_gemini_skips_sift_own_summary_session(tmp_path):
+    import json
+    import os
+
+    from chatsift.collect import TZ
+
+    chats = tmp_path / "tmp" / "proj" / "chats"
+    chats.mkdir(parents=True)
+    path = chats / "session-2026-11-30T09-00-internal.json"
+    path.write_text(
+        json.dumps(
+            {
+                "sessionId": "internal",
+                "messages": [
+                    {
+                        "id": "m1",
+                        "timestamp": "2026-11-30T02:00:00.000Z",
+                        "type": "user",
+                        "content": [
+                            {"text": "总结素材\n\n<!-- chatsift-summarize -->"}
+                        ],
+                    },
+                    {
+                        "id": "m2",
+                        "timestamp": "2026-11-30T02:00:05.000Z",
+                        "type": "gemini",
+                        "content": "这是 sift 自己生成的总结",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    from datetime import datetime
+
+    stamp = datetime(DAY.year, DAY.month, DAY.day, 12, tzinfo=TZ).timestamp()
+    os.utime(path, (stamp, stamp))
+
+    materials = collect.extract("gemini", DAY, root=tmp_path)
+
+    assert materials.text == ""
+    assert materials.files == 0

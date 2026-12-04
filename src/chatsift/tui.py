@@ -33,21 +33,39 @@ from chatsift.hook import today
 from chatsift.hook_setup import configure, resolve_sift_command
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner, spin
-from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, install, render_body
+from chatsift.skills import (
+    CLAUDE_SKILLS,
+    CODEX_SKILLS,
+    GEMINI_SKILLS,
+    OPENCODE_SKILLS,
+    install,
+    render_body,
+)
 from chatsift.vault import iter_notes, note_label
 
 DEFAULT_SKILL = "sift-daily-summary"
 
-# 用来猜「你装了哪些 agent」，找不到就退回常见两项
+# 用来猜「你装了哪些 agent」，找不到就退回常见几项
 SOURCE_MARKERS: tuple[tuple[str, Path], ...] = (
     ("claude", Path.home() / ".claude"),
     ("codex", Path.home() / ".codex"),
     ("opencode", Path.home() / ".local" / "share" / "opencode"),
+    ("gemini", Path.home() / ".gemini"),
 )
 
 AGENT_TARGETS = {
     "claude": CLAUDE_SKILLS,
     "codex": CODEX_SKILLS,
+    "opencode": OPENCODE_SKILLS,
+    "gemini": GEMINI_SKILLS,
+}
+
+AGENT_KEYS = ("claude", "codex", "opencode", "gemini")
+AGENT_LABELS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "opencode": "OpenCode",
+    "gemini": "Gemini CLI",
 }
 
 
@@ -411,7 +429,7 @@ def page(text: str) -> None:
 
 def detect_sources() -> list[str]:
     found = [name for name, path in SOURCE_MARKERS if path.exists()]
-    return found or ["claude", "codex"]
+    return found or list(AGENT_KEYS)
 
 
 def pick_source() -> str | None:
@@ -483,11 +501,14 @@ def note_paths() -> list[Path]:
 
 
 def pick_agent() -> set[str] | None:
-    options = ["两个都做（Claude Code + Codex）", "只做 Claude Code", "只做 Codex"]
+    labels = " + ".join(AGENT_LABELS[key] for key in AGENT_KEYS)
+    options = [f"全部（{labels}）"] + [f"只做 {AGENT_LABELS[key]}" for key in AGENT_KEYS]
     index = choose_from(options, "目标")
     if index is None:
         return None
-    return ({"claude", "codex"}, {"claude"}, {"codex"})[index]
+    if index == 0:
+        return set(AGENT_KEYS)
+    return {AGENT_KEYS[index - 1]}
 
 
 # ---------------------------------------------------------------- 各个动作
@@ -851,8 +872,8 @@ def action_uninstall() -> None:
     """卸载 sift 写进 agent 的那部分：hook + skill。笔记与配置一律不动。"""
     print()
     print("  即将移除：")
-    print("    · Claude Code 与 Codex 的 sift hook")
-    print("    · Claude Code 与 Codex 的 sift-daily-summary skill")
+    print("    · Claude Code、Codex、OpenCode 与 Gemini CLI 的 sift hook")
+    print("    · 四个 agent 的 sift-daily-summary skill")
     print()
     print("  会保留：Obsidian 笔记、~/.config/chatsift/.env、sift 命令本身")
     print()
@@ -860,7 +881,7 @@ def action_uninstall() -> None:
         print("  已取消。")
         return
 
-    agents = {"claude", "codex"}
+    agents = set(AGENT_KEYS)
     lines = configure(agents, None, True, False)
     lines += install(agents, remove=True)
 

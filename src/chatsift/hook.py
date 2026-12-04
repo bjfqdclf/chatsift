@@ -13,6 +13,8 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from chatsift.collect import GEMINI_INTERNAL_MARKER
+
 TZ = ZoneInfo("Asia/Shanghai")
 
 # 板块标题，用于识别「这是一份总结」。含 schema 2 的标题，并保留 v1 旧标题以兼容历史笔记
@@ -41,15 +43,32 @@ def today() -> date:
 
 
 def extract_summary(payload: dict) -> str | None:
-    """从 hook 输入 JSON 里取总结文本。优先 ``last_assistant_message``，回退读 transcript。"""
-    text = payload.get("last_assistant_message")
-    if isinstance(text, str) and text.strip():
-        return text.strip()
+    """从 hook 输入 JSON 里取总结文本。
+
+    兼容三家：
+
+    * Claude Code / Codex：``last_assistant_message``
+    * Gemini CLI ``AfterAgent``：``prompt_response``
+    * 兜底：读 ``transcript_path``
+    """
+    for key in ("last_assistant_message", "prompt_response"):
+        text = payload.get(key)
+        if isinstance(text, str) and text.strip():
+            return text.strip()
 
     transcript = payload.get("transcript_path")
     if isinstance(transcript, str):
         return last_assistant_from_transcript(transcript)
     return None
+
+
+def is_internal_run(payload: dict) -> bool:
+    """这轮是不是 sift 自己跑的 summarize（Gemini 的 AfterAgent 会带上原始 prompt）。
+
+    命中时 hook 直接跳过：避免 `sift summarize --source gemini --no-write` 被 hook 偷偷写盘。
+    """
+    prompt = payload.get("prompt")
+    return isinstance(prompt, str) and GEMINI_INTERNAL_MARKER in prompt
 
 
 def last_assistant_from_transcript(path: str) -> str | None:

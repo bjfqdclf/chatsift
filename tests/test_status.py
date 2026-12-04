@@ -176,7 +176,7 @@ def test_recent_notes_orders_newest_first(tmp_path):
 
 def test_collect_returns_ten_checks():
     checks = status.collect()
-    assert len(checks) == 10
+    assert len(checks) == 14
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -276,3 +276,10 @@ def test_check_summaries_counts_days_and_pages(tmp_path):
     assert "已汇总 2 天" in check.detail
     assert "编译 1 页" in check.detail
     assert "最近 2026-12-01" in check.detail
+
+
+def test_check_opencode_hook_detects_plugin(tmp_path):
+    plugin = tmp_path / "chatsift-hook.js"
+    plugin.write_text("// sift hook\n", encoding="utf-8")
+    assert status.check_opencode_hook(plugin).level == status.OK
+    assert status.check_opencode_hook(tmp_path / "missing.js").level == status.WARN

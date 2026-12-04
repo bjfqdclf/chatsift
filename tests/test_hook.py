@@ -6,6 +6,7 @@ from datetime import date
 from chatsift.hook import (
     assistant_text,
     extract_summary,
+    is_internal_run,
     is_summary,
     normalize_summary,
     parse_frontmatter,
@@ -159,3 +160,15 @@ def test_normalize_summary_keeps_wellformed_text_untouched():
 
 def test_normalize_summary_ignores_text_without_frontmatter():
     assert normalize_summary("## 今日完成\n- 完成：某事") == "## 今日完成\n- 完成：某事"
+
+
+def test_extract_summary_supports_gemini_prompt_response():
+    assert extract_summary({"prompt_response": "总结正文"}) == "总结正文"
+
+
+def test_is_internal_run_detects_gemini_marker():
+    from chatsift.collect import GEMINI_INTERNAL_MARKER
+
+    assert is_internal_run({"prompt": f"素材\n\n{GEMINI_INTERNAL_MARKER}"})
+    assert not is_internal_run({"prompt": "普通提问"})
+    assert not is_internal_run({})

@@ -10,7 +10,14 @@ from zoneinfo import ZoneInfo
 
 from chatsift import api, compile as wiki_compile, digest, status, summarize
 from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
-from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
+from chatsift.hook import (
+    extract_summary,
+    is_internal_run,
+    is_summary,
+    normalize_summary,
+    parse_frontmatter,
+    today,
+)
 from chatsift.hook_setup import configure
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner, spin
@@ -67,6 +74,10 @@ def cmd_hook(args: argparse.Namespace) -> None:
             # stdin 不是 JSON（直接管道传了总结文本），当作总结处理
             payload = {"last_assistant_message": raw}
 
+    if is_internal_run(payload):
+        # sift 自己跑的 summarize（Gemini headless 会触发 AfterAgent），跳过不写盘
+        return
+
     text = extract_summary(payload)
     if not text:
         return
@@ -83,16 +94,19 @@ def cmd_hook(args: argparse.Namespace) -> None:
     print(f"已写入 {path}", file=sys.stderr)
 
 
+def _selected_agents(args: argparse.Namespace) -> set[str]:
+    """--claude/--codex/--opencode/--gemini 都没给时，默认四个都做。"""
+    picked = {
+        key
+        for key in ("claude", "codex", "opencode", "gemini")
+        if getattr(args, key, False)
+    }
+    return picked or {"claude", "codex", "opencode", "gemini"}
+
+
 def cmd_setup_hooks(args: argparse.Namespace) -> None:
-    """把 sift hook 一键配置到 Claude Code / Codex 的 Stop hook。"""
-    if args.claude or args.codex:
-        agents = set()
-        if args.claude:
-            agents.add("claude")
-        if args.codex:
-            agents.add("codex")
-    else:
-        agents = {"claude", "codex"}
+    """把 sift hook 一键配置到 Claude Code / Codex / OpenCode / Gemini CLI。"""
+    agents = _selected_agents(args)
 
     for line in configure(agents, args.hook_command, args.remove, args.dry_run):
         print(line)
@@ -121,15 +135,8 @@ def cmd_skills_show(args: argparse.Namespace) -> None:
 
 
 def cmd_setup_skills(args: argparse.Namespace) -> None:
-    """把内置 skill 安装到 Claude Code / Codex 的 skills 目录。"""
-    if args.claude or args.codex:
-        agents = set()
-        if args.claude:
-            agents.add("claude")
-        if args.codex:
-            agents.add("codex")
-    else:
-        agents = {"claude", "codex"}
+    """把内置 skill 安装到 Claude Code / Codex / OpenCode / Gemini CLI。"""
+    agents = _selected_agents(args)
 
     for line in install(agents, remove=args.remove, dry_run=args.dry_run):
         print(line)
@@ -549,7 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=False)
 
     p_prompt = subparsers.add_parser("prompt", help="渲染某一天的总结提示词（供粘贴给 agent）")
-    p_prompt.add_argument("--source", required=True, help="来源名，如 codex / claude")
+    p_prompt.add_argument("--source", required=True, help="来源名，如 codex / claude / opencode / gemini")
     p_prompt.add_argument(
         "--date",
         type=valid_date,
@@ -567,7 +574,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument(
         "--source",
         default="claude",
-        help="用哪个 agent 总结（claude / codex），默认 claude",
+        help="用哪个 agent 总结（claude / codex / opencode / gemini），默认 claude",
     )
     p_sum.add_argument(
         "--date",
@@ -648,9 +655,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_hook.set_defaults(func=cmd_hook)
 
-    p_setup = subparsers.add_parser("setup-hooks", help="把 sift hook 一键配置到 Claude Code / Codex")
+    p_setup = subparsers.add_parser(
+        "setup-hooks", help="把 sift hook 一键配置到 Claude Code / Codex / OpenCode / Gemini CLI"
+    )
     p_setup.add_argument("--claude", action="store_true", help="只配置 Claude Code")
     p_setup.add_argument("--codex", action="store_true", help="只配置 Codex")
+    p_setup.add_argument("--opencode", action="store_true", help="只配置 OpenCode")
+    p_setup.add_argument("--gemini", action="store_true", help="只配置 Gemini CLI")
     # dest 必须不同于 "command"：那是子命令名，会被这里的默认值 None 覆盖
     p_setup.add_argument(
         "--command",
@@ -662,10 +673,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.set_defaults(func=cmd_setup_hooks)
 
     p_setup_skills = subparsers.add_parser(
-        "setup-skills", help="把 sift-daily-summary 等 skill 安装到 Claude Code / Codex"
+        "setup-skills",
+        help="把 sift-daily-summary 等 skill 安装到 Claude Code / Codex / OpenCode / Gemini CLI",
     )
     p_setup_skills.add_argument("--claude", action="store_true", help="只安装到 Claude Code")
     p_setup_skills.add_argument("--codex", action="store_true", help="只安装到 Codex")
+    p_setup_skills.add_argument("--opencode", action="store_true", help="只安装到 OpenCode")
+    p_setup_skills.add_argument("--gemini", action="store_true", help="只安装到 Gemini CLI")
     p_setup_skills.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_setup_skills.add_argument("--remove", action="store_true", help="卸载已安装的 skill")
     p_setup_skills.set_defaults(func=cmd_setup_skills)

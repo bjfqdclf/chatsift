@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -44,6 +45,7 @@ class Agent:
     executable: str
     default_model: str | None = None
     model_env: str = ""
+    stdin_prompt: bool = True
 
     def model(self, override: str | None = None) -> str | None:
         if override:
@@ -67,6 +69,22 @@ AGENTS: dict[str, Agent] = {
         executable="codex",
         default_model=None,  # 交给 ~/.codex/config.toml
         model_env="SIFT_CODEX_MODEL",
+    ),
+    "opencode": Agent(
+        key="opencode",
+        label="OpenCode",
+        executable="opencode",
+        default_model=None,  # 交给 opencode 自己的配置
+        model_env="SIFT_OPENCODE_MODEL",
+        stdin_prompt=False,  # 提示词作为位置参数
+    ),
+    "gemini": Agent(
+        key="gemini",
+        label="Gemini CLI",
+        executable="gemini",
+        default_model=None,  # 交给 gemini 自己的配置
+        model_env="SIFT_GEMINI_MODEL",
+        stdin_prompt=False,  # 提示词作为 -p 的参数
     ),
 }
 
@@ -101,8 +119,14 @@ def build_command(
     *,
     model: str | None = None,
     last_message_file: Path | None = None,
+    prompt: str | None = None,
+    workdir: Path | None = None,
 ) -> list[str]:
-    """拼出子进程命令；提示词一律从 stdin 传入，避免超长参数。"""
+    """拼出子进程命令。
+
+    ``claude`` / ``codex`` 从 stdin 读提示词；``opencode`` / ``gemini`` 只接受
+    位置参数，所以 ``prompt`` 会直接进命令行（素材上限 100k 字符，远低于 ARG_MAX）。
+    """
     agent = AGENTS.get(source)
     if not agent:
         raise SummarizeError(f"未知来源：{source}")
@@ -116,21 +140,56 @@ def build_command(
             cmd += ["--model", chosen]
         return cmd
 
+    if source == "codex":
+        cmd = [
+            exe,
+            "exec",
+            "--ephemeral",  # 不落自己的会话文件，免得被下次总结重复读到
+            "--skip-git-repo-check",
+            "-s",
+            "read-only",
+            "--color",
+            "never",
+        ]
+        if chosen:
+            cmd += ["-m", chosen]
+        if last_message_file:
+            cmd += ["-o", str(last_message_file)]
+        cmd.append("-")  # 从 stdin 读提示词
+        return cmd
+
+    if source == "opencode":
+        cmd = [
+            exe,
+            "run",
+            "--format",
+            "json",  # 逐行 JSON 事件，便于只取 text part
+            "--agent",
+            "plan",  # 只读，避免总结时改文件
+            "--title",
+            collect.OPENCODE_INTERNAL_TITLE,
+        ]
+        if workdir:
+            cmd += ["--dir", str(workdir)]
+        if chosen:
+            cmd += ["-m", chosen]
+        cmd.append(prompt or "")
+        return cmd
+
+    # gemini
     cmd = [
         exe,
-        "exec",
-        "--ephemeral",  # 不落自己的会话文件，免得被下次总结重复读到
-        "--skip-git-repo-check",
-        "-s",
-        "read-only",
-        "--color",
-        "never",
+        "-p",
+        # 末尾加标记，下次采集时据此跳过 sift 自己的总结会话（Gemini headless 会落盘）
+        f"{prompt or ''}\n\n{collect.GEMINI_INTERNAL_MARKER}",
+        "--output-format",
+        "json",
+        "--approval-mode",
+        "plan",  # 只读
+        "--skip-trust",  # 不弹工作区信任确认
     ]
     if chosen:
         cmd += ["-m", chosen]
-    if last_message_file:
-        cmd += ["-o", str(last_message_file)]
-    cmd.append("-")  # 从 stdin 读提示词
     return cmd
 
 
@@ -154,6 +213,51 @@ def _short(text: str, limit: int = 600) -> str:
     return text if len(text) <= limit else f"{text[:limit]}…"
 
 
+def final_text(source: str, text: str) -> str:
+    """从 agent 的原始 stdout 里取最终回复。
+
+    * ``opencode --format json``：逐行事件，拼 ``type=text`` 的 part。
+    * ``gemini --output-format json``：单个对象，取 ``response``。
+    * 其余（claude / codex）：stdout 本身就是回复，或走 last-message 文件。
+    """
+    raw = text.strip()
+    if not raw:
+        return raw
+
+    if source == "opencode":
+        parts: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "text":
+                continue
+            part = event.get("part")
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "".join(parts).strip() or raw
+
+    if source == "gemini":
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+        if isinstance(payload, dict):
+            response = payload.get("response")
+            if isinstance(response, str) and response.strip():
+                return response.strip()
+            error = payload.get("error")
+            if isinstance(error, dict) and isinstance(error.get("message"), str):
+                raise SummarizeError(f"Gemini 返回错误：{error['message']}")
+        return raw
+
+    return raw
+
+
 def _exec(
     agent: Agent,
     source: str,
@@ -167,7 +271,9 @@ def _exec(
 ) -> RunResult:
     """在 ``workdir`` 里真正跑一次子进程。"""
     last_message = workdir / "last-message.md" if source == "codex" else None
-    cmd = build_command(source, model=model, last_message_file=last_message)
+    cmd = build_command(
+        source, model=model, last_message_file=last_message, prompt=prompt, workdir=workdir
+    )
 
     started = time.monotonic()
     out: list[str] = []
@@ -198,7 +304,8 @@ def _exec(
     def feed() -> None:
         try:
             assert proc.stdin is not None
-            proc.stdin.write(prompt)
+            if agent.stdin_prompt:
+                proc.stdin.write(prompt)
             proc.stdin.close()
         except (OSError, ValueError):
             pass
@@ -237,6 +344,7 @@ def _exec(
         text = last_message.read_text(encoding="utf-8", errors="replace")
     if not text.strip():
         text = transcript
+    text = final_text(source, text)
 
     if proc.returncode != 0 and not text.strip():
         raise SummarizeError(f"{agent.label} 退出码 {proc.returncode}：\n{_short(stderr)}")

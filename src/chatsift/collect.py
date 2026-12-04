@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -52,7 +53,7 @@ SKIP_PREFIXES = (
     "API error:",
 )
 
-SUPPORTED_SOURCES = ("claude", "codex")
+SUPPORTED_SOURCES = ("claude", "codex", "opencode", "gemini")
 
 _MEDIA_LINE = re.compile(r"^\s*</?image[^>]*>\s*$", re.IGNORECASE)
 # 图片/附件占位行：``## 照片 1.jpg: /tmp/...``
@@ -117,6 +118,10 @@ def source_root(source: str) -> Path:
         return Path.home() / ".claude" / "projects"
     if source == "codex":
         return Path.home() / ".codex" / "sessions"
+    if source == "opencode":
+        return Path.home() / ".local" / "share" / "opencode"
+    if source == "gemini":
+        return Path.home() / ".gemini"
     raise ValueError(f"暂不支持从 {source} 提取会话记录")
 
 
@@ -213,7 +218,133 @@ def _rows(path: Path, day: date, source: str) -> list[Row]:
     return rows
 
 
-def _session_files(root: Path, day: date) -> list[Path]:
+def _gemini_rows(path: Path, day: date) -> list[Row]:
+    """读一个 Gemini CLI 会话 JSON，取出属于 ``day`` 的消息。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(messages, list):
+        return []
+
+    # sift 自己跑 gemini summarize 产生的会话：整个跳过，否则会把总结素材再喂回去
+    for item in messages:
+        if not isinstance(item, dict) or item.get("type") != "user":
+            continue
+        for raw in _texts(item.get("content")):
+            if GEMINI_INTERNAL_MARKER in raw:
+                return []
+
+    rows: list[Row] = []
+    for index, item in enumerate(messages):
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind not in ("user", "gemini"):
+            continue
+        ts = _parse_ts(item.get("timestamp"))
+        if not ts or ts.date() != day:
+            continue
+
+        role = "用户" if kind == "user" else "助手"
+        uid = str(item.get("id") or f"{path.name}:{index}")
+        limit = MAX_USER_CHARS if role == "用户" else MAX_ASSISTANT_CHARS
+        for offset, raw in enumerate(_texts(item.get("content"))):
+            cleaned = _clean(raw)
+            if cleaned:
+                rows.append(Row(ts, role, _clip(cleaned, limit), f"{uid}#{offset}"))
+    return rows
+
+
+# sift summarize 自己跑 opencode 时会给会话起这个标题；下次提取时跳过，避免污染素材
+OPENCODE_INTERNAL_TITLE = "sift-summarize"
+
+# Gemini CLI 的 headless 会话会落盘，用提示词末尾的标记识别 sift 自己的总结会话
+GEMINI_INTERNAL_MARKER = "<!-- chatsift-summarize -->"
+
+_OPENCODE_SQL = """
+    SELECT m.id, m.session_id, m.type, m.time_created, m.data,
+           p.ordinal, p.data
+    FROM session_message m
+    LEFT JOIN session_v2 s ON s.id = m.session_id
+    LEFT JOIN session_part p ON p.message_id = m.id AND p.type = 'text'
+    WHERE m.type IN ('user', 'assistant')
+      AND m.time_created >= ? AND m.time_created < ?
+      AND (s.title IS NULL OR s.title NOT LIKE ?)
+    ORDER BY m.time_created, m.id, p.ordinal
+"""
+
+
+def _opencode_rows(root: Path, day: date) -> tuple[list[Row], int]:
+    """从 OpenCode 的 SQLite 库读一天的消息，返回 (行, 会话数)。
+
+    OpenCode 把消息拆成 ``session_message``（user/assistant 主体）和
+    ``session_part``（assistant 的 text 块）。旧版本的 ``storage/*.json``
+    不再读取，新版本会把历史迁进 ``opencode.db``。
+    """
+    db = root / "opencode.db"
+    if not db.is_file():
+        return [], 0
+
+    start = int(datetime(day.year, day.month, day.day, tzinfo=TZ).timestamp() * 1000)
+    end = start + 86_400_000
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return [], 0
+
+    rows: list[Row] = []
+    sessions: set[str] = set()
+    try:
+        cursor = conn.execute(_OPENCODE_SQL, (start, end, f"{OPENCODE_INTERNAL_TITLE}%"))
+        for mid, session_id, kind, created, data, ordinal, part_data in cursor:
+            ts = datetime.fromtimestamp(created / 1000, TZ)
+            if kind == "user":
+                payload = _json_dict(data)
+                text = payload.get("text")
+                if not isinstance(text, str):
+                    continue
+                cleaned = _clean(text)
+                if cleaned:
+                    sessions.add(str(session_id))
+                    rows.append(
+                        Row(ts, "用户", _clip(cleaned, MAX_USER_CHARS), f"{mid}#user")
+                    )
+                continue
+
+            payload = _json_dict(part_data)
+            text = payload.get("text")
+            if not isinstance(text, str) or payload.get("synthetic") or payload.get("ignored"):
+                continue
+            cleaned = _clean(text)
+            if cleaned:
+                sessions.add(str(session_id))
+                rows.append(
+                    Row(ts, "助手", _clip(cleaned, MAX_ASSISTANT_CHARS), f"{mid}#{ordinal}")
+                )
+    except sqlite3.Error:
+        return [], 0
+    finally:
+        conn.close()
+
+    return rows, len(sessions)
+
+
+def _json_dict(raw: object) -> dict:
+    """把数据库里的 JSON 文本读成 dict；坏数据当作空。"""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return {}
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _session_files(root: Path, day: date, source: str) -> list[Path]:
     """当天可能有内容的会话文件。
 
     按 mtime 粗筛：``day`` 当天或被跨零点会话拖到次日的文件。真正的时间过滤
@@ -222,8 +353,9 @@ def _session_files(root: Path, day: date) -> list[Path]:
     if not root.is_dir():
         return []
     next_day = day + timedelta(days=1)
+    pattern = "*.jsonl" if source in ("claude", "codex") else "session-*.json"
     picked: list[Path] = []
-    for path in sorted(root.rglob("*.jsonl")):
+    for path in sorted(root.rglob(pattern)):
         try:
             mtime = datetime.fromtimestamp(path.stat().st_mtime, TZ).date()
         except OSError:
@@ -250,11 +382,14 @@ def extract(
     base = root or source_root(source)
     rows: list[Row] = []
     files = 0
-    for path in _session_files(base, day):
-        found = _rows(path, day, source)
-        if found:
-            files += 1
-            rows.extend(found)
+    if source == "opencode":
+        rows, files = _opencode_rows(base, day)
+    else:
+        for path in _session_files(base, day, source):
+            found = _gemini_rows(path, day) if source == "gemini" else _rows(path, day, source)
+            if found:
+                files += 1
+                rows.extend(found)
 
     rows.sort(key=lambda row: row.ts)
 

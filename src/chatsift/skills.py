@@ -31,6 +31,8 @@ SKILLS_ROOT = Path(__file__).resolve().parent / "skills"
 
 CLAUDE_SKILLS = Path.home() / ".claude" / "skills"
 CODEX_SKILLS = Path.home() / ".codex" / "skills"
+OPENCODE_SKILLS = Path.home() / ".config" / "opencode" / "skills"
+GEMINI_SKILLS = Path.home() / ".gemini" / "skills"
 
 BACKUP_DIR_NAME = ".codex-backups"
 MAX_BACKUPS = 20
@@ -188,7 +190,12 @@ def install(
 
     ``names`` 省略时安装全部内置 skill；测试与按需安装可只给其中几个。
     """
-    targets = roots or {"claude": CLAUDE_SKILLS, "codex": CODEX_SKILLS}
+    targets = roots or {
+        "claude": CLAUDE_SKILLS,
+        "codex": CODEX_SKILLS,
+        "opencode": OPENCODE_SKILLS,
+        "gemini": GEMINI_SKILLS,
+    }
     results: list[str] = []
     skills = [get_skill(name, source_root) for name in names] if names else list_skills(source_root)
 

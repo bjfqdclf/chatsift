@@ -12,8 +12,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from chatsift.config import user_config_path, vault_path
-from chatsift.hook_setup import CLAUDE_SETTINGS, _entry_has_sift
-from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, render_skill_document
+from chatsift.hook_setup import (
+    CLAUDE_SETTINGS,
+    GEMINI_SETTINGS,
+    OPENCODE_PLUGIN,
+    _entry_has_sift,
+)
+from chatsift.skills import (
+    CLAUDE_SKILLS,
+    CODEX_SKILLS,
+    GEMINI_SKILLS,
+    OPENCODE_SKILLS,
+    render_skill_document,
+)
 from chatsift.vault import (
     COMPILED_DIR,
     DAILY_DIR,
@@ -50,14 +61,22 @@ class Check:
         return f"{self.icon} {self.title}" + (f"\n   {self.detail}" if self.detail else "")
 
 
-def _stop_entries(path: Path) -> list:
-    """读出某个配置文件里的 Stop 事件数组；读不到就返回空。"""
+_AGENT_LABELS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "opencode": "OpenCode",
+    "gemini": "Gemini CLI",
+}
+
+
+def _stop_entries(path: Path, event: str = "Stop") -> list:
+    """读出某个配置文件里指定事件的 hook 数组；读不到就返回空。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
     hooks = data.get("hooks") if isinstance(data, dict) else None
-    stop = hooks.get("Stop") if isinstance(hooks, dict) else None
+    stop = hooks.get(event) if isinstance(hooks, dict) else None
     return stop if isinstance(stop, list) else []
 
 
@@ -81,15 +100,23 @@ def check_vault(root: Path | None = None) -> Check:
     return Check(OK, f"库目录可用：{root}", f"Daily/ 下已有 {count} 篇笔记")
 
 
-def check_hook(agent: str, path: Path) -> Check:
-    """某个 agent 的 Stop hook 里是否已有 sift。"""
-    label = {"claude": "Claude Code", "codex": "Codex"}.get(agent, agent)
-    entries = _stop_entries(path)
+def check_hook(agent: str, path: Path, event: str = "Stop") -> Check:
+    """某个 agent 的 hook 里是否已有 sift。"""
+    label = _AGENT_LABELS.get(agent, agent)
+    entries = _stop_entries(path, event)
     if any(_entry_has_sift(entry) for entry in entries):
         return Check(OK, f"{label} hook 已配置", str(path))
     if not path.is_file():
         return Check(WARN, f"{label} hook 未配置", f"{path} 不存在，运行 sift setup-hooks")
     return Check(WARN, f"{label} hook 未配置", "运行 sift setup-hooks 写入")
+
+
+def check_opencode_hook(path: Path | None = None) -> Check:
+    """OpenCode 用自动加载的 plugin 代替 shell hook。"""
+    path = path or OPENCODE_PLUGIN
+    if path.is_file() and "sift" in path.read_text(encoding="utf-8", errors="replace"):
+        return Check(OK, "OpenCode hook 已配置", str(path))
+    return Check(WARN, "OpenCode hook 未配置", "运行 sift setup-hooks 写入 plugin")
 
 
 def check_codex_trust(config: Path | None = None) -> Check:
@@ -107,7 +134,7 @@ def check_codex_trust(config: Path | None = None) -> Check:
 
 def check_skill(agent: str, base: Path, name: str = DEFAULT_SKILL) -> Check:
     """skill 是否安装，以及是否与仓库里的版本一致。"""
-    label = {"claude": "Claude Code", "codex": "Codex"}.get(agent, agent)
+    label = _AGENT_LABELS.get(agent, agent)
     dest = base / name / "SKILL.md"
     if not dest.is_file():
         return Check(WARN, f"{label} skill 未安装", "运行 sift setup-skills")
@@ -133,7 +160,7 @@ def check_agents() -> Check:
         return Check(
             FAIL,
             "没有可用的 agent 命令行",
-            "装好 claude 或 codex 才能直接跑总结；否则只能用「生成提示词」手动粘贴",
+            "装好 claude / codex / opencode / gemini 才能直接跑总结；否则只能用「生成提示词」手动粘贴",
         )
 
     detail = "可直接跑「总结今天」"
@@ -241,8 +268,12 @@ def collect(root: Path | None = None) -> list[Check]:
         check_api(),
         check_hook("claude", CLAUDE_SETTINGS),
         check_codex_trust(),
+        check_opencode_hook(),
+        check_hook("gemini", GEMINI_SETTINGS, event="AfterAgent"),
         check_skill("claude", CLAUDE_SKILLS),
         check_skill("codex", CODEX_SKILLS),
+        check_skill("opencode", OPENCODE_SKILLS),
+        check_skill("gemini", GEMINI_SKILLS),
         check_layout(root),
         check_summaries(root),
         check_recent(root),

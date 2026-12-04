@@ -220,3 +220,45 @@ def test_run_keeps_explicit_workdir(fake_agent, tmp_path):
     summarize.run("claude", "x", timeout=30, cwd=work)
 
     assert work.is_dir()
+
+
+def test_build_command_opencode_uses_positional_prompt_and_json():
+    cmd = summarize.build_command(
+        "opencode", model="p/m", prompt="提示词", workdir=Path("/tmp/work")
+    )
+    assert cmd[1] == "run"
+    assert "--format" in cmd and "json" in cmd
+    assert "--agent" in cmd and "plan" in cmd
+    assert "--title" in cmd and collect.OPENCODE_INTERNAL_TITLE in cmd
+    assert "--dir" in cmd and "/tmp/work" in cmd
+    assert "-m" in cmd and "p/m" in cmd
+    assert cmd[-1] == "提示词"
+
+
+def test_build_command_gemini_uses_prompt_flag_and_json():
+    cmd = summarize.build_command("gemini", prompt="提示词", model="gemini-3")
+    assert cmd[1] == "-p"
+    assert cmd[2].startswith("提示词")
+    assert collect.GEMINI_INTERNAL_MARKER in cmd[2]
+    assert "--output-format" in cmd and "json" in cmd
+    assert "--approval-mode" in cmd and "plan" in cmd
+    assert "--skip-trust" in cmd
+    assert "-m" in cmd and "gemini-3" in cmd
+
+
+def test_final_text_parses_opencode_json_events():
+    raw = (
+        '{"type":"step_start","part":{"type":"step-start"}}\n'
+        '{"type":"text","part":{"type":"text","text":"前半"}}\n'
+        '{"type":"text","part":{"type":"text","text":"后半"}}\n'
+    )
+    assert summarize.final_text("opencode", raw) == "前半后半"
+
+
+def test_final_text_parses_gemini_json():
+    assert summarize.final_text("gemini", '{"response":"收到","stats":{}}') == "收到"
+
+
+def test_final_text_raises_on_gemini_error():
+    with pytest.raises(summarize.SummarizeError, match="额度不足"):
+        summarize.final_text("gemini", '{"error":{"message":"额度不足"}}')

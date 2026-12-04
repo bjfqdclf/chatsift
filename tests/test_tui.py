@@ -79,9 +79,9 @@ def test_parse_date_accepts_iso_and_rejects_junk():
     assert tui.parse_date("今天") is None
 
 
-def test_detect_sources_falls_back_to_common_two(monkeypatch):
+def test_detect_sources_falls_back_to_common_four(monkeypatch):
     monkeypatch.setattr(tui, "SOURCE_MARKERS", (("claude", tui.Path("/nope")),))
-    assert tui.detect_sources() == ["claude", "codex"]
+    assert tui.detect_sources() == ["claude", "codex", "opencode", "gemini"]
 
 
 def test_detect_sources_prefers_existing_markers(monkeypatch, tmp_path):
@@ -715,8 +715,8 @@ def test_uninstall_removes_hook_and_skill_for_both_agents(monkeypatch, capsys):
     tui_module.action_uninstall()
 
     assert seen == [
-        ("hook", {"claude", "codex"}, True, False),
-        ("skill", {"claude", "codex"}, True, False),
+        ("hook", {"claude", "codex", "opencode", "gemini"}, True, False),
+        ("skill", {"claude", "codex", "opencode", "gemini"}, True, False),
     ]
     out = capsys.readouterr().out
     assert "hook 已移除" in out and "skill 已移除" in out
@@ -1006,3 +1006,14 @@ def test_run_compile_handles_interrupt(monkeypatch, capsys):
     tui.run_compile("2026-11-30")
 
     assert "已中断" in capsys.readouterr().out
+
+
+def test_pick_agent_all_and_single(monkeypatch):
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+    assert tui.pick_agent() == {"claude", "codex", "opencode", "gemini"}
+
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 3)
+    assert tui.pick_agent() == {"opencode"}
+
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: None)
+    assert tui.pick_agent() is None

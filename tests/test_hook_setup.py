@@ -191,3 +191,111 @@ def test_configure_file_update_is_idempotent(tmp_path):
     changed, msg = _configure_file(settings, _claude_entry(CMD), remove=False, dry_run=False)
     assert changed is False
     assert "无变更" in msg
+
+
+def test_gemini_entry_uses_after_agent_shape():
+    from chatsift.hook_setup import _gemini_entry
+
+    entry = _gemini_entry(CMD)
+    assert entry["matcher"] == "*"
+    assert entry["hooks"][0]["command"] == CMD
+    assert entry["hooks"][0]["type"] == "command"
+
+
+def test_configure_file_merges_gemini_after_agent(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps({"hooks": {"AfterAgent": [{"matcher": "*", "hooks": [{"type": "command", "command": "other"}]}]}}),
+        encoding="utf-8",
+    )
+
+    from chatsift.hook_setup import _gemini_entry
+
+    changed, _ = _configure_file(
+        settings, _gemini_entry(CMD), remove=False, dry_run=False, event="AfterAgent"
+    )
+    assert changed
+
+    data = _read(settings)
+    assert len(data["hooks"]["AfterAgent"]) == 2
+    assert "Stop" not in data["hooks"]
+
+
+def test_configure_opencode_writes_plugin_and_is_idempotent(tmp_path, monkeypatch):
+    from chatsift import hook_setup
+
+    plugin = tmp_path / "plugins" / "chatsift-hook.js"
+    monkeypatch.setattr(hook_setup, "OPENCODE_PLUGIN", plugin)
+
+    changed1, msg1 = hook_setup._configure_opencode(CMD, remove=False, dry_run=False)
+    changed2, msg2 = hook_setup._configure_opencode(CMD, remove=False, dry_run=False)
+
+    assert changed1 and "已写入" in msg1
+    assert not changed2 and "无变更" in msg2
+    text = plugin.read_text(encoding="utf-8")
+    assert "session.idle" in text
+    assert CMD.split()[-2] in text  # sift 命令被写进 COMMAND
+
+
+def test_configure_opencode_remove(tmp_path, monkeypatch):
+    from chatsift import hook_setup
+
+    plugin = tmp_path / "plugins" / "chatsift-hook.js"
+    monkeypatch.setattr(hook_setup, "OPENCODE_PLUGIN", plugin)
+    hook_setup._configure_opencode(CMD, remove=False, dry_run=False)
+
+    changed, _ = hook_setup._configure_opencode(CMD, remove=True, dry_run=False)
+    assert changed
+    assert not plugin.exists()
+
+    changed_again, msg = hook_setup._configure_opencode(CMD, remove=True, dry_run=False)
+    assert not changed_again
+    assert "未安装" in msg
+
+
+def test_with_source_appends_once():
+    from chatsift.hook_setup import _with_source
+
+    assert _with_source("/x/sift hook", "gemini") == "/x/sift hook --source gemini"
+    assert _with_source("/x/sift hook --source claude", "gemini") == "/x/sift hook --source claude"
+
+
+def test_configure_file_remove_keeps_third_party_gemini_hooks(tmp_path):
+    from chatsift.hook_setup import _gemini_entry
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "AfterAgent": [
+                        {"matcher": "*", "hooks": [{"type": "command", "command": "clawd"}]},
+                        _gemini_entry(CMD),
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    changed, _ = _configure_file(
+        settings, _gemini_entry(CMD), remove=True, dry_run=False, event="AfterAgent"
+    )
+    assert changed
+
+    data = _read(settings)
+    entries = data["hooks"]["AfterAgent"]
+    assert len(entries) == 1
+    assert entries[0]["hooks"][0]["command"] == "clawd"
+
+
+def test_configure_file_creates_missing_parent_dir(tmp_path):
+    target = tmp_path / "fresh" / "settings.json"
+
+    changed, _ = _configure_file(
+        target, _claude_entry(CMD), remove=False, dry_run=False
+    )
+
+    assert changed
+    assert target.is_file()
+    assert _read(target)["hooks"]["Stop"]
