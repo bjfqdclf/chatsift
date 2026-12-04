@@ -174,9 +174,9 @@ def test_recent_notes_orders_newest_first(tmp_path):
     assert names == ["2026-11-30-b.md", "2026-11-15-c.md"]
 
 
-def test_collect_returns_ten_checks():
+def test_collect_returns_all_checks():
     checks = status.collect()
-    assert len(checks) == 14
+    assert len(checks) == 15
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -283,3 +283,55 @@ def test_check_opencode_hook_detects_plugin(tmp_path):
     plugin.write_text("// sift hook\n", encoding="utf-8")
     assert status.check_opencode_hook(plugin).level == status.OK
     assert status.check_opencode_hook(tmp_path / "missing.js").level == status.WARN
+
+
+def test_check_mcp_warns_when_nothing_registered():
+    check = status.check_mcp(paths={})
+    assert check.level == status.WARN
+    assert "MCP 未注册" in check.title
+    assert "sift mcp install" in check.detail
+
+
+def test_check_mcp_counts_json_and_toml(tmp_path):
+    claude = tmp_path / "claude.json"
+    claude.write_text(
+        json.dumps({"mcpServers": {"chatsift-wiki": {"command": "sift"}}}),
+        encoding="utf-8",
+    )
+    codex = tmp_path / "config.toml"
+    codex.write_text('[mcp_servers.chatsift-wiki]\ncommand = "sift"\n', encoding="utf-8")
+    opencode = tmp_path / "opencode.json"
+    opencode.write_text(json.dumps({"mcp": {"other": {}}}), encoding="utf-8")
+
+    check = status.check_mcp(
+        paths={"claude": claude, "codex": codex, "opencode": opencode, "gemini": None}
+    )
+
+    assert check.level == status.OK
+    assert "Claude Code" in check.title and "Codex" in check.title
+    assert "OpenCode" in check.detail and "Gemini CLI" in check.detail
+
+
+def test_check_mcp_all_agents(tmp_path):
+    claude = tmp_path / "claude.json"
+    claude.write_text(json.dumps({"mcpServers": {"chatsift-wiki": {}}}), encoding="utf-8")
+    codex = tmp_path / "config.toml"
+    codex.write_text('[mcp_servers.chatsift-wiki]\nurl = "http://h/mcp"\n', encoding="utf-8")
+    opencode = tmp_path / "opencode.json"
+    opencode.write_text(json.dumps({"mcp": {"chatsift-wiki": {}}}), encoding="utf-8")
+    gemini = tmp_path / "settings.json"
+    gemini.write_text(json.dumps({"mcpServers": {"chatsift-wiki": {}}}), encoding="utf-8")
+
+    check = status.check_mcp(
+        paths={"claude": claude, "codex": codex, "opencode": opencode, "gemini": gemini}
+    )
+
+    assert check.level == status.OK
+    assert "全部" in check.title
+
+
+def test_check_mcp_tolerates_broken_files(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text("{不是 JSON", encoding="utf-8")
+    check = status.check_mcp(paths={"claude": bad})
+    assert check.level == status.WARN

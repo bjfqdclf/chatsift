@@ -18,6 +18,12 @@ from chatsift.hook_setup import (
     OPENCODE_PLUGIN,
     _entry_has_sift,
 )
+from chatsift.mcp_install import (
+    AGENTS as MCP_AGENTS,
+    AGENT_LABELS as MCP_LABELS,
+    SERVER_NAME as MCP_SERVER_NAME,
+    config_path as mcp_config_path,
+)
 from chatsift.skills import (
     CLAUDE_SKILLS,
     CODEX_SKILLS,
@@ -260,6 +266,64 @@ def check_summaries(root: Path | None = None) -> Check:
     return Check(OK, "当日汇总与编译", detail)
 
 
+def _mcp_configured(agent: str, path: Path) -> bool:
+    """某个 agent 的配置里是否已有 chatsift-wiki 这一项。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if not text.strip():
+        return False
+    if agent == "codex":
+        import tomlkit
+
+        try:
+            doc = tomlkit.parse(text)
+        except Exception:  # tomlkit 的解析异常类型较杂，统一按「没配」处理
+            return False
+        servers = doc.get("mcp_servers")
+        return servers is not None and MCP_SERVER_NAME in servers
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    container = data.get("mcp" if agent == "opencode" else "mcpServers")
+    return isinstance(container, dict) and MCP_SERVER_NAME in container
+
+
+def check_mcp(paths: dict[str, Path] | None = None) -> Check:
+    """SiftWiki 是否已通过 MCP 接入各 agent（只读检查）。"""
+    configured: list[str] = []
+    missing: list[str] = []
+    for agent in MCP_AGENTS:
+        if paths is None:
+            path = mcp_config_path(agent)
+        else:
+            path = paths.get(agent)
+        label = MCP_LABELS[agent]
+        if path is None or not _mcp_configured(agent, path):
+            missing.append(label)
+        else:
+            configured.append(label)
+
+    if not configured:
+        return Check(
+            WARN,
+            "MCP 未注册",
+            "运行 sift mcp install，把 SiftWiki 接入 Claude Code / Codex / OpenCode / Gemini",
+        )
+    if missing:
+        return Check(
+            OK,
+            f"MCP 已注册：{'、'.join(configured)}",
+            "未注册：" + "、".join(missing) + "；补跑 sift mcp install",
+        )
+    return Check(OK, "MCP 已注册到全部 agent", "、".join(configured))
+
+
 def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
@@ -274,6 +338,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_skill("codex", CODEX_SKILLS),
         check_skill("opencode", OPENCODE_SKILLS),
         check_skill("gemini", GEMINI_SKILLS),
+        check_mcp(),
         check_layout(root),
         check_summaries(root),
         check_recent(root),

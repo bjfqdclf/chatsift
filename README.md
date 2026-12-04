@@ -11,7 +11,7 @@
 ![Tests](https://img.shields.io/badge/tests-57%20passed-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 
-[为什么](#为什么) · [特性](#特性) · [工作原理](#工作原理) · [安装](#安装) · [快速开始](#快速开始) · [命令参考](#命令参考) · [输出格式](#输出格式) · [常见问题](#常见问题)
+[为什么](#为什么) · [特性](#特性) · [工作原理](#工作原理) · [安装](#安装) · [快速开始](#快速开始) · [编译](#编译sift-compile) · [接入 agent](#接入-agentmcp) · [命令参考](#命令参考) · [输出格式](#输出格式) · [常见问题](#常见问题)
 
 </div>
 
@@ -37,6 +37,7 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 - **提示词即 skill**：提示词按 `SKILL.md` + 片段组织，改一个板块只动一个文件，也能一键装进 agent 当斜杠命令用。
 - **配置幂等**：`setup-hooks` / `setup-skills` 自动合并进已有配置，不覆盖第三方 hook，写盘前备份。
 - **可补跑**：某天漏了或格式旧了，拿当天真实记录重跑即可，不需要重新对话。
+- **Wiki 也能给 agent 用**：`sift mcp install` 把 `SiftWiki/` 以只读 MCP 服务接进四个 agent，检索 / 读页 / 双链查询都在本机完成。
 
 ## 工作原理
 
@@ -410,6 +411,37 @@ sift pipeline --date 2026-11-30 --skip-digest   # 只编译
 - 覆盖前把旧版本备份到 `SiftWiki/.backups/<时间戳>/`，只保留最近 20 份；
 - 输入没变时跳过（`SiftWiki/.state.json` 记 hash），`--force` 可强制重跑。
 
+## 接入 agent（MCP）
+
+`SiftWiki/` 编译页可以只读地暴露成 MCP 服务 `chatsift-wiki`，Claude Code、Codex、OpenCode、Gemini CLI 都能直接检索：
+
+```bash
+sift mcp install                 # 合并进四家的 MCP 配置（写前备份）
+sift mcp install --dry-run       # 只看看会改哪些文件
+sift mcp install --agent codex --agent gemini   # 只配某几家
+sift mcp install --remove        # 只删自己的条目，第三方配置保留
+sift mcp print                   # 不写盘，直接打印配置片段
+```
+
+装完重启 agent 即生效。服务是**只读**的：不写笔记、不调模型，「沉淀」仍走 `digest → compile`。
+
+| 工具 | 作用 |
+|------|------|
+| `wiki_search` | 关键词 / 标签 / 类型检索，返回相对路径、标签、更新日期与命中片段 |
+| `wiki_read` | 读整页 Markdown，路径支持 `concepts/x.md`、`x`、`[[x]]` |
+| `wiki_list` | 列出全部页面，可按 concept / skill 或标签过滤 |
+| `wiki_links` | 出链、反链与来源日页，顺着知识脉络扩展 |
+| `wiki_recent` | 最近 N 天更新的页面 |
+
+默认用 stdio（agent 自己拉起进程，零运维）。需要远程或多客户端共享时再起 HTTP：
+
+```bash
+sift mcp serve --transport http --port 8765                     # → http://127.0.0.1:8765/mcp
+sift mcp install --transport http --url http://127.0.0.1:8765/mcp
+```
+
+HTTP 默认只绑 `127.0.0.1`：服务只读但没有鉴权，不要直接暴露到公网。所有 MCP 配置写前都会备份到同目录 `.codex-backups/`，`sift doctor` 会显示各 agent 的注册状态。
+
 ## 输出格式
 
 笔记是「人可读的日记 + 机器可解析的数据」二合一。正文固定八个板块：
@@ -473,6 +505,9 @@ projects:
 | `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `DailySiftWiki/` + `DailySiftTODO/` |
 | `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `DailySiftWiki/` 编译成 `SiftWiki/` 概念页 |
 | `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile]` | 一条龙：汇总 + 编译 |
+| `sift mcp install [--agent <名>] [--transport stdio\|http] [--url] [--dry-run] [--remove]` | 把 `chatsift-wiki` MCP 服务注册进各 agent（写前备份） |
+| `sift mcp print [--agent <名>] [--transport stdio\|http] [--url]` | 只打印各家 MCP 配置片段，不写盘 |
+| `sift mcp serve [--transport stdio\|http] [--host] [--port] [--path]` | 启动 MCP 服务；stdio 由 agent 拉起，http 监听端口 |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
 | `sift hook [--source <名>]` | 作为 agent 的 Stop / AfterAgent hook：识别并写入总结 |
@@ -595,6 +630,7 @@ src/chatsift/
 - [x] `sift summarize`：终端里直接调 agent 跑完并写笔记（带进度）
 - [x] 笔记按日期分文件夹（`Daily/<日期>/<来源>.md`）+ `sift migrate` 迁移旧布局
 - [x] OpenAI 兼容模型配置：地址 / Key / 自动拉取模型列表并选择 / 保存后测试连接
+- [x] `sift mcp`：把 `SiftWiki/` 以只读 MCP 服务接入 Claude Code / Codex / OpenCode / Gemini
 - [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
 - [ ] `sift-daily-merge`：多来源同日汇总去重
 - [ ] 更多来源：Cursor、Gemini CLI
