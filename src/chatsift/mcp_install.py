@@ -11,7 +11,12 @@ import json
 import os
 import shutil
 import sys
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+
+import tomlkit
+from tomlkit.items import Table
 
 SERVER_NAME = "chatsift-wiki"
 AGENTS = ("claude", "codex", "opencode", "gemini")
@@ -164,3 +169,176 @@ def render(agent: str, *, transport: str = "stdio", url: str | None = None) -> s
 
 def render_all(*, transport: str = "stdio", url: str | None = None, agents: tuple[str, ...] = AGENTS) -> str:
     return "\n\n".join(render(agent, transport=transport, url=url) for agent in agents)
+
+
+# ---------------------------------------------------------------------------
+# 合并写入
+# ---------------------------------------------------------------------------
+
+BACKUP_DIR_NAME = ".codex-backups"
+MAX_BACKUPS = 20
+
+
+@dataclass(frozen=True)
+class Plan:
+    """一次注册计划：写成前后文本，便于 dry-run、测试与备份判断。"""
+
+    agent: str
+    path: Path
+    before: str
+    after: str
+    action: str = "upsert"
+
+    @property
+    def changed(self) -> bool:
+        return self.after != self.before
+
+
+def _backup(path: Path) -> Path | None:
+    """写前备份到同目录 ``.codex-backups/``，只保留最近 MAX_BACKUPS 份。"""
+    if not path.is_file():
+        return None
+    folder = path.parent / BACKUP_DIR_NAME
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{path.name}.{datetime.now():%Y%m%d-%H%M%S}"
+    shutil.copy2(path, target)
+    for old in sorted(folder.glob(f"{path.name}.*"))[:-MAX_BACKUPS]:
+        old.unlink(missing_ok=True)
+    return target
+
+
+def _dump_json(data: dict, *, trailing_newline: bool) -> str:
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    return text + ("\n" if trailing_newline else "")
+
+
+def _load_json(path: Path, before: str) -> dict:
+    if not before.strip():
+        return {}
+    try:
+        payload = json.loads(before)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"{path} 不是合法 JSON，无法安全合并：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise SystemExit(f"{path} 顶层不是 JSON 对象，无法安全合并")
+    return payload
+
+
+def _json_container(agent: str, data: dict) -> tuple[str, dict]:
+    key = "mcp" if agent == "opencode" else "mcpServers"
+    container = data.get(key)
+    if not isinstance(container, dict):
+        container = {}
+        data[key] = container
+    return key, container
+
+
+def _upsert_json(agent: str, before: str, *, transport: str, url: str | None) -> str:
+    path = config_path(agent)
+    data = _load_json(path, before)
+    _, container = _json_container(agent, data)
+    container[SERVER_NAME] = json_entry(agent, transport=transport, url=url)
+    return _dump_json(data, trailing_newline=before.endswith("\n") or not before)
+
+
+def _remove_json(agent: str, before: str) -> str:
+    path = config_path(agent)
+    data = _load_json(path, before)
+    _, container = _json_container(agent, data)
+    container.pop(SERVER_NAME, None)
+    return _dump_json(data, trailing_newline=before.endswith("\n") or not before)
+
+
+def _toml_servers(doc: tomlkit.TOMLDocument, *, create: bool):
+    servers = doc.get("mcp_servers")
+    if isinstance(servers, (Table, tomlkit.container.OutOfOrderTableProxy)):
+        return servers
+    if not create:
+        return None
+    servers = tomlkit.table()
+    doc["mcp_servers"] = servers
+    return servers
+
+
+def _upsert_toml(before: str, *, transport: str, url: str | None) -> str:
+    doc = tomlkit.parse(before) if before.strip() else tomlkit.document()
+    servers = _toml_servers(doc, create=True)
+
+    table = tomlkit.table()
+    mode = _check_transport(transport)
+    if mode == "http":
+        table["url"] = url or DEFAULT_HTTP_URL
+    else:
+        argv = stdio_argv()
+        table["command"] = argv[0]
+        if len(argv) > 1:
+            table["args"] = argv[1:]
+        env = inherited_env()
+        if env:
+            env_table = tomlkit.table()
+            for key, value in env.items():
+                env_table[key] = value
+            table["env"] = env_table
+
+    servers[SERVER_NAME] = table
+    return tomlkit.dumps(doc)
+
+
+def _remove_toml(before: str) -> str:
+    if not before.strip():
+        return before
+    doc = tomlkit.parse(before)
+    servers = _toml_servers(doc, create=False)
+    if servers is not None and SERVER_NAME in servers:
+        del servers[SERVER_NAME]
+    return tomlkit.dumps(doc)
+
+
+def plan_agent(
+    agent: str,
+    *,
+    transport: str = "stdio",
+    url: str | None = None,
+    remove: bool = False,
+) -> Plan:
+    """算出写入前后的文本，不落盘。"""
+    path = config_path(agent)
+    before = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if agent == "codex":
+        after = _remove_toml(before) if remove else _upsert_toml(before, transport=transport, url=url)
+    else:
+        after = _remove_json(agent, before) if remove else _upsert_json(
+            agent, before, transport=transport, url=url
+        )
+    return Plan(
+        agent=agent,
+        path=path,
+        before=before,
+        after=after,
+        action="remove" if remove else "upsert",
+    )
+
+
+def apply(plan: Plan, *, dry_run: bool = False) -> Plan:
+    """按计划写盘；无变化或 dry-run 时不动文件。"""
+    if not plan.changed or dry_run:
+        return plan
+    plan.path.parent.mkdir(parents=True, exist_ok=True)
+    _backup(plan.path)
+    plan.path.write_text(plan.after, encoding="utf-8")
+    return plan
+
+
+def install(
+    agents: tuple[str, ...] = AGENTS,
+    *,
+    transport: str = "stdio",
+    url: str | None = None,
+    remove: bool = False,
+    dry_run: bool = False,
+) -> list[Plan]:
+    """依次处理每个 agent，返回各自计划（写入后 ``before`` 仍是旧内容）。"""
+    plans = [
+        plan_agent(agent, transport=transport, url=url, remove=remove) for agent in agents
+    ]
+    return [apply(plan, dry_run=dry_run) for plan in plans]

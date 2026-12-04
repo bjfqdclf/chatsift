@@ -584,6 +584,38 @@ def cmd_mcp_print(args: argparse.Namespace) -> None:
     print(mcp_install.render_all(transport=args.transport, url=args.url, agents=agents))
 
 
+def cmd_mcp_install(args: argparse.Namespace) -> None:
+    """把 chatsift-wiki 合并进各 agent 的 MCP 配置，写前备份。"""
+    from chatsift import mcp_install
+
+    agents = tuple(args.agents) if args.agents else mcp_install.AGENTS
+    plans = mcp_install.install(
+        agents,
+        transport=args.transport,
+        url=args.url,
+        remove=args.remove,
+        dry_run=args.dry_run,
+    )
+    for plan in plans:
+        label = mcp_install.AGENT_LABELS[plan.agent]
+        if not plan.changed:
+            print(style.dim(f"· {label} 无需改动：{plan.path}"))
+        elif args.dry_run:
+            verb = "移除" if args.remove else "写入"
+            print(style.warn(f"~ {label} 将{verb}：{plan.path}"))
+        else:
+            verb = "已移除" if args.remove else "已写入"
+            print(style.ok(f"✓ {label} {verb}：{plan.path}"))
+    if args.dry_run:
+        print(style.dim("dry-run：未写盘"))
+    elif args.transport == "http" and not args.remove:
+        print(
+            style.dim(
+                "HTTP 模式不会自动拉起服务，请另起：sift mcp serve --transport http"
+            )
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sift",
@@ -805,6 +837,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="只打印某个 agent 的片段，可重复；缺省全部",
     )
     p_mcp_print.set_defaults(func=cmd_mcp_print)
+
+    p_mcp_install = mcp_sub.add_parser(
+        "install", help="把 chatsift-wiki 注册进各 agent 的 MCP 配置（写前备份）"
+    )
+    p_mcp_install.add_argument(
+        "--agent",
+        dest="agents",
+        action="append",
+        choices=["claude", "codex", "opencode", "gemini"],
+        help="只配置某个 agent，可重复；缺省全部",
+    )
+    p_mcp_install.add_argument(
+        "--transport",
+        choices=["stdio", "http", "streamable-http"],
+        default="stdio",
+        help="注册 stdio 启动项还是 HTTP 远端项，默认 stdio",
+    )
+    p_mcp_install.add_argument(
+        "--url", help="HTTP 模式的 MCP 地址，缺省 http://127.0.0.1:8765/mcp"
+    )
+    p_mcp_install.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
+    p_mcp_install.add_argument("--remove", action="store_true", help="移除已注册的 chatsift-wiki")
+    p_mcp_install.set_defaults(func=cmd_mcp_install)
 
     p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
     p_doctor.set_defaults(func=cmd_doctor)

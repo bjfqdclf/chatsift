@@ -100,6 +100,22 @@ def test_mcp_defaults_to_serve():
     assert args.port == 9100
 
 
+def test_mcp_install_dispatch_and_dry_run(monkeypatch, tmp_path, capsys):
+    from chatsift.cli import build_parser
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    args = build_parser().parse_args(["mcp", "install", "--agent", "claude", "--dry-run"])
+    assert args.func.__name__ == "cmd_mcp_install"
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "dry-run" in out
+    assert "将写入" in out
+    assert not (tmp_path / ".claude.json").exists()
+
+
+
 
 def test_migrate_command_moves_legacy_notes(tmp_path, monkeypatch, capsys):
     from chatsift import cli, config
