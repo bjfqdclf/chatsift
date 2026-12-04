@@ -72,6 +72,38 @@ def test_choose_from_empty_returns_none():
     assert tui.choose_from([], "测试") is None
 
 
+def test_render_many_has_checkboxes_and_confirm_row():
+    lines = tui.render_many(1, ["Claude Code", "Codex"], {0}, title="目标 agent")
+    assert lines[0] == "目标 agent"
+    assert "[x] Claude Code" in lines[2]
+    assert "[ ] Codex" in lines[3]
+    assert "确认开始" in lines[4]
+
+
+def test_choose_many_numbered_accepts_comma_list(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1，3")
+    assert tui._choose_many_numbered(["甲", "乙", "丙"], "选", "确认") == [0, 2]
+
+
+def test_choose_many_numbered_rejects_junk(monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "9")
+    assert tui._choose_many_numbered(["甲"], "选", "确认") is None
+    assert "编号不对" in capsys.readouterr().out
+
+
+def test_read_key_maps_space(monkeypatch):
+    class _FakeStdin:
+        def isatty(self):
+            return True
+
+        def fileno(self):
+            return 0
+
+    monkeypatch.setattr(tui.sys, "stdin", _FakeStdin())
+    monkeypatch.setattr(tui.os, "read", lambda fd, n: b" ")
+    assert tui._read_key_now() == "space"
+
+
 def test_parse_date_accepts_iso_and_rejects_junk():
     assert tui.parse_date("2026-11-30") == "2026-11-30"
     assert tui.parse_date(" 2026-01-02 ") == "2026-01-02"
@@ -160,20 +192,31 @@ def test_read_key_falls_back_to_enter_without_tty(monkeypatch):
 # ---------------------------------------------------------------- 立即总结相关
 
 
-def test_pick_summarize_source_returns_choice(monkeypatch):
+def test_pick_summarize_sources_returns_choices(monkeypatch):
     from chatsift import summarize
 
     monkeypatch.setattr(summarize, "agent_available", lambda source: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
-    assert tui.pick_summarize_source() == "codex"
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "2, 3")
+    assert tui.pick_summarize_sources() == ["codex", "opencode"]
 
 
-def test_pick_summarize_source_hints_when_not_installed(monkeypatch, capsys):
+def test_pick_summarize_sources_skips_missing(monkeypatch, capsys):
+    from chatsift import summarize
+
+    monkeypatch.setattr(
+        summarize, "agent_available", lambda source: source != "claude"
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1, 2")
+    assert tui.pick_summarize_sources() == ["codex"]
+    assert "跳过 Claude Code" in capsys.readouterr().out
+
+
+def test_pick_summarize_sources_hints_when_none_installed(monkeypatch, capsys):
     from chatsift import summarize
 
     monkeypatch.setattr(summarize, "agent_available", lambda source: False)
     monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
-    assert tui.pick_summarize_source() is None
+    assert tui.pick_summarize_sources() is None
     out = capsys.readouterr().out
     assert "没找到 claude" in out
     assert "生成提示词" in out
@@ -223,19 +266,39 @@ def test_action_summarize_uses_today(monkeypatch):
     from chatsift.hook import today
 
     called = {}
-    monkeypatch.setattr(tui, "pick_summarize_source", lambda: "codex")
-    monkeypatch.setattr(tui, "run_summary", lambda source, day: called.update(source=source, day=day))
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["codex"])
+    monkeypatch.setattr(
+        tui,
+        "run_summary",
+        lambda source, day, **_k: called.update(source=source, day=day),
+    )
 
     tui.action_summarize()
 
     assert called == {"source": "codex", "day": today().isoformat()}
 
 
+def test_action_summarize_runs_each_selected_agent(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude", "codex"])
+    monkeypatch.setattr(
+        tui, "run_summary", lambda source, day, **_k: seen.append((source, day))
+    )
+
+    tui.action_summarize()
+
+    assert [source for source, _ in seen] == ["claude", "codex"]
+
+
 def test_action_summarize_date_asks_date(monkeypatch):
     called = {}
-    monkeypatch.setattr(tui, "pick_summarize_source", lambda: "claude")
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
     monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
-    monkeypatch.setattr(tui, "run_summary", lambda source, day: called.update(source=source, day=day))
+    monkeypatch.setattr(
+        tui,
+        "run_summary",
+        lambda source, day, **_k: called.update(source=source, day=day),
+    )
 
     tui.action_summarize_date()
 
@@ -244,9 +307,11 @@ def test_action_summarize_date_asks_date(monkeypatch):
 
 def test_action_summarize_date_cancelled_does_nothing(monkeypatch):
     called = {}
-    monkeypatch.setattr(tui, "pick_summarize_source", lambda: "claude")
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
     monkeypatch.setattr(tui, "pick_date", lambda: None)
-    monkeypatch.setattr(tui, "run_summary", lambda source, day: called.update(source=source))
+    monkeypatch.setattr(
+        tui, "run_summary", lambda source, day, **_k: called.update(source=source)
+    )
 
     tui.action_summarize_date()
 
@@ -677,8 +742,9 @@ def test_run_setup_dispatches_hook_and_skill(monkeypatch):
 
     monkeypatch.setattr(tui_module, "configure", fake_configure)
     monkeypatch.setattr(tui_module, "install", fake_install)
-    answers = iter([0, 1, 0, 1])  # 两次「安装或更新」+ 两次「只做 Claude Code」
+    answers = iter([0, 0])  # 两次「安装或更新」
     monkeypatch.setattr(tui_module, "choose_from", lambda *a, **k: next(answers))
+    monkeypatch.setattr(tui_module, "choose_many", lambda *a, **k: [0])  # Claude Code
 
     tui_module.action_setup_hook()
     tui_module.action_setup_skill()
@@ -1008,12 +1074,12 @@ def test_run_compile_handles_interrupt(monkeypatch, capsys):
     assert "已中断" in capsys.readouterr().out
 
 
-def test_pick_agent_all_and_single(monkeypatch):
-    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+def test_pick_agent_multiselect(monkeypatch):
+    monkeypatch.setattr(tui, "choose_many", lambda options, title, **k: [0, 1, 2, 3])
     assert tui.pick_agent() == {"claude", "codex", "opencode", "gemini"}
 
-    monkeypatch.setattr(tui, "choose_from", lambda options, title: 3)
+    monkeypatch.setattr(tui, "choose_many", lambda options, title, **k: [2])
     assert tui.pick_agent() == {"opencode"}
 
-    monkeypatch.setattr(tui, "choose_from", lambda options, title: None)
+    monkeypatch.setattr(tui, "choose_many", lambda options, title, **k: None)
     assert tui.pick_agent() is None

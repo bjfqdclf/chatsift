@@ -209,7 +209,7 @@ def raw_keys():
 
 
 def read_key() -> str:
-    """读一个按键，返回 up / down / enter / yes / no / quit / other。
+    """读一个按键，返回 up / down / enter / space / yes / no / quit / other。
 
     必须用 ``os.read`` 直接读 fd：``sys.stdin.read`` 会把整块输入预读进
     Python 自己的缓冲区，之后的 ``select`` 就看不到剩余字节，方向键会被吞掉。
@@ -241,6 +241,8 @@ def _read_key_now() -> str:
         return "enter"
     if char in ("q", "Q"):
         return "quit"
+    if char == " ":
+        return "space"
     if char in ("y", "Y"):
         return "yes"
     if char in ("n", "N"):
@@ -383,6 +385,118 @@ def choose_from(options: list[str], title: str) -> int | None:
     return None if key is None else int(key)
 
 
+def render_many(
+    cursor: int,
+    options: list[str],
+    chosen: set[int],
+    *,
+    title: str,
+    confirm_label: str = "确认开始",
+    warn: bool = False,
+) -> list[str]:
+    """多选清单的渲染（不含 ANSI，便于测试）。"""
+    lines = [title, ""]
+    for index, text in enumerate(options):
+        pointer = "❯" if index == cursor else " "
+        box = "[x]" if index in chosen else "[ ]"
+        lines.append(f" {pointer} {box} {text}")
+    pointer = "❯" if cursor == len(options) else " "
+    lines.append(f" {pointer}   {confirm_label}")
+    lines.append("")
+    if warn:
+        lines.append(" 至少选择一个（空格打勾，q 退出）")
+    else:
+        lines.append(" ↑↓ 移动 · 空格 选择 / 取消 · Enter 确认 · q 退出")
+    return lines
+
+
+def _choose_many_numbered(
+    options: list[str], title: str, confirm_label: str
+) -> list[int] | None:
+    """非 TTY 时的降级：输入编号，逗号分隔多选。"""
+    if title:
+        print(title)
+        print()
+    for index, text in enumerate(options, start=1):
+        print(f"{index}. [ ] {text}")
+    print(f"确认后执行：{confirm_label}")
+    raw = ask("选择编号（逗号分隔，回车退出）：")
+    if not raw:
+        return None
+    picked: set[int] = set()
+    for chunk in raw.replace("，", ",").replace(" ", ",").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if not chunk.isdigit() or not 1 <= int(chunk) <= len(options):
+            print(f"编号不对：{chunk}")
+            return None
+        picked.add(int(chunk) - 1)
+    if not picked:
+        return None
+    return sorted(picked)
+
+
+def choose_many(
+    options: list[str],
+    title: str,
+    *,
+    confirm_label: str = "确认开始",
+    preselected: set[int] | None = None,
+) -> list[int] | None:
+    """多选：空格打勾 / 取消，回车确认；取消返回 None。
+
+    ``确认开始`` 固定在最后一行；光标停在任何位置按回车都算确认。
+    """
+    if not options:
+        return None
+    if not sys.stdin.isatty():
+        return _choose_many_numbered(options, title, confirm_label)
+
+    chosen = set(preselected or ())
+    cursor = 0
+    drawn = 0
+    warn = False
+    with raw_keys():
+        try:
+            while True:
+                lines = render_many(
+                    cursor,
+                    options,
+                    chosen,
+                    title=title,
+                    confirm_label=confirm_label,
+                    warn=warn,
+                )
+                _draw(lines, drawn)
+                drawn = len(lines)
+                warn = False
+
+                key = read_key()
+                if key == "up":
+                    cursor = move_selection(cursor, -1, len(options) + 1)
+                elif key == "down":
+                    cursor = move_selection(cursor, 1, len(options) + 1)
+                elif key == "space":
+                    if cursor < len(options):
+                        if cursor in chosen:
+                            chosen.discard(cursor)
+                        else:
+                            chosen.add(cursor)
+                elif key == "quit":
+                    sys.stdout.write("\n")
+                    return None
+                elif key == "enter":
+                    if not chosen:
+                        warn = True
+                        continue
+                    sys.stdout.write("\n")
+                    return sorted(chosen)
+        except KeyboardInterrupt:
+            sys.stdout.write("\n")
+            return None
+
+
 # ---------------------------------------------------------------- 剪贴板与分页
 
 
@@ -445,26 +559,34 @@ def pick_source() -> str | None:
     return sources[index]
 
 
-def pick_summarize_source() -> str | None:
-    """选一个能直接跑的 agent；没装命令行的会被标出来，选中时给提示。"""
+def pick_summarize_sources() -> list[str] | None:
+    """多选能直接跑的 agent；没装命令行的会被标出来，确认后跳过。"""
     keys = list(summarize.AGENTS)
+    ready = {key: summarize.agent_available(key) for key in keys}
     options = []
     for key in keys:
         agent = summarize.AGENTS[key]
-        if summarize.agent_available(key):
+        if ready[key]:
             options.append(f"{agent.label}（{agent.executable} 已就绪）")
         else:
             options.append(f"{agent.label}（没找到 {agent.executable}）")
 
-    index = choose_from(options, "用哪个 agent 总结")
-    if index is None:
+    indexes = choose_many(options, "用哪些 agent 总结")
+    if not indexes:
         return None
 
-    key = keys[index]
-    if not summarize.agent_available(key):
-        print(f"没找到 {summarize.AGENTS[key].executable} 命令。装好它，或改用「生成提示词」自己粘贴。")
+    usable = []
+    for index in indexes:
+        key = keys[index]
+        if ready[key]:
+            usable.append(key)
+        else:
+            agent = summarize.AGENTS[key]
+            print(f"跳过 {agent.label}：没找到 {agent.executable} 命令。")
+    if not usable:
+        print("选中的 agent 都不可用。装好命令，或改用「生成提示词」自己粘贴。")
         return None
-    return key
+    return usable
 
 
 def parse_date(value: str) -> str | None:
@@ -501,20 +623,18 @@ def note_paths() -> list[Path]:
 
 
 def pick_agent() -> set[str] | None:
-    labels = " + ".join(AGENT_LABELS[key] for key in AGENT_KEYS)
-    options = [f"全部（{labels}）"] + [f"只做 {AGENT_LABELS[key]}" for key in AGENT_KEYS]
-    index = choose_from(options, "目标")
-    if index is None:
+    """多选目标 agent：空格打勾 / 取消，回车确认。"""
+    options = [AGENT_LABELS[key] for key in AGENT_KEYS]
+    indexes = choose_many(options, "目标 agent")
+    if not indexes:
         return None
-    if index == 0:
-        return set(AGENT_KEYS)
-    return {AGENT_KEYS[index - 1]}
+    return {AGENT_KEYS[index] for index in indexes}
 
 
 # ---------------------------------------------------------------- 各个动作
 
 
-def run_summary(source: str, day_iso: str) -> None:
+def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> None:
     """调 agent 跑一次总结，全程打进度。"""
     spinner = Spinner()
     try:
@@ -541,28 +661,36 @@ def run_summary(source: str, day_iso: str) -> None:
     if counts:
         print("  条目：" + "  ".join(f"{key}={value}" for key, value in counts.items()))
 
-    if confirm("现在打开这篇笔记吗？"):
+    if ask_open and confirm("现在打开这篇笔记吗？"):
         try:
             page(result.path.read_text(encoding="utf-8"))
         except OSError as exc:
             print(f"读取失败：{exc}")
 
 
+def _summarize_many(sources: list[str], day_iso: str) -> None:
+    """按选中的顺序逐个跑；只有单选时才问「是否打开」。"""
+    for index, source in enumerate(sources):
+        if index:
+            print()
+        run_summary(source, day_iso, ask_open=len(sources) == 1)
+
+
 def action_summarize() -> None:
-    source = pick_summarize_source()
-    if not source:
+    sources = pick_summarize_sources()
+    if not sources:
         return
-    run_summary(source, today().isoformat())
+    _summarize_many(sources, today().isoformat())
 
 
 def action_summarize_date() -> None:
-    source = pick_summarize_source()
-    if not source:
+    sources = pick_summarize_sources()
+    if not sources:
         return
     day_iso = pick_date()
     if not day_iso:
         return
-    run_summary(source, day_iso)
+    _summarize_many(sources, day_iso)
 
 
 def run_compile(day_iso: str) -> None:
