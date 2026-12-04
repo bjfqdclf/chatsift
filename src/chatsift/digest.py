@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from threading import Event
 
 from chatsift import api
 from chatsift.parse import parse_frontmatter, parse_summary, split_sections
@@ -33,6 +34,7 @@ from chatsift.schemas import (
     SkillItem,
     TodoItem,
 )
+from chatsift.progress import StageFn, notify
 from chatsift.skills import render_body
 from chatsift.vault import day_dir, todo_summary_path, wiki_summary_path, write_digest
 
@@ -281,8 +283,15 @@ def digest(
     dry_run: bool = False,
     model: str | None = None,
     timeout: float = api.DEFAULT_CHAT_TIMEOUT,
+    on_stage: StageFn | None = None,
+    abort: Event | None = None,
 ) -> DigestResult:
-    """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。"""
+    """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。
+
+    ``on_stage(text)`` 报告阶段变化（读素材、调模型、写盘、完成），
+    交给交互界面打日志；``abort`` 被置位时说明用户在界面上中断了，
+    模型返回后直接放弃，不写盘。
+    """
     notes = source_notes(target)
     if not notes:
         raise DigestError(f"{target.isoformat()} 没有可汇总的笔记：先让 agent 总结当天内容")
@@ -297,6 +306,8 @@ def digest(
         payloads.append((summary.source or path.stem, markdown, summary))
 
     sources = [source for source, _, _ in payloads]
+    notify(on_stage, f"读笔记：{len(notes)} 份（{'、'.join(sources)}）")
+
     input_text = build_input(payloads)
     digest_hash = "sha256:" + hashlib.sha256(input_text.encode("utf-8")).hexdigest()
 
@@ -309,9 +320,11 @@ def digest(
 
     prompt = _build_prompt(target, input_text)
     if dry_run:
+        notify(on_stage, "只渲染提示词，不调模型")
         result.prompt = prompt
         return result
 
+    notify(on_stage, f"合并 {len(sources)} 个来源：素材 {len(input_text):,} 字符，等模型返回…")
     try:
         output = api.chat(
             [{"role": "user", "content": prompt}],
@@ -321,7 +334,11 @@ def digest(
     except api.ApiError as exc:
         raise DigestError(f"调用大模型失败：{exc}") from exc
 
+    if abort is not None and abort.is_set():
+        raise DigestError("已中断，未写盘")
+
     wiki_body, todo_body = split_output(output)
+    notify(on_stage, "拆分 WIKI / TODO 两段，写盘…")
     wiki_markdown = _render_document("daily-wiki", target, sources, digest_hash, wiki_body)
     todo_markdown = _render_document("daily-todo", target, sources, digest_hash, todo_body)
     wiki_path, todo_path = write_digest(target, wiki_markdown, todo_markdown)

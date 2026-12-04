@@ -262,6 +262,32 @@ uv tool uninstall chatsift
   条目：done=9  qa=5  knowledge=7  skills=3  code_snippets=4  decisions=5  todos=5  pending=3
 ```
 
+「汇总当天」「编译 Wiki」也会显示进度。它们调的是模型接口（没有流式输出），所以转圈
+只报耗时，阶段日志照常打：
+
+```text
+读笔记：3 份（claude、codex、opencode）
+  ⠼ 合并中… 41s
+拆分 WIKI / TODO 两段，写盘…
+
+  Wiki：/path/to/vault/DailySiftWiki/2026-11-30.md
+  TODO：/path/to/vault/DailySiftTODO/2026-11-30.md
+  来源：claude、codex、opencode
+接着编译进 SiftWiki 吗？ [Y/n]
+```
+
+```text
+读条目：9,214 字符 · 现有 3 页 · 相关 2 页
+  ⠦ 编译中… 28s
+校验通过：3 页，备份旧版本并写盘…
+已写入 3 页，索引已刷新
+
+  页面：3
+    /path/to/vault/SiftWiki/skills/git-dual-push.md
+```
+
+`Ctrl-C` 随时可中断；写盘是最后一步，中断时原文和已有页面都不会被改动。
+
 体检也能单独跑，适合脚本判断（有 `fail` 时退出码非 0）：
 
 ```bash

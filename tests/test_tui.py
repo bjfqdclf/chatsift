@@ -898,3 +898,111 @@ def test_choose_from_passes_title(monkeypatch):
     assert tui.choose_from(["甲", "乙"], "模型") == 1
     assert seen["title"] == "模型"
     assert seen["subtitle"] == ""
+
+
+def test_action_digest_shows_stages_and_paths(monkeypatch, tmp_path, capsys):
+    from datetime import date
+
+    from chatsift.digest import DigestResult
+
+    called = {}
+
+    def fake_digest(target, *, on_stage=None, **kwargs):
+        called["target"] = target
+        if on_stage:
+            on_stage("读笔记：2 份（claude、codex）")
+        return DigestResult(
+            date=target,
+            sources=["claude", "codex"],
+            wiki_path=tmp_path / "DailySiftWiki" / "2026-11-30.md",
+            todo_path=tmp_path / "DailySiftTODO" / "2026-11-30.md",
+        )
+
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(tui.digest, "digest", fake_digest)
+    monkeypatch.setattr(tui, "confirm", lambda *a, **k: False)
+
+    tui.action_digest()
+
+    out = capsys.readouterr().out
+    assert "读笔记：2 份" in out
+    assert "Wiki：" in out
+    assert "TODO：" in out
+    assert "接着编译" not in out
+    assert called["target"] == date(2026, 11, 30)
+
+
+def test_action_digest_skips_quietly_when_unchanged(monkeypatch, capsys):
+    from chatsift.digest import DigestResult
+
+    def fake_digest(target, *, on_stage=None, **kwargs):
+        if on_stage:
+            on_stage("输入没变，跳过（--force 可强制重跑）")
+        return DigestResult(date=target, sources=["claude"], skipped=True)
+
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(tui.digest, "digest", fake_digest)
+
+    tui.action_digest()
+
+    out = capsys.readouterr().out
+    assert "没有变化，跳过" in out
+    assert "Wiki：" not in out
+
+
+def test_run_compile_shows_stages_and_pages(monkeypatch, tmp_path, capsys):
+    from chatsift.compile import CompileResult
+
+    def fake_compile(target, *, on_stage=None, **kwargs):
+        if on_stage:
+            on_stage("调模型编译：一概念一页，等模型返回…")
+        return CompileResult(
+            date=target,
+            pages=[tmp_path / "SiftWiki" / "concepts" / "git.md"],
+            log="新增 concepts/git.md",
+        )
+
+    monkeypatch.setattr(tui.wiki_compile, "compile_wiki", fake_compile)
+
+    tui.run_compile("2026-11-30")
+
+    out = capsys.readouterr().out
+    assert "调模型编译" in out
+    assert "页面：1" in out
+    assert "git.md" in out
+
+
+def test_run_compile_reports_failure(monkeypatch, capsys):
+    from chatsift.compile import CompileError
+
+    def boom(*args, **kwargs):
+        raise CompileError("没有可编译的条目")
+
+    monkeypatch.setattr(tui.wiki_compile, "compile_wiki", boom)
+
+    tui.run_compile("2026-11-30")
+
+    assert "没成功：没有可编译的条目" in capsys.readouterr().out
+
+
+def test_action_digest_handles_interrupt(monkeypatch, capsys):
+    def boom(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(tui, "spin", boom)
+
+    tui.action_digest()
+
+    assert "已中断" in capsys.readouterr().out
+
+
+def test_run_compile_handles_interrupt(monkeypatch, capsys):
+    def boom(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tui, "spin", boom)
+
+    tui.run_compile("2026-11-30")
+
+    assert "已中断" in capsys.readouterr().out

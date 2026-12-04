@@ -13,7 +13,7 @@ from chatsift.config import clear_api_config, set_api_config, user_config_path, 
 from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
 from chatsift.parse import parse_summary
-from chatsift.progress import Spinner
+from chatsift.progress import Spinner, spin
 from chatsift.skills import install, list_skills, render_body, render_skill_document
 from chatsift.vault import migrate_flat_notes, note_path, write_daily_summary
 
@@ -201,16 +201,32 @@ def cmd_summarize(args: argparse.Namespace) -> None:
         print("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items()))
 
 
+def _run_staged(run, *, label: str, quiet: bool):
+    """在转圈里跑 ``run(on_stage)``；``quiet`` 时直接跑，不产生任何额外输出。"""
+    if quiet:
+        return run(None)
+    spinner = Spinner()
+    try:
+        return spin(lambda: run(spinner.stage), label=label, spinner=spinner)
+    finally:
+        spinner.done()
+
+
 def cmd_digest(args: argparse.Namespace) -> None:
     """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。"""
     target = date.fromisoformat(args.date)
     try:
-        result = digest.digest(
-            target,
-            force=args.force,
-            dry_run=args.dry_run,
-            model=args.model,
-            timeout=args.timeout,
+        result = _run_staged(
+            lambda stage: digest.digest(
+                target,
+                force=args.force,
+                dry_run=args.dry_run,
+                model=args.model,
+                timeout=args.timeout,
+                on_stage=stage,
+            ),
+            label="合并中",
+            quiet=args.json or args.dry_run,
         )
     except digest.DigestError as exc:
         raise SystemExit(str(exc)) from exc
@@ -251,12 +267,17 @@ def cmd_compile(args: argparse.Namespace) -> None:
     """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。"""
     target = date.fromisoformat(args.date)
     try:
-        result = wiki_compile.compile_wiki(
-            target,
-            force=args.force,
-            dry_run=args.dry_run,
-            model=args.model,
-            timeout=args.timeout,
+        result = _run_staged(
+            lambda stage: wiki_compile.compile_wiki(
+                target,
+                force=args.force,
+                dry_run=args.dry_run,
+                model=args.model,
+                timeout=args.timeout,
+                on_stage=stage,
+            ),
+            label="编译中",
+            quiet=args.json or args.dry_run,
         )
     except wiki_compile.CompileError as exc:
         raise SystemExit(str(exc)) from exc
@@ -306,11 +327,16 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
 
     if not args.skip_digest:
         try:
-            summary = digest.digest(
-                target,
-                force=args.force,
-                model=args.model,
-                timeout=args.timeout,
+            summary = _run_staged(
+                lambda stage: digest.digest(
+                    target,
+                    force=args.force,
+                    model=args.model,
+                    timeout=args.timeout,
+                    on_stage=stage,
+                ),
+                label="合并中",
+                quiet=args.json,
             )
         except digest.DigestError as exc:
             raise SystemExit(str(exc)) from exc
@@ -329,11 +355,16 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
 
     if not args.skip_compile:
         try:
-            compiled = wiki_compile.compile_wiki(
-                target,
-                force=args.force,
-                model=args.model,
-                timeout=args.timeout,
+            compiled = _run_staged(
+                lambda stage: wiki_compile.compile_wiki(
+                    target,
+                    force=args.force,
+                    model=args.model,
+                    timeout=args.timeout,
+                    on_stage=stage,
+                ),
+                label="编译中",
+                quiet=args.json,
             )
         except wiki_compile.CompileError as exc:
             raise SystemExit(str(exc)) from exc

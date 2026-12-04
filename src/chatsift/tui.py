@@ -17,6 +17,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
+from threading import Event
 from pathlib import Path
 
 from chatsift import api, digest, status, summarize
@@ -31,7 +32,7 @@ from chatsift.config import (
 from chatsift.hook import today
 from chatsift.hook_setup import configure, resolve_sift_command
 from chatsift.parse import parse_summary
-from chatsift.progress import Spinner
+from chatsift.progress import Spinner, spin
 from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, install, render_body
 from chatsift.vault import iter_notes, note_label
 
@@ -544,12 +545,23 @@ def action_summarize_date() -> None:
 
 
 def run_compile(day_iso: str) -> None:
-    """调模型把某天的 DailySiftWiki 编译成概念页。"""
-    print("  编译中…（调模型，通常几十秒）")
+    """调模型把某天的 DailySiftWiki 编译成概念页，全程打进度。"""
+    spinner = Spinner()
+    abort = Event()
     try:
-        result = wiki_compile.compile_wiki(date.fromisoformat(day_iso))
+        result = spin(
+            lambda: wiki_compile.compile_wiki(
+                date.fromisoformat(day_iso), on_stage=spinner.stage, abort=abort
+            ),
+            label="编译中",
+            spinner=spinner,
+        )
     except wiki_compile.CompileError as exc:
         print(f"\n没成功：{exc}")
+        return
+    except KeyboardInterrupt:
+        abort.set()
+        print("\n已中断：不等模型了，返回后也不会写盘。")
         return
 
     if result.skipped:
@@ -569,10 +581,22 @@ def action_digest() -> None:
     day_iso = pick_date()
     if not day_iso:
         return
+    spinner = Spinner()
+    abort = Event()
     try:
-        result = digest.digest(date.fromisoformat(day_iso))
+        result = spin(
+            lambda: digest.digest(
+                date.fromisoformat(day_iso), on_stage=spinner.stage, abort=abort
+            ),
+            label="合并中",
+            spinner=spinner,
+        )
     except digest.DigestError as exc:
         print(f"\n没成功：{exc}")
+        return
+    except KeyboardInterrupt:
+        abort.set()
+        print("\n已中断：不等模型了，返回后也不会写盘。")
         return
 
     if result.skipped:

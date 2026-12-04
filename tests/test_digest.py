@@ -253,3 +253,63 @@ def test_digest_json_result_shape(vault, monkeypatch):
     assert payload["date"] == DAY
     assert payload["sources"] == ["claude"]
     assert payload["skipped"] is False
+
+
+def test_digest_reports_stages(vault, monkeypatch):
+    _write_note(vault, "claude", "做了 A")
+    _write_note(vault, "codex", "做了 B")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    seen: list[str] = []
+
+    from datetime import date
+
+    digest.digest(date(2026, 11, 30), on_stage=seen.append)
+
+    assert any("读笔记：2 份" in message for message in seen)
+    assert any("合并 2 个来源" in message for message in seen)
+    assert any("写盘" in message for message in seen)
+
+
+def test_digest_reports_skip_stage(vault, monkeypatch):
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    seen: list[str] = []
+
+    from datetime import date
+
+    digest.digest(date(2026, 11, 30))
+    digest.digest(date(2026, 11, 30), on_stage=seen.append)
+
+    assert seen == ["读笔记：1 份（claude）"]
+
+
+def test_digest_dry_run_reports_stage(vault):
+    _write_note(vault, "claude", "做了 A")
+    seen: list[str] = []
+
+    from datetime import date
+
+    digest.digest(date(2026, 11, 30), dry_run=True, on_stage=seen.append)
+
+    assert "只渲染提示词，不调模型" in seen
+
+
+def test_digest_abort_skips_write(vault, monkeypatch):
+    """界面上按 Ctrl-C 后，模型晚到的回复不该再写盘。"""
+    from datetime import date
+    from threading import Event
+
+    _write_note(vault, "claude", "做了 A")
+    abort = Event()
+
+    def fake_chat(*args, **kwargs):
+        abort.set()
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    with pytest.raises(DigestError, match="已中断"):
+        digest.digest(date(2026, 11, 30), abort=abort)
+
+    assert not (vault / "DailySiftWiki").exists()
+    assert not (vault / "DailySiftTODO").exists()

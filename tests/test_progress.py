@@ -72,3 +72,44 @@ def test_enabled_flag_overrides_isatty():
     spinner = Spinner(stream=out, enabled=True)
     spinner.tick(0.0, 0)
     assert "\r" in out.getvalue()
+
+
+def test_spin_returns_value():
+    from chatsift.progress import spin
+
+    assert spin(lambda: "结果", label="测试") == "结果"
+
+
+def test_spin_propagates_exception():
+    import pytest
+
+    from chatsift.progress import spin
+
+    def boom():
+        raise ValueError("炸了")
+
+    with pytest.raises(ValueError, match="炸了"):
+        spin(boom, label="测试")
+
+
+def test_spin_ticks_while_waiting():
+    import time
+
+    from chatsift.progress import spin
+
+    out = _Tty()
+    spinner = Spinner(stream=out)
+
+    spin(lambda: time.sleep(0.12) or "ok", label="编译中", spinner=spinner, interval=0.02)
+
+    text = out.getvalue()
+    assert "编译中" in text
+    assert "\r" in text
+    # 没有字符流时只报耗时，不谎报「已收到 0 字符」
+    assert "已收到" not in text
+
+
+def test_notify_skips_when_no_listener():
+    from chatsift.progress import notify
+
+    notify(None, "没人听")  # 不应抛错

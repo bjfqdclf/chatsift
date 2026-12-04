@@ -268,3 +268,49 @@ def test_write_index_lists_both_types(vault):
     assert "- [[git]] — Git" in text
     assert "- [[push]] — 双推" in text
     assert "updated: 2026-11-30" in text
+
+
+def test_compile_reports_stages(vault, monkeypatch):
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+    seen: list[str] = []
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30), on_stage=seen.append)
+
+    assert any("读条目" in message for message in seen)
+    assert any("调模型编译" in message for message in seen)
+    assert any("已写入 1 页" in message for message in seen)
+
+
+def test_compile_reports_skip_stage(vault, monkeypatch):
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+    seen: list[str] = []
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+    second = wiki_compile.compile_wiki(date(2026, 11, 30), on_stage=seen.append)
+
+    assert second.skipped
+    assert any("读条目" in message for message in seen)
+    assert not any("调模型" in message for message in seen)
+
+
+def test_compile_abort_skips_write(vault, monkeypatch):
+    """界面上按 Ctrl-C 后，模型晚到的回复不该再写盘。"""
+    from datetime import date
+    from threading import Event
+
+    abort = Event()
+
+    def fake_chat(*args, **kwargs):
+        abort.set()
+        return _output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    with pytest.raises(CompileError, match="已中断"):
+        wiki_compile.compile_wiki(date(2026, 11, 30), abort=abort)
+
+    assert not (vault / "SiftWiki" / "concepts").exists()

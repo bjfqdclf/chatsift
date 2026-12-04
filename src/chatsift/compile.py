@@ -20,6 +20,7 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from threading import Event
 
 from chatsift import api
 from chatsift.digest import (
@@ -30,6 +31,7 @@ from chatsift.digest import (
     _render_skills,
 )
 from chatsift.parse import parse_frontmatter, parse_summary
+from chatsift.progress import StageFn, notify
 from chatsift.schemas import SessionSummary
 from chatsift.skills import render_body
 from chatsift.vault import (
@@ -379,8 +381,15 @@ def compile_wiki(
     dry_run: bool = False,
     model: str | None = None,
     timeout: float = api.DEFAULT_CHAT_TIMEOUT,
+    on_stage: StageFn | None = None,
+    abort: Event | None = None,
 ) -> CompileResult:
-    """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。"""
+    """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。
+
+    ``on_stage(text)`` 报告阶段变化（读条目、调模型、写盘、完成），
+    交给交互界面打日志；``abort`` 被置位时说明用户在界面上中断了，
+    模型返回后直接放弃，不写盘。
+    """
     markdown = _source_markdown(target)
     summary = parse_summary(markdown, raw_path=str(wiki_summary_path(target)))
     if not _has_entries(summary):
@@ -391,6 +400,10 @@ def compile_wiki(
     pages = _scan_pages(root)
     related = _related_pages(pages, summary)
     catalog = _catalog(pages)
+    notify(
+        on_stage,
+        f"读条目：{len(entries):,} 字符 · 现有 {len(pages)} 页 · 相关 {len(related)} 页",
+    )
 
     digest_hash = "sha256:" + hashlib.sha256(entries.encode("utf-8")).hexdigest()
 
@@ -402,9 +415,11 @@ def compile_wiki(
 
     prompt = _build_prompt(target, entries, related, catalog)
     if dry_run:
+        notify(on_stage, "只渲染提示词，不调模型")
         result.prompt = prompt
         return result
 
+    notify(on_stage, "调模型编译：一概念一页，等模型返回…")
     try:
         output = api.chat(
             [{"role": "user", "content": prompt}],
@@ -415,15 +430,20 @@ def compile_wiki(
     except api.ApiError as exc:
         raise CompileError(f"调用大模型失败：{exc}") from exc
 
+    if abort is not None and abort.is_set():
+        raise CompileError("已中断，未写盘")
+
     compiled, log_line = parse_output(output)
     result.output_chars = len(output)
     result.log = log_line
 
     if not compiled:
+        notify(on_stage, "没有需要沉淀的页面")
         state[target.isoformat()] = digest_hash
         _save_state(root, state)
         return result
 
+    notify(on_stage, f"校验通过：{len(compiled)} 页，备份旧版本并写盘…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     _backup(root, list(compiled), stamp)
     result.pages = write_compiled_pages(compiled, root=root.parent)
@@ -435,4 +455,5 @@ def compile_wiki(
 
     state[target.isoformat()] = digest_hash
     _save_state(root, state)
+    notify(on_stage, f"已写入 {len(result.pages)} 页，索引已刷新")
     return result
