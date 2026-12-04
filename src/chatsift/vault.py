@@ -85,6 +85,42 @@ def write_digest(
     return paths
 
 
+COMPILED_DIR = "SiftWiki"
+
+
+def compiled_dir(*, root: Path | None = None) -> Path:
+    """编译层根目录：``SiftWiki/``（与每日汇总 ``DailySiftWiki/`` 区分）。"""
+    base = root if root else vault_path()
+    return base / COMPILED_DIR
+
+
+def compiled_page_path(relative: str, *, root: Path | None = None) -> Path:
+    """编译页的绝对路径；``relative`` 形如 ``concepts/git-worktree.md``。"""
+    return compiled_dir(root=root) / relative
+
+
+def write_compiled_pages(pages: dict[str, str], *, root: Path | None = None) -> list[Path]:
+    """写入若干编译页，返回实际写入的路径列表。"""
+    written: list[Path] = []
+    for relative, text in pages.items():
+        path = compiled_page_path(relative, root=root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text.rstrip() + "\n", encoding="utf-8")
+        written.append(path)
+    return written
+
+
+def append_compiled_log(line: str, *, root: Path | None = None) -> Path:
+    """往 ``SiftWiki/log.md`` 追加一行变更记录。"""
+    path = compiled_dir(root=root) / "log.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file():
+        path.write_text("# 编译日志\n\n", encoding="utf-8")
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(line.rstrip() + "\n")
+    return path
+
+
 def note_day(path: Path) -> date | None:
     """从路径推断笔记属于哪一天：先看日期文件夹，再看旧版文件名前缀。"""
     if _DATE_DIR.match(path.parent.name):

@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from chatsift import api, status, summarize
+from chatsift import api, digest, status, summarize
+from chatsift import compile as wiki_compile
 from chatsift.config import (
     set_api_config,
     set_vault_path,
@@ -61,6 +62,8 @@ class Item:
 MENU: tuple[Item, ...] = (
     Item("summarize", "总结今天", "直接调 agent 跑完并写入笔记，带进度"),
     Item("summarize_date", "按日期总结", "补某一天漏掉的总结（同样直接跑）"),
+    Item("digest", "汇总当天", "把各 agent 的总结合并成 DailySiftWiki / DailySiftTODO"),
+    Item("compile", "编译 Wiki", "把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面"),
     Item("prompt", "生成提示词", "只渲染提示词，自己粘贴给 agent"),
     Item("browse", "查看笔记", "浏览 Daily/ 下的每日总结"),
     Item("parse", "解析笔记", "还原成结构化数据（摘要 / JSON）"),
@@ -540,6 +543,57 @@ def action_summarize_date() -> None:
     run_summary(source, day_iso)
 
 
+def run_compile(day_iso: str) -> None:
+    """调模型把某天的 DailySiftWiki 编译成概念页。"""
+    print("  编译中…（调模型，通常几十秒）")
+    try:
+        result = wiki_compile.compile_wiki(date.fromisoformat(day_iso))
+    except wiki_compile.CompileError as exc:
+        print(f"\n没成功：{exc}")
+        return
+
+    if result.skipped:
+        print(f"{day_iso} 没有变化，跳过（想重跑用 sift compile --force）")
+        return
+    if not result.pages:
+        print(f"{day_iso} 没有需要沉淀的页面")
+        return
+
+    print()
+    print(f"  页面：{len(result.pages)}")
+    for path in result.pages:
+        print(f"    {path}")
+
+
+def action_digest() -> None:
+    day_iso = pick_date()
+    if not day_iso:
+        return
+    try:
+        result = digest.digest(date.fromisoformat(day_iso))
+    except digest.DigestError as exc:
+        print(f"\n没成功：{exc}")
+        return
+
+    if result.skipped:
+        print(f"{day_iso} 没有变化，跳过（想重跑用 sift digest --force）")
+        return
+
+    print()
+    print(f"  Wiki：{result.wiki_path}")
+    print(f"  TODO：{result.todo_path}")
+    print(f"  来源：{'、'.join(result.sources)}")
+    if confirm("接着编译进 SiftWiki 吗？", default=True):
+        run_compile(day_iso)
+
+
+def action_compile() -> None:
+    day_iso = pick_date()
+    if not day_iso:
+        return
+    run_compile(day_iso)
+
+
 def action_prompt(preset_date: str | None = None) -> None:
     source = pick_source()
     if not source:
@@ -827,6 +881,8 @@ def action_doctor() -> None:
 ACTIONS = {
     "summarize": action_summarize,
     "summarize_date": action_summarize_date,
+    "digest": action_digest,
+    "compile": action_compile,
     "prompt": action_prompt,
     "browse": action_browse,
     "parse": action_parse,

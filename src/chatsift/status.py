@@ -14,7 +14,13 @@ from pathlib import Path
 from chatsift.config import user_config_path, vault_path
 from chatsift.hook_setup import CLAUDE_SETTINGS, _entry_has_sift
 from chatsift.skills import CLAUDE_SKILLS, CODEX_SKILLS, render_skill_document
-from chatsift.vault import DAILY_DIR, iter_notes, note_label
+from chatsift.vault import (
+    COMPILED_DIR,
+    DAILY_DIR,
+    WIKI_DIR,
+    iter_notes,
+    note_label,
+)
 
 CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
 DEFAULT_SKILL = "sift-daily-summary"
@@ -204,6 +210,29 @@ def check_layout(root: Path | None = None) -> Check:
     )
 
 
+def check_summaries(root: Path | None = None) -> Check:
+    """汇总与编译进度：汇总了几天、编译了多少页。"""
+    if root is None:
+        try:
+            root = vault_path()
+        except SystemExit:
+            return Check(WARN, "汇总：库路径未知", "先设置 SIFT_VAULT")
+    if not root.is_dir():
+        return Check(WARN, "汇总：库目录不可用", f"检查路径是否拼错：{root}")
+
+    days = sorted(path.stem for path in (root / WIKI_DIR).glob("*.md"))
+    pages = [
+        path
+        for path in (root / COMPILED_DIR).rglob("*.md")
+        if ".backups" not in path.parts and path.name not in ("index.md", "log.md")
+    ]
+    if not days:
+        return Check(WARN, "还没有当日汇总", "跑一次 sift digest（或界面里的「汇总当天」）")
+
+    detail = f"已汇总 {len(days)} 天 · 编译 {len(pages)} 页 · 最近 {days[-1]}"
+    return Check(OK, "当日汇总与编译", detail)
+
+
 def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
@@ -215,6 +244,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_skill("claude", CLAUDE_SKILLS),
         check_skill("codex", CODEX_SKILLS),
         check_layout(root),
+        check_summaries(root),
         check_recent(root),
     ]
 

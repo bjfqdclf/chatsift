@@ -181,6 +181,8 @@ ChatSift · 筛知
 
  ❯ 总结今天             直接调 agent 跑完并写入笔记，带进度
    按日期总结           补某一天漏掉的总结（同样直接跑）
+   汇总当天             把各 agent 的总结合并成 DailySiftWiki / DailySiftTODO
+   编译 Wiki            把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面
    生成提示词           只渲染提示词，自己粘贴给 agent
    查看笔记             浏览 Daily/ 下的每日总结
    解析笔记             还原成结构化数据（摘要 / JSON）
@@ -194,6 +196,8 @@ ChatSift · 筛知
 |------|-----------|
 | 总结今天 | 选 agent → 读当天会话 → 调 agent 总结 → 写入笔记，全程显示进度 |
 | 按日期总结 | 同上，日期可选「今天 / 昨天 / 手动输入」 |
+| 汇总当天 | 选日期 → 合并多来源 → `DailySiftWiki/` + `DailySiftTODO/`，可接着编译 |
+| 编译 Wiki | 选日期 → 把 `DailySiftWiki/` 编译成 `SiftWiki/` 概念页 |
 | 生成提示词 | 选来源 + 日期 → 渲染提示词并复制到剪贴板（不调 agent） |
 | 查看笔记 | 列出 `Daily/` 下的笔记，选中后用 `$PAGER` / `less` 打开 |
 | 解析笔记 | 选中一篇 → 打印条目统计与待办，可选输出完整 JSON |
@@ -330,6 +334,42 @@ sift digest --date 2026-11-30 --force   # 输入没变也强制重跑
 - 输入没变时自动跳过（frontmatter 里的 `input_hash`），`--force` 可强制重跑；
 - 同一天重复跑覆盖写入，不会堆重复笔记。
 
+## 编译（sift compile）
+
+汇总还是按天切，`sift compile` 把当天的知识条目编译成按概念组织的页面：
+
+```text
+$SIFT_VAULT/
+├── DailySiftWiki/2026-11-30.md          # 输入：按天切的条目
+└── SiftWiki/                            # 输出：按概念切
+    ├── concepts/chatsift-hook-driven-summary.md
+    ├── skills/git-dual-push.md
+    ├── log.md                           # 每次编译追加一行
+    └── .backups/20261204-231300/        # 覆盖前的旧版本
+```
+
+```bash
+sift compile --date 2026-11-30           # 编译当天
+sift compile --date 2026-11-30 --dry-run # 只看提示词，不调模型
+sift compile --date 2026-11-30 --force   # 输入没变也强制重跑
+```
+
+一条龙：
+
+```bash
+sift pipeline --date 2026-11-30           # 先汇总，再编译
+sift pipeline --date 2026-11-30 --skip-compile  # 只汇总
+sift pipeline --date 2026-11-30 --skip-digest   # 只编译
+```
+
+交互界面（`sift` 不带子命令）里对应「汇总当天」「编译 Wiki」两项，汇总完会问要不要接着编译。
+
+- 只吃 `今日完成` 以外的板块（问答 / 知识点 / 技能 / 代码 / 决策），待办留在 `DailySiftTODO`；
+- 输出是 JSON：整页重写的文件内容 + 一行变更日志，程序校验路径与 frontmatter 后写盘；
+- 页面只能落在 `concepts/` 或 `skills/`，`..`、绝对路径、超大页面一律拒绝；
+- 覆盖前把旧版本备份到 `SiftWiki/.backups/<时间戳>/`，只保留最近 20 份；
+- 输入没变时跳过（`SiftWiki/.state.json` 记 hash），`--force` 可强制重跑。
+
 ## 输出格式
 
 笔记是「人可读的日记 + 机器可解析的数据」二合一。正文固定八个板块：
@@ -391,6 +431,8 @@ projects:
 | `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
 | `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `DailySiftWiki/` + `DailySiftTODO/` |
+| `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `DailySiftWiki/` 编译成 `SiftWiki/` 概念页 |
+| `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile]` | 一条龙：汇总 + 编译 |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
 | `sift hook [--source <名>]` | 作为 agent 的 Stop hook：识别并写入总结 |

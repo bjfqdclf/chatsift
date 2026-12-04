@@ -1,0 +1,270 @@
+"""sift compile：DailySiftWiki → SiftWiki 概念页。"""
+
+import json
+
+import pytest
+
+from chatsift import compile as wiki_compile
+from chatsift.compile import CompileError
+
+DAY = "2026-11-30"
+
+DIGEST = """---
+date: 2026-11-30
+source: digest
+kind: daily-wiki
+schema: 2
+sources:
+  - claude
+---
+
+## 问题与答案
+
+- 问：worktree 是什么
+  答：多工作区｜依据：对话｜标签：#git
+
+## 学到的知识点
+
+- 概念：worktree｜解释：一个仓库多个工作目录｜例：git worktree add
+"""
+
+PAGE = (
+    "---\n"
+    "title: Git worktree\n"
+    "type: concept\n"
+    "tags: [git]\n"
+    "sources:\n"
+    "  - DailySiftWiki/2026-11-30.md\n"
+    "updated: 2026-11-30\n"
+    "---\n\n"
+    "## 一句话\n\n多工作区。\n"
+)
+
+
+def _output(pages=None, log="新增 concepts/git-worktree.md"):
+    return json.dumps(
+        {
+            "pages": pages
+            if pages is not None
+            else [{"path": "concepts/git-worktree.md", "content": PAGE}],
+            "log": log,
+        },
+        ensure_ascii=False,
+    )
+
+
+@pytest.fixture
+def vault(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    folder = tmp_path / "DailySiftWiki"
+    folder.mkdir(parents=True)
+    (folder / f"{DAY}.md").write_text(DIGEST, encoding="utf-8")
+    return tmp_path
+
+
+def test_parse_output_accepts_fenced_json():
+    pages, log = wiki_compile.parse_output("```json\n" + _output() + "\n```")
+    assert list(pages) == ["concepts/git-worktree.md"]
+    assert log
+
+
+def test_parse_output_rejects_invalid_json():
+    with pytest.raises(CompileError, match="合法 JSON"):
+        wiki_compile.parse_output("not json")
+
+
+def test_parse_output_rejects_missing_pages():
+    with pytest.raises(CompileError, match="pages"):
+        wiki_compile.parse_output(json.dumps({"log": "x"}))
+
+
+def test_validate_relative_rejects_traversal():
+    with pytest.raises(CompileError, match="越界"):
+        wiki_compile._validate_relative("../evil.md")
+
+
+def test_validate_relative_rejects_absolute():
+    with pytest.raises(CompileError, match="越界"):
+        wiki_compile._validate_relative("/etc/passwd.md")
+
+
+def test_validate_relative_rejects_other_folders():
+    with pytest.raises(CompileError, match="concepts/"):
+        wiki_compile._validate_relative("notes/foo.md")
+
+
+def test_validate_content_requires_frontmatter():
+    with pytest.raises(CompileError, match="frontmatter"):
+        wiki_compile._validate_content("concepts/x.md", "# no frontmatter")
+
+
+def test_validate_content_requires_title():
+    text = "---\ntype: concept\nupdated: 2026-11-30\n---\n\n## 一句话\n"
+    with pytest.raises(CompileError, match="title"):
+        wiki_compile._validate_content("concepts/x.md", text)
+
+
+def test_compile_writes_page_and_log(vault, monkeypatch):
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    from datetime import date
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert not result.skipped
+    page = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    assert result.pages == [page]
+    assert page.is_file()
+    assert "title: Git worktree" in page.read_text(encoding="utf-8")
+
+    log = (vault / "SiftWiki" / "log.md").read_text(encoding="utf-8")
+    assert "2026-11-30" in log
+    assert "git-worktree" in log
+
+
+def test_compile_skips_when_input_unchanged(vault, monkeypatch):
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return _output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+    second = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert second.skipped
+    assert len(calls) == 1
+
+
+def test_compile_force_reruns(vault, monkeypatch):
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return _output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+    wiki_compile.compile_wiki(date(2026, 11, 30), force=True)
+    assert len(calls) == 2
+
+
+def test_compile_backs_up_before_overwrite(vault, monkeypatch):
+    existing = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("old", encoding="utf-8")
+
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    backups = list((vault / "SiftWiki" / ".backups").rglob("git-worktree.md"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "old"
+
+
+def test_compile_dry_run_does_not_call_model(vault, monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("dry-run 不应调用模型")
+
+    monkeypatch.setattr(wiki_compile.api, "chat", boom)
+
+    from datetime import date
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30), dry_run=True)
+    assert result.prompt and "# Wiki 编译" in result.prompt
+    assert not (vault / "SiftWiki").exists()
+
+
+def test_compile_empty_pages_updates_state_without_writing(vault, monkeypatch):
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output(pages=[], log="无新增页面")
+    )
+
+    from datetime import date
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert result.pages == []
+    assert not (vault / "SiftWiki" / "concepts").exists()
+    assert (vault / "SiftWiki" / ".state.json").is_file()
+
+
+def test_compile_without_source_raises(vault):
+    from datetime import date
+
+    with pytest.raises(CompileError, match="没有可编译"):
+        wiki_compile.compile_wiki(date(2026, 12, 25))
+
+
+def test_compile_wraps_api_error(vault, monkeypatch):
+    from chatsift import api
+
+    def boom(*args, **kwargs):
+        raise api.ApiError("连不上")
+
+    monkeypatch.setattr(wiki_compile.api, "chat", boom)
+
+    from datetime import date
+
+    with pytest.raises(CompileError, match="调用大模型失败"):
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+
+def test_related_pages_match_by_tag(vault):
+    from chatsift.parse import parse_summary
+
+    root = vault / "SiftWiki"
+    (root / "concepts").mkdir(parents=True)
+    (root / "concepts" / "git.md").write_text(
+        "---\ntitle: Git\ntype: concept\ntags: [git]\nupdated: 2026-11-01\n---\n\n## 一句话\n\n版本控制。\n",
+        encoding="utf-8",
+    )
+
+    summary = parse_summary(DIGEST)
+    pages = wiki_compile._scan_pages(root)
+    related = wiki_compile._related_pages(pages, summary)
+    assert [page.relative for page in related] == ["concepts/git.md"]
+
+
+def test_compile_refreshes_index(vault, monkeypatch):
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    index = (vault / "SiftWiki" / "index.md").read_text(encoding="utf-8")
+    assert "kind: wiki-index" in index
+    assert "## 技能" not in index
+    assert "- [[git-worktree]] — Git worktree" in index
+
+
+def test_write_index_lists_both_types(vault):
+    root = vault / "SiftWiki"
+    (root / "concepts").mkdir(parents=True)
+    (root / "skills").mkdir(parents=True)
+    (root / "concepts" / "git.md").write_text(
+        "---\ntitle: Git\ntype: concept\nupdated: 2026-11-01\n---\n\n## 一句话\n\n版本控制。\n",
+        encoding="utf-8",
+    )
+    (root / "skills" / "push.md").write_text(
+        "---\ntitle: 双推\ntype: skill\nupdated: 2026-11-02\n---\n\n## 一句话\n\n两个远程。\n",
+        encoding="utf-8",
+    )
+
+    from datetime import date
+
+    path = wiki_compile.write_index(today=date(2026, 11, 30))
+    text = path.read_text(encoding="utf-8")
+    assert "共 2 页" in text
+    assert "- [[git]] — Git" in text
+    assert "- [[push]] — 双推" in text
+    assert "updated: 2026-11-30" in text

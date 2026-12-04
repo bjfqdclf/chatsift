@@ -174,9 +174,9 @@ def test_recent_notes_orders_newest_first(tmp_path):
     assert names == ["2026-11-30-b.md", "2026-11-15-c.md"]
 
 
-def test_collect_returns_nine_checks():
+def test_collect_returns_ten_checks():
     checks = status.collect()
-    assert len(checks) == 9
+    assert len(checks) == 10
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -250,3 +250,29 @@ def test_has_problem_flags_warn_and_fail():
     assert status.has_problem([status.Check(status.OK, "a")]) is False
     assert status.has_problem([status.Check(status.WARN, "a")]) is True
     assert status.has_problem([status.Check(status.FAIL, "a")]) is True
+
+
+def test_check_summaries_warns_without_digest(tmp_path):
+    (tmp_path / "Daily").mkdir()
+    check = status.check_summaries(tmp_path)
+    assert check.level == status.WARN
+    assert "sift digest" in check.detail
+
+
+def test_check_summaries_counts_days_and_pages(tmp_path):
+    (tmp_path / "DailySiftWiki").mkdir()
+    (tmp_path / "DailySiftWiki" / "2026-11-30.md").write_text("x", encoding="utf-8")
+    (tmp_path / "DailySiftWiki" / "2026-12-01.md").write_text("x", encoding="utf-8")
+    pages = tmp_path / "SiftWiki" / "concepts"
+    pages.mkdir(parents=True)
+    (pages / "git.md").write_text("x", encoding="utf-8")
+    (tmp_path / "SiftWiki" / "index.md").write_text("x", encoding="utf-8")
+    backups = tmp_path / "SiftWiki" / ".backups" / "20261204-100000" / "concepts"
+    backups.mkdir(parents=True)
+    (backups / "git.md").write_text("x", encoding="utf-8")
+
+    check = status.check_summaries(tmp_path)
+    assert check.level == status.OK
+    assert "已汇总 2 天" in check.detail
+    assert "编译 1 页" in check.detail
+    assert "最近 2026-12-01" in check.detail

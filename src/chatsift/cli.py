@@ -8,7 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import api, digest, status, summarize
+from chatsift import api, compile as wiki_compile, digest, status, summarize
 from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
 from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
@@ -247,6 +247,115 @@ def cmd_digest(args: argparse.Namespace) -> None:
     print(f"素材：{result.input_chars:,} 字符 · 输出 {result.output_chars:,} 字符")
 
 
+def cmd_compile(args: argparse.Namespace) -> None:
+    """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。"""
+    target = date.fromisoformat(args.date)
+    try:
+        result = wiki_compile.compile_wiki(
+            target,
+            force=args.force,
+            dry_run=args.dry_run,
+            model=args.model,
+            timeout=args.timeout,
+        )
+    except wiki_compile.CompileError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "date": target.isoformat(),
+                    "pages": [str(path) for path in result.pages],
+                    "skipped": result.skipped,
+                    "log": result.log,
+                    "input_chars": result.input_chars,
+                    "output_chars": result.output_chars,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if args.dry_run:
+        print(result.prompt or "", end="")
+        return
+
+    if result.skipped:
+        print(f"{target.isoformat()} 没有变化，跳过（--force 可强制重跑）")
+        return
+
+    if not result.pages:
+        print(f"{target.isoformat()} 没有需要沉淀的页面")
+        if result.log:
+            print(f"说明：{result.log}")
+        return
+
+    print(f"页面：{len(result.pages)}")
+    for path in result.pages:
+        print(f"  {path}")
+    if result.log:
+        print(f"日志：{result.log}")
+
+
+def cmd_pipeline(args: argparse.Namespace) -> None:
+    """一条龙：先汇总多来源，再把汇总编译成概念页。"""
+    target = date.fromisoformat(args.date)
+    payload: dict[str, object] = {"date": target.isoformat()}
+
+    if not args.skip_digest:
+        try:
+            summary = digest.digest(
+                target,
+                force=args.force,
+                model=args.model,
+                timeout=args.timeout,
+            )
+        except digest.DigestError as exc:
+            raise SystemExit(str(exc)) from exc
+        payload["digest"] = {
+            "wiki": str(summary.wiki_path) if summary.wiki_path else None,
+            "todo": str(summary.todo_path) if summary.todo_path else None,
+            "sources": summary.sources,
+            "skipped": summary.skipped,
+        }
+        if not args.json:
+            if summary.skipped:
+                print(f"汇总：{target.isoformat()} 没有变化，跳过")
+            else:
+                print(f"汇总：{summary.wiki_path}")
+                print(f"      {summary.todo_path}")
+
+    if not args.skip_compile:
+        try:
+            compiled = wiki_compile.compile_wiki(
+                target,
+                force=args.force,
+                model=args.model,
+                timeout=args.timeout,
+            )
+        except wiki_compile.CompileError as exc:
+            raise SystemExit(str(exc)) from exc
+        payload["compile"] = {
+            "pages": [str(path) for path in compiled.pages],
+            "skipped": compiled.skipped,
+            "log": compiled.log,
+        }
+        if not args.json:
+            if compiled.skipped:
+                print(f"编译：{target.isoformat()} 没有变化，跳过")
+            elif not compiled.pages:
+                print(f"编译：没有需要沉淀的页面（{compiled.log or '空'}）")
+            else:
+                print(f"编译：{len(compiled.pages)} 页")
+                for path in compiled.pages:
+                    print(f"      {path}")
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
 def cmd_migrate(args: argparse.Namespace) -> None:
     """把旧版扁平笔记搬进日期文件夹。"""
     moves = migrate_flat_notes(dry_run=args.dry_run)
@@ -457,6 +566,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_digest.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_digest.set_defaults(func=cmd_digest)
+
+    p_compile = subparsers.add_parser(
+        "compile", help="把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面"
+    )
+    p_compile.add_argument(
+        "--date",
+        type=valid_date,
+        default=today_shanghai(),
+        help="日期 YYYY-MM-DD，默认今天（Asia/Shanghai）",
+    )
+    p_compile.add_argument("--force", action="store_true", help="输入没变也强制重跑")
+    p_compile.add_argument("--dry-run", action="store_true", help="只打印提示词，不调模型、不写盘")
+    p_compile.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
+    p_compile.add_argument(
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+    )
+    p_compile.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    p_compile.set_defaults(func=cmd_compile)
+
+    p_pipeline = subparsers.add_parser("pipeline", help="一条龙：先汇总多来源，再编译成概念页")
+    p_pipeline.add_argument(
+        "--date",
+        type=valid_date,
+        default=today_shanghai(),
+        help="日期 YYYY-MM-DD，默认今天（Asia/Shanghai）",
+    )
+    p_pipeline.add_argument("--force", action="store_true", help="输入没变也强制重跑")
+    p_pipeline.add_argument("--skip-digest", action="store_true", help="只编译，不重新汇总")
+    p_pipeline.add_argument("--skip-compile", action="store_true", help="只汇总，不编译")
+    p_pipeline.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
+    p_pipeline.add_argument(
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+    )
+    p_pipeline.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    p_pipeline.set_defaults(func=cmd_pipeline)
 
     p_skills = subparsers.add_parser("skills", help="查看内置 skill")
     skills_sub = p_skills.add_subparsers(dest="action", required=True)

@@ -1,10 +1,8 @@
 """skill 渲染与安装测试：片段展开、占位符、循环检测、安装/幂等/移除/备份。"""
 
-import json
 
 import pytest
 
-from chatsift import skills as sk
 from chatsift.skills import (
     BACKUP_DIR_NAME,
     _expand_includes,

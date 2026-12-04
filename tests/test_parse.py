@@ -203,3 +203,39 @@ schema: 2
     assert summary.schema_version == 2
     assert len(summary.done) == 1
     assert len(summary.todos) == 1
+
+
+def test_parse_qa_inline_fields_on_answer_line():
+    """sift digest 会把 依据 / 标签 追加在「答：」同一行，要能拆出来。"""
+    note = """---
+date: 2026-11-30
+schema: 2
+---
+
+## 问题与答案
+
+- 问：worktree 是什么
+  答：一个仓库多个工作目录｜依据：对话｜标签：#git #workflow
+"""
+    qa = parse_summary(note).qa
+    assert len(qa) == 1
+    assert qa[0].answer == "一个仓库多个工作目录"
+    assert qa[0].basis == "对话"
+    assert qa[0].tags == ["#git", "#workflow"]
+
+
+def test_parse_qa_keeps_plain_answer():
+    note = """---
+date: 2026-11-30
+schema: 2
+---
+
+## 问题与答案
+
+- 问：为什么
+  答：因为编译期常量会内联
+"""
+    qa = parse_summary(note).qa
+    assert qa[0].answer == "因为编译期常量会内联"
+    assert qa[0].basis == ""
+    assert qa[0].tags == []

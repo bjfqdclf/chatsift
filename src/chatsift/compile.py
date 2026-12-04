@@ -1,0 +1,438 @@
+"""Wiki 编译：把 ``DailySiftWiki/<日期>.md`` 编译成按概念组织的 ``SiftWiki/`` 页面。
+
+流程：
+
+1. 读当天汇总（没有则回退读 Daily 各来源）；
+2. 只取问答 / 知识点 / 技能 / 决策 / 代码；
+3. 扫描现有 ``SiftWiki/**/*.md``，按标签与标题做轻量匹配，带少量相关页全文；
+4. 让模型输出 JSON（整页重写 + 变更日志）；
+5. 校验路径与 frontmatter，备份后写入，追加 ``SiftWiki/log.md``。
+
+幂等：``SiftWiki/.state.json`` 记录每天编译时的输入 hash，没变就跳过。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+
+from chatsift import api
+from chatsift.digest import (
+    _render_code,
+    _render_decisions,
+    _render_knowledge,
+    _render_qa,
+    _render_skills,
+)
+from chatsift.parse import parse_frontmatter, parse_summary
+from chatsift.schemas import SessionSummary
+from chatsift.skills import render_body
+from chatsift.vault import (
+    append_compiled_log,
+    compiled_dir,
+    compiled_page_path,
+    day_dir,
+    wiki_summary_path,
+    write_compiled_pages,
+)
+
+SKILL_NAME = "sift-wiki-compile"
+ALLOWED_PREFIXES = ("concepts/", "skills/")
+MAX_PAGE_CHARS = 20000
+MAX_RELATED = 5
+RELATED_CHARS = 4000
+
+_FENCE_WRAP = re.compile(r"^\s*```[a-zA-Z]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+
+
+class CompileError(RuntimeError):
+    """编译失败：没素材、模型不可用、输出不是合法 JSON、路径越界等。"""
+
+
+@dataclass
+class CompileResult:
+    """一次编译的结果。"""
+
+    date: date
+    pages: list[Path] = field(default_factory=list)
+    skipped: bool = False
+    log: str = ""
+    prompt: str | None = None
+    input_chars: int = 0
+    output_chars: int = 0
+
+
+# ---------------------------------------------------------------------------
+# 输入
+# ---------------------------------------------------------------------------
+
+
+def _source_markdown(target: date) -> str:
+    """优先读当天汇总；没有就回退把 Daily 各来源拼起来。"""
+    summary = wiki_summary_path(target)
+    if summary.is_file():
+        return summary.read_text(encoding="utf-8")
+
+    folder = day_dir(target)
+    notes = (
+        [path for path in sorted(folder.glob("*.md")) if not path.name.startswith("_")]
+        if folder.is_dir()
+        else []
+    )
+    if not notes:
+        raise CompileError(
+            f"{target.isoformat()} 没有可编译的内容：先跑 sift digest 生成 DailySiftWiki"
+        )
+    return "\n\n---\n\n".join(path.read_text(encoding="utf-8") for path in notes)
+
+
+def _has_entries(summary: SessionSummary) -> bool:
+    return bool(
+        summary.qa
+        or summary.knowledge
+        or summary.skills
+        or summary.decisions
+        or summary.code_snippets
+    )
+
+
+def _render_entries(summary: SessionSummary) -> str:
+    sections = (
+        ("知识点", _render_knowledge(summary.knowledge)),
+        ("问答", _render_qa(summary.qa)),
+        ("技能", _render_skills(summary.skills)),
+        ("决策", _render_decisions(summary.decisions)),
+        ("代码", _render_code(summary.code_snippets)),
+    )
+    parts = [f"## {title}\n\n" + "\n".join(lines) for title, lines in sections if lines]
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 现有页面索引
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PageInfo:
+    relative: str
+    title: str
+    tags: tuple[str, ...]
+    text: str
+
+
+def _scan_pages(root: Path) -> list[PageInfo]:
+    if not root.is_dir():
+        return []
+    pages: list[PageInfo] = []
+    for path in sorted(root.rglob("*.md")):
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith(".backups/") or relative in ("index.md", "log.md"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        meta, _ = parse_frontmatter(text)
+        tags = meta.get("tags")
+        if isinstance(tags, str):
+            tags = [part.strip() for part in tags.split(",") if part.strip()]
+        pages.append(
+            PageInfo(
+                relative=relative,
+                title=str(meta.get("title") or path.stem),
+                tags=tuple(str(tag) for tag in (tags or [])),
+                text=text,
+            )
+        )
+    return pages
+
+
+def _tokens(summary: SessionSummary) -> set[str]:
+    tokens: set[str] = set()
+    for item in summary.qa:
+        tokens.update(tag.lstrip("#").lower() for tag in item.tags)
+    for item in summary.knowledge:
+        tokens.add(item.concept.lower())
+    for item in summary.skills:
+        tokens.add(item.name.lower())
+    return {token for token in tokens if token}
+
+
+def _score(page: PageInfo, tokens: set[str]) -> int:
+    page_tags = {tag.lstrip("#").lower() for tag in page.tags}
+    title = page.title.lower()
+    score = 0
+    for token in tokens:
+        if token in page_tags:
+            score += 3
+        if token and (token in title or title in token):
+            score += 2
+        if any(token in tag or tag in token for tag in page_tags if tag):
+            score += 1
+    return score
+
+
+def _related_pages(pages: list[PageInfo], summary: SessionSummary) -> list[PageInfo]:
+    tokens = _tokens(summary)
+    scored = [(_score(page, tokens), page) for page in pages]
+    scored = [(score, page) for score, page in scored if score > 0]
+    scored.sort(key=lambda item: (-item[0], item[1].relative))
+    return [page for _, page in scored[:MAX_RELATED]]
+
+
+def _catalog(pages: list[PageInfo]) -> str:
+    if not pages:
+        return "（还没有任何页面）"
+    return "\n".join(f"- `{page.relative}` — {page.title}" for page in pages)
+
+
+def _build_prompt(
+    target: date,
+    entries: str,
+    related: list[PageInfo],
+    catalog: str,
+) -> str:
+    body = render_body(SKILL_NAME, date=target.isoformat())
+    parts = [body, "## 当天新增条目\n", entries]
+
+    if related:
+        parts.append("\n## 相关现有页面\n")
+        for page in related:
+            text = page.text
+            if len(text) > RELATED_CHARS:
+                text = text[:RELATED_CHARS] + "\n…（已截断）"
+            parts.append(f"### {page.relative}\n\n{text}\n")
+
+    parts.append("\n## 现有页面清单\n")
+    parts.append(catalog)
+    parts.append("")
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 输出校验与写入
+# ---------------------------------------------------------------------------
+
+
+def _strip_outer_fence(text: str) -> str:
+    matched = _FENCE_WRAP.match(text.strip())
+    return matched.group(1) if matched else text.strip()
+
+
+def _validate_relative(relative: object) -> str:
+    if not isinstance(relative, str) or not relative.strip():
+        raise CompileError("页面缺少 path")
+    path = relative.strip()
+    if path.startswith("/") or ".." in Path(path).parts:
+        raise CompileError(f"页面路径越界：{path}")
+    if not path.endswith(".md") or not path.startswith(ALLOWED_PREFIXES):
+        raise CompileError(f"页面路径只能落在 concepts/ 或 skills/ 下：{path}")
+    return path
+
+
+def _validate_content(relative: str, content: object) -> str:
+    if not isinstance(content, str) or not content.strip():
+        raise CompileError(f"页面内容为空：{relative}")
+    text = content.strip()
+    if len(text) > MAX_PAGE_CHARS:
+        raise CompileError(f"页面过大（>{MAX_PAGE_CHARS} 字符）：{relative}")
+    if not text.startswith("---"):
+        raise CompileError(f"页面缺少 frontmatter：{relative}")
+    meta, _ = parse_frontmatter(text)
+    for key in ("title", "type", "updated"):
+        if not meta.get(key):
+            raise CompileError(f"页面 frontmatter 缺少 {key}：{relative}")
+    return text + "\n"
+
+
+def parse_output(text: str) -> tuple[dict[str, str], str]:
+    """把模型输出解析成 (相对路径 -> 页面正文, 日志行)。"""
+    raw = _strip_outer_fence(text)
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CompileError(f"模型输出不是合法 JSON：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise CompileError("模型输出的顶层不是 JSON 对象")
+
+    pages_raw = payload.get("pages")
+    if not isinstance(pages_raw, list):
+        raise CompileError("模型输出缺少 pages 数组")
+
+    pages: dict[str, str] = {}
+    for item in pages_raw:
+        if not isinstance(item, dict):
+            raise CompileError("pages 里有一项不是对象")
+        relative = _validate_relative(item.get("path"))
+        pages[relative] = _validate_content(relative, item.get("content"))
+
+    log = payload.get("log")
+    return pages, str(log).strip() if log else ""
+
+
+# ---------------------------------------------------------------------------
+# 状态与备份
+# ---------------------------------------------------------------------------
+
+
+def _state_path(root: Path) -> Path:
+    return root / ".state.json"
+
+
+def _load_state(root: Path) -> dict:
+    path = _state_path(root)
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _save_state(root: Path, state: dict) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    _state_path(root).write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _backup(root: Path, relatives: list[str], stamp: str) -> list[Path]:
+    """覆盖前把已有页面复制到 ``SiftWiki/.backups/<时间戳>/``。"""
+    backups: list[Path] = []
+    for relative in relatives:
+        source = compiled_page_path(relative, root=root.parent)
+        if not source.is_file():
+            continue
+        target = root / ".backups" / stamp / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        backups.append(target)
+    return backups
+
+
+def _prune_backups(root: Path, keep: int = 20) -> None:
+    folder = root / ".backups"
+    if not folder.is_dir():
+        return
+    stamps = sorted(path for path in folder.iterdir() if path.is_dir())
+    for old in stamps[:-keep]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 索引
+# ---------------------------------------------------------------------------
+
+
+def write_index(*, today: date | None = None, root: Path | None = None) -> Path:
+    """重新生成 ``SiftWiki/index.md``：按类型列出全部页面，纯本地、不调模型。"""
+    base = compiled_dir(root=root)
+    pages = _scan_pages(base)
+
+    groups: dict[str, list[PageInfo]] = {"concept": [], "skill": [], "其他": []}
+    for page in pages:
+        meta, _ = parse_frontmatter(page.text)
+        kind = str(meta.get("type") or "").strip().lower()
+        groups[kind if kind in ("concept", "skill") else "其他"].append(page)
+
+    stamp = (today or date.today()).isoformat()
+    lines = [
+        "---",
+        "title: Wiki 索引",
+        "kind: wiki-index",
+        f"updated: {stamp}",
+        "---",
+        "",
+        f"共 {len(pages)} 页。",
+    ]
+    titles = (("concept", "概念"), ("skill", "技能"), ("其他", "其他"))
+    for key, label in titles:
+        items = groups[key]
+        if not items:
+            continue
+        lines.extend(["", f"## {label}", ""])
+        for page in items:
+            lines.append(f"- [[{Path(page.relative).stem}]] — {page.title}")
+
+    path = base / "index.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+
+def compile_wiki(
+    target: date,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    model: str | None = None,
+    timeout: float = api.DEFAULT_CHAT_TIMEOUT,
+) -> CompileResult:
+    """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。"""
+    markdown = _source_markdown(target)
+    summary = parse_summary(markdown, raw_path=str(wiki_summary_path(target)))
+    if not _has_entries(summary):
+        raise CompileError(f"{target.isoformat()} 没有可编译的条目（问答 / 知识点 / 技能 / 决策 / 代码）")
+
+    entries = _render_entries(summary)
+    root = compiled_dir()
+    pages = _scan_pages(root)
+    related = _related_pages(pages, summary)
+    catalog = _catalog(pages)
+
+    digest_hash = "sha256:" + hashlib.sha256(entries.encode("utf-8")).hexdigest()
+
+    result = CompileResult(date=target, input_chars=len(entries))
+    state = _load_state(root)
+    if not force and state.get(target.isoformat()) == digest_hash:
+        result.skipped = True
+        return result
+
+    prompt = _build_prompt(target, entries, related, catalog)
+    if dry_run:
+        result.prompt = prompt
+        return result
+
+    try:
+        output = api.chat(
+            [{"role": "user", "content": prompt}],
+            model=model,
+            timeout=timeout,
+            json_mode=True,
+        )
+    except api.ApiError as exc:
+        raise CompileError(f"调用大模型失败：{exc}") from exc
+
+    compiled, log_line = parse_output(output)
+    result.output_chars = len(output)
+    result.log = log_line
+
+    if not compiled:
+        state[target.isoformat()] = digest_hash
+        _save_state(root, state)
+        return result
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    _backup(root, list(compiled), stamp)
+    result.pages = write_compiled_pages(compiled, root=root.parent)
+    _prune_backups(root)
+    write_index(today=target)
+
+    log_text = log_line or "更新 " + "、".join(sorted(compiled))
+    append_compiled_log(f"- {datetime.now():%Y-%m-%d %H:%M} · {target.isoformat()} · {log_text}", root=root.parent)
+
+    state[target.isoformat()] = digest_hash
+    _save_state(root, state)
+    return result

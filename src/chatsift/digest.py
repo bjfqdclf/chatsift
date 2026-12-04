@@ -234,7 +234,7 @@ def _render_document(
     lines = [
         "---",
         f"date: {target.isoformat()}",
-        f"source: digest",
+        "source: digest",
         f"kind: {kind}",
         "schema: 2",
         "sources:",

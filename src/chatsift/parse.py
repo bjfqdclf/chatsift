@@ -141,6 +141,16 @@ def split_fields(text: str) -> dict[str, str]:
     return fields
 
 
+def _sub_value(value: str) -> tuple[str, dict[str, str]]:
+    """拆开子行值里追加的字段：``多工作区｜依据：对话｜标签：#git``。
+
+    返回 (主值, 其余字段)。没有追加字段时主值就是原值。
+    """
+    fields = split_fields(value)
+    main = fields.pop(UNKNOWN, "")
+    return main, fields
+
+
 def _is_empty(line: str) -> bool:
     return line.strip() in {"无", ""}
 
@@ -199,9 +209,17 @@ def _parse_qa(lines: list[str]) -> list[QAPair]:
             continue
         name, value = sub.group("name"), sub.group("value").strip()
         if name == "答":
-            current["answer"] = value
+            main, extra = _sub_value(value)
+            current["answer"] = main
+            if extra.get("依据"):
+                current["basis"] = extra["依据"]
+            if extra.get("标签"):
+                tags = [t for t in extra["标签"].split() if t]
         elif name == "依据":
-            current["basis"] = value
+            main, extra = _sub_value(value)
+            current["basis"] = main
+            if extra.get("标签"):
+                tags = [t for t in extra["标签"].split() if t]
         elif name == "标签":
             tags = [t for t in value.split() if t]
     flush()

@@ -10,8 +10,13 @@ import pytest
 from chatsift import tui
 
 
+def _index(key: str) -> int:
+    """菜单项在 MENU 里的下标，避免测试写死顺序。"""
+    return next(i for i, item in enumerate(tui.MENU) if item.key == key)
+
+
 def test_render_menu_marks_only_selected_item():
-    lines = tui.render_menu(4)
+    lines = tui.render_menu(_index("parse"))
     marked = [line for line in lines if line.startswith(" ❯")]
     assert len(marked) == 1
     assert "解析笔记" in marked[0]
@@ -41,7 +46,8 @@ def test_move_selection_handles_empty_menu():
 
 
 def test_choose_numbered_returns_key(monkeypatch, capsys):
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "4")
+    index = _index("browse")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": str(index + 1))
     assert tui._choose_numbered(tui.MENU) == "browse"
     assert "查看笔记" in capsys.readouterr().out
 

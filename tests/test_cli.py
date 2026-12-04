@@ -1,3 +1,5 @@
+import json
+
 
 
 def test_setup_hooks_command_does_not_clobber_subcommand_name():
@@ -317,3 +319,126 @@ def test_model_test_fails_with_nonzero_exit(monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         args.func(args)
     assert "连接失败" in str(excinfo.value)
+
+
+DIGEST_OUT = """# SIFT-WIKI
+
+## 问题与答案
+
+- 问：worktree 是什么
+  答：多工作区｜依据：对话｜标签：#git
+
+# SIFT-TODO
+
+## 今日完成
+
+- 完成：合并 feature｜产出：提交 abc
+
+## 待办
+
+- [ ] 验证真机｜来源：刚合入｜优先级：高
+
+## 未解决 / 待确认
+
+无
+"""
+
+COMPILE_OUT = json.dumps(
+    {
+        "pages": [
+            {
+                "path": "concepts/git-worktree.md",
+                "content": (
+                    "---\ntitle: Git worktree\ntype: concept\ntags: [git]\n"
+                    "sources:\n  - DailySiftWiki/2026-11-30.md\nupdated: 2026-11-30\n---\n\n"
+                    "## 一句话\n\n多工作区。\n"
+                ),
+            }
+        ],
+        "log": "新增 concepts/git-worktree.md",
+    },
+    ensure_ascii=False,
+)
+
+
+def _pipeline_vault(tmp_path):
+    daily = tmp_path / "Daily" / "2026-11-30"
+    daily.mkdir(parents=True)
+    (daily / "claude.md").write_text(
+        "---\ndate: 2026-11-30\nsource: claude\nschema: 2\n---\n\n"
+        "## 今日完成\n\n- 完成：合并 feature｜产出：提交 abc\n",
+        encoding="utf-8",
+    )
+
+
+def test_pipeline_runs_digest_then_compile(tmp_path, monkeypatch, capsys):
+    from chatsift import api, cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    _pipeline_vault(tmp_path)
+
+    def fake_chat(messages, **kwargs):
+        prompt = messages[0]["content"]
+        return DIGEST_OUT if "# 当日整体总结" in prompt else COMPILE_OUT
+
+    monkeypatch.setattr(api, "chat", fake_chat)
+
+    args = cli.build_parser().parse_args(["pipeline", "--date", "2026-11-30"])
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "汇总：" in out
+    assert "编译：1 页" in out
+    assert (tmp_path / "DailySiftWiki" / "2026-11-30.md").is_file()
+    assert (tmp_path / "DailySiftTODO" / "2026-11-30.md").is_file()
+    assert (tmp_path / "SiftWiki" / "concepts" / "git-worktree.md").is_file()
+
+
+def test_pipeline_skip_compile_only_digests(tmp_path, monkeypatch, capsys):
+    from chatsift import api, cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    _pipeline_vault(tmp_path)
+    monkeypatch.setattr(api, "chat", lambda *a, **k: DIGEST_OUT)
+
+    args = cli.build_parser().parse_args(
+        ["pipeline", "--date", "2026-11-30", "--skip-compile"]
+    )
+    args.func(args)
+
+    assert "汇总：" in capsys.readouterr().out
+    assert (tmp_path / "DailySiftWiki" / "2026-11-30.md").is_file()
+    assert not (tmp_path / "SiftWiki").exists()
+
+
+def test_pipeline_reports_skip_on_second_run(tmp_path, monkeypatch, capsys):
+    from chatsift import api, cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    _pipeline_vault(tmp_path)
+
+    def fake_chat(messages, **kwargs):
+        prompt = messages[0]["content"]
+        return DIGEST_OUT if "# 当日整体总结" in prompt else COMPILE_OUT
+
+    monkeypatch.setattr(api, "chat", fake_chat)
+
+    args = cli.build_parser().parse_args(["pipeline", "--date", "2026-11-30"])
+    args.func(args)
+    capsys.readouterr()
+
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "汇总：2026-11-30 没有变化，跳过" in out
+    assert "编译：2026-11-30 没有变化，跳过" in out
+
+
+def test_pipeline_without_notes_exits(tmp_path, monkeypatch):
+    import pytest
+
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    args = cli.build_parser().parse_args(["pipeline", "--date", "2026-11-30"])
+    with pytest.raises(SystemExit, match="没有可汇总"):
+        args.func(args)
