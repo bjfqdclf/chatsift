@@ -549,6 +549,41 @@ def cmd_ui(args: argparse.Namespace) -> None:
     raise SystemExit(run())
 
 
+def cmd_mcp_serve(args: argparse.Namespace) -> None:
+    """启动 MCP 服务。
+
+    stdio 模式下 stdout 就是协议流，任何提示都不能打印；HTTP 模式才显示监听地址。
+    """
+    from chatsift import mcp_server
+
+    transport = "http" if args.transport in ("http", "streamable-http") else "stdio"
+    if transport == "http":
+        host = args.host
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            print(
+                style.warn(
+                    f"⚠️ MCP 服务将监听 {host}：只读但无鉴权，请只在可信网络使用"
+                ),
+                file=sys.stderr,
+            )
+        print(
+            style.dim(f"Streamable HTTP → http://{host}:{args.port}{args.path}"),
+            file=sys.stderr,
+        )
+    try:
+        mcp_server.serve(transport=transport, host=args.host, port=args.port, path=args.path)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_mcp_print(args: argparse.Namespace) -> None:
+    """打印各 agent 的 MCP 配置片段，不写盘。"""
+    from chatsift import mcp_install
+
+    agents = tuple(args.agents) if args.agents else mcp_install.AGENTS
+    print(mcp_install.render_all(transport=args.transport, url=args.url, agents=agents))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sift",
@@ -731,6 +766,45 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_model_clear = model_sub.add_parser("clear", help="删除已保存的接口配置")
     p_model_clear.set_defaults(func=cmd_model_clear)
+
+    p_mcp = subparsers.add_parser("mcp", help="把 SiftWiki 以 MCP 服务暴露给 agent（只读）")
+    p_mcp.set_defaults(
+        func=cmd_mcp_serve,
+        transport="stdio",
+        host="127.0.0.1",
+        port=8765,
+        path="/mcp",
+    )
+    mcp_sub = p_mcp.add_subparsers(dest="action")
+
+    p_mcp_serve = mcp_sub.add_parser("serve", help="启动 MCP 服务（默认 stdio）")
+    p_mcp_serve.add_argument(
+        "--transport",
+        choices=["stdio", "http", "streamable-http"],
+        default="stdio",
+        help="stdio 由 agent 拉起进程；http 监听端口供远程接入，默认 stdio",
+    )
+    p_mcp_serve.add_argument("--host", default="127.0.0.1", help="HTTP 监听地址，默认 127.0.0.1")
+    p_mcp_serve.add_argument("--port", type=int, default=8765, help="HTTP 监听端口，默认 8765")
+    p_mcp_serve.add_argument("--path", default="/mcp", help="HTTP 端点路径，默认 /mcp")
+    p_mcp_serve.set_defaults(func=cmd_mcp_serve)
+
+    p_mcp_print = mcp_sub.add_parser("print", help="打印各 agent 的 MCP 配置片段（不写盘）")
+    p_mcp_print.add_argument(
+        "--transport",
+        choices=["stdio", "http", "streamable-http"],
+        default="stdio",
+        help="生成 stdio 启动项还是 HTTP 远端项，默认 stdio",
+    )
+    p_mcp_print.add_argument("--url", help="HTTP 模式的 MCP 地址，缺省 http://127.0.0.1:8765/mcp")
+    p_mcp_print.add_argument(
+        "--agent",
+        dest="agents",
+        action="append",
+        choices=["claude", "codex", "opencode", "gemini"],
+        help="只打印某个 agent 的片段，可重复；缺省全部",
+    )
+    p_mcp_print.set_defaults(func=cmd_mcp_print)
 
     p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
     p_doctor.set_defaults(func=cmd_doctor)

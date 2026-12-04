@@ -60,6 +60,47 @@ def test_package_version_never_empty():
     assert package_version().strip()
 
 
+def test_mcp_print_outputs_all_agents(capsys):
+    from chatsift.cli import build_parser
+
+    args = build_parser().parse_args(["mcp", "print"])
+    assert args.action == "print"
+    args.func(args)
+    out = capsys.readouterr().out
+
+    assert "[mcp_servers.chatsift-wiki]" in out
+    assert '"chatsift-wiki"' in out
+    assert ".claude.json" in out and ".gemini" in out
+
+
+def test_mcp_print_single_agent_http(capsys):
+    from chatsift.cli import build_parser
+
+    args = build_parser().parse_args(
+        ["mcp", "print", "--agent", "codex", "--transport", "http", "--url", "http://h:1/mcp"]
+    )
+    args.func(args)
+    out = capsys.readouterr().out
+
+    assert 'url = "http://h:1/mcp"' in out
+    assert ".claude.json" not in out
+
+
+def test_mcp_defaults_to_serve():
+    from chatsift.cli import build_parser
+
+    args = build_parser().parse_args(["mcp"])
+    assert args.func.__name__ == "cmd_mcp_serve"
+    assert args.transport == "stdio"
+    assert args.port == 8765
+
+    args = build_parser().parse_args(["mcp", "serve", "--transport", "http", "--port", "9100"])
+    assert args.func.__name__ == "cmd_mcp_serve"
+    assert args.command == "mcp"
+    assert args.port == 9100
+
+
+
 def test_migrate_command_moves_legacy_notes(tmp_path, monkeypatch, capsys):
     from chatsift import cli, config
 
