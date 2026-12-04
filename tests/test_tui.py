@@ -242,11 +242,12 @@ def test_run_summary_prints_path_and_counts(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(summarize, "summarize", lambda *a, **k: result)
     monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
 
-    tui.run_summary("claude", "2026-12-01")
+    assert tui.run_summary("claude", "2026-12-01") == "ok"
 
     out = capsys.readouterr().out
     assert str(note) in out
     assert "done=3" in out
+    assert "todos=1" in out
 
 
 def test_run_summary_handles_failure(monkeypatch, capsys):
@@ -257,7 +258,7 @@ def test_run_summary_handles_failure(monkeypatch, capsys):
 
     monkeypatch.setattr(summarize, "summarize", boom)
 
-    tui.run_summary("claude", "2026-12-01")
+    assert tui.run_summary("claude", "2026-12-01") == "failed"
 
     assert "没成功" in capsys.readouterr().out
 
@@ -270,7 +271,7 @@ def test_action_summarize_uses_today(monkeypatch):
     monkeypatch.setattr(
         tui,
         "run_summary",
-        lambda source, day, **_k: called.update(source=source, day=day),
+        lambda source, day, **_k: called.update(source=source, day=day) or "ok",
     )
 
     tui.action_summarize()
@@ -282,12 +283,131 @@ def test_action_summarize_runs_each_selected_agent(monkeypatch):
     seen = []
     monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude", "codex"])
     monkeypatch.setattr(
-        tui, "run_summary", lambda source, day, **_k: seen.append((source, day))
+        tui,
+        "run_summary",
+        lambda source, day, **_k: seen.append((source, day)) or "ok",
     )
 
     tui.action_summarize()
 
     assert [source for source, _ in seen] == ["claude", "codex"]
+
+
+def test_summarize_many_stops_on_interrupt(monkeypatch):
+    calls = []
+    statuses = {"claude": "ok", "codex": "interrupted", "gemini": "ok"}
+    monkeypatch.setattr(
+        tui,
+        "run_summary",
+        lambda source, day, **_k: calls.append(source) or statuses[source],
+    )
+
+    done, failed, interrupted = tui._summarize_many(
+        ["claude", "codex", "gemini"], "2026-11-30"
+    )
+
+    assert calls == ["claude", "codex"]
+    assert done == ["claude"]
+    assert failed == ["codex"]
+    assert interrupted is True
+
+
+def test_menu_has_one_click_summarize():
+    assert "summarize_all" in [item.key for item in tui.MENU]
+    assert "summarize_all" in tui.ACTIONS
+
+
+def test_action_summarize_all_runs_digest_then_compile(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude", "codex"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(
+        tui, "_summarize_many", lambda sources, day: (list(sources), [], False)
+    )
+    monkeypatch.setattr(
+        tui, "run_digest", lambda day: seen.append(("digest", day)) or "ok"
+    )
+    monkeypatch.setattr(tui, "run_compile", lambda day: seen.append(("compile", day)))
+
+    tui.action_summarize_all()
+
+    assert seen == [("digest", "2026-11-30"), ("compile", "2026-11-30")]
+
+
+def test_action_summarize_all_cancels_when_all_failed(monkeypatch, capsys):
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(tui, "_summarize_many", lambda sources, day: ([], ["claude"], False))
+    called = []
+    monkeypatch.setattr(tui, "run_digest", lambda day: called.append("digest") or "ok")
+    monkeypatch.setattr(tui, "run_compile", lambda day: called.append("compile"))
+
+    tui.action_summarize_all()
+
+    assert called == []
+    assert "汇总与编译已取消" in capsys.readouterr().out
+
+
+def test_action_summarize_all_stops_after_interrupt(monkeypatch, capsys):
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(
+        tui, "_summarize_many", lambda sources, day: (["claude"], [], True)
+    )
+    called = []
+    monkeypatch.setattr(tui, "run_digest", lambda day: called.append("digest") or "ok")
+
+    tui.action_summarize_all()
+
+    assert called == []
+    assert "已中断" in capsys.readouterr().out
+
+
+def test_action_summarize_all_continues_when_some_failed(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude", "codex"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(
+        tui, "_summarize_many", lambda sources, day: (["claude"], ["codex"], False)
+    )
+    monkeypatch.setattr(tui, "run_digest", lambda day: seen.append("digest") or "ok")
+    monkeypatch.setattr(tui, "run_compile", lambda day: seen.append("compile"))
+
+    tui.action_summarize_all()
+
+    assert seen == ["digest", "compile"]
+    assert "没成功：codex" in capsys.readouterr().out
+
+
+def test_action_summarize_all_skips_compile_when_digest_failed(monkeypatch, capsys):
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(
+        tui, "_summarize_many", lambda sources, day: (["claude"], [], False)
+    )
+    monkeypatch.setattr(tui, "run_digest", lambda day: "failed")
+    compiled = []
+    monkeypatch.setattr(tui, "run_compile", lambda day: compiled.append(day))
+
+    tui.action_summarize_all()
+
+    assert compiled == []
+    assert "汇总没成功" in capsys.readouterr().out
+
+
+def test_action_summarize_all_compiles_after_digest_skipped(monkeypatch):
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-11-30")
+    monkeypatch.setattr(
+        tui, "_summarize_many", lambda sources, day: (["claude"], [], False)
+    )
+    monkeypatch.setattr(tui, "run_digest", lambda day: "skipped")
+    compiled = []
+    monkeypatch.setattr(tui, "run_compile", lambda day: compiled.append(day))
+
+    tui.action_summarize_all()
+
+    assert compiled == ["2026-11-30"]
 
 
 def test_action_summarize_date_asks_date(monkeypatch):

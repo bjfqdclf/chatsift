@@ -185,7 +185,8 @@ sift
 ChatSift · 筛知
 每天和 AI 的对话，沉淀成 Obsidian 笔记
 
- ❯ 总结今天             直接调 agent 跑完并写入笔记，带进度
+ ❯ 一键总结             选 agent 和日期，总结后自动汇总并生成 Wiki 页面
+   总结今天             直接调 agent 跑完并写入笔记，带进度
    按日期总结           补某一天漏掉的总结（同样直接跑）
    汇总当天             把各 agent 的总结合并成 DailySiftWiki / DailySiftTODO
    编译 Wiki            把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面
@@ -200,6 +201,7 @@ ChatSift · 筛知
 
 | 菜单 | 实际做的事 |
 |------|-----------|
+| 一键总结 | 选 agent + 日期 → 逐个跑总结 → 自动汇总当天 → 自动编译 `SiftWiki/` |
 | 总结今天 | 选 agent → 读当天会话 → 调 agent 总结 → 写入笔记，全程显示进度 |
 | 按日期总结 | 同上，日期可选「今天 / 昨天 / 手动输入」 |
 | 汇总当天 | 选日期 → 合并多来源 → `DailySiftWiki/` + `DailySiftTODO/`，可接着编译 |

@@ -79,6 +79,7 @@ class Item:
 
 
 MENU: tuple[Item, ...] = (
+    Item("summarize_all", "一键总结", "选 agent 和日期，总结后自动汇总并生成 Wiki 页面"),
     Item("summarize", "总结今天", "直接调 agent 跑完并写入笔记，带进度"),
     Item("summarize_date", "按日期总结", "补某一天漏掉的总结（同样直接跑）"),
     Item("digest", "汇总当天", "把各 agent 的总结合并成 DailySiftWiki / DailySiftTODO"),
@@ -634,8 +635,8 @@ def pick_agent() -> set[str] | None:
 # ---------------------------------------------------------------- 各个动作
 
 
-def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> None:
-    """调 agent 跑一次总结，全程打进度。"""
+def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> str:
+    """调 agent 跑一次总结，全程打进度。返回 ok / failed / interrupted。"""
     spinner = Spinner()
     try:
         result = summarize.summarize(
@@ -647,11 +648,11 @@ def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> None:
     except summarize.SummarizeError as exc:
         spinner.done()
         print(f"\n没成功：{exc}")
-        return
+        return "failed"
     except KeyboardInterrupt:
         spinner.done()
         print("\n已中断（已写入的部分不受影响：写盘是最后一步，中断时还没写）。")
-        return
+        return "interrupted"
     finally:
         spinner.done()
 
@@ -666,14 +667,29 @@ def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> None:
             page(result.path.read_text(encoding="utf-8"))
         except OSError as exc:
             print(f"读取失败：{exc}")
+    return "ok"
 
 
-def _summarize_many(sources: list[str], day_iso: str) -> None:
-    """按选中的顺序逐个跑；只有单选时才问「是否打开」。"""
+def _summarize_many(sources: list[str], day_iso: str) -> tuple[list[str], list[str], bool]:
+    """按选中的顺序逐个跑。
+
+    返回 ``(成功, 失败, 是否中断)``；中断时不再继续后面的 agent。
+    """
+    done: list[str] = []
+    failed: list[str] = []
+    interrupted = False
     for index, source in enumerate(sources):
         if index:
             print()
-        run_summary(source, day_iso, ask_open=len(sources) == 1)
+        status = run_summary(source, day_iso, ask_open=len(sources) == 1)
+        if status == "ok":
+            done.append(source)
+        else:
+            failed.append(source)
+            if status == "interrupted":
+                interrupted = True
+                break
+    return done, failed, interrupted
 
 
 def action_summarize() -> None:
@@ -691,6 +707,35 @@ def action_summarize_date() -> None:
     if not day_iso:
         return
     _summarize_many(sources, day_iso)
+
+
+def action_summarize_all() -> None:
+    """一键：选 agent → 选日期 → 逐个总结 → 汇总当天 → 编译 Wiki。"""
+    sources = pick_summarize_sources()
+    if not sources:
+        return
+    day_iso = pick_date()
+    if not day_iso:
+        return
+
+    done, failed, interrupted = _summarize_many(sources, day_iso)
+    if interrupted:
+        print("\n已中断：后面的汇总与编译不再执行。")
+        return
+    if not done:
+        print("\n没有成功的总结，汇总与编译已取消。")
+        return
+    if failed:
+        print(f"\n没成功：{'、'.join(failed)}（继续用已完成的总结）。")
+
+    print()
+    print("── 自动汇总当天 ──")
+    if run_digest(day_iso) == "failed":
+        print("\n汇总没成功，编译已取消。")
+        return
+    print()
+    print("── 自动编译 Wiki ──")
+    run_compile(day_iso)
 
 
 def run_compile(day_iso: str) -> None:
@@ -726,10 +771,8 @@ def run_compile(day_iso: str) -> None:
         print(f"    {path}")
 
 
-def action_digest() -> None:
-    day_iso = pick_date()
-    if not day_iso:
-        return
+def run_digest(day_iso: str) -> str:
+    """合并当天各来源总结；返回 ok / skipped / failed。"""
     spinner = Spinner()
     abort = Event()
     try:
@@ -742,21 +785,28 @@ def action_digest() -> None:
         )
     except digest.DigestError as exc:
         print(f"\n没成功：{exc}")
-        return
+        return "failed"
     except KeyboardInterrupt:
         abort.set()
         print("\n已中断：不等模型了，返回后也不会写盘。")
-        return
+        return "failed"
 
     if result.skipped:
         print(f"{day_iso} 没有变化，跳过（想重跑用 sift digest --force）")
-        return
+        return "skipped"
 
     print()
     print(f"  Wiki：{result.wiki_path}")
     print(f"  TODO：{result.todo_path}")
     print(f"  来源：{'、'.join(result.sources)}")
-    if confirm("接着编译进 SiftWiki 吗？", default=True):
+    return "ok"
+
+
+def action_digest() -> None:
+    day_iso = pick_date()
+    if not day_iso:
+        return
+    if run_digest(day_iso) == "ok" and confirm("接着编译进 SiftWiki 吗？", default=True):
         run_compile(day_iso)
 
 
@@ -1052,6 +1102,7 @@ def action_doctor() -> None:
 
 
 ACTIONS = {
+    "summarize_all": action_summarize_all,
     "summarize": action_summarize,
     "summarize_date": action_summarize_date,
     "digest": action_digest,
