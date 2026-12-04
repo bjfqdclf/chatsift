@@ -176,3 +176,102 @@ def test_list_models_against_local_server():
 
     assert names == ["m1", "m2"]
     assert seen == {"path": "/v1/models", "auth": "Bearer sk-test"}
+
+
+def test_chat_url_strips_endpoint():
+    assert api.chat_url("https://x/v1/chat/completions/") == "https://x/v1/chat/completions"
+    assert api.chat_url("https://x/v1/models") == "https://x/v1/chat/completions"
+
+
+def test_test_connection_posts_minimal_chat(monkeypatch):
+    seen = {}
+
+    def opener(request, timeout=None):
+        seen["url"] = request.full_url
+        seen["method"] = request.get_method()
+        seen["auth"] = request.get_header("Authorization")
+        seen["body"] = json.loads(request.data)
+        return _Response(json.dumps({"choices": [{"message": {"content": "pong"}}]}).encode())
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    elapsed = api.test_connection("https://x/v1/", "sk-test", "gpt-4o-mini")
+
+    assert elapsed >= 0
+    assert seen["url"] == "https://x/v1/chat/completions"
+    assert seen["method"] == "POST"
+    assert seen["auth"] == "Bearer sk-test"
+    assert seen["body"] == {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "只回复 pong"}],
+        "max_tokens": 1,
+    }
+
+
+def test_test_connection_retries_with_max_completion_tokens(monkeypatch):
+    calls = []
+
+    def opener(request, timeout=None):
+        body = json.loads(request.data)
+        calls.append(body)
+        if "max_tokens" in body:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":"Unsupported parameter: max_tokens"}'),
+            )
+        return _Response(json.dumps({"choices": [{"message": {"content": "pong"}}]}).encode())
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    api.test_connection("https://x/v1", "sk-test", "o3-mini")
+
+    assert len(calls) == 2
+    assert "max_tokens" not in calls[1]
+    assert calls[1]["max_completion_tokens"] == 1
+
+
+def test_test_connection_requires_model():
+    with pytest.raises(api.ApiError, match="模型"):
+        api.test_connection("https://x/v1", "sk-test", "")
+
+
+def test_test_connection_reports_http_error_with_status(monkeypatch):
+    def opener(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"error":"bad key"}')
+        )
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    with pytest.raises(api.ApiError) as excinfo:
+        api.test_connection("https://x/v1", "sk-bad", "m")
+
+    assert excinfo.value.status == 401
+    assert "Key" in str(excinfo.value)
+
+
+def test_test_connection_rejects_payload_without_choices(monkeypatch):
+    monkeypatch.setattr(api.urllib.request, "urlopen", _fake_urlopen({"message": "hi"}))
+
+    with pytest.raises(api.ApiError, match="choices"):
+        api.test_connection("https://x/v1", "sk-test", "m")
+
+
+def test_test_connection_rejects_empty_choices(monkeypatch):
+    monkeypatch.setattr(api.urllib.request, "urlopen", _fake_urlopen({"choices": []}))
+
+    with pytest.raises(api.ApiError, match="没有返回任何回复"):
+        api.test_connection("https://x/v1", "sk-test", "m")
+
+
+def test_list_models_requires_http_scheme():
+    with pytest.raises(api.ApiError, match="http"):
+        api.list_models("api.openai.com/v1", "sk-test")
+
+
+def test_test_connection_requires_http_scheme():
+    with pytest.raises(api.ApiError, match="http"):
+        api.test_connection("api.openai.com/v1", "sk-test", "m")

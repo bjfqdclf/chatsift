@@ -743,12 +743,30 @@ def action_model() -> None:
     if not model:
         return
 
-    config_file = set_api_config(base_url, api_key, model)
+    changed = (
+        base_url != info["base_url"] or api_key != info["api_key"] or model != info["model"]
+    )
+    if changed:
+        config_file = set_api_config(base_url, api_key, model)
+        print()
+        print(f"  已写入：{config_file}")
+        print(f"  地址：{api.normalize_base(base_url)}")
+        print(f"  模型：{model}")
+        print("  Key 已按 0600 权限保存，只会在本机配置文件里出现。")
+    else:
+        print()
+        print("  配置没有变化，直接测试当前连接。")
+
     print()
-    print(f"  已写入：{config_file}")
-    print(f"  地址：{api.normalize_base(base_url)}")
-    print(f"  模型：{model}")
-    print("  Key 已按 0600 权限保存，只会在本机配置文件里出现。")
+    print("  正在测试模型连接…")
+    try:
+        elapsed = api.test_connection(base_url, api_key, model)
+    except api.ApiError as exc:
+        print(f"  ❌ 连接失败：{exc}")
+        print("     配置已保存；检查地址 / Key / 模型名后，可再进来测一次。")
+    else:
+        print(f"  ✅ 连接成功：{model} 可用（{elapsed:.1f} 秒）")
+    print("  已返回设置。")
 
 
 def action_uninstall() -> None:

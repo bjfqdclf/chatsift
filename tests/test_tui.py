@@ -786,7 +786,7 @@ def test_pick_model_keeps_current_on_empty_input(monkeypatch):
     assert tui.pick_model("https://x/v1", "sk", current="旧模型") == "旧模型"
 
 
-def test_action_model_saves_config(monkeypatch, tmp_path):
+def test_action_model_saves_config_and_tests_connection(monkeypatch, tmp_path, capsys):
     from chatsift import tui as tui_module
 
     monkeypatch.setattr(
@@ -803,10 +803,63 @@ def test_action_model_saves_config(monkeypatch, tmp_path):
         "set_api_config",
         lambda base, key, model: saved.update(base=base, key=key, model=model) or tmp_path / ".env",
     )
+    tested = {}
+    monkeypatch.setattr(
+        tui_module.api,
+        "test_connection",
+        lambda base, key, model: tested.update(tested=(base, key, model)) or 0.6,
+    )
 
     tui_module.action_model()
 
     assert saved == {"base": "https://x/v1", "key": "sk-secret", "model": "gpt-4o-mini"}
+    assert tested["tested"] == ("https://x/v1", "sk-secret", "gpt-4o-mini")
+    out = capsys.readouterr().out
+    assert "连接成功" in out and "0.6 秒" in out
+
+
+def test_action_model_reports_connection_failure(monkeypatch, tmp_path, capsys):
+    from chatsift import tui as tui_module
+
+    monkeypatch.setattr(
+        tui_module.api,
+        "current",
+        lambda: {"base_url": "", "api_key": "", "model": ""},
+    )
+    answers = iter(["https://x/v1", "sk-bad"])
+    monkeypatch.setattr(tui_module, "ask", lambda *_a, **_k: next(answers))
+    monkeypatch.setattr(tui_module, "pick_model", lambda *a, **k: "m")
+    called = []
+    monkeypatch.setattr(tui_module, "set_api_config", lambda *a: called.append(a) or tmp_path / ".env")
+
+    def boom(*args, **kwargs):
+        raise tui_module.api.ApiError("401 Unauthorized（Key 不对或没权限）")
+
+    monkeypatch.setattr(tui_module.api, "test_connection", boom)
+
+    tui_module.action_model()
+
+    assert called  # 配置照样保存
+    out = capsys.readouterr().out
+    assert "连接失败" in out
+    assert "配置已保存" in out
+
+
+def test_action_model_skips_write_when_nothing_changed(monkeypatch, capsys):
+    from chatsift import tui as tui_module
+
+    current = {"base_url": "https://x/v1", "api_key": "sk", "model": "m"}
+    monkeypatch.setattr(tui_module.api, "current", lambda: current)
+    monkeypatch.setattr(tui_module, "ask", lambda *_a, **_k: "")
+    monkeypatch.setattr(tui_module, "pick_model", lambda *a, **k: "m")
+    called = []
+    monkeypatch.setattr(tui_module, "set_api_config", lambda *a: called.append(a))
+    monkeypatch.setattr(tui_module.api, "test_connection", lambda *a, **k: 0.1)
+
+    tui_module.action_model()
+
+    assert called == []
+    assert "配置没有变化" in capsys.readouterr().out
 
 
 def test_action_model_aborts_without_address(monkeypatch, capsys):

@@ -221,7 +221,7 @@ ChatSift · 筛知
 | 笔记库路径 | 输入新路径（不存在可代建）→ 写进 `~/.config/chatsift/.env`，写前自动备份 |
 | 配置 hook | 选操作（安装 / 移除 / 预览）→ 选 agent → 合并写入并备份 |
 | 配置 skill | 同上，对象是提示词 skill |
-| 大模型接口 | 填 OpenAI 兼容的地址与 Key → 自动 `GET {base}/models` 拉列表 → 选一个模型存进 `.env` |
+| 大模型接口 | 填 OpenAI 兼容的地址与 Key → 自动 `GET {base}/models` 拉列表 → 选一个模型存进 `.env` → 立刻调一次对话接口测试连接 |
 | 体检 | 一次性检查库路径、agent 命令行、hook、skill、大模型接口、笔记布局 |
 | 卸载 sift | 二次确认后移除两个 agent 的 hook 与 skill，**笔记和配置不动** |
 
@@ -231,8 +231,10 @@ ChatSift · 筛知
 
 接口地址填 OpenAI 兼容的基址即可（`https://api.openai.com/v1`，或兼容该协议的
 网关）；结尾多写 `/models`、`/chat/completions` 会自动去掉。拉不到模型列表时
-可以手动输入模型名。**这一步只保存配置**：每个 agent 的总结仍由它自己做，
-配好的模型留给之后的「跨 agent 整体总结」。
+可以手动输入模型名。保存后会立刻发一次最小的对话请求（`max_tokens=1`）验证连接：
+成功显示「连接成功：模型 可用（x.x 秒）」，失败显示「连接失败：原因」，两种情况
+都会回到设置菜单；失败不会丢掉已经保存的配置，可以改完再测。**这一步只保存配置**：
+每个 agent 的总结仍由它自己做，配好的模型留给之后的「跨 agent 整体总结」。
 
 「卸载 sift」只清掉 sift 写进 agent 配置的东西（hook + skill），**不删笔记、不删配置**，
 想重新用回来点一次「配置 hook」「配置 skill」即可。要把命令本身也卸掉，它会提示你运行：
@@ -378,7 +380,8 @@ projects:
 | `sift migrate [--dry-run]` | 把旧版扁平笔记搬进 `Daily/<日期>/` |
 | `sift model [show]` | 显示 OpenAI 兼容接口的地址 / Key（掩码）/ 模型 |
 | `sift model list [--base-url] [--api-key]` | 拉取接口支持的模型列表 |
-| `sift model set [--base-url] [--api-key] [--model]` | 保存接口配置；省略 `--model` 时交互选择 |
+| `sift model set [--base-url] [--api-key] [--model]` | 保存接口配置；省略 `--model` 时交互选择；保存后自动测一次连接 |
+| `sift model test [--base-url] [--api-key] [--model]` | 用已保存的配置真调一次对话接口，失败退出码非 0 |
 | `sift model clear` | 删除已保存的接口配置（其他配置保留） |
 
 在仓库里用 `uv run sift ...`；也可以用 `uv tool install .` 装成全局命令后直接用 `sift ...`。
@@ -469,7 +472,7 @@ src/chatsift/
 ├── parse.py          # 笔记 → 结构化对象
 ├── collect.py        # 从会话文件按日期提取素材（仅「立即总结」用）
 ├── summarize.py      # 立即总结：读素材 → 调 agent → 校验 → 写笔记
-├── api.py            # OpenAI 兼容接口：配置读取 + /models 拉取（整体总结备用）
+├── api.py            # OpenAI 兼容接口：配置读取、/models 拉取、连接测试（整体总结备用）
 ├── progress.py       # 终端进度：阶段日志 + 原地刷新的转圈
 ├── status.py         # 体检：只读检查库路径 / agent / hook / skill / 接口
 ├── tui.py            # 交互式界面（方向键菜单，非 TTY 退化为编号）
@@ -487,7 +490,7 @@ src/chatsift/
 - [x] 交互式界面 + `sift doctor` 体检
 - [x] `sift summarize`：终端里直接调 agent 跑完并写笔记（带进度）
 - [x] 笔记按日期分文件夹（`Daily/<日期>/<来源>.md`）+ `sift migrate` 迁移旧布局
-- [x] OpenAI 兼容模型配置：地址 / Key / 自动拉取模型列表并选择
+- [x] OpenAI 兼容模型配置：地址 / Key / 自动拉取模型列表并选择 / 保存后测试连接
 - [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
 - [ ] `sift-daily-merge`：多来源同日汇总去重
 - [ ] 更多来源：Cursor、Gemini CLI
@@ -529,11 +532,13 @@ src/chatsift/
 `sift` 的设置页会显示当前值「来自哪儿」，来自「环境变量」时就说明是这种情况。
 
 **配了大模型接口，为什么总结还是 claude / codex 做的？**
-目前先把配置做好：地址、Key、模型列表拉取与选择。每个 agent 的当天总结仍交给它自己，
-这个模型留给之后的「把多份总结再整体总结一次」。也可以不走界面，直接存配置：
+目前先把配置做好：地址、Key、模型列表拉取与选择，保存后还会自动测一次连接。
+每个 agent 的当天总结仍交给它自己，这个模型留给之后的「把多份总结再整体总结一次」。
+也可以不走界面，直接存配置：
 
 ```bash
-sift model set --base-url https://api.openai.com/v1 --api-key sk-... # 会拉列表让你选模型
+sift model set --base-url https://api.openai.com/v1 --api-key sk-... # 会拉列表让你选模型，保存后自动测试
+sift model test   # 用已保存的配置再测一次连接（失败退出码非 0）
 sift model list   # 只看有哪些模型
 sift model        # 看当前配置（Key 只显示头尾）
 sift model clear  # 删掉这三项

@@ -1,4 +1,4 @@
-"""OpenAI 兼容接口：配置读取与模型列表拉取。
+"""OpenAI 兼容接口：配置读取、模型列表拉取与连通性测试。
 
 只负责「配置」这一层：域名 + Key + 模型名。用标准库 ``urllib``，不引第三方
 HTTP 客户端，也不把 Key 写进日志。
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
@@ -20,7 +21,15 @@ DEFAULT_TIMEOUT = 20.0
 
 
 class ApiError(Exception):
-    """拉模型列表失败：连不上、认证失败、返回不是预期结构。"""
+    """接口调用失败：连不上、认证失败、返回不是预期结构。
+
+    ``status`` 是 HTTP 状态码（连不上之类没有状态码时为 None），调用方据此
+    决定要不要换参数重试。
+    """
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 def normalize_base(url: str) -> str:
@@ -38,6 +47,20 @@ def normalize_base(url: str) -> str:
 
 def models_url(base_url: str) -> str:
     return f"{normalize_base(base_url)}/models"
+
+
+def chat_url(base_url: str) -> str:
+    return f"{normalize_base(base_url)}/chat/completions"
+
+
+def _base_or_error(url: str) -> str:
+    """归一化基址并检查协议，避免 urllib 抛 ``unknown url type``。"""
+    base = normalize_base(url)
+    if not base:
+        raise ApiError("没填接口地址")
+    if not base.lower().startswith(("http://", "https://")):
+        raise ApiError(f"接口地址要以 http:// 或 https:// 开头：{base}")
+    return base
 
 
 def mask_key(key: str) -> str:
@@ -62,6 +85,55 @@ def current() -> dict[str, str]:
 def is_configured() -> bool:
     info = current()
     return all(info.values())
+
+
+def _http_error(url: str, exc: urllib.error.HTTPError) -> ApiError:
+    """把 HTTP 状态码翻成一句人话，附上一小段响应体。"""
+    detail = ""
+    try:
+        detail = exc.read()[:300].decode("utf-8", "replace").strip()
+    except (OSError, ValueError):
+        detail = ""
+
+    if exc.code == 401:
+        hint = "（Key 不对或没权限）"
+    elif exc.code == 403:
+        hint = "（Key 无权访问该接口）"
+    elif exc.code == 404:
+        hint = "（地址不对，通常是缺 /v1；也可能是模型名不存在）"
+    elif exc.code == 429:
+        hint = "（请求太频繁，被限流了）"
+    elif exc.code >= 500:
+        hint = "（服务端出错，稍后再试）"
+    else:
+        hint = ""
+
+    message = f"{exc.code} {exc.reason}{hint}"
+    if detail:
+        message += f"：{detail}"
+    return ApiError(message, status=exc.code)
+
+
+def _read(request: urllib.request.Request, *, timeout: float, url: str) -> bytes:
+    """发请求并读完整响应，网络错误统一转成 ``ApiError``。"""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        raise _http_error(url, exc) from exc
+    except urllib.error.URLError as exc:
+        raise ApiError(f"连不上 {url}：{exc.reason}") from exc
+    except TimeoutError as exc:
+        raise ApiError(f"请求 {url} 超时") from exc
+    except ValueError as exc:
+        raise ApiError(f"接口地址无效：{url}") from exc
+
+
+def _parse_json(raw: bytes) -> object:
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ApiError("返回的不是 JSON，检查地址是否指向 OpenAI 兼容的 /v1") from exc
 
 
 def _extract_ids(payload: object) -> list[str]:
@@ -94,13 +166,11 @@ def list_models(base_url: str, api_key: str, *, timeout: float = DEFAULT_TIMEOUT
 
     失败一律抛 ``ApiError``（附上状态码与一小段响应体），调用方负责提示用户。
     """
-    base = normalize_base(base_url)
-    if not base:
-        raise ApiError("没填接口地址")
+    base = _base_or_error(base_url)
     if not (api_key or "").strip():
         raise ApiError("没填 API Key")
 
-    url = f"{base}/models"
+    url = models_url(base)
     request = urllib.request.Request(
         url,
         headers={
@@ -108,32 +178,79 @@ def list_models(base_url: str, api_key: str, *, timeout: float = DEFAULT_TIMEOUT
             "Accept": "application/json",
         },
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read()[:300].decode("utf-8", "replace").strip()
-        except (OSError, ValueError):
-            detail = ""
-        hint = {
-            401: "（Key 不对或没权限）",
-            403: "（Key 无权访问模型列表）",
-            404: "（地址不对，通常是缺 /v1）",
-        }.get(exc.code, "")
-        raise ApiError(f"{exc.code} {exc.reason}{hint}" + (f"：{detail}" if detail else "")) from exc
-    except urllib.error.URLError as exc:
-        raise ApiError(f"连不上 {url}：{exc.reason}") from exc
-    except TimeoutError as exc:
-        raise ApiError(f"请求 {url} 超时") from exc
-
-    try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ApiError("返回的不是 JSON，检查地址是否指向 OpenAI 兼容的 /v1") from exc
+    payload = _parse_json(_read(request, timeout=timeout, url=url))
 
     names = _extract_ids(payload)
     if not names:
         raise ApiError("接口返回里没有模型列表，可能不支持 /models，可手动输入模型名")
     return names
+
+
+def _chat_request(
+    url: str,
+    api_key: str,
+    model: str,
+    token_key: str,
+    timeout: float,
+) -> object:
+    """发一次最小的对话请求，返回解析后的 JSON。"""
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": "只回复 pong"}],
+        token_key: 1,
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    return _parse_json(_read(request, timeout=timeout, url=url))
+
+
+def test_connection(
+    base_url: str,
+    api_key: str,
+    model: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> float:
+    """真的调一次对话接口，通了返回耗时（秒），失败抛 ``ApiError``。
+
+    用 ``max_tokens: 1`` 把开销压到最小；部分推理模型只认
+    ``max_completion_tokens``，遇到 400 会自动换参数重试一次。
+    """
+    base = _base_or_error(base_url)
+    api_key = (api_key or "").strip()
+    model = (model or "").strip()
+    if not api_key:
+        raise ApiError("没填 API Key")
+    if not model:
+        raise ApiError("还没选模型")
+
+    url = chat_url(base)
+    started = time.monotonic()
+    payload: object = None
+    for token_key in ("max_tokens", "max_completion_tokens"):
+        try:
+            payload = _chat_request(url, api_key, model, token_key, timeout)
+            break
+        except ApiError as exc:
+            # 推理模型不认 max_tokens：换 max_completion_tokens 再来一次
+            if token_key == "max_tokens" and exc.status in (400, 422) and "max_tokens" in str(exc):
+                continue
+            raise
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
+        detail = payload.get("error") if isinstance(payload, dict) else None
+        suffix = f"：{detail}" if detail else ""
+        raise ApiError(f"返回里没有 choices{suffix}，确认地址指向 OpenAI 兼容的对话接口")
+    if not payload["choices"]:
+        detail = payload.get("error")
+        suffix = f"：{detail}" if detail else ""
+        raise ApiError(f"接口没有返回任何回复{suffix}")
+    return time.monotonic() - started

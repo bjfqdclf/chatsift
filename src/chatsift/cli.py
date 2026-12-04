@@ -260,6 +260,18 @@ def cmd_model_list(args: argparse.Namespace) -> None:
         print(name)
 
 
+def _report_connection(base_url: str, api_key: str, model: str) -> bool:
+    """配置保存后测一次真实对话，只打印结果，不让失败影响退出码。"""
+    try:
+        elapsed = api.test_connection(base_url, api_key, model)
+    except api.ApiError as exc:
+        print(f"连接失败：{exc}")
+        print("配置已保存，可检查地址 / Key / 模型名，再用 sift model test 重试。")
+        return False
+    print(f"连接成功：{model} 可用（{elapsed:.1f} 秒）")
+    return True
+
+
 def cmd_model_set(args: argparse.Namespace) -> None:
     """保存接口配置；没给 --model 时拉列表让用户选一个。"""
     info = api.current()
@@ -297,6 +309,20 @@ def cmd_model_set(args: argparse.Namespace) -> None:
     print(f"已写入 {config_file}")
     print(f"地址：{api.normalize_base(base_url)}")
     print(f"模型：{model}")
+    _report_connection(base_url, api_key, model)
+
+
+def cmd_model_test(args: argparse.Namespace) -> None:
+    """用已保存（或指定）的配置真调一次对话接口。"""
+    base_url, api_key = _model_credentials(args)
+    model = (args.model or api.current()["model"]).strip()
+    if not model:
+        raise SystemExit("还没选模型：先运行 sift model set 保存一个")
+    try:
+        elapsed = api.test_connection(base_url, api_key, model)
+    except api.ApiError as exc:
+        raise SystemExit(f"连接失败：{exc}") from exc
+    print(f"连接成功：{model} 可用（{elapsed:.1f} 秒）")
 
 
 def cmd_model_clear(args: argparse.Namespace) -> None:
@@ -419,7 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_migrate.set_defaults(func=cmd_migrate)
 
     p_model = subparsers.add_parser(
-        "model", help="配置 OpenAI 兼容模型接口（地址 / Key / 模型）"
+        "model", help="配置并测试 OpenAI 兼容模型接口（地址 / Key / 模型）"
     )
     p_model.set_defaults(func=cmd_model_show)
     model_sub = p_model.add_subparsers(dest="action")
@@ -431,11 +457,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_model_list.add_argument("--api-key", help="API Key，缺省用已保存的")
     p_model_list.set_defaults(func=cmd_model_list)
 
-    p_model_set = model_sub.add_parser("set", help="保存地址 / Key / 模型")
+    p_model_set = model_sub.add_parser("set", help="保存地址 / Key / 模型，并测试连接")
     p_model_set.add_argument("--base-url", help="接口地址，如 https://api.openai.com/v1")
     p_model_set.add_argument("--api-key", help="API Key")
     p_model_set.add_argument("--model", help="模型名；省略则拉列表交互选择")
     p_model_set.set_defaults(func=cmd_model_set)
+
+    p_model_test = model_sub.add_parser("test", help="用已保存的配置测试连接")
+    p_model_test.add_argument("--base-url", help="临时覆盖接口地址")
+    p_model_test.add_argument("--api-key", help="临时覆盖 API Key")
+    p_model_test.add_argument("--model", help="临时覆盖模型名")
+    p_model_test.set_defaults(func=cmd_model_test)
 
     p_model_clear = model_sub.add_parser("clear", help="删除已保存的接口配置")
     p_model_clear.set_defaults(func=cmd_model_clear)
