@@ -104,7 +104,7 @@ def _read(path):
 def test_install_writes_skill_to_both_agents(tmp_path):
     claude, codex = tmp_path / "claude", tmp_path / "codex"
 
-    lines = install({"claude", "codex"}, roots={"claude": claude, "codex": codex})
+    lines = install({"claude", "codex"}, roots={"claude": claude, "codex": codex}, names=[NAME])
     assert len(lines) == 2
 
     for base in (claude, codex):
@@ -117,15 +117,15 @@ def test_install_writes_skill_to_both_agents(tmp_path):
 def test_install_reports_no_overwrite_on_first_install(tmp_path):
     """全新安装不应谎称「覆盖旧版」，也不应产生备份。"""
     base = tmp_path / "claude"
-    lines = install({"claude"}, roots={"claude": base})
+    lines = install({"claude"}, roots={"claude": base}, names=[NAME])
     assert "覆盖旧版" not in lines[0]
     assert not (base / BACKUP_DIR_NAME).exists()
 
 
 def test_install_is_idempotent(tmp_path):
     roots = {"claude": tmp_path / "claude"}
-    first = install({"claude"}, roots=roots)
-    second = install({"claude"}, roots=roots)
+    first = install({"claude"}, roots=roots, names=[NAME])
+    second = install({"claude"}, roots=roots, names=[NAME])
     assert "已安装" in first[0]
     assert "无变更" in second[0]
 
@@ -136,7 +136,7 @@ def test_install_backs_up_previous_version(tmp_path):
     target.parent.mkdir(parents=True)
     target.write_text("old", encoding="utf-8")
 
-    install({"claude"}, roots={"claude": base})
+    install({"claude"}, roots={"claude": base}, names=[NAME])
 
     backups = list((base / BACKUP_DIR_NAME).glob(f"{NAME}.SKILL.md.*"))
     assert len(backups) == 1
@@ -147,21 +147,21 @@ def test_install_backs_up_previous_version(tmp_path):
 def test_install_remove(tmp_path):
     base = tmp_path / "claude"
     roots = {"claude": base}
-    install({"claude"}, roots=roots)
+    install({"claude"}, roots=roots, names=[NAME])
 
-    lines = install({"claude"}, remove=True, roots=roots)
+    lines = install({"claude"}, remove=True, roots=roots, names=[NAME])
     assert "已移除" in lines[0]
     assert not (base / NAME).exists()
 
 
 def test_install_remove_when_absent(tmp_path):
-    lines = install({"claude"}, remove=True, roots={"claude": tmp_path / "claude"})
+    lines = install({"claude"}, remove=True, roots={"claude": tmp_path / "claude"}, names=[NAME])
     assert "未安装" in lines[0]
 
 
 def test_install_dry_run_does_not_write(tmp_path):
     base = tmp_path / "claude"
-    lines = install({"claude"}, dry_run=True, roots={"claude": base})
+    lines = install({"claude"}, dry_run=True, roots={"claude": base}, names=[NAME])
     assert "dry-run" in lines[0]
     assert not (base / NAME).exists()
 
@@ -173,5 +173,5 @@ def test_install_failure_keeps_existing_on_dry_run_with_existing(tmp_path):
     target.parent.mkdir(parents=True)
     target.write_text("old", encoding="utf-8")
 
-    install({"claude"}, dry_run=True, roots={"claude": base})
+    install({"claude"}, dry_run=True, roots={"claude": base}, names=[NAME])
     assert _read(target) == "old"

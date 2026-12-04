@@ -309,6 +309,27 @@ sift summarize --source codex --no-write  # 只跑一遍不写盘，调提示词
 | Codex | `~/.codex/hooks.json` | `~/.codex/skills/` | ✅ 已验证（需手动信任 hook） |
 | 其他（Cursor / Gemini CLI …） | — | — | 计划中，格式识别是通用的 |
 
+## 汇总（sift digest）
+
+各 agent 的总结落盘后，用 `sift digest` 把它们合并成两份，存进两个文件夹：
+
+```text
+$SIFT_VAULT/
+├── DailySiftWiki/2026-11-30.md     # 问答 / 知识点 / 技能 / 代码 / 决策
+└── DailySiftTODO/2026-11-30.md     # 今日完成 / 待办 / 未解决
+```
+
+```bash
+sift digest --date 2026-11-30           # 合并当天所有来源
+sift digest --date 2026-11-30 --dry-run # 只看提示词，不调模型
+sift digest --date 2026-11-30 --force   # 输入没变也强制重跑
+```
+
+- 用的是 `sift model` 配好的 OpenAI 兼容模型，不依赖 agent 命令行；
+- **混合喂法**：`今日完成` 保留原文，其余板块先解析成结构化条目再喂，省 token 且好去重；
+- 输入没变时自动跳过（frontmatter 里的 `input_hash`），`--force` 可强制重跑；
+- 同一天重复跑覆盖写入，不会堆重复笔记。
+
 ## 输出格式
 
 笔记是「人可读的日记 + 机器可解析的数据」二合一。正文固定八个板块：
@@ -369,6 +390,7 @@ projects:
 | `sift` / `sift ui` | 进交互式界面（不带子命令时默认进入） |
 | `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
+| `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `DailySiftWiki/` + `DailySiftTODO/` |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
 | `sift hook [--source <名>]` | 作为 agent 的 Stop hook：识别并写入总结 |

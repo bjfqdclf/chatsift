@@ -48,6 +48,43 @@ def write_daily_summary(target: date, source: str, markdown: str) -> Path:
     return path
 
 
+WIKI_DIR = "DailySiftWiki"
+TODO_DIR = "DailySiftTODO"
+
+
+def wiki_summary_path(target: date, *, root: Path | None = None) -> Path:
+    """某天的整体知识汇总：``DailySiftWiki/YYYY-MM-DD.md``。"""
+    base = root if root else vault_path()
+    return base / WIKI_DIR / f"{target.isoformat()}.md"
+
+
+def todo_summary_path(target: date, *, root: Path | None = None) -> Path:
+    """某天的待办汇总：``DailySiftTODO/YYYY-MM-DD.md``。"""
+    base = root if root else vault_path()
+    return base / TODO_DIR / f"{target.isoformat()}.md"
+
+
+def write_digest(
+    target: date,
+    wiki_markdown: str,
+    todo_markdown: str,
+    *,
+    root: Path | None = None,
+) -> tuple[Path, Path]:
+    """把当天整体总结写成两份：知识进 DailySiftWiki，待办进 DailySiftTODO。
+
+    同一天重复跑时覆盖，返回两个文件路径。
+    """
+    paths = (
+        wiki_summary_path(target, root=root),
+        todo_summary_path(target, root=root),
+    )
+    for path, text in zip(paths, (wiki_markdown, todo_markdown)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    return paths
+
+
 def note_day(path: Path) -> date | None:
     """从路径推断笔记属于哪一天：先看日期文件夹，再看旧版文件名前缀。"""
     if _DATE_DIR.match(path.parent.name):

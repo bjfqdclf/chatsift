@@ -275,3 +275,84 @@ def test_list_models_requires_http_scheme():
 def test_test_connection_requires_http_scheme():
     with pytest.raises(api.ApiError, match="http"):
         api.test_connection("api.openai.com/v1", "sk-test", "m")
+
+
+# ---------------------------------------------------------------------------
+# chat()：通用对话调用
+# ---------------------------------------------------------------------------
+
+
+def test_chat_returns_content_and_sends_messages(monkeypatch):
+    seen = {}
+
+    def opener(request, timeout=None):
+        seen["url"] = request.full_url
+        seen["body"] = json.loads(request.data)
+        return _Response(json.dumps({"choices": [{"message": {"content": "  你好  "}}]}).encode())
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    text = api.chat(
+        [{"role": "user", "content": "hi"}],
+        base_url="https://x/v1/",
+        api_key="sk-test",
+        model="gpt-4o-mini",
+    )
+
+    assert text == "你好"
+    assert seen["url"] == "https://x/v1/chat/completions"
+    assert seen["body"]["messages"] == [{"role": "user", "content": "hi"}]
+    assert seen["body"]["model"] == "gpt-4o-mini"
+    assert "response_format" not in seen["body"]
+
+
+def test_chat_json_mode_sets_response_format(monkeypatch):
+    seen = {}
+
+    def opener(request, timeout=None):
+        seen["body"] = json.loads(request.data)
+        return _Response(json.dumps({"choices": [{"message": {"content": "{}"}}]}).encode())
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    api.chat(
+        [{"role": "user", "content": "hi"}],
+        base_url="https://x/v1",
+        api_key="sk-test",
+        model="m",
+        json_mode=True,
+    )
+
+    assert seen["body"]["response_format"] == {"type": "json_object"}
+
+
+def test_chat_joins_content_parts(monkeypatch):
+    payload = {
+        "choices": [
+            {"message": {"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}}
+        ]
+    }
+    monkeypatch.setattr(api.urllib.request, "urlopen", _fake_urlopen(payload))
+
+    text = api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+    assert text == "ab"
+
+
+def test_chat_reports_reasoning_only(monkeypatch):
+    payload = {"choices": [{"message": {"content": "", "reasoning_content": "thinking"}}]}
+    monkeypatch.setattr(api.urllib.request, "urlopen", _fake_urlopen(payload))
+
+    with pytest.raises(api.ApiError, match="reasoning_content"):
+        api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+
+def test_chat_rejects_empty_choices(monkeypatch):
+    monkeypatch.setattr(api.urllib.request, "urlopen", _fake_urlopen({"choices": []}))
+
+    with pytest.raises(api.ApiError, match="choices"):
+        api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+
+def test_chat_requires_messages():
+    with pytest.raises(api.ApiError, match="messages"):
+        api.chat([], base_url="https://x/v1", api_key="k", model="m")

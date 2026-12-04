@@ -182,14 +182,19 @@ def install(
     dry_run: bool = False,
     roots: dict[str, Path] | None = None,
     source_root: Path | None = None,
+    names: list[str] | None = None,
 ) -> list[str]:
-    """把内置 skill 安装到各 agent 的 skills 目录，返回结果描述行。"""
+    """把内置 skill 安装到各 agent 的 skills 目录，返回结果描述行。
+
+    ``names`` 省略时安装全部内置 skill；测试与按需安装可只给其中几个。
+    """
     targets = roots or {"claude": CLAUDE_SKILLS, "codex": CODEX_SKILLS}
     results: list[str] = []
+    skills = [get_skill(name, source_root) for name in names] if names else list_skills(source_root)
 
     for agent in sorted(agents):
         base = targets[agent]
-        for skill in list_skills(source_root):
+        for skill in skills:
             dest_dir = base / skill.name
             dest_file = dest_dir / "SKILL.md"
 

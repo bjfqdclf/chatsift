@@ -212,6 +212,95 @@ def _chat_request(
     return _parse_json(_read(request, timeout=timeout, url=url))
 
 
+DEFAULT_CHAT_TIMEOUT = 300.0
+
+
+def _extract_content(payload: object) -> str:
+    """从对话接口的返回里取出助手正文；兼容 content 为字符串数组的情况。"""
+    if not isinstance(payload, dict):
+        raise ApiError("对话接口返回的不是 JSON 对象")
+
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        detail = payload.get("error")
+        suffix = f"：{detail}" if detail else ""
+        raise ApiError(f"返回里没有 choices{suffix}，确认地址指向 OpenAI 兼容的对话接口")
+
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    if not isinstance(message, dict):
+        raise ApiError("choices[0] 里没有 message")
+
+    content = message.get("content")
+    if isinstance(content, list):
+        parts = [
+            item.get("text", "")
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        content = "".join(parts)
+
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning.strip():
+        raise ApiError("模型只返回了 reasoning_content，没有正文；换一个非推理模型或关闭思考模式")
+    raise ApiError("模型返回了空内容")
+
+
+def chat(
+    messages: list[dict],
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    temperature: float = 0.3,
+    max_tokens: int | None = None,
+    json_mode: bool = False,
+    timeout: float = DEFAULT_CHAT_TIMEOUT,
+) -> str:
+    """调用 OpenAI 兼容的对话接口，返回助手正文。
+
+    配置项缺省从 ``current()`` 读取（即 ``sift model`` 保存的那三项）。
+    出错统一抛 ``ApiError``，信息里不会带出 Key。
+    """
+    info = current()
+    base = _base_or_error(base_url or info["base_url"])
+    key = (api_key or info["api_key"]).strip()
+    chosen = (model or info["model"]).strip()
+    if not key:
+        raise ApiError("没填 API Key，先运行 sift model set")
+    if not chosen:
+        raise ApiError("还没选模型，先运行 sift model set")
+    if not messages:
+        raise ApiError("messages 不能为空")
+
+    url = chat_url(base)
+    body: dict = {
+        "model": chosen,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if max_tokens:
+        body["max_tokens"] = max_tokens
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    payload = _parse_json(_read(request, timeout=timeout, url=url))
+    return _extract_content(payload)
+
+
 def test_connection(
     base_url: str,
     api_key: str,

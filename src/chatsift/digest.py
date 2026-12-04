@@ -1,0 +1,332 @@
+"""当日整体总结：把多个 agent 同一天的结构化总结合并成两份。
+
+输入是 ``Daily/YYYY-MM-DD/<source>.md``（原始层，不可变）；
+输出是两份：
+
+- ``DailySiftWiki/YYYY-MM-DD.md`` —— 问答 / 知识点 / 技能 / 代码 / 决策
+- ``DailySiftTODO/YYYY-MM-DD.md`` —— 今日完成 / 待办 / 未解决
+
+喂法采用「混合」：``今日完成`` 保留原文（细节多），其余板块用 ``parse.py``
+解析成结构化条目后重新渲染（token 少、去重容易）。
+
+幂等：两份文件的 frontmatter 都带 ``input_hash``，输入没变且没加 ``--force``
+时直接跳过，不调模型。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+from chatsift import api
+from chatsift.parse import parse_frontmatter, parse_summary, split_sections
+from chatsift.schemas import (
+    CodeSnippet,
+    DecisionItem,
+    KnowledgeItem,
+    PendingItem,
+    QAPair,
+    SessionSummary,
+    SkillItem,
+    TodoItem,
+)
+from chatsift.skills import render_body
+from chatsift.vault import day_dir, todo_summary_path, wiki_summary_path, write_digest
+
+SKILL_NAME = "sift-daily-digest"
+
+_WIKI_MARK = re.compile(r"^[ \t]*#{1,3}[ \t]*SIFT-WIKI[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_TODO_MARK = re.compile(r"^[ \t]*#{1,3}[ \t]*SIFT-TODO[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_FENCE_WRAP = re.compile(r"^\s*```[a-zA-Z]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+
+
+class DigestError(RuntimeError):
+    """汇总失败：没素材、模型不可用、输出格式不对。"""
+
+
+@dataclass
+class DigestResult:
+    """一次汇总的结果。"""
+
+    date: date
+    sources: list[str] = field(default_factory=list)
+    wiki_path: Path | None = None
+    todo_path: Path | None = None
+    skipped: bool = False
+    input_chars: int = 0
+    output_chars: int = 0
+    prompt: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# 输入：混合喂法
+# ---------------------------------------------------------------------------
+
+
+def _bullets(lines: list[str]) -> list[str]:
+    return [line for line in lines if line.strip().startswith("- ")]
+
+
+def _render_knowledge(items: list[KnowledgeItem]) -> list[str]:
+    out = []
+    for item in items:
+        line = f"- 概念：{item.concept}｜解释：{item.detail}"
+        if item.example:
+            line += f"｜例：{item.example}"
+        if item.uncertain:
+            line += "（待核实）"
+        out.append(line)
+    return out
+
+
+def _render_qa(items: list[QAPair]) -> list[str]:
+    out = []
+    for item in items:
+        head = f"- 问：{item.question}"
+        answer = f"  答：{item.answer}"
+        if item.basis:
+            answer += f"｜依据：{item.basis}"
+        if item.tags:
+            answer += "｜标签：" + " ".join(item.tags)
+        out.extend([head, answer])
+    return out
+
+
+def _render_skills(items: list[SkillItem]) -> list[str]:
+    out = []
+    for item in items:
+        line = f"- 技能：{item.name}"
+        if item.when:
+            line += f"｜适用：{item.when}"
+        if item.steps:
+            steps = " ".join(f"{index}) {step}" for index, step in enumerate(item.steps, 1))
+            line += f"｜步骤：{steps}"
+        if item.output:
+            line += f"｜产出：{item.output}"
+        out.append(line)
+    return out
+
+
+def _render_decisions(items: list[DecisionItem]) -> list[str]:
+    out = []
+    for item in items:
+        line = f"- 决策：{item.decision}"
+        if item.reason:
+            line += f"｜原因：{item.reason}"
+        if item.impact:
+            line += f"｜影响：{item.impact}"
+        out.append(line)
+    return out
+
+
+def _render_code(items: list[CodeSnippet]) -> list[str]:
+    out = []
+    for item in items:
+        head = f"- 用途：{item.purpose or '未注明'}"
+        if item.location:
+            head += f"｜位置：{item.location}"
+        fence = f"```{item.language}" if item.language else "```"
+        out.extend([head, fence, item.code, "```"])
+    return out
+
+
+def _render_todos(items: list[TodoItem]) -> list[str]:
+    out = []
+    for item in items:
+        mark = "x" if item.done else " "
+        line = f"- [{mark}] {item.text}"
+        if item.source:
+            line += f"｜来源：{item.source}"
+        if item.priority:
+            line += f"｜优先级：{item.priority}"
+        out.append(line)
+    return out
+
+
+def _render_pending(items: list[PendingItem]) -> list[str]:
+    out = []
+    for item in items:
+        line = f"- 问题：{item.question}"
+        if item.blocker:
+            line += f"｜卡点：{item.blocker}"
+        if item.next_step:
+            line += f"｜下一步：{item.next_step}"
+        out.append(line)
+    return out
+
+
+def _render_source(source: str, markdown: str, summary: SessionSummary) -> str:
+    """把一个来源拼成一段：done 用原文，其余用结构化条目。"""
+    parts = [f"### 来源：{source}"]
+
+    done = "\n".join(split_sections(markdown).get("今日完成", [])).strip()
+    if done:
+        parts.append("【今日完成（原文）】\n" + done)
+
+    sections = (
+        ("知识点", _render_knowledge(summary.knowledge)),
+        ("问答", _render_qa(summary.qa)),
+        ("技能", _render_skills(summary.skills)),
+        ("决策", _render_decisions(summary.decisions)),
+        ("代码", _render_code(summary.code_snippets)),
+        ("待办", _render_todos(summary.todos)),
+        ("未解决", _render_pending(summary.pending)),
+    )
+    for title, lines in sections:
+        if lines:
+            parts.append(f"【{title}】\n" + "\n".join(lines))
+
+    return "\n\n".join(parts)
+
+
+def build_input(payloads: list[tuple[str, str, SessionSummary]]) -> str:
+    """把各来源拼成喂给模型的素材。"""
+    return "\n\n---\n\n".join(
+        _render_source(source, markdown, summary)
+        for source, markdown, summary in payloads
+    )
+
+
+def _build_prompt(target: date, input_text: str) -> str:
+    body = render_body(SKILL_NAME, date=target.isoformat())
+    return f"{body}\n## 素材\n\n{input_text}\n"
+
+
+# ---------------------------------------------------------------------------
+# 输出：拆分与校验
+# ---------------------------------------------------------------------------
+
+
+def _strip_outer_fence(text: str) -> str:
+    matched = _FENCE_WRAP.match(text.strip())
+    return matched.group(1) if matched else text.strip()
+
+
+def split_output(text: str) -> tuple[str, str]:
+    """把模型输出拆成 (wiki 正文, todo 正文)。"""
+    text = _strip_outer_fence(text)
+    wiki_match = _WIKI_MARK.search(text)
+    todo_match = _TODO_MARK.search(text)
+    if not wiki_match or not todo_match:
+        raise DigestError("模型输出缺少 # SIFT-WIKI / # SIFT-TODO 分段")
+    if todo_match.start() < wiki_match.start():
+        raise DigestError("模型把 SIFT-TODO 写在了 SIFT-WIKI 前面")
+
+    wiki = text[wiki_match.end() : todo_match.start()].strip()
+    todo = text[todo_match.end() :].strip()
+    if not wiki:
+        raise DigestError("SIFT-WIKI 分段为空")
+    if not todo:
+        raise DigestError("SIFT-TODO 分段为空")
+    return wiki, todo
+
+
+def _render_document(
+    kind: str,
+    target: date,
+    sources: list[str],
+    input_hash: str,
+    body: str,
+) -> str:
+    lines = [
+        "---",
+        f"date: {target.isoformat()}",
+        f"source: digest",
+        f"kind: {kind}",
+        "schema: 2",
+        "sources:",
+    ]
+    lines.extend(f"  - {source}" for source in sources)
+    lines.append(f"input_hash: {input_hash}")
+    lines.append("---")
+    lines.append("")
+    lines.append(body)
+    return "\n".join(lines)
+
+
+def _already_done(target: date, digest_hash: str) -> bool:
+    """两份文件都在、且 input_hash 与本次一致，才算已完成。"""
+    for path in (wiki_summary_path(target), todo_summary_path(target)):
+        if not path.is_file():
+            return False
+        try:
+            meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+        except OSError:
+            return False
+        if meta.get("input_hash") != digest_hash:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+
+def source_notes(target: date) -> list[Path]:
+    """当天各来源的原始笔记（排除 ``_`` 开头的程序产物）。"""
+    folder = day_dir(target)
+    if not folder.is_dir():
+        return []
+    return [path for path in sorted(folder.glob("*.md")) if not path.name.startswith("_")]
+
+
+def digest(
+    target: date,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    model: str | None = None,
+    timeout: float = api.DEFAULT_CHAT_TIMEOUT,
+) -> DigestResult:
+    """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。"""
+    notes = source_notes(target)
+    if not notes:
+        raise DigestError(f"{target.isoformat()} 没有可汇总的笔记：先让 agent 总结当天内容")
+
+    payloads: list[tuple[str, str, SessionSummary]] = []
+    for path in notes:
+        try:
+            markdown = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise DigestError(f"读不了 {path}：{exc}") from exc
+        summary = parse_summary(markdown, raw_path=str(path))
+        payloads.append((summary.source or path.stem, markdown, summary))
+
+    sources = [source for source, _, _ in payloads]
+    input_text = build_input(payloads)
+    digest_hash = "sha256:" + hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+
+    result = DigestResult(date=target, sources=sources, input_chars=len(input_text))
+    if not force and _already_done(target, digest_hash):
+        result.skipped = True
+        result.wiki_path = wiki_summary_path(target)
+        result.todo_path = todo_summary_path(target)
+        return result
+
+    prompt = _build_prompt(target, input_text)
+    if dry_run:
+        result.prompt = prompt
+        return result
+
+    try:
+        output = api.chat(
+            [{"role": "user", "content": prompt}],
+            model=model,
+            timeout=timeout,
+        )
+    except api.ApiError as exc:
+        raise DigestError(f"调用大模型失败：{exc}") from exc
+
+    wiki_body, todo_body = split_output(output)
+    wiki_markdown = _render_document("daily-wiki", target, sources, digest_hash, wiki_body)
+    todo_markdown = _render_document("daily-todo", target, sources, digest_hash, todo_body)
+    wiki_path, todo_path = write_digest(target, wiki_markdown, todo_markdown)
+
+    result.wiki_path = wiki_path
+    result.todo_path = todo_path
+    result.output_chars = len(wiki_body) + len(todo_body)
+    return result

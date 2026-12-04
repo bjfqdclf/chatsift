@@ -8,7 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import api, status, summarize
+from chatsift import api, digest, status, summarize
 from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
 from chatsift.hook import extract_summary, is_summary, normalize_summary, parse_frontmatter, today
 from chatsift.hook_setup import configure
@@ -199,6 +199,52 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     print(f"耗时：{result.elapsed:.1f} 秒 · 输出 {result.output_chars:,} 字符")
     if result.counts:
         print("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items()))
+
+
+def cmd_digest(args: argparse.Namespace) -> None:
+    """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。"""
+    target = date.fromisoformat(args.date)
+    try:
+        result = digest.digest(
+            target,
+            force=args.force,
+            dry_run=args.dry_run,
+            model=args.model,
+            timeout=args.timeout,
+        )
+    except digest.DigestError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "date": target.isoformat(),
+                    "sources": result.sources,
+                    "wiki": str(result.wiki_path) if result.wiki_path else None,
+                    "todo": str(result.todo_path) if result.todo_path else None,
+                    "skipped": result.skipped,
+                    "input_chars": result.input_chars,
+                    "output_chars": result.output_chars,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if args.dry_run:
+        print(result.prompt or "", end="")
+        return
+
+    if result.skipped:
+        print(f"{target.isoformat()} 没有变化，跳过（--force 可强制重跑）")
+        return
+
+    print(f"Wiki：{result.wiki_path}")
+    print(f"TODO：{result.todo_path}")
+    print(f"来源：{'、'.join(result.sources)}")
+    print(f"素材：{result.input_chars:,} 字符 · 输出 {result.output_chars:,} 字符")
 
 
 def cmd_migrate(args: argparse.Namespace) -> None:
@@ -393,6 +439,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--timeout", type=float, default=summarize.DEFAULT_TIMEOUT, help="超时秒数，默认 900")
     p_sum.add_argument("--no-write", action="store_true", help="只跑一遍，不写笔记（调试用）")
     p_sum.set_defaults(func=cmd_summarize)
+
+    p_digest = subparsers.add_parser(
+        "digest", help="把当天多个 agent 的总结合并成 DailySiftWiki / DailySiftTODO"
+    )
+    p_digest.add_argument(
+        "--date",
+        type=valid_date,
+        default=today_shanghai(),
+        help="日期 YYYY-MM-DD，默认今天（Asia/Shanghai）",
+    )
+    p_digest.add_argument("--force", action="store_true", help="输入没变也强制重跑")
+    p_digest.add_argument("--dry-run", action="store_true", help="只打印提示词，不调模型、不写盘")
+    p_digest.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
+    p_digest.add_argument(
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+    )
+    p_digest.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    p_digest.set_defaults(func=cmd_digest)
 
     p_skills = subparsers.add_parser("skills", help="查看内置 skill")
     skills_sub = p_skills.add_subparsers(dest="action", required=True)
