@@ -107,7 +107,7 @@ def write_digest(
         wiki_summary_path(target, root=root),
         todo_summary_path(target, root=root),
     )
-    for path, text in zip(paths, (wiki_markdown, todo_markdown)):
+    for path, text in zip(paths, (wiki_markdown, todo_markdown), strict=True):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text.rstrip() + "\n", encoding="utf-8")
     return paths

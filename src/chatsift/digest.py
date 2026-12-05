@@ -24,6 +24,7 @@ from threading import Event
 
 from chatsift import api
 from chatsift.parse import parse_frontmatter, parse_summary, split_sections
+from chatsift.progress import StageFn, notify
 from chatsift.schemas import (
     CodeSnippet,
     DecisionItem,
@@ -34,7 +35,6 @@ from chatsift.schemas import (
     SkillItem,
     TodoItem,
 )
-from chatsift.progress import StageFn, notify
 from chatsift.skills import render_body
 from chatsift.vault import day_dir, todo_summary_path, wiki_summary_path, write_digest
 
