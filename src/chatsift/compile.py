@@ -22,7 +22,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, wiki_link, wiki_map
+from chatsift import api, kb, wiki_link, wiki_map
 from chatsift.digest import (
     _render_code,
     _render_decisions,
@@ -38,6 +38,7 @@ from chatsift.vault import (
     append_compiled_log,
     compiled_dir,
     day_dir,
+    todo_summary_path,
     wiki_summary_path,
     write_compiled_pages,
 )
@@ -135,6 +136,9 @@ def _scan_pages(root: Path) -> list[PageInfo]:
     for path in sorted(root.rglob("*.md")):
         relative = path.relative_to(root).as_posix()
         if relative.startswith(".backups/") or relative in ("index.md", "log.md"):
+            continue
+        # 只索引真正的知识页：templates / sources / overview / map 不参与编译
+        if not relative.startswith(ALLOWED_PREFIXES):
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -369,6 +373,11 @@ def write_index(*, today: date | None = None, root: Path | None = None) -> Path:
     return path
 
 
+def write_meta(wiki: Path, target: date) -> list[Path]:
+    """刷新 ``overview.md`` / ``QUESTIONS.md``；待办目录由布局决定。"""
+    return kb.write_meta(wiki, todo_summary_path(target).parent)
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -415,6 +424,7 @@ def compile_wiki(
         if not dry_run:
             result.linked = wiki_link.refresh(root=root).changed
             wiki_map.write_map(root=root)
+            write_meta(root, target)
         return result
 
     prompt = _build_prompt(target, entries, related, catalog)
@@ -455,6 +465,7 @@ def compile_wiki(
     write_index(today=target)
     result.linked = wiki_link.refresh(root=root).changed
     wiki_map.write_map(root=root)
+    write_meta(root, target)
 
     log_text = log_line or "更新 " + "、".join(sorted(compiled))
     append_compiled_log(

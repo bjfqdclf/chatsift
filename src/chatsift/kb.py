@@ -19,7 +19,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from chatsift.config import KB_DIRNAME, home_path, set_home_path, update_env
-from chatsift.vault import Move, compiled_dir
+from chatsift.vault import Move, compiled_dir, layout
 
 RAW_DIRS = ("articles", "clippings", "images", "pdfs", "notes", "personal", "sessions", "todo")
 WIKI_DIRS = ("concepts", "entities", "skills", "synthesis", "sources", "templates")
@@ -498,10 +498,9 @@ def migrate(old: Path, root: Path, *, dry_run: bool = False) -> tuple[list[Move]
 # ---------------------------------------------------------------------------
 
 
-def _scan_pending(root: Path) -> list[tuple[str, str]]:
-    """从 raw/todo 的「未解决 / 待确认」小节里收集开放问题。"""
+def _scan_pending(todo: Path) -> list[tuple[str, str]]:
+    """从待办页的「未解决 / 待确认」小节里收集开放问题。"""
     pending: list[tuple[str, str]] = []
-    todo = root / "raw" / "todo"
     if not todo.is_dir():
         return pending
     for path in sorted(todo.glob("*.md")):
@@ -517,9 +516,9 @@ def _scan_pending(root: Path) -> list[tuple[str, str]]:
     return pending
 
 
-def render_questions(root: Path) -> str:
-    """生成 ``wiki/QUESTIONS.md``：开放问题队列。"""
-    pending = _scan_pending(root)
+def render_questions(todo: Path) -> str:
+    """生成 ``wiki/QUESTIONS.md``：开放问题队列（``todo`` 是待办目录）。"""
+    pending = _scan_pending(todo)
     lines = [
         "---",
         "title: 开放问题",
@@ -539,18 +538,17 @@ def render_questions(root: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_overview(root: Path) -> str:
-    """生成 ``wiki/overview.md``：页数 / 标签 / 最近更新。"""
+def render_overview(wiki: Path) -> str:
+    """生成 ``wiki/overview.md``：页数 / 标签 / 最近更新（``wiki`` 是编译层目录）。"""
     from chatsift.wiki_index import WikiIndex
+    from chatsift.wiki_view import build_graph
 
-    index = WikiIndex(compiled_dir(root=root))
+    index = WikiIndex(wiki)
     stats = index.stats()
     pages = index.pages()
-    isolates = []
-    for page in pages:
-        links = index.links(page.relative)
-        if links is not None and not links.out and not links.back:
-            isolates.append(page)
+    graph = build_graph(index)
+    isolated = set(graph["orphans"])
+    isolates = [page for page in pages if page.relative in isolated]
 
     kinds: dict[str, int] = {}
     for page in pages:
@@ -581,23 +579,31 @@ def render_overview(root: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_generated(root: Path) -> list[Path]:
-    """重写 index / overview / QUESTIONS，并刷新关系块与结构图。"""
-    from chatsift import wiki_link, wiki_map
-    from chatsift.compile import write_index
-
-    written = [write_index(root=root)]
+def write_meta(wiki: Path, todo: Path) -> list[Path]:
+    """重写 ``overview.md`` / ``QUESTIONS.md``（只读统计，不碰页面）。"""
+    written: list[Path] = []
     for name, text in (
-        ("overview.md", render_overview(root)),
-        ("QUESTIONS.md", render_questions(root)),
+        ("overview.md", render_overview(wiki)),
+        ("QUESTIONS.md", render_questions(todo)),
     ):
-        path = compiled_dir(root=root) / name
+        path = Path(wiki) / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         written.append(path)
+    return written
+
+
+def write_generated(root: Path) -> list[Path]:
+    """重写 index / overview / QUESTIONS，并刷新关系块与结构图（``root`` = 知识库根）。"""
+    from chatsift import wiki_link, wiki_map
+    from chatsift.compile import write_index
 
     wiki = compiled_dir(root=root)
+    todo = root / layout().todo
+    # 先补关系块：overview 的「孤岛」判断依赖页面里的双链
     wiki_link.refresh(root=wiki)
+    written = [write_index(root=root)]
+    written.extend(write_meta(wiki, todo))
     written.append(wiki_map.write_map(root=wiki)[0])
     return written
 

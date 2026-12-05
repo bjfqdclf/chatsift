@@ -152,7 +152,7 @@ def test_render_questions_lists_pending(tmp_path):
         encoding="utf-8",
     )
 
-    text = kb.render_questions(tmp_path)
+    text = kb.render_questions(todo)
 
     assert "问题 A" in text and "问题 B" in text
     assert "不该出现" not in text
@@ -167,7 +167,7 @@ def test_render_overview_counts_pages(tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
-    text = kb.render_overview(tmp_path)
+    text = kb.render_overview(tmp_path / "wiki")
 
     assert "页面：1" in text
     assert "concept 1" in text
