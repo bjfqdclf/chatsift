@@ -22,7 +22,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, wiki_link
+from chatsift import api, wiki_link, wiki_map
 from chatsift.digest import (
     _render_code,
     _render_decisions,
@@ -415,6 +415,7 @@ def compile_wiki(
         # 输入没变，但其它页面或手工编辑可能变过，关系块仍要跟得上
         if not dry_run:
             result.linked = wiki_link.refresh(root=root).changed
+            wiki_map.write_map(root=root)
         return result
 
     prompt = _build_prompt(target, entries, related, catalog)
@@ -454,6 +455,7 @@ def compile_wiki(
     _prune_backups(root)
     write_index(today=target)
     result.linked = wiki_link.refresh(root=root).changed
+    wiki_map.write_map(root=root)
 
     log_text = log_line or "更新 " + "、".join(sorted(compiled))
     append_compiled_log(f"- {datetime.now():%Y-%m-%d %H:%M} · {target.isoformat()} · {log_text}", root=root.parent)

@@ -442,6 +442,56 @@ sift mcp install --transport http --url http://127.0.0.1:8765/mcp
 
 HTTP 默认只绑 `127.0.0.1`：服务只读但没有鉴权，不要直接暴露到公网。所有 MCP 配置写前都会备份到同目录 `.codex-backups/`，`sift doctor` 会显示各 agent 的注册状态。
 
+## 可视化 Wiki
+
+`SiftWiki/` 提供两种看法：库内一张 Obsidian / GitHub 直接渲染的结构图，库外一个可搜索、可点开的交互式网页。两者共用同一套关系数据，不调模型、不引入向量库。
+
+### 先补「边」
+
+页面之间的边来自三种可解释的关系：
+
+| 边 | 来源 | 权重 |
+| --- | --- | --- |
+| 双链 | 正文里的 `[[页面]]` | 6 |
+| 同标签 | frontmatter `tags` 交集 | 每个 3 |
+| 同来源 | 同一篇 `DailySiftWiki/<日期>.md` | 2（只作加分） |
+
+```bash
+sift wiki link --dry-run   # 先看会改哪些页
+sift wiki link             # 写入「相关页面」标记块（写前备份，最多留 20 份）
+sift wiki link --remove    # 只删自动写的块，手工内容保留
+```
+
+- 只维护 `<!-- sift:related:start -->` / `<!-- sift:related:end -->` 之间的内容，带标记块之外的文字一律不碰；
+- 页面里已有手工写的 `## 相关页面`（没有标记块）时整页跳过，不会被覆盖；
+- 幂等：没有变化就不写盘；`sift compile` 收尾会自动跑一遍，编译后关系不会丢。
+
+### 库内：`SiftWiki/map.md`
+
+```bash
+sift wiki map              # Mermaid 结构图 + 按标签 + 孤岛页面
+sift wiki map --dry-run    # 只打印
+sift wiki map --output /tmp/map.md
+```
+
+- Mermaid `flowchart` 按概念 / 技能分组，显式双链画线，Obsidian 阅读视图和 GitHub 都能直接渲染；
+- 标签 → 页面清单，方便从标签侧浏览；
+- 单独列出「孤岛页面」，提醒哪些页还没有任何关系；
+- `sift compile` 每次写盘后自动重写，`sift doctor` 会检查它是否存在、关系块是否落后。
+
+### 库外：`sift wiki serve`
+
+```bash
+sift wiki serve                  # http://127.0.0.1:8766/
+sift wiki serve --port 8800 --no-open
+```
+
+- 单文件网页，零前端依赖、离线可用：canvas 力导向图，节点按概念 / 技能着色、按度数变大；
+- 双链 / 同标签 / 同来源三类边可单独开关；
+- 搜索标题 / 标签 / 路径，按类型和标签筛选，拖拽、滚轮缩放、点击节点读整页原文，`[[双链]]` 可继续跳转；
+- 端点只有三个：`/`（页面）、`/api/graph`（实时图数据）、`/api/page?path=`（单页原文），只读且只接受索引里真实存在的路径；
+- 默认只绑 `127.0.0.1`，端口被占用会自动往后找；`--no-open` 不自动开浏览器。
+
 ## 输出格式
 
 笔记是「人可读的日记 + 机器可解析的数据」二合一。正文固定八个板块：
@@ -508,6 +558,9 @@ projects:
 | `sift mcp install [--agent <名>] [--transport stdio\|http] [--url] [--dry-run] [--remove]` | 把 `chatsift-wiki` MCP 服务注册进各 agent（写前备份） |
 | `sift mcp print [--agent <名>] [--transport stdio\|http] [--url]` | 只打印各家 MCP 配置片段，不写盘 |
 | `sift mcp serve [--transport stdio\|http] [--host] [--port] [--path]` | 启动 MCP 服务；stdio 由 agent 拉起，http 监听端口 |
+| `sift wiki link [--dry-run] [--remove] [--json]` | 按共享标签 / 双链 / 同来源自动补「相关页面」（写前备份） |
+| `sift wiki map [--output] [--dry-run]` | 生成 `SiftWiki/map.md`：Mermaid 结构图 + 按标签 + 孤岛 |
+| `sift wiki serve [--host] [--port] [--no-open]` | 启动交互式图谱（本地网页，只读） |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
 | `sift hook [--source <名>]` | 作为 agent 的 Stop / AfterAgent hook：识别并写入总结 |

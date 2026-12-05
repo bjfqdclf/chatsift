@@ -38,6 +38,9 @@ from chatsift.vault import (
     iter_notes,
     note_label,
 )
+from chatsift.wiki_index import WikiIndex, wiki_root
+from chatsift.wiki_link import BLOCK_START, build_relations
+from chatsift.wiki_map import MAP_NAME
 
 CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
 DEFAULT_SKILL = "sift-daily-summary"
@@ -254,10 +257,12 @@ def check_summaries(root: Path | None = None) -> Check:
         return Check(WARN, "汇总：库目录不可用", f"检查路径是否拼错：{root}")
 
     days = sorted(path.stem for path in (root / WIKI_DIR).glob("*.md"))
+    compiled_root = root / COMPILED_DIR
     pages = [
         path
-        for path in (root / COMPILED_DIR).rglob("*.md")
-        if ".backups" not in path.parts and path.name not in ("index.md", "log.md")
+        for path in compiled_root.rglob("*.md")
+        if ".backups" not in path.parts
+        and path.relative_to(compiled_root).as_posix().startswith(("concepts/", "skills/"))
     ]
     if not days:
         return Check(WARN, "还没有当日汇总", "跑一次 sift digest（或界面里的「汇总当天」）")
@@ -324,6 +329,40 @@ def check_mcp(paths: dict[str, Path] | None = None) -> Check:
     return Check(OK, "MCP 已注册到全部 agent", "、".join(configured))
 
 
+def check_wiki_map(root: Path | None = None) -> Check:
+    """库内图谱页 ``map.md`` 是否存在、关系块是否落后（只读）。"""
+    folder = (Path(root) / COMPILED_DIR) if root is not None else wiki_root()
+    if not folder.is_dir():
+        return Check(WARN, "SiftWiki 还没编译", "先跑 sift compile 生成概念页")
+
+    index = WikiIndex(folder)
+    pages = index.pages()
+    if not pages:
+        return Check(WARN, f"SiftWiki 还没有页面：{folder}", "先跑 sift compile")
+
+    target = folder / MAP_NAME
+    if not target.is_file():
+        return Check(
+            WARN,
+            f"图谱页未生成：{target}",
+            "运行 sift wiki map（sift compile 收尾也会自动生成）",
+        )
+
+    relations = build_relations(index)
+    outdated = [
+        page.relative
+        for page in pages
+        if relations.get(page.relative) and BLOCK_START not in page.text
+    ]
+    if outdated:
+        return Check(
+            WARN,
+            f"图谱页存在：{target}",
+            f"{len(outdated)} 页的相关页面块没刷新，跑 sift wiki link",
+        )
+    return Check(OK, f"图谱页可用：{target}", f"{len(pages)} 页已生成结构图")
+
+
 def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
@@ -339,6 +378,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_skill("opencode", OPENCODE_SKILLS),
         check_skill("gemini", GEMINI_SKILLS),
         check_mcp(),
+        check_wiki_map(root),
         check_layout(root),
         check_summaries(root),
         check_recent(root),

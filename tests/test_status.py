@@ -176,7 +176,7 @@ def test_recent_notes_orders_newest_first(tmp_path):
 
 def test_collect_returns_all_checks():
     checks = status.collect()
-    assert len(checks) == 15
+    assert len(checks) == 16
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -335,3 +335,71 @@ def test_check_mcp_tolerates_broken_files(tmp_path):
     bad.write_text("{不是 JSON", encoding="utf-8")
     check = status.check_mcp(paths={"claude": bad})
     assert check.level == status.WARN
+
+
+def _seed_wiki(tmp_path, *, with_map=True, with_relations=True):
+    root = tmp_path / "SiftWiki"
+    (root / "concepts").mkdir(parents=True)
+    (root / "skills").mkdir(parents=True)
+    page = (
+        "---\ntitle: {title}\ntype: concept\ntags: [git]\n"
+        "sources:\n  - DailySiftWiki/2026-12-01.md\nupdated: 2026-12-05\n---\n\n## 一句话\n\n正文。\n"
+    )
+    (root / "concepts" / "a.md").write_text(page.format(title="A 页"), encoding="utf-8")
+    (root / "concepts" / "b.md").write_text(page.format(title="B 页"), encoding="utf-8")
+    if with_relations:
+        for name in ("a.md", "b.md"):
+            path = root / "concepts" / name
+            path.write_text(
+                path.read_text(encoding="utf-8")
+                + "\n## 相关页面\n\n<!-- sift:related:start -->\n<!-- sift:related:end -->\n",
+                encoding="utf-8",
+            )
+    if with_map:
+        from chatsift import wiki_map
+        from chatsift.wiki_index import WikiIndex
+
+        (root / "map.md").write_text(
+            wiki_map.render_map(WikiIndex(root)), encoding="utf-8"
+        )
+    return root
+
+
+def test_check_wiki_map_ok(tmp_path):
+    _seed_wiki(tmp_path)
+    check = status.check_wiki_map(tmp_path)
+    assert check.level == status.OK
+    assert "map.md" in check.title
+
+
+def test_check_wiki_map_warns_when_missing(tmp_path):
+    _seed_wiki(tmp_path, with_map=False)
+    check = status.check_wiki_map(tmp_path)
+    assert check.level == status.WARN
+    assert "sift wiki map" in check.detail
+
+
+def test_check_wiki_map_warns_when_relations_stale(tmp_path):
+    _seed_wiki(tmp_path, with_relations=False)
+    check = status.check_wiki_map(tmp_path)
+    assert check.level == status.WARN
+    assert "sift wiki link" in check.detail
+
+
+def test_check_wiki_map_warns_without_pages(tmp_path):
+    (tmp_path / "SiftWiki").mkdir()
+    check = status.check_wiki_map(tmp_path)
+    assert check.level == status.WARN
+    assert "sift compile" in check.detail
+
+
+def test_check_summaries_ignores_map_page(tmp_path):
+    (tmp_path / "DailySiftWiki").mkdir()
+    (tmp_path / "DailySiftWiki" / "2026-11-30.md").write_text("x", encoding="utf-8")
+    pages = tmp_path / "SiftWiki" / "concepts"
+    pages.mkdir(parents=True)
+    (pages / "git.md").write_text("x", encoding="utf-8")
+    (tmp_path / "SiftWiki" / "map.md").write_text("x", encoding="utf-8")
+
+    check = status.check_summaries(tmp_path)
+    assert "编译 1 页" in check.detail

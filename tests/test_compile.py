@@ -357,3 +357,17 @@ def test_compile_skip_still_refreshes_related_pages(vault, monkeypatch):
     assert "sift:related:start" in page.read_text(encoding="utf-8")
     assert "[[concepts/other-git|另一个 Git 页]]" in page.read_text(encoding="utf-8")
     assert "[[concepts/git-worktree|Git worktree]]" in other.read_text(encoding="utf-8")
+
+
+def test_compile_writes_map_page(vault, monkeypatch):
+    _seed_other_page(vault)
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    text = (vault / "SiftWiki" / "map.md").read_text(encoding="utf-8")
+    assert "flowchart LR" in text
+    assert "Git worktree" in text and "另一个 Git 页" in text
+    assert "## 孤岛页面" in text

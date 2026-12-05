@@ -16,6 +16,7 @@ from chatsift import (
     style,
     summarize,
     wiki_link,
+    wiki_map,
     wiki_view,
 )
 from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
@@ -160,6 +161,21 @@ def cmd_wiki_link(args: argparse.Namespace) -> None:
         print(style.warn(f"跳过：{len(result.skipped)} 页有手工「相关页面」小节"))
         for relative in result.skipped:
             print(style.dim(f"  {relative}"))
+
+
+def cmd_wiki_map(args: argparse.Namespace) -> None:
+    """生成 SiftWiki/map.md（Mermaid 结构图 + 标签 + 孤岛）。"""
+    output = Path(args.output).expanduser() if args.output else None
+    try:
+        path, text = wiki_map.write_map(output=output, dry_run=args.dry_run)
+    except OSError as exc:
+        raise SystemExit(f"写入图谱失败：{exc}") from exc
+
+    if args.dry_run:
+        print(text, end="")
+        return
+    print(style.ok(f"图谱：{path}"))
+    print(style.dim("Mermaid 结构图 / 按标签 / 孤岛页面；编译时自动重写"))
 
 
 def cmd_wiki_serve(args: argparse.Namespace) -> None:
@@ -791,6 +807,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiki_serve.add_argument("--port", type=int, default=8766, help="监听端口，默认 8766，被占用自动后移")
     p_wiki_serve.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
     p_wiki_serve.set_defaults(func=cmd_wiki_serve)
+
+    p_wiki_map = wiki_sub.add_parser("map", help="生成 map.md：Mermaid 结构图 + 按标签 + 孤岛")
+    p_wiki_map.add_argument("--output", help="写到指定路径，默认 SiftWiki/map.md")
+    p_wiki_map.add_argument("--dry-run", action="store_true", help="只打印内容，不写盘")
+    p_wiki_map.set_defaults(func=cmd_wiki_map)
 
     p_skills = subparsers.add_parser("skills", help="查看内置 skill")
     skills_sub = p_skills.add_subparsers(dest="action", required=True)
