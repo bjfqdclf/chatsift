@@ -6,7 +6,7 @@ title: Git worktree
 type: concept
 tags: [git, workflow]
 sources:
-  - DailySiftWiki/2026-12-04.md
+  - wiki/sources/2026-12-04.md
 updated: 2026-12-04
 ---
 
@@ -32,9 +32,9 @@ updated: 2026-12-04
 ## 字段说明
 
 - `title`：页面标题，中文或英文均可。
-- `type`：`concept`（概念）或 `skill`（可复用流程）。
+- `type`：`concept`（概念）/ `entity`（实体）/ `skill`（可复用流程）/ `synthesis`（跨来源合成）。
 - `tags`：小写标签，便于后续匹配。
-- `sources`：出处列表，至少一条。
+- `sources`：出处列表，至少一条；照输入里给的来源路径写（旧布局是 `DailySiftWiki/<日期>.md`，新布局是 `wiki/sources/<日期>.md`）。
 - `updated`：本次编译日期，用 `$date`。
 
 ## 写作要求

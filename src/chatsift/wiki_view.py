@@ -156,7 +156,9 @@ def build_graph(index: WikiIndex | None = None) -> dict[str, Any]:
     stats = {
         "total": len(pages),
         "concepts": sum(1 for page in pages if page.kind == "concept"),
+        "entities": sum(1 for page in pages if page.kind == "entity"),
         "skills": sum(1 for page in pages if page.kind == "skill"),
+        "syntheses": sum(1 for page in pages if page.kind == "synthesis"),
         "tags": len(tag_owners),
         "edges": len(edges),
         "links": sum(1 for edge in edges if EDGE_LINK in edge["kinds"]),

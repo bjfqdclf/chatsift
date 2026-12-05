@@ -66,7 +66,9 @@ def test_build_graph_merges_link_tag_and_source_edges(tmp_path):
     assert graph["stats"] == {
         "total": 4,
         "concepts": 3,
+        "entities": 0,
         "skills": 1,
+        "syntheses": 0,
         "tags": 3,
         "edges": 2,
         "links": 1,

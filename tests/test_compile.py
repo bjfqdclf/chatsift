@@ -89,8 +89,16 @@ def test_validate_relative_rejects_absolute():
 
 
 def test_validate_relative_rejects_other_folders():
-    with pytest.raises(CompileError, match="concepts/"):
+    with pytest.raises(CompileError, match="concepts"):
         wiki_compile._validate_relative("notes/foo.md")
+
+
+def test_validate_relative_accepts_entities_and_synthesis():
+    assert wiki_compile._validate_relative("entities/anthropic.md") == "entities/anthropic.md"
+    assert (
+        wiki_compile._validate_relative("synthesis/ios-vs-android.md")
+        == "synthesis/ios-vs-android.md"
+    )
 
 
 def test_validate_content_requires_frontmatter():

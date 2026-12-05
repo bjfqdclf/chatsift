@@ -5,11 +5,13 @@
 页面布局由 ``compile.py`` 保证：
 
 ```text
-SiftWiki/
-├── concepts/*.md
-├── skills/*.md
-├── index.md        # 跳过
-└── log.md          # 跳过
+wiki/
+├── concepts/*.md    # 概念
+├── entities/*.md    # 实体（人 / 工具 / 机构 / 论文）
+├── skills/*.md      # 可复用流程
+├── synthesis/*.md   # 跨来源结论
+├── index.md         # 跳过
+└── log.md           # 跳过
 ```
 
 frontmatter 至少含 ``title`` / ``type`` / ``updated``，正文用 ``## 一句话`` /
@@ -30,7 +32,7 @@ from pathlib import Path
 from chatsift.parse import parse_frontmatter
 from chatsift.vault import compiled_dir
 
-ALLOWED_PREFIXES = ("concepts/", "skills/")
+ALLOWED_PREFIXES = ("concepts/", "entities/", "skills/", "synthesis/")
 SKIP_FILES = {"index.md", "log.md"}
 BACKUP_DIR = ".backups"
 
@@ -42,11 +44,28 @@ KIND_ALIASES = {
     "concept": "concept",
     "concepts": "concept",
     "概念": "concept",
+    "entity": "entity",
+    "entities": "entity",
+    "实体": "entity",
     "skill": "skill",
     "skills": "skill",
     "技能": "skill",
+    "synthesis": "synthesis",
+    "syntheses": "synthesis",
+    "合成": "synthesis",
+    "综合": "synthesis",
     "other": "other",
     "其他": "other",
+}
+
+# 类型的展示顺序与中文名；只给非空类型出统计
+KIND_ORDER = ("concept", "entity", "skill", "synthesis", "other")
+KIND_LABELS = {
+    "concept": "概念",
+    "entity": "实体",
+    "skill": "技能",
+    "synthesis": "合成",
+    "other": "其他",
 }
 
 MAX_SNIPPET_WIDTH = 60
@@ -124,8 +143,27 @@ class Stats:
     total: int
     concepts: int
     skills: int
+    entities: int = 0
+    syntheses: int = 0
     tags: tuple[tuple[str, int], ...] = ()
     latest: str = ""
+
+    def kind_counts(self) -> dict[str, int]:
+        """非零类型 → 页数，按 ``KIND_ORDER`` 排序。"""
+        counts = {
+            "concept": self.concepts,
+            "entity": self.entities,
+            "skill": self.skills,
+            "synthesis": self.syntheses,
+        }
+        return {kind: counts[kind] for kind in KIND_ORDER if counts.get(kind)}
+
+    def kind_text(self) -> str:
+        """``概念 4 / 技能 5`` 这样的一行摘要。"""
+        return " / ".join(
+            f"{KIND_LABELS.get(kind, kind)} {count}"
+            for kind, count in self.kind_counts().items()
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +333,10 @@ class WikiIndex:
         ]
         if not candidates:
             return None
-        candidates.sort(key=lambda page: (page.kind != "concept", page.kind != "skill", page.relative))
+        order = {kind: position for position, kind in enumerate(KIND_ORDER)}
+        candidates.sort(
+            key=lambda page: (order.get(page.kind, len(order)), page.relative)
+        )
         return candidates[0]
 
     def listing(self, *, kind: str | None = None, tag: str | None = None) -> list[Page]:
@@ -440,8 +481,6 @@ class WikiIndex:
         """页数、类型分布、标签频次与最新更新日。"""
         self.refresh()
         pages = list(self._pages.values())
-        concepts = sum(1 for page in pages if page.kind == "concept")
-        skills = sum(1 for page in pages if page.kind == "skill")
         counter: dict[str, int] = {}
         for page in pages:
             for tag in page.tags:
@@ -450,10 +489,15 @@ class WikiIndex:
                     counter[key] = counter.get(key, 0) + 1
         tags = tuple(sorted(counter.items(), key=lambda item: (-item[1], item[0])))
         latest = max((page.updated for page in pages if page.updated), default="")
+        def count(kind: str) -> int:
+            return sum(1 for page in pages if page.kind == kind)
+
         return Stats(
             total=len(pages),
-            concepts=concepts,
-            skills=skills,
+            concepts=count("concept"),
+            skills=count("skill"),
+            entities=count("entity"),
+            syntheses=count("synthesis"),
             tags=tags,
             latest=latest,
         )

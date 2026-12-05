@@ -50,7 +50,9 @@ ChatSift 的知识库：一个可以直接用 Obsidian 打开的独立库。
 ## 常用命令
 
 ```bash
-sift compile          # 把某天的来源页编译成概念 / 技能页，并刷新关系和图谱
+sift compile          # 把某天的来源页编译成概念 / 实体 / 技能 / 合成页
+sift ingest           # 把 raw/ 里的 Markdown 摄入成 wiki 页面
+sift wiki lint        # 静态检查，报告写到 outputs/lint.md
 sift wiki link        # 补「相关页面」块
 sift wiki map         # 重写 wiki/map.md（Mermaid 结构图）
 sift wiki serve       # 本地交互式图谱
@@ -130,12 +132,18 @@ SCRIPTS_README = """# scripts/
 | 脚本 | 等价命令 |
 | --- | --- |
 | `lint.sh` | `sift doctor` |
+| `wiki-lint.sh` | `sift wiki lint`（报告写到 `outputs/lint.md`） |
 | `reindex.sh` | `sift wiki link && sift wiki map` |
 """
 
 LINT_SH = """#!/bin/sh
 # 等价于 sift doctor；有 fail 时退出码非零
 exec sift doctor "$@"
+"""
+
+WIKI_LINT_SH = """#!/bin/sh
+# 静态检查知识库，报告写到 outputs/lint.md；有 error 时退出码非零
+exec sift wiki lint "$@"
 """
 
 REINDEX_SH = """#!/bin/sh
@@ -337,6 +345,7 @@ def plan_init(home: Path | None = None, kb: Path | None = None) -> InitPlan:
         root / "raw" / "README.md": RAW_README,
         root / "scripts" / "README.md": SCRIPTS_README,
         root / "scripts" / "lint.sh": LINT_SH,
+        root / "scripts" / "wiki-lint.sh": WIKI_LINT_SH,
         root / "scripts" / "reindex.sh": REINDEX_SH,
         root / ".gitignore": GITIGNORE,
     }
@@ -550,10 +559,7 @@ def render_overview(wiki: Path) -> str:
     isolated = set(graph["orphans"])
     isolates = [page for page in pages if page.relative in isolated]
 
-    kinds: dict[str, int] = {}
-    for page in pages:
-        kinds[page.kind] = kinds.get(page.kind, 0) + 1
-    kind_text = " / ".join(f"{key} {value}" for key, value in sorted(kinds.items()))
+    kind_text = stats.kind_text()
     page_line = f"- 页面：{stats.total}" + (f"（{kind_text}）" if kind_text else "")
 
     lines = [

@@ -42,9 +42,9 @@ from chatsift.vault import (
     wiki_summary_path,
     write_compiled_pages,
 )
+from chatsift.wiki_index import ALLOWED_PREFIXES, KIND_LABELS, KIND_ORDER
 
 SKILL_NAME = "sift-wiki-compile"
-ALLOWED_PREFIXES = ("concepts/", "skills/")
 MAX_PAGE_CHARS = 20000
 MAX_RELATED = 5
 RELATED_CHARS = 4000
@@ -238,7 +238,8 @@ def _validate_relative(relative: object) -> str:
     if path.startswith("/") or ".." in Path(path).parts:
         raise CompileError(f"页面路径越界：{path}")
     if not path.endswith(".md") or not path.startswith(ALLOWED_PREFIXES):
-        raise CompileError(f"页面路径只能落在 concepts/ 或 skills/ 下：{path}")
+        allowed = " / ".join(prefix.rstrip("/") for prefix in ALLOWED_PREFIXES)
+        raise CompileError(f"页面路径只能落在 {allowed} 下：{path}")
     return path
 
 
@@ -342,11 +343,11 @@ def write_index(*, today: date | None = None, root: Path | None = None) -> Path:
     base = compiled_dir(root=root)
     pages = _scan_pages(base)
 
-    groups: dict[str, list[PageInfo]] = {"concept": [], "skill": [], "其他": []}
+    groups: dict[str, list[PageInfo]] = {kind: [] for kind in KIND_ORDER}
     for page in pages:
         meta, _ = parse_frontmatter(page.text)
         kind = str(meta.get("type") or "").strip().lower()
-        groups[kind if kind in ("concept", "skill") else "其他"].append(page)
+        groups[kind if kind in KIND_LABELS else "other"].append(page)
 
     stamp = (today or date.today()).isoformat()
     lines = [
@@ -358,9 +359,9 @@ def write_index(*, today: date | None = None, root: Path | None = None) -> Path:
         "",
         f"共 {len(pages)} 页。",
     ]
-    titles = (("concept", "概念"), ("skill", "技能"), ("其他", "其他"))
-    for key, label in titles:
+    for key in KIND_ORDER:
         items = groups[key]
+        label = KIND_LABELS[key]
         if not items:
             continue
         lines.extend(["", f"## {label}", ""])

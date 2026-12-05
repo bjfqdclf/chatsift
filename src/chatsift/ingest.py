@@ -1,0 +1,382 @@
+"""``sift ingest``：把 ``raw/`` 里的 Markdown 原文摄入成 ``wiki/`` 页面。
+
+流程与 ``sift compile`` 类似，只是输入从「某天的来源页」换成「raw 里的一篇原文」：
+
+1. 扫描 ``raw/articles|clippings|notes|personal`` 下的 Markdown（也可以显式给路径）；
+2. 去掉 frontmatter，按标题 + 标签找少量相关现有页；
+3. 让模型输出 JSON（新建 / 合并页面）；
+4. 校验路径与 frontmatter，备份后写入，刷新索引 / 关系 / 图谱；
+5. ``wiki/.state.json`` 记录每篇原文的 hash，没变就跳过。
+
+``raw/`` 只读：这里从不修改、移动或删除原文。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from threading import Event
+
+from chatsift import api, wiki_link, wiki_map
+from chatsift.compile import (
+    RELATED_CHARS,
+    CompileError,
+    _backup,
+    _catalog,
+    _load_state,
+    _prune_backups,
+    _save_state,
+    _scan_pages,
+    parse_output,
+    write_index,
+    write_meta,
+)
+from chatsift.parse import parse_frontmatter
+from chatsift.progress import StageFn, notify
+from chatsift.skills import render_body
+from chatsift.vault import (
+    append_compiled_log,
+    compiled_dir,
+    data_root,
+    layout,
+    raw_dir,
+    write_compiled_pages,
+)
+
+SKILL_NAME = "sift-wiki-ingest"
+MAX_DOC_CHARS = 60000
+MAX_RELATED = 5
+INGEST_DIRS = ("articles", "clippings", "notes", "personal")
+SKIP_NAMES = {"README.md"}
+
+
+class IngestError(RuntimeError):
+    """摄入失败：布局不对、没有原文、模型输出不合法等。"""
+
+
+@dataclass
+class IngestItem:
+    """一篇原文的摄入结果。"""
+
+    source: Path
+    relative: str
+    title: str
+    digest: str
+    status: str = "new"  # new | changed | unchanged
+    pages: list[Path] = field(default_factory=list)
+    log: str = ""
+    error: str = ""
+    prompt_chars: int = 0
+
+
+@dataclass
+class IngestResult:
+    """一次摄入的结果。"""
+
+    root: Path
+    items: list[IngestItem] = field(default_factory=list)
+    dry_run: bool = False
+    prompt: str | None = None
+
+    @property
+    def written(self) -> list[IngestItem]:
+        return [item for item in self.items if item.pages]
+
+    @property
+    def skipped(self) -> list[IngestItem]:
+        return [item for item in self.items if item.status == "unchanged"]
+
+    @property
+    def errors(self) -> list[IngestItem]:
+        return [item for item in self.items if item.error]
+
+    @property
+    def pages(self) -> list[Path]:
+        return [path for item in self.items for path in item.pages]
+
+
+# ---------------------------------------------------------------------------
+# 发现原文
+# ---------------------------------------------------------------------------
+
+
+def _relative_to(path: Path, base: Path) -> str | None:
+    try:
+        return path.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def discover(paths: list[Path] | None = None, *, root: Path | None = None) -> list[Path]:
+    """找出要摄入的 Markdown；显式路径也必须在 ``raw/`` 下。"""
+    base = Path(root) if root is not None else raw_dir()
+    candidates: list[Path] = []
+    if paths:
+        for raw in paths:
+            path = Path(raw).expanduser()
+            if path.is_dir():
+                candidates.extend(sorted(path.rglob("*.md")))
+            elif path.is_file() and path.suffix.lower() == ".md":
+                candidates.append(path)
+        outside = [path for path in candidates if _relative_to(path, base) is None]
+        if outside:
+            raise IngestError(
+                f"只能摄入 raw/ 下的 Markdown：{outside[0]}；先把它放进 {base}"
+            )
+    else:
+        for name in INGEST_DIRS:
+            folder = base / name
+            if folder.is_dir():
+                candidates.extend(sorted(folder.rglob("*.md")))
+
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        if path.name in SKIP_NAMES or path.name.startswith("."):
+            continue
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        found.append(path)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 读原文 / 找相关页
+# ---------------------------------------------------------------------------
+
+
+def _as_tags(value: object) -> tuple[str, ...]:
+    if isinstance(value, list):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    if isinstance(value, str) and value.strip():
+        return tuple(part.strip() for part in value.replace("，", ",").split(",") if part.strip())
+    return ()
+
+
+def _read_doc(path: Path) -> tuple[str, str, tuple[str, ...]]:
+    """返回 ``(标题, 正文, 标签)``；正文已去掉 frontmatter 并按上限截断。"""
+    text = path.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(text)
+    title = str(meta.get("title") or "").strip()
+    body = body.strip() or text.strip()
+    if not title:
+        for line in body.splitlines():
+            if line.startswith("# "):
+                title = line[2:].strip()
+                break
+    title = title or path.stem
+    if len(body) > MAX_DOC_CHARS:
+        body = body[:MAX_DOC_CHARS] + "\n…（原文已截断）"
+    return title, body, _as_tags(meta.get("tags"))
+
+
+def _related(pages, title: str, tags: tuple[str, ...]):
+    """按标题 / 标签找少量相关现有页，带全文给模型判断合并还是新建。"""
+    tokens = {title.strip().lower(), *(tag.lstrip("#").lower() for tag in tags)}
+    tokens.discard("")
+    scored: list[tuple[int, object]] = []
+    for page in pages:
+        page_tags = {tag.lstrip("#").lower() for tag in page.tags}
+        page_title = page.title.strip().lower()
+        score = 0
+        for token in tokens:
+            if token in page_tags:
+                score += 3
+            if page_title and (token in page_title or page_title in token):
+                score += 2
+        if score:
+            scored.append((score, page))
+    scored.sort(key=lambda item: (-item[0], item[1].relative))
+    return [page for _, page in scored[:MAX_RELATED]]
+
+
+def _build_prompt(
+    relative: str,
+    title: str,
+    body: str,
+    related,
+    catalog: str,
+    target: date,
+) -> str:
+    skill = render_body(SKILL_NAME, date=target.isoformat())
+    parts = [
+        skill,
+        "## 原文\n",
+        f"- 路径：`{relative}`\n- 标题：{title}\n",
+        body,
+    ]
+    if related:
+        parts.append("\n## 相关现有页面\n")
+        for page in related:
+            text = page.text
+            if len(text) > RELATED_CHARS:
+                text = text[:RELATED_CHARS] + "\n…（已截断）"
+            parts.append(f"### {page.relative}\n\n{text}\n")
+    parts.append("\n## 现有页面清单\n")
+    parts.append(catalog)
+    parts.append("")
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+
+def ingest(
+    paths: list[Path] | None = None,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    model: str | None = None,
+    timeout: float = api.DEFAULT_CHAT_TIMEOUT,
+    on_stage: StageFn | None = None,
+    abort: Event | None = None,
+) -> IngestResult:
+    """把 raw/ 里的 Markdown 摄入成 wiki 页面。"""
+    if not layout().is_knowledge:
+        raise IngestError(
+            "sift ingest 只支持标准知识库布局；先运行 sift init --home <目录>"
+        )
+
+    base = data_root()
+    raw = raw_dir()
+    wiki = compiled_dir()
+    docs = discover(paths, root=raw)
+    if not docs:
+        raise IngestError(
+            f"{raw} 下没有可摄入的 Markdown（{' / '.join(INGEST_DIRS)}）"
+        )
+
+    state = _load_state(wiki)
+    pages_index = _scan_pages(wiki)
+    catalog = _catalog(pages_index)
+    target = date.today()
+    result = IngestResult(root=wiki, dry_run=dry_run)
+
+    for path in docs:
+        relative = _relative_to(path, base)
+        if relative is None:  # discover 已挡过，防御性兜底
+            continue
+        title, body, tags = _read_doc(path)
+        digest = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+        key = f"raw:{relative}"
+        item = IngestItem(
+            source=path,
+            relative=relative,
+            title=title,
+            digest=digest,
+            status="changed" if key in state else "new",
+        )
+
+        if not force and state.get(key) == digest:
+            item.status = "unchanged"
+            result.items.append(item)
+            continue
+
+        related = _related(pages_index, title, tags)
+        prompt = _build_prompt(relative, title, body, related, catalog, target)
+        item.prompt_chars = len(prompt)
+        if dry_run:
+            if result.prompt is None:
+                result.prompt = prompt
+            result.items.append(item)
+            continue
+
+        notify(on_stage, f"摄入 {relative}：调模型…")
+        try:
+            output = api.chat(
+                [{"role": "user", "content": prompt}],
+                model=model,
+                timeout=timeout,
+                json_mode=True,
+            )
+        except api.ApiError as exc:
+            item.error = f"调用大模型失败：{exc}"
+            result.items.append(item)
+            continue
+
+        if abort is not None and abort.is_set():
+            item.error = "已中断，未写盘"
+            result.items.append(item)
+            continue
+
+        try:
+            compiled, log_line = parse_output(output)
+        except CompileError as exc:
+            item.error = str(exc)
+            result.items.append(item)
+            continue
+
+        if not compiled:
+            item.log = log_line or "无值得沉淀的内容"
+            state[key] = digest
+            _save_state(wiki, state)
+            result.items.append(item)
+            notify(on_stage, f"{relative}：没有需要沉淀的页面")
+            continue
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        _backup(wiki, list(compiled), stamp)
+        item.pages = write_compiled_pages(compiled, wiki_root=wiki)
+        item.log = log_line or "写入 " + "、".join(sorted(compiled))
+        append_compiled_log(
+            f"- {datetime.now():%Y-%m-%d %H:%M} · 摄入 {relative} · {item.log}",
+            wiki_root=wiki,
+        )
+        state[key] = digest
+        _save_state(wiki, state)
+
+        # 后续文档能看到刚写入的页，避免同一批里重复建页
+        pages_index = _scan_pages(wiki)
+        catalog = _catalog(pages_index)
+        result.items.append(item)
+        notify(on_stage, f"{relative}：写入 {len(item.pages)} 页")
+
+    if not dry_run and result.pages:
+        _prune_backups(wiki)
+        write_index(today=target)
+        wiki_link.refresh(root=wiki)
+        wiki_map.write_map(root=wiki)
+        write_meta(wiki, target)
+
+    return result
+
+
+def as_json(result: IngestResult) -> str:
+    """给 ``--json`` 用的稳定结构。"""
+    return json.dumps(
+        {
+            "root": str(result.root),
+            "dry_run": result.dry_run,
+            "pages": [str(path) for path in result.pages],
+            "items": [
+                {
+                    "source": item.relative,
+                    "title": item.title,
+                    "status": item.status,
+                    "pages": [str(path) for path in item.pages],
+                    "log": item.log,
+                    "error": item.error,
+                }
+                for item in result.items
+            ],
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+__all__ = [
+    "IngestError",
+    "IngestItem",
+    "IngestResult",
+    "as_json",
+    "discover",
+    "ingest",
+]

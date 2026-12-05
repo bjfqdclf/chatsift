@@ -170,5 +170,5 @@ def test_render_overview_counts_pages(tmp_path, monkeypatch):
     text = kb.render_overview(tmp_path / "wiki")
 
     assert "页面：1" in text
-    assert "concept 1" in text
+    assert "概念 1" in text
     assert "#git" in text

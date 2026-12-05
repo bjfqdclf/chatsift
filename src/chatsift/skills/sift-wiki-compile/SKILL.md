@@ -1,6 +1,6 @@
 ---
 name: sift-wiki-compile
-description: 把 DailySiftWiki 当天的结构化条目编译成按概念组织的 wiki 页面：一概念一页、frontmatter 带 sources、页面之间用 [[双链]]。输出 JSON，由 sift compile 校验后写入 SiftWiki/。
+description: 把当天结构化条目编译成按概念 / 实体 / 技能 / 合成组织的 wiki 页面：一页一事、frontmatter 带 sources、页面之间用 [[双链]]。输出 JSON，由 sift compile 校验后写入知识库。
 version: "1.0.0"
 ---
 

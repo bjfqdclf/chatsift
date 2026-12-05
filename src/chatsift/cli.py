@@ -12,6 +12,8 @@ from chatsift import (
     api,
     compile as wiki_compile,
     digest,
+    ingest as wiki_ingest,
+    lint as wiki_lint,
     status,
     style,
     summarize,
@@ -176,6 +178,45 @@ def cmd_wiki_map(args: argparse.Namespace) -> None:
         return
     print(style.ok(f"图谱：{path}"))
     print(style.dim("Mermaid 结构图 / 按标签 / 孤岛页面；编译时自动重写"))
+
+
+def cmd_wiki_lint(args: argparse.Namespace) -> None:
+    """静态检查知识库，报告写到 outputs/lint.md。"""
+    output = Path(args.output).expanduser() if args.output else None
+    try:
+        result = wiki_lint.lint(output=output, dry_run=args.dry_run)
+    except OSError as exc:
+        raise SystemExit(f"检查失败：{exc}") from exc
+
+    if args.json:
+        print(wiki_lint.as_json(result))
+    elif args.dry_run:
+        print(result.report, end="")
+    else:
+        counts = result.counts()
+        print(
+            style.info(
+                f"检查 {result.pages} 页："
+                f"{counts[wiki_lint.ERROR]} 错误 · "
+                f"{counts[wiki_lint.WARN]} 警告 · "
+                f"{counts[wiki_lint.INFO]} 提示"
+            )
+        )
+        if result.path is not None:
+            print(style.dim(f"报告：{result.path}"))
+        for issue in result.issues[:20]:
+            head = f"  {issue.page} — {issue.message}"
+            if issue.level == wiki_lint.ERROR:
+                print(style.error(head))
+            elif issue.level == wiki_lint.WARN:
+                print(style.warn(head))
+            else:
+                print(style.dim(head))
+        if len(result.issues) > 20:
+            print(style.dim(f"  …其余 {len(result.issues) - 20} 条见报告"))
+
+    if result.errors or (args.strict and result.warnings):
+        raise SystemExit(1)
 
 
 def cmd_wiki_serve(args: argparse.Namespace) -> None:
@@ -399,6 +440,55 @@ def cmd_compile(args: argparse.Namespace) -> None:
         print(style.dim(f"相关页面：{len(result.linked)} 页已刷新"))
     if result.log:
         print(style.dim(f"日志：{result.log}"))
+
+
+def cmd_ingest(args: argparse.Namespace) -> None:
+    """把 raw/ 里的 Markdown 摄入成 wiki 页面。"""
+    paths = [Path(item).expanduser() for item in args.paths] or None
+    try:
+        result = wiki_ingest.ingest(
+            paths,
+            force=args.force,
+            dry_run=args.dry_run,
+            model=args.model,
+            timeout=args.timeout,
+        )
+    except wiki_ingest.IngestError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    if args.json:
+        print(wiki_ingest.as_json(result))
+        if result.errors:
+            raise SystemExit(1)
+        return
+
+    if result.dry_run:
+        print(style.info(f"将摄入 {len(result.items)} 篇原文（dry-run，不调模型）"))
+        for item in result.items:
+            if item.status == "unchanged":
+                tag = "未变化"
+            elif item.status == "changed":
+                tag = "有更新"
+            else:
+                tag = "新增"
+            print(style.dim(f"  [{tag}] {item.relative} → 提示词 {item.prompt_chars:,} 字符"))
+        print(style.warn("预览：去掉 --dry-run 才会真的调模型、写页面。"))
+        return
+
+    for item in result.items:
+        if item.error:
+            print(style.error(f"失败：{item.relative} — {item.error}"))
+        elif item.status == "unchanged":
+            print(style.dim(f"跳过（未变化）：{item.relative}"))
+        elif item.pages:
+            print(style.ok(f"摄入 {item.relative}：写入 {len(item.pages)} 页"))
+        else:
+            print(style.info(f"{item.relative}：{item.log or '没有需要沉淀的页面'}"))
+
+    if result.pages:
+        print(style.dim("索引 / 关系 / 图谱已刷新"))
+    if result.errors:
+        raise SystemExit(1)
 
 
 def cmd_pipeline(args: argparse.Namespace) -> None:
@@ -828,6 +918,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_compile.set_defaults(func=cmd_compile)
 
+    p_ingest = subparsers.add_parser(
+        "ingest", help="把 raw/ 里的 Markdown 原文摄入成 wiki 页面"
+    )
+    p_ingest.add_argument(
+        "paths", nargs="*", help="只摄入指定文件 / 目录（必须在 raw/ 下）"
+    )
+    p_ingest.add_argument("--force", action="store_true", help="内容没变也强制重跑")
+    p_ingest.add_argument("--dry-run", action="store_true", help="只列计划，不调模型、不写盘")
+    p_ingest.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
+    p_ingest.add_argument(
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+    )
+    p_ingest.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    p_ingest.set_defaults(func=cmd_ingest)
+
     p_pipeline = subparsers.add_parser("pipeline", help="一条龙：先汇总多来源，再编译成概念页")
     p_pipeline.add_argument(
         "--date",
@@ -866,6 +971,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiki_map.add_argument("--output", help="写到指定路径，默认 SiftWiki/map.md")
     p_wiki_map.add_argument("--dry-run", action="store_true", help="只打印内容，不写盘")
     p_wiki_map.set_defaults(func=cmd_wiki_map)
+
+    p_wiki_lint = wiki_sub.add_parser(
+        "lint", help="静态检查知识库，报告写到 outputs/lint.md"
+    )
+    p_wiki_lint.add_argument("--output", help="写到指定路径，默认 outputs/lint.md")
+    p_wiki_lint.add_argument("--dry-run", action="store_true", help="只打印报告，不写盘")
+    p_wiki_lint.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    p_wiki_lint.add_argument(
+        "--strict", action="store_true", help="有警告也返回非零退出码"
+    )
+    p_wiki_lint.set_defaults(func=cmd_wiki_lint)
 
     p_skills = subparsers.add_parser("skills", help="查看内置 skill")
     skills_sub = p_skills.add_subparsers(dest="action", required=True)

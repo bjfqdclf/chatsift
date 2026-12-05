@@ -238,3 +238,27 @@ def test_missing_root_is_an_empty_index(tmp_path):
 def test_wiki_root_prefers_env(monkeypatch, tmp_path):
     monkeypatch.setenv("SIFT_WIKI_DIR", str(tmp_path / "自定义"))
     assert wiki_root() == tmp_path / "自定义"
+
+
+def test_indexes_entities_and_synthesis(tmp_path):
+    root = tmp_path / "wiki"
+    for relative, kind, title in (
+        ("entities/anthropic.md", "entity", "Anthropic"),
+        ("synthesis/ios-vs-android.md", "synthesis", "iOS 与 Android 对比"),
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"---\ntitle: {title}\ntype: {kind}\ntags: [对比]\nupdated: 2026-12-05\n---\n\n正文。\n",
+            encoding="utf-8",
+        )
+
+    index = WikiIndex(root)
+    stats = index.stats()
+
+    assert index.get("anthropic").kind == "entity"
+    assert index.get("ios-vs-android").kind == "synthesis"
+    assert stats.total == 2
+    assert stats.entities == 1
+    assert stats.syntheses == 1
+    assert stats.kind_text() == "实体 1 / 合成 1"

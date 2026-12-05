@@ -200,22 +200,24 @@ uv run sift prompt --source codex --date 2026-11-30
     │   ├── overview.md            # 概览：页数 / 标签 / 孤岛
     │   ├── QUESTIONS.md           # 从 todo 的「未解决」聚合
     │   ├── sources/               # 一天一个来源页（原 DailySiftWiki/）
-    │   ├── concepts/ skills/      # 编译出的概念页与流程页
-    │   ├── entities/ synthesis/   # 预留：实体页 / 跨来源合成
+    │   ├── concepts/              # 概念页：可复用的机制 / 方法 / 术语
+    │   ├── entities/              # 实体页：人 / 工具 / 公司 / 产品 / 论文
+    │   ├── skills/                # 流程页：能照着做的步骤 / 命令 / 配置
+    │   ├── synthesis/             # 合成页：跨来源的比较 / 结论 / 时间线
     │   ├── templates/             # 页面骨架
     │   └── map.md                 # Mermaid 结构图
     ├── outputs/                   # lint / query 结果
-    ├── scripts/                   # 薄封装：lint.sh / reindex.sh
+    ├── scripts/                   # 薄封装：lint.sh / wiki-lint.sh / reindex.sh
     ├── AGENTS.md  CLAUDE.md       # 行为契约（托管块可升级）
     └── README.md
 ```
 
 | 操作 | 现在的入口 | 说明 |
 | --- | --- | --- |
-| Ingest | agent hook → `raw/sessions/` | 会话总结落盘，`raw/` 不可变 |
-| Compile | `sift compile` | 来源页 → 概念 / 技能页，收尾自动补关系与图谱 |
+| Ingest | agent hook → `raw/sessions/`；`sift ingest` → `raw/articles` 等 | 会话总结落盘；raw 原文摄入成 wiki 页面，`raw/` 不可变 |
+| Compile | `sift compile` | 来源页 → 概念 / 实体 / 技能 / 合成页，收尾自动补关系与图谱 |
 | Query | `sift mcp serve` / `sift wiki serve` | 只读 `wiki/` |
-| Lint | `sift doctor` | 路径 / hook / MCP / 图谱页一致性 |
+| Lint | `sift doctor` + `sift wiki lint` | 环境是否可用；页面结构是否健康（报告落 `outputs/lint.md`） |
 
 ### 从旧布局迁移
 
@@ -444,9 +446,11 @@ sift digest --date 2026-11-30 --force   # 输入没变也强制重跑
 ```text
 $SIFT_VAULT/
 ├── DailySiftWiki/2026-11-30.md          # 输入：按天切的条目
-└── SiftWiki/                            # 输出：按概念切
+└── SiftWiki/                            # 输出：按主题切
     ├── concepts/chatsift-hook-driven-summary.md
+    ├── entities/anthropic.md
     ├── skills/git-dual-push.md
+    ├── synthesis/ios-vs-android.md
     ├── log.md                           # 每次编译追加一行
     └── .backups/20261204-231300/        # 覆盖前的旧版本
 ```
@@ -472,9 +476,44 @@ sift pipeline --date 2026-11-30 --skip-digest   # 只编译
 
 - 只吃 `今日完成` 以外的板块（问答 / 知识点 / 技能 / 代码 / 决策），待办留在 `DailySiftTODO`；
 - 输出是 JSON：整页重写的文件内容 + 一行变更日志，程序校验路径与 frontmatter 后写盘；
-- 页面只能落在 `concepts/` 或 `skills/`，`..`、绝对路径、超大页面一律拒绝；
+- 页面只能落在 `concepts/`、`entities/`、`skills/`、`synthesis/`，`..`、绝对路径、超大页面一律拒绝；
+- 拿不准建哪种页时：能抽象复用 → 概念；指向具体对象 → 实体；能照着做 → 流程；跨来源结论 → 合成；
 - 覆盖前把旧版本备份到 `SiftWiki/.backups/<时间戳>/`，只保留最近 20 份；
 - 输入没变时跳过（`SiftWiki/.state.json` 记 hash），`--force` 可强制重跑。
+
+## 摄入 raw/（sift ingest）
+
+`raw/articles/`、`raw/clippings/`、`raw/notes/`、`raw/personal/` 里你自己保存的 Markdown，
+可以交给模型读一遍，抽成 wiki 页面：
+
+```bash
+sift ingest --dry-run              # 列出会摄入哪些原文，不调模型
+sift ingest                        # 摄入 raw/ 下全部 Markdown
+sift ingest raw/articles/xxx.md    # 只摄入一篇
+sift ingest --force                # 内容没变也重跑
+```
+
+- 只认 Markdown；`raw/sessions/` 和 `raw/todo/` 不参与（它们走 `digest → compile`）；
+- 一次最多新建 3 页、更新 5 页；没有可复用信息就返回空结果；
+- `sources` 写原文相对路径（如 `raw/articles/xxx.md`），可追溯；
+- 每篇原文的 hash 记在 `wiki/.state.json`，没改过就跳过；
+- 原文只读：`sift ingest` 从不修改、移动或删除 `raw/` 里的文件。
+
+## 检查（sift wiki lint）
+
+`doctor` 检查环境，`wiki lint` 检查页面本身：
+
+```bash
+sift wiki lint              # 报告写到 outputs/lint.md
+sift wiki lint --dry-run    # 只打印，不写盘
+sift wiki lint --json       # 给脚本 / CI 用
+sift wiki lint --strict     # 有警告也返回非零退出码
+```
+
+- **错误**：frontmatter 缺 `title` / `type` / `updated`，或 `type` 不在四种页面里；
+- **警告**：悬空双链、重复标题、`sources` 为空、文件名不规范、wiki 下放错目录；
+- **提示**：孤岛页、超过 180 天没更新；
+- 有错误时退出码为 1，可直接接进 git hook 或 CI。
 
 ## 接入 agent（MCP）
 
@@ -494,7 +533,7 @@ sift mcp print                   # 不写盘，直接打印配置片段
 |------|------|
 | `wiki_search` | 关键词 / 标签 / 类型检索，返回相对路径、标签、更新日期与命中片段 |
 | `wiki_read` | 读整页 Markdown，路径支持 `concepts/x.md`、`x`、`[[x]]` |
-| `wiki_list` | 列出全部页面，可按 concept / skill 或标签过滤 |
+| `wiki_list` | 列出全部页面，可按 concept / entity / skill / synthesis 或标签过滤 |
 | `wiki_links` | 出链、反链与来源日页，顺着知识脉络扩展 |
 | `wiki_recent` | 最近 N 天更新的页面 |
 
@@ -519,7 +558,7 @@ HTTP 默认只绑 `127.0.0.1`：服务只读但没有鉴权，不要直接暴露
 | --- | --- | --- |
 | 双链 | 正文里的 `[[页面]]` | 6 |
 | 同标签 | frontmatter `tags` 交集 | 每个 3 |
-| 同来源 | 同一篇 `DailySiftWiki/<日期>.md` | 2（只作加分） |
+| 同来源 | 同一篇来源页（`wiki/sources/<日期>.md`） | 2（只作加分） |
 
 ```bash
 sift wiki link --dry-run   # 先看会改哪些页
@@ -531,7 +570,7 @@ sift wiki link --remove    # 只删自动写的块，手工内容保留
 - 页面里已有手工写的 `## 相关页面`（没有标记块）时整页跳过，不会被覆盖；
 - 幂等：没有变化就不写盘；`sift compile` 收尾会自动跑一遍，编译后关系不会丢。
 
-### 库内：`SiftWiki/map.md`
+### 库内：`wiki/map.md`
 
 ```bash
 sift wiki map              # Mermaid 结构图 + 按标签 + 孤岛页面
@@ -539,7 +578,7 @@ sift wiki map --dry-run    # 只打印
 sift wiki map --output /tmp/map.md
 ```
 
-- Mermaid `flowchart` 按概念 / 技能分组，显式双链画线，Obsidian 阅读视图和 GitHub 都能直接渲染；
+- Mermaid `flowchart` 按概念 / 实体 / 技能 / 合成分组，显式双链画线，Obsidian 阅读视图和 GitHub 都能直接渲染；
 - 标签 → 页面清单，方便从标签侧浏览；
 - 单独列出「孤岛页面」，提醒哪些页还没有任何关系；
 - `sift compile` 每次写盘后自动重写，`sift doctor` 会检查它是否存在、关系块是否落后。
@@ -551,7 +590,7 @@ sift wiki serve                  # http://127.0.0.1:8766/
 sift wiki serve --port 8800 --no-open
 ```
 
-- 单文件网页，零前端依赖、离线可用：canvas 力导向图，节点按概念 / 技能着色、按度数变大；
+- 单文件网页，零前端依赖、离线可用：canvas 力导向图，节点按类型着色、按度数变大；
 - 双链 / 同标签 / 同来源三类边可单独开关；
 - 搜索标题 / 标签 / 路径，按类型和标签筛选，拖拽、滚轮缩放、点击节点读整页原文，`[[双链]]` 可继续跳转；
 - 端点只有三个：`/`（页面）、`/api/graph`（实时图数据）、`/api/page?path=`（单页原文），只读且只接受索引里真实存在的路径；
@@ -618,13 +657,15 @@ projects:
 | `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
 | `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `DailySiftWiki/` + `DailySiftTODO/` |
-| `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `DailySiftWiki/` 编译成 `SiftWiki/` 概念页 |
+| `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `DailySiftWiki/` 编译成 `SiftWiki/` 知识页 |
+| `sift ingest [<路径> ...] [--force] [--dry-run] [--json]` | 把 `raw/` 里的 Markdown 摄入成 `wiki/` 页面 |
 | `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile]` | 一条龙：汇总 + 编译 |
 | `sift mcp install [--agent <名>] [--transport stdio\|http] [--url] [--dry-run] [--remove]` | 把 `chatsift-wiki` MCP 服务注册进各 agent（写前备份） |
 | `sift mcp print [--agent <名>] [--transport stdio\|http] [--url]` | 只打印各家 MCP 配置片段，不写盘 |
 | `sift mcp serve [--transport stdio\|http] [--host] [--port] [--path]` | 启动 MCP 服务；stdio 由 agent 拉起，http 监听端口 |
 | `sift wiki link [--dry-run] [--remove] [--json]` | 按共享标签 / 双链 / 同来源自动补「相关页面」（写前备份） |
-| `sift wiki map [--output] [--dry-run]` | 生成 `SiftWiki/map.md`：Mermaid 结构图 + 按标签 + 孤岛 |
+| `sift wiki map [--output] [--dry-run]` | 生成 `wiki/map.md`：Mermaid 结构图 + 按标签 + 孤岛 |
+| `sift wiki lint [--output] [--dry-run] [--json] [--strict]` | 静态检查页面，报告写到 `outputs/lint.md`；有错误退出码非 0 |
 | `sift wiki serve [--host] [--port] [--no-open]` | 启动交互式图谱（本地网页，只读） |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
@@ -750,6 +791,9 @@ src/chatsift/
 - [x] 笔记按日期分文件夹（`Daily/<日期>/<来源>.md`）+ `sift migrate` 迁移旧布局
 - [x] OpenAI 兼容模型配置：地址 / Key / 自动拉取模型列表并选择 / 保存后测试连接
 - [x] `sift mcp`：把 `SiftWiki/` 以只读 MCP 服务接入 Claude Code / Codex / OpenCode / Gemini
+- [x] 标准 LLM Wiki 布局：`raw/` → `wiki/`（concepts / entities / skills / synthesis）+ `outputs/`
+- [x] `sift ingest`：把 `raw/` 的 Markdown 摄入成 wiki 页面
+- [x] `sift wiki lint`：静态检查并输出 `outputs/lint.md`
 - [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
 - [ ] `sift-daily-merge`：多来源同日汇总去重
 - [ ] 更多来源：Cursor、Gemini CLI

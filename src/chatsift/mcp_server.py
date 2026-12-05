@@ -38,7 +38,8 @@ READ_ONLY = ToolAnnotations(
 )
 
 INSTRUCTIONS = """\
-SiftWiki 是用户从日常 AI 对话里沉淀下来的概念页与技能页（Obsidian）。
+SiftWiki 是用户从日常 AI 对话里沉淀下来的知识页（Obsidian）：
+概念（concept）、实体（entity）、技能（skill）、跨来源合成（synthesis）。
 
 使用方式：
 1. 先用 wiki_search 按关键词 / 标签检索，不要凭空猜页面路径；
@@ -109,9 +110,9 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         name="wiki_search",
         title="检索 SiftWiki",
         description=(
-            "按关键词、标签或页面类型检索用户的 SiftWiki（概念页 / 技能页）。"
+            "按关键词、标签或页面类型检索用户的 SiftWiki（概念 / 实体 / 技能 / 合成页）。"
             "返回相对路径、标题、类型、标签、更新日期与命中片段。"
-            "不知道有什么页面时先调用它；可用 kind 限定 concept / skill。"
+            "不知道有什么页面时先调用它；可用 kind 限定 concept / entity / skill / synthesis。"
         ),
         annotations=READ_ONLY,
     )
@@ -149,7 +150,7 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         name="wiki_list",
         title="列出 SiftWiki 页面",
         description=(
-            "列出 SiftWiki 的全部页面，可按类型（concept / skill）或标签过滤。"
+            "列出 SiftWiki 的全部页面，可按类型（concept / entity / skill / synthesis）或标签过滤。"
             "适合先了解知识库覆盖范围，再决定搜什么。"
         ),
         annotations=READ_ONLY,
@@ -167,7 +168,7 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         stats = idx.stats()
         header = (
             f"SiftWiki 共 {stats.total} 页"
-            f"（概念 {stats.concepts} · 技能 {stats.skills}），当前列出 {len(pages)} 页："
+            f"（{stats.kind_text() or '空'}），当前列出 {len(pages)} 页："
         )
         return "\n".join([header, *(_format_page_line(page) for page in pages)])
 
@@ -230,10 +231,16 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         lines = [
             "# SiftWiki 索引",
             "",
-            f"共 {stats.total} 页（概念 {stats.concepts} · 技能 {stats.skills}）"
+            f"共 {stats.total} 页（{stats.kind_text() or '空'}）"
             + (f"，最近更新 {stats.latest}。" if stats.latest else "。"),
         ]
-        groups = (("concept", "概念"), ("skill", "技能"), ("other", "其他"))
+        groups = (
+            ("concept", "概念"),
+            ("entity", "实体"),
+            ("skill", "技能"),
+            ("synthesis", "合成"),
+            ("other", "其他"),
+        )
         for kind, label in groups:
             pages = idx.listing(kind=kind)
             if not pages:

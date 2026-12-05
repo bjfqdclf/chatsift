@@ -23,6 +23,18 @@ MAP_NAME = "map.md"
 MAX_TAGS = 40
 
 
+def _kind_text(stats: dict[str, Any]) -> str:
+    """只列非零类型：``概念 4 / 实体 1 / 技能 5``。"""
+    pairs = (
+        ("concepts", "概念"),
+        ("entities", "实体"),
+        ("skills", "技能"),
+        ("syntheses", "合成"),
+    )
+    parts = [f"{label} {stats[key]}" for key, label in pairs if stats.get(key)]
+    return " / ".join(parts) if parts else "空"
+
+
 def _mermaid_id(index: int) -> str:
     return f"n{index}"
 
@@ -40,7 +52,7 @@ def _mermaid_block(graph: dict[str, Any]) -> list[str]:
         groups.setdefault(node["kind"], []).append(node)
 
     lines = ["```mermaid", "flowchart LR"]
-    titles = {"concept": "概念", "skill": "技能", "other": "其它"}
+    titles = {"concept": "概念", "entity": "实体", "skill": "技能", "synthesis": "合成", "other": "其它"}
     for kind, members in sorted(groups.items()):
         lines.append(f'  subgraph {kind}["{titles.get(kind, kind)}"]')
         for node in members:
@@ -83,7 +95,7 @@ def render_map(index: WikiIndex | None = None, *, today: date | None = None) -> 
         "",
         "# SiftWiki 图谱",
         "",
-        f"- 页面：{stats['total']}（概念 {stats['concepts']} / 技能 {stats['skills']}）",
+        f"- 页面：{stats['total']}（{_kind_text(stats)}）",
         f"- 标签：{stats['tags']}",
         f"- 关系：{stats['edges']} 条（双链 {stats['links']} · 同标签 {tag_edges} · 同来源 {source_edges}）",
         f"- 孤岛：{stats['orphans']}",
@@ -132,7 +144,7 @@ def render_map(index: WikiIndex | None = None, *, today: date | None = None) -> 
             "| --- | --- |",
             "| 双链 | 正文里的 `[[页面]]`，来自编译与 `sift wiki link` |",
             "| 同标签 | 两页共享 frontmatter 的 `tags` |",
-            "| 同来源 | 两页来自同一篇 `DailySiftWiki/<日期>.md` |",
+            "| 同来源 | 两页来自同一篇来源页（`wiki/sources/<日期>.md`） |",
             "",
             "交互版（可搜索、筛选、点开读原文）：`sift wiki serve`。",
             "",
