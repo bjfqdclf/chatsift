@@ -316,9 +316,14 @@ class WikiIndex:
         self.refresh()
         return sorted(self._pages.values(), key=lambda page: page.relative)
 
-    def get(self, ref: str) -> Page | None:
-        """按 ``concepts/x.md``、``x`` 或 ``[[x]]`` 取页；越界或不存在返回 None。"""
-        self.refresh()
+    def get(self, ref: str, *, refresh: bool = True) -> Page | None:
+        """按 ``concepts/x.md``、``x`` 或 ``[[x]]`` 取页；越界或不存在返回 None。
+
+        ``refresh=False`` 用于批量解析双链：调用方已经 ``pages()`` / ``refresh()`` 过，
+        不必为每个链接重扫一遍目录（否则退化成 O(页数 × 链接数) 次 stat）。
+        """
+        if refresh:
+            self.refresh()
         key = _clean_ref(ref)
         if not key:
             return None
@@ -431,7 +436,7 @@ class WikiIndex:
         out: list[Page] = []
         missing: list[str] = []
         for link in page.links:
-            target = self.get(link)
+            target = self.get(link, refresh=False)
             if target is not None and target.relative != page.relative:
                 out.append(target)
             elif target is None:

@@ -116,6 +116,18 @@ def test_get_accepts_relative_stem_wikilink_and_rejects_traversal(tmp_path):
     assert index.get("") is None
 
 
+def test_get_without_refresh_reuses_loaded_pages(tmp_path, monkeypatch):
+    """批量解析双链时不该为每个链接重扫目录。"""
+    index = WikiIndex(_build(tmp_path))
+    index.refresh()
+    calls: list[int] = []
+    monkeypatch.setattr(index, "refresh", lambda: calls.append(1))
+
+    assert index.get("[[git-dual-push]]", refresh=False).relative == "skills/git-dual-push.md"
+    assert index.get("concepts/不存在", refresh=False) is None
+    assert calls == []
+
+
 def test_search_ranks_tag_and_title_above_body_mention(tmp_path):
     index = WikiIndex(_build(tmp_path))
     hits = index.search("git")

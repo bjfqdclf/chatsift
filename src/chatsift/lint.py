@@ -124,7 +124,7 @@ def _check_page(page, index: WikiIndex, today: date) -> list[Issue]:
             Issue(WARN, "slug.style", relative, "文件名建议全小写、用连字符（拼音或英文）")
         )
 
-    missing = [link for link in page.links if index.get(link) is None]
+    missing = [link for link in page.links if index.get(link, refresh=False) is None]
     for link in dict.fromkeys(missing):
         issues.append(Issue(WARN, "link.broken", relative, f"双链指向不存在的页面：{link}"))
 

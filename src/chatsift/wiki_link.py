@@ -86,7 +86,7 @@ def _explicit_links(pages: list[Page], index: WikiIndex) -> dict[str, set[str]]:
         text = _MANAGED_RE.sub("", page.text)
         targets: set[str] = set()
         for link in wikilinks(text):
-            target = index.get(link)
+            target = index.get(link, refresh=False)
             if target is not None and target.relative != page.relative:
                 targets.add(target.relative)
         outgoing[page.relative] = targets
@@ -94,7 +94,12 @@ def _explicit_links(pages: list[Page], index: WikiIndex) -> dict[str, set[str]]:
 
 
 def build_relations(index: WikiIndex | None = None) -> dict[str, list[Relation]]:
-    """算出每页的相关页面，按分数从高到低，最多 ``MAX_RELATED`` 条。"""
+    """算出每页的相关页面，按分数从高到低，最多 ``MAX_RELATED`` 条。
+
+    只比较「可能产生关系」的页面（有双链、共享标签或同来源）：其它页面的分数
+    必然低于 ``MIN_SCORE``，跳过之后结果不变，但复杂度从 O(页数²) 降到
+    「每页的候选数²」量级。
+    """
     idx = index if index is not None else WikiIndex()
     pages = idx.pages()
     outgoing = _explicit_links(pages, idx)
@@ -103,41 +108,62 @@ def build_relations(index: WikiIndex | None = None) -> dict[str, list[Relation]]
         for target in targets:
             incoming[target].add(source)
 
+    # 倒排索引：标签 / 来源 -> 页面路径
+    by_relative = {page.relative: page for page in pages}
+    tag_maps = {page.relative: _tag_map(page.tags) for page in pages}
+    source_sets = {page.relative: set(page.sources) for page in pages}
+    tag_owners: dict[str, set[str]] = defaultdict(set)
+    source_owners: dict[str, set[str]] = defaultdict(set)
+    for page in pages:
+        for key in tag_maps[page.relative]:
+            tag_owners[key].add(page.relative)
+        for source in dict.fromkeys(page.sources):
+            source_owners[source].add(page.relative)
+
     result: dict[str, list[Relation]] = {}
     for page in pages:
-        page_tags = _tag_map(page.tags)
-        page_sources = set(page.sources)
-        candidates: list[Relation] = []
+        relative = page.relative
+        page_tags = tag_maps[relative]
+        page_sources = source_sets[relative]
+        linked_ids = outgoing[relative] | incoming.get(relative, set())
+        candidate_ids: set[str] = set(linked_ids)
+        for key in page_tags:
+            candidate_ids |= tag_owners[key]
+        for source in page_sources:
+            candidate_ids |= source_owners[source]
+        candidate_ids.discard(relative)
 
-        for other in pages:
-            if other.relative == page.relative:
-                continue
-            other_tags = _tag_map(other.tags)
-            shared_keys = sorted(set(page_tags) & set(other_tags))
-            shared_tags = [other_tags[key] for key in shared_keys]
-            same_sources = sorted(page_sources & set(other.sources))
-            linked = other.relative in outgoing[page.relative] or page.relative in outgoing[other.relative]
-
+        # 先只算分数，排序后给前 MAX_RELATED 个补原因，避免给所有候选建对象
+        scored: list[tuple[int, str]] = []
+        for other_id in candidate_ids:
             score = 0
-            reasons: list[str] = []
-            if linked:
+            if other_id in linked_ids:
                 score += SCORE_LINK
-                reasons.append("互链")
-            if shared_tags:
-                score += SCORE_TAG * len(shared_tags)
-                reasons.append("共享标签：" + "、".join(shared_tags))
-            if same_sources:
+            score += SCORE_TAG * len(page_tags.keys() & tag_maps[other_id].keys())
+            if page_sources & source_sets[other_id]:
                 score += SCORE_SOURCE
+            if score >= MIN_SCORE:
+                scored.append((score, other_id))
+        if not scored:
+            continue
+        scored.sort(key=lambda item: (-item[0], item[1]))
+
+        relations: list[Relation] = []
+        for score, other_id in scored[:MAX_RELATED]:
+            other = by_relative[other_id]
+            other_tags = tag_maps[other_id]
+            shared_keys = sorted(page_tags.keys() & other_tags.keys())
+            same_sources = sorted(page_sources & source_sets[other_id])
+            reasons: list[str] = []
+            if other_id in linked_ids:
+                reasons.append("互链")
+            if shared_keys:
+                reasons.append("共享标签：" + "、".join(other_tags[key] for key in shared_keys))
+            if same_sources:
                 shown = "、".join(same_sources[:2])
                 reasons.append(f"同来自 {shown}" + (" 等" if len(same_sources) > 2 else ""))
-
-            if score < MIN_SCORE:
-                continue
-            candidates.append(Relation(page=other, score=score, reasons=tuple(reasons)))
-
-        candidates.sort(key=lambda item: (-item.score, item.page.relative))
-        if candidates:
-            result[page.relative] = candidates[:MAX_RELATED]
+            relations.append(Relation(page=other, score=score, reasons=tuple(reasons)))
+        result[relative] = relations
     return result
 
 

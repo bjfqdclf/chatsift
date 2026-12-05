@@ -85,7 +85,7 @@ def build_graph(index: WikiIndex | None = None) -> dict[str, Any]:
     # 显式双链：按目标解析成真实页面，悬空链接不算边
     for page in pages:
         for link in page.links:
-            target = idx.get(link)
+            target = idx.get(link, refresh=False)
             if target is None or target.relative == page.relative:
                 continue
             ensure(page.relative, target.relative).kinds.add(EDGE_LINK)
@@ -181,7 +181,7 @@ def _missing_links(index: WikiIndex, page: Page) -> list[str]:
     """页面里指向不存在页面的 ``[[链接]]``。"""
     missing: list[str] = []
     for link in page.links:
-        if index.get(link) is None:
+        if index.get(link, refresh=False) is None:
             missing.append(link)
     return missing
 
