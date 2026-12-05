@@ -176,8 +176,76 @@ def test_recent_notes_orders_newest_first(tmp_path):
 
 def test_collect_returns_all_checks():
     checks = status.collect()
-    assert len(checks) == 16
+    assert len(checks) == 18
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
+
+
+def test_check_paths_reports_legacy_layout(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    check = status.check_paths()
+    assert check.level == status.OK
+    assert "旧布局" in check.title
+    assert "sift init" in check.detail
+
+
+def test_check_paths_reports_knowledge_layout(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    check = status.check_paths()
+    assert check.level == status.OK
+    assert "新布局" in check.title
+    assert str(tmp_path / "chatsift-knowledge") in check.title
+
+
+def test_check_vault_counts_raw_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    sessions = tmp_path / "chatsift-knowledge" / "raw" / "sessions" / "2026-12-01"
+    sessions.mkdir(parents=True)
+    (sessions / "claude.md").write_text("x", encoding="utf-8")
+
+    check = status.check_vault()
+
+    assert check.level == status.OK
+    assert "raw/sessions/" in check.detail
+    assert "1 篇" in check.detail
+
+
+def test_check_mcp_paths_warns_when_snapshot_differs(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "chatsift-wiki": {"env": {"SIFT_VAULT": "/old/vault"}}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    check = status.check_mcp_paths({"gemini": path})
+
+    assert check.level == status.WARN
+    assert "已过期" in check.title
+
+
+def test_check_mcp_paths_ok_when_snapshot_matches(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "chatsift-wiki": {"env": {"SIFT_HOME": str(tmp_path)}}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    check = status.check_mcp_paths({"gemini": path})
+
+    assert check.level == status.OK
 
 
 def test_check_api_ok_when_unset(monkeypatch):

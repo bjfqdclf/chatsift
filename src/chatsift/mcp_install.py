@@ -82,7 +82,7 @@ def stdio_argv() -> list[str]:
 def inherited_env() -> dict[str, str]:
     """把库路径写进配置，避免 GUI 启动的 agent 读不到 shell 环境变量。"""
     env: dict[str, str] = {}
-    for key in ("SIFT_WIKI_DIR", "SIFT_VAULT"):
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
         value = os.getenv(key)
         if value:
             env[key] = value
@@ -169,6 +169,49 @@ def render(agent: str, *, transport: str = "stdio", url: str | None = None) -> s
 
 def render_all(*, transport: str = "stdio", url: str | None = None, agents: tuple[str, ...] = AGENTS) -> str:
     return "\n\n".join(render(agent, transport=transport, url=url) for agent in agents)
+
+
+def configured_env(agent: str, path: Path) -> dict[str, str] | None:
+    """读 agent 配置里 ``chatsift-wiki`` 的 env；没注册或读不出来返回 None。
+
+    只用于体检比对：注册项存在但 env 为空也会返回 ``{}``，交给调用方判断。
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not text.strip():
+        return None
+
+    if agent == "codex":
+        try:
+            doc = tomlkit.parse(text)
+        except Exception:  # tomlkit 的异常类型较杂，统一按「读不出来」处理
+            return None
+        servers = doc.get("mcp_servers")
+        entry = servers.get(SERVER_NAME) if servers is not None else None
+        if entry is None:
+            return None
+        raw = entry.get("env")
+        return {str(key): str(value) for key, value in (raw or {}).items()} if raw is not None else {}
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    container = data.get("mcp" if agent == "opencode" else "mcpServers")
+    if not isinstance(container, dict):
+        return None
+    entry = container.get(SERVER_NAME)
+    if not isinstance(entry, dict):
+        return None
+    key = "environment" if agent == "opencode" else "env"
+    raw = entry.get(key)
+    if not isinstance(raw, dict):
+        return {}
+    return {str(item): str(value) for item, value in raw.items()}
 
 
 # ---------------------------------------------------------------------------

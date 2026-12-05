@@ -7,32 +7,66 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from chatsift.config import vault_path
+from chatsift.config import knowledge_mode, vault_path
 
 DAILY_DIR = "Daily"
+WIKI_DIR = "DailySiftWiki"
+TODO_DIR = "DailySiftTODO"
+COMPILED_DIR = "SiftWiki"
 
 _DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LEGACY_NAME = re.compile(r"^(?P<day>\d{4}-\d{2}-\d{2})-(?P<source>.+)\.md$")
 
 
+@dataclass(frozen=True)
+class Layout:
+    """一套目录约定：逻辑名 → 数据根下的相对路径。"""
+
+    name: str
+    sessions: str  # 每日原始笔记
+    sources: str  # 每日汇总（来源页）
+    todo: str  # 每日待办
+    wiki: str  # 编译层
+
+    @property
+    def is_knowledge(self) -> bool:
+        return self.name == "knowledge"
+
+
+# 旧布局：整库就是数据根，目录都摊在库根下
+LEGACY = Layout("legacy", DAILY_DIR, WIKI_DIR, TODO_DIR, COMPILED_DIR)
+# 新布局：数据根 = $SIFT_HOME/chatsift-knowledge，raw/ 人类所有、wiki/ 编译层
+KNOWLEDGE = Layout("knowledge", "raw/sessions", "wiki/sources", "raw/todo", "wiki")
+
+
+def layout() -> Layout:
+    """当前使用的目录约定；有 ``SIFT_HOME`` / ``SIFT_KB_DIR`` 就走新布局。"""
+    return KNOWLEDGE if knowledge_mode() else LEGACY
+
+
+def data_root(root: Path | None = None) -> Path:
+    """数据根：新布局是知识库目录，旧布局是 Obsidian 库根。"""
+    return root if root is not None else vault_path()
+
+
 def daily_dir() -> Path:
-    """Obsidian 库里的 Daily/ 目录。"""
-    return vault_path() / DAILY_DIR
+    """每日笔记目录：``Daily/``（旧）或 ``raw/sessions/``（新）。"""
+    return vault_path() / layout().sessions
 
 
 def day_dir(target: date, *, root: Path | None = None) -> Path:
-    """某一天的文件夹：``Daily/YYYY-MM-DD/``。"""
-    base = (root / DAILY_DIR) if root else daily_dir()
-    return base / target.isoformat()
+    """某一天的文件夹：``<每日笔记目录>/YYYY-MM-DD/``。"""
+    return data_root(root) / layout().sessions / target.isoformat()
 
 
 def note_path(target: date, source: str, *, root: Path | None = None) -> Path:
-    """某来源某天的笔记路径：``Daily/YYYY-MM-DD/<source>.md``。"""
+    """某来源某天的笔记路径：``<每日笔记目录>/YYYY-MM-DD/<source>.md``。"""
     return day_dir(target, root=root) / f"{source}.md"
 
 
@@ -48,20 +82,14 @@ def write_daily_summary(target: date, source: str, markdown: str) -> Path:
     return path
 
 
-WIKI_DIR = "DailySiftWiki"
-TODO_DIR = "DailySiftTODO"
-
-
 def wiki_summary_path(target: date, *, root: Path | None = None) -> Path:
-    """某天的整体知识汇总：``DailySiftWiki/YYYY-MM-DD.md``。"""
-    base = root if root else vault_path()
-    return base / WIKI_DIR / f"{target.isoformat()}.md"
+    """某天的整体知识汇总：``DailySiftWiki/`` 或 ``wiki/sources/`` 下的日期页。"""
+    return data_root(root) / layout().sources / f"{target.isoformat()}.md"
 
 
 def todo_summary_path(target: date, *, root: Path | None = None) -> Path:
-    """某天的待办汇总：``DailySiftTODO/YYYY-MM-DD.md``。"""
-    base = root if root else vault_path()
-    return base / TODO_DIR / f"{target.isoformat()}.md"
+    """某天的待办汇总：``DailySiftTODO/`` 或 ``raw/todo/`` 下的日期页。"""
+    return data_root(root) / layout().todo / f"{target.isoformat()}.md"
 
 
 def write_digest(
@@ -85,13 +113,34 @@ def write_digest(
     return paths
 
 
-COMPILED_DIR = "SiftWiki"
-
-
 def compiled_dir(*, root: Path | None = None) -> Path:
-    """编译层根目录：``SiftWiki/``（与每日汇总 ``DailySiftWiki/`` 区分）。"""
-    base = root if root else vault_path()
-    return base / COMPILED_DIR
+    """编译层根目录：``SiftWiki/``（旧）或 ``wiki/``（新）。
+
+    ``SIFT_WIKI_DIR`` 可以把编译层单独放到别处（例如知识库之外的另一块盘）。
+    显式传 ``root`` 时以 ``root`` 为准，方便测试与批处理。
+    """
+    if root is not None:
+        return Path(root) / layout().wiki
+    raw = os.getenv("SIFT_WIKI_DIR")
+    if raw and raw.strip():
+        return Path(raw).expanduser()
+    return vault_path() / layout().wiki
+
+
+def wiki_root() -> Path:
+    """编译层根目录的别名（``SIFT_WIKI_DIR`` 优先）。"""
+    return compiled_dir()
+
+
+def raw_dir(*, root: Path | None = None) -> Path:
+    """人类所有、sift 只读的目录：新布局 ``raw/``；旧布局暂无，返回数据根。"""
+    base = data_root(root)
+    return base / "raw" if layout().is_knowledge else base
+
+
+def outputs_dir(*, root: Path | None = None) -> Path:
+    """lint / query 等产出目录：``outputs/``（两种布局同名）。"""
+    return data_root(root) / "outputs"
 
 
 def compiled_page_path(relative: str, *, root: Path | None = None) -> Path:
@@ -99,20 +148,32 @@ def compiled_page_path(relative: str, *, root: Path | None = None) -> Path:
     return compiled_dir(root=root) / relative
 
 
-def write_compiled_pages(pages: dict[str, str], *, root: Path | None = None) -> list[Path]:
-    """写入若干编译页，返回实际写入的路径列表。"""
+def write_compiled_pages(
+    pages: dict[str, str],
+    *,
+    root: Path | None = None,
+    wiki_root: Path | None = None,
+) -> list[Path]:
+    """写入若干编译页，返回实际写入的路径列表。
+
+    ``wiki_root`` 直接指定编译层根目录（编译流程已经解析过一次，避免再猜一次）。
+    """
+    base = Path(wiki_root) if wiki_root is not None else compiled_dir(root=root)
     written: list[Path] = []
     for relative, text in pages.items():
-        path = compiled_page_path(relative, root=root)
+        path = base / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text.rstrip() + "\n", encoding="utf-8")
         written.append(path)
     return written
 
 
-def append_compiled_log(line: str, *, root: Path | None = None) -> Path:
-    """往 ``SiftWiki/log.md`` 追加一行变更记录。"""
-    path = compiled_dir(root=root) / "log.md"
+def append_compiled_log(
+    line: str, *, root: Path | None = None, wiki_root: Path | None = None
+) -> Path:
+    """往编译层的 ``log.md`` 追加一行变更记录。"""
+    base = Path(wiki_root) if wiki_root is not None else compiled_dir(root=root)
+    path = base / "log.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.is_file():
         path.write_text("# 编译日志\n\n", encoding="utf-8")
@@ -152,13 +213,13 @@ def note_label(path: Path) -> str:
 
 
 def iter_notes(root: Path | None = None, limit: int | None = None) -> list[Path]:
-    """Daily/ 下所有笔记，新的在前；旧版扁平布局也算进去。"""
+    """每日笔记目录下所有笔记，新的在前；旧版扁平布局也算进去。"""
     if root is None:
         try:
             root = vault_path()
         except SystemExit:
             return []
-    daily = root / DAILY_DIR
+    daily = root / layout().sessions
     if not daily.is_dir():
         return []
 
@@ -181,7 +242,7 @@ class Move:
 
 
 def migrate_flat_notes(root: Path | None = None, *, dry_run: bool = False) -> list[Move]:
-    """把旧版 ``Daily/YYYY-MM-DD-<source>.md`` 搬进 ``Daily/YYYY-MM-DD/<source>.md``。
+    """把旧版 ``<每日笔记目录>/YYYY-MM-DD-<source>.md`` 搬进日期文件夹。
 
     目标已存在时不动旧文件（宁可留着让人自己判断），并标出原因。
     已经有日期文件夹的笔记天然不在扫描范围内。
@@ -191,7 +252,7 @@ def migrate_flat_notes(root: Path | None = None, *, dry_run: bool = False) -> li
             root = vault_path()
         except SystemExit:
             return []
-    daily = root / DAILY_DIR
+    daily = root / layout().sessions
     if not daily.is_dir():
         return []
 

@@ -23,8 +23,10 @@ from pathlib import Path
 from chatsift import api, digest, status, style, summarize
 from chatsift import compile as wiki_compile
 from chatsift.config import (
+    knowledge_mode,
     set_api_config,
     set_vault_path,
+    update_env,
     user_config_path,
     vault_origin,
     vault_path,
@@ -940,7 +942,8 @@ def vault_status_line() -> str:
         current = vault_path()
     except SystemExit:
         return "笔记库未设置"
-    return f"笔记库：{current}（{vault_origin()}）"
+    label = "知识库" if knowledge_mode() else "笔记库"
+    return f"{label}：{current}（{vault_origin()}）"
 
 
 def action_vault() -> None:
@@ -972,11 +975,19 @@ def action_vault() -> None:
         print(style.warn("目录不可写，换一个。"))
         return
 
-    config_file = set_vault_path(target)
+    if knowledge_mode():
+        # 新布局：这一项是知识库根（$SIFT_HOME/chatsift-knowledge），只覆盖它本身，
+        # 项目地址仍由 SIFT_HOME 决定，避免把两者搅在一起。
+        config_file = update_env({"SIFT_KB_DIR": str(target)})
+        hint = "之后写入的笔记会放到这个知识库的 raw/sessions/<日期>/<来源>.md。"
+    else:
+        config_file = set_vault_path(target)
+        hint = "之后写入的笔记会放到这个库的 Daily/<日期>/<来源>.md。"
+
     print()
     print(style.ok(f"  已写入：{config_file}"))
     print(style.info(f"  库路径：{target}"))
-    print(style.dim("  之后写入的笔记会放到这个库的 Daily/<日期>/<来源>.md。"))
+    print(style.dim(f"  {hint}"))
 
 
 def pick_model(base_url: str, api_key: str, *, current: str = "") -> str | None:

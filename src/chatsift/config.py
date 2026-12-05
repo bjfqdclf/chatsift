@@ -5,6 +5,11 @@
 1. 项目根目录的 ``.env`` —— 仓库开发时用；
 2. ``~/.config/chatsift/.env`` —— 全局安装后用的用户级配置，保证在任何目录
    运行 ``sift`` 都能找到 Obsidian 库。
+
+两种布局：
+
+- 新布局：``SIFT_HOME=<项目地址>``，知识库固定在 ``$SIFT_HOME/chatsift-knowledge``；
+- 旧布局：``SIFT_VAULT=<Obsidian 库根>``，数据直接摊在库根下（兼容用）。
 """
 
 import os
@@ -14,6 +19,13 @@ from dotenv import load_dotenv
 
 # 本文件位于 src/chatsift/，上溯两级即项目根；全局安装后这里指向 site-packages 之外，没有 .env 也无妨
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# 项目地址下固定的知识库目录名（不单独配置）
+KB_DIRNAME = "chatsift-knowledge"
+SIFT_HOME_ENV = "SIFT_HOME"
+SIFT_KB_ENV = "SIFT_KB_DIR"
+SIFT_VAULT_ENV = "SIFT_VAULT"
+SIFT_WIKI_ENV = "SIFT_WIKI_DIR"
 
 
 def user_config_path() -> Path:
@@ -40,15 +52,40 @@ def loaded_files() -> list[Path]:
     return list(_LOADED_FILES)
 
 
-def vault_path() -> Path:
-    """Obsidian 笔记输出库，由环境变量 SIFT_VAULT 指定。
+def home_path() -> Path | None:
+    """项目地址（``SIFT_HOME``），没设置返回 None。
 
-    例如：export SIFT_VAULT="/Users/xxx/Library/Mobile Documents/iCloud~md~obsidian/Documents/chatsift"
+    知识库固定在其下 ``chatsift-knowledge/``，所以配置里只需要这一项。
     """
-    raw = os.getenv("SIFT_VAULT")
+    raw = os.getenv(SIFT_HOME_ENV)
+    if not raw or not raw.strip():
+        return None
+    return Path(raw).expanduser()
+
+
+def knowledge_mode() -> bool:
+    """是否使用新布局（``SIFT_HOME`` / ``SIFT_KB_DIR`` 任一存在）。"""
+    return bool(home_path() or os.getenv(SIFT_KB_ENV, "").strip())
+
+
+def vault_path() -> Path:
+    """数据根（知识库根）。
+
+    - ``SIFT_KB_DIR`` 显式指定知识库目录（高级用法）；
+    - ``SIFT_HOME/chatsift-knowledge``；
+    - 旧配置回退到 ``SIFT_VAULT``，整库就是数据根。
+    """
+    kb = os.getenv(SIFT_KB_ENV)
+    if kb and kb.strip():
+        return Path(kb).expanduser()
+    home = home_path()
+    if home is not None:
+        return home / KB_DIRNAME
+    raw = os.getenv(SIFT_VAULT_ENV)
     if not raw:
         raise SystemExit(
-            f"先设置 SIFT_VAULT 指向你的 Obsidian 库路径（可写入 {user_config_path()}）"
+            f"先设置 {SIFT_HOME_ENV}（项目地址，可写入 {user_config_path()}），"
+            f"或运行 sift init --home <目录>"
         )
     return Path(raw).expanduser()
 
@@ -58,13 +95,13 @@ def _env_files() -> tuple[Path, ...]:
     return (_PROJECT_ROOT / ".env", user_config_path())
 
 
-def vault_origin() -> str:
-    """``SIFT_VAULT`` 是从哪儿来的：环境变量 / 某个 .env / 未设置。
+def _env_origin(key: str) -> str:
+    """某个键是从哪儿来的：环境变量 / 某个 .env / 未设置。
 
     只能靠「文件里有没有这个键、值是否相同」来判断，因为 ``load_dotenv``
     会把文件内容也塞进 ``os.environ``。
     """
-    raw = os.getenv("SIFT_VAULT")
+    raw = os.getenv(key)
     if not raw:
         return "未设置"
 
@@ -76,13 +113,19 @@ def vault_origin() -> str:
         except OSError:
             continue
         for line in lines:
-            key, _, value = line.strip().partition("=")
-            if key != "SIFT_VAULT":
+            name, _, value = line.strip().partition("=")
+            if name != key:
                 continue
             value = value.strip().strip('"').strip("'")
             if value == raw:
                 return str(path)
     return "环境变量"
+
+
+def vault_origin() -> str:
+    """当前数据根配置的来源（``SIFT_HOME`` 优先）。"""
+    key = SIFT_HOME_ENV if home_path() else SIFT_VAULT_ENV
+    return _env_origin(key)
 
 
 def _backup_config(path: Path, keep: int = 20) -> Path | None:
@@ -167,6 +210,16 @@ def set_vault_path(path: str | Path) -> Path:
     """
     target = Path(path).expanduser().resolve()
     return update_env({"SIFT_VAULT": str(target)})
+
+
+def set_home_path(path: str | Path) -> Path:
+    """把 ``SIFT_HOME`` 写进用户级 .env，并移除旧的 ``SIFT_VAULT``。
+
+    换成新布局后 ``SIFT_VAULT`` 只会误导（``SIFT_HOME`` 优先），所以一并清掉；
+    旧数据由 ``sift init --migrate`` 搬进知识库。
+    """
+    target = Path(path).expanduser().resolve()
+    return update_env({"SIFT_HOME": str(target)}, remove=("SIFT_VAULT",))
 
 
 # OpenAI 兼容接口的三项配置：地址 / Key / 模型。

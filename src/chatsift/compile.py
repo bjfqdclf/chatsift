@@ -37,7 +37,6 @@ from chatsift.skills import render_body
 from chatsift.vault import (
     append_compiled_log,
     compiled_dir,
-    compiled_page_path,
     day_dir,
     wiki_summary_path,
     write_compiled_pages,
@@ -307,10 +306,10 @@ def _save_state(root: Path, state: dict) -> None:
 
 
 def _backup(root: Path, relatives: list[str], stamp: str) -> list[Path]:
-    """覆盖前把已有页面复制到 ``SiftWiki/.backups/<时间戳>/``。"""
+    """覆盖前把已有页面复制到 ``wiki/.backups/<时间戳>/``。"""
     backups: list[Path] = []
     for relative in relatives:
-        source = compiled_page_path(relative, root=root.parent)
+        source = root / relative
         if not source.is_file():
             continue
         target = root / ".backups" / stamp / relative
@@ -451,14 +450,17 @@ def compile_wiki(
     notify(on_stage, f"校验通过：{len(compiled)} 页，备份旧版本并写盘…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     _backup(root, list(compiled), stamp)
-    result.pages = write_compiled_pages(compiled, root=root.parent)
+    result.pages = write_compiled_pages(compiled, wiki_root=root)
     _prune_backups(root)
     write_index(today=target)
     result.linked = wiki_link.refresh(root=root).changed
     wiki_map.write_map(root=root)
 
     log_text = log_line or "更新 " + "、".join(sorted(compiled))
-    append_compiled_log(f"- {datetime.now():%Y-%m-%d %H:%M} · {target.isoformat()} · {log_text}", root=root.parent)
+    append_compiled_log(
+        f"- {datetime.now():%Y-%m-%d %H:%M} · {target.isoformat()} · {log_text}",
+        wiki_root=root,
+    )
 
     state[target.isoformat()] = digest_hash
     _save_state(root, state)

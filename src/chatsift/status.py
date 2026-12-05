@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from chatsift.config import user_config_path, vault_path
+from chatsift.config import home_path, user_config_path, vault_path
 from chatsift.hook_setup import (
     CLAUDE_SETTINGS,
     GEMINI_SETTINGS,
@@ -23,6 +23,8 @@ from chatsift.mcp_install import (
     AGENT_LABELS as MCP_LABELS,
     SERVER_NAME as MCP_SERVER_NAME,
     config_path as mcp_config_path,
+    configured_env,
+    inherited_env,
 )
 from chatsift.skills import (
     CLAUDE_SKILLS,
@@ -31,13 +33,7 @@ from chatsift.skills import (
     OPENCODE_SKILLS,
     render_skill_document,
 )
-from chatsift.vault import (
-    COMPILED_DIR,
-    DAILY_DIR,
-    WIKI_DIR,
-    iter_notes,
-    note_label,
-)
+from chatsift.vault import compiled_dir, iter_notes, layout, note_label
 from chatsift.wiki_index import WikiIndex, wiki_root
 from chatsift.wiki_link import BLOCK_START, build_relations
 from chatsift.wiki_map import MAP_NAME
@@ -90,23 +86,58 @@ def _stop_entries(path: Path, event: str = "Stop") -> list:
 
 
 def check_vault(root: Path | None = None) -> Check:
-    """SIFT_VAULT 是否设置、目录是否存在、已有多少篇笔记。"""
+    """数据根是否可解析、目录是否存在、已有多少篇笔记。"""
     if root is None:
         try:
             root = vault_path()
         except SystemExit:
             return Check(
                 FAIL,
-                "SIFT_VAULT 未设置",
-                f"写入 {user_config_path()}，或设置同名环境变量",
+                "项目地址未设置",
+                f"运行 sift init --home <项目目录>，或把 SIFT_HOME 写进 {user_config_path()}",
             )
     if not root.is_dir():
         return Check(FAIL, f"库目录不存在：{root}", "检查路径是否拼错，或 Obsidian 库是否已同步")
 
+    press = layout()
+    where = "知识库" if press.is_knowledge else "库目录"
     count = len(iter_notes(root))
     if not count:
-        return Check(WARN, f"库目录可用：{root}", "Daily/ 下还没有笔记，先跑一次总结")
-    return Check(OK, f"库目录可用：{root}", f"Daily/ 下已有 {count} 篇笔记")
+        return Check(
+            WARN,
+            f"{where}可用：{root}",
+            f"{press.sessions}/ 下还没有笔记，先跑一次总结",
+        )
+    return Check(
+        OK,
+        f"{where}可用：{root}",
+        f"{press.sessions}/ 下已有 {count} 篇笔记",
+    )
+
+
+def check_paths() -> Check:
+    """项目地址 / 知识库 / 编译层的实际解析结果（顺带提示布局）。"""
+    try:
+        root = vault_path()
+    except SystemExit:
+        return Check(FAIL, "路径解析失败：项目地址未设置", "运行 sift init --home <项目目录>")
+
+    press = layout()
+    if press.is_knowledge:
+        home = home_path()
+        head = f"新布局：知识库 = {root}"
+        detail = (
+            f"项目地址：{home} · wiki：{compiled_dir()}"
+            if home
+            else f"知识库：{root} · wiki：{compiled_dir()}"
+        )
+        return Check(OK, head, detail)
+
+    return Check(
+        OK,
+        f"旧布局（兼容模式）：{root}",
+        f"wiki：{compiled_dir()} · 想升级结构就运行 sift init --home <项目目录>",
+    )
 
 
 def check_hook(agent: str, path: Path, event: str = "Stop") -> Check:
@@ -225,20 +256,21 @@ def check_recent(root: Path | None = None) -> Check:
 
 
 def check_layout(root: Path | None = None) -> Check:
-    """旧版扁平笔记是否还散在 Daily/ 根目录。"""
+    """旧版扁平笔记是否还散在每日笔记目录根下。"""
     if root is None:
         try:
             root = vault_path()
         except SystemExit:
-            return Check(WARN, "笔记布局未知", "SIFT_VAULT 未设置，无法检查")
-    daily = root / DAILY_DIR
+            return Check(WARN, "笔记布局未知", "项目地址未设置，无法检查")
+    press = layout()
+    daily = root / press.sessions
     if not daily.is_dir():
         return Check(OK, "笔记布局：按日期分文件夹", "还没有笔记")
 
     # 只关心长得像旧命名的：YYYY-MM-DD-来源.md
     old = [p for p in daily.glob("*.md") if LEGACY_NOTE.match(p.name)]
     if not old:
-        return Check(OK, "笔记布局：按日期分文件夹", "Daily/日期/来源.md")
+        return Check(OK, "笔记布局：按日期分文件夹", f"{press.sessions}/日期/来源.md")
     return Check(
         WARN,
         f"有 {len(old)} 篇笔记还是旧布局",
@@ -252,17 +284,20 @@ def check_summaries(root: Path | None = None) -> Check:
         try:
             root = vault_path()
         except SystemExit:
-            return Check(WARN, "汇总：库路径未知", "先设置 SIFT_VAULT")
+            return Check(WARN, "汇总：库路径未知", "先运行 sift init --home <项目目录>")
     if not root.is_dir():
         return Check(WARN, "汇总：库目录不可用", f"检查路径是否拼错：{root}")
 
-    days = sorted(path.stem for path in (root / WIKI_DIR).glob("*.md"))
-    compiled_root = root / COMPILED_DIR
+    press = layout()
+    days = sorted(path.stem for path in (root / press.sources).glob("*.md"))
+    compiled_root = compiled_dir(root=root)
     pages = [
         path
         for path in compiled_root.rglob("*.md")
         if ".backups" not in path.parts
-        and path.relative_to(compiled_root).as_posix().startswith(("concepts/", "skills/"))
+        and path.relative_to(compiled_root)
+        .as_posix()
+        .startswith(("concepts/", "skills/", "procedures/"))
     ]
     if not days:
         return Check(WARN, "还没有当日汇总", "跑一次 sift digest（或界面里的「汇总当天」）")
@@ -329,11 +364,52 @@ def check_mcp(paths: dict[str, Path] | None = None) -> Check:
     return Check(OK, "MCP 已注册到全部 agent", "、".join(configured))
 
 
+def check_mcp_paths(paths: dict[str, Path] | None = None) -> Check:
+    """agent 配置里记录的库路径是否和当前解析结果一致。
+
+    ``sift mcp install`` 写的是「当时的快照」，搬库 / 换布局后必须重跑，
+    否则 agent 还在读旧目录。这里只比对，不改配置。
+    """
+    expected = inherited_env()
+    if not expected:
+        return Check(
+            WARN,
+            "MCP 库路径无法比对",
+            "当前进程没有 SIFT_HOME / SIFT_VAULT，无法确认 agent 读到哪个库",
+        )
+
+    stale: list[str] = []
+    for agent in MCP_AGENTS:
+        path = paths.get(agent) if paths is not None else mcp_config_path(agent)
+        if path is None:
+            continue
+        env = configured_env(agent, path)
+        if env is None:
+            continue
+        if any(env.get(key) != value for key, value in expected.items()):
+            stale.append(MCP_LABELS[agent])
+
+    if stale:
+        return Check(
+            WARN,
+            f"MCP 库路径已过期：{'、'.join(stale)}",
+            "重跑 sift mcp install，让 agent 读到新的知识库",
+        )
+    return Check(
+        OK,
+        "MCP 库路径与当前配置一致",
+        "、".join(f"{key}={value}" for key, value in expected.items()),
+    )
+
+
 def check_wiki_map(root: Path | None = None) -> Check:
     """库内图谱页 ``map.md`` 是否存在、关系块是否落后（只读）。"""
-    folder = (Path(root) / COMPILED_DIR) if root is not None else wiki_root()
+    try:
+        folder = compiled_dir(root=root) if root is not None else wiki_root()
+    except SystemExit:
+        return Check(WARN, "路径未知：无法检查图谱页", "先运行 sift init --home <项目目录>")
     if not folder.is_dir():
-        return Check(WARN, "SiftWiki 还没编译", "先跑 sift compile 生成概念页")
+        return Check(WARN, "编译层还没生成", "先跑 sift compile 生成概念页")
 
     index = WikiIndex(folder)
     pages = index.pages()
@@ -367,6 +443,7 @@ def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
         check_vault(root),
+        check_paths(),
         check_agents(),
         check_api(),
         check_hook("claude", CLAUDE_SETTINGS),
@@ -378,6 +455,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_skill("opencode", OPENCODE_SKILLS),
         check_skill("gemini", GEMINI_SKILLS),
         check_mcp(),
+        check_mcp_paths(),
         check_wiki_map(root),
         check_layout(root),
         check_summaries(root),

@@ -138,3 +138,44 @@ def test_migrate_is_noop_when_already_nested(tmp_path):
     (day / "claude.md").write_text("c", encoding="utf-8")
 
     assert vault.migrate_flat_notes(tmp_path) == []
+
+
+def test_paths_follow_sift_home(tmp_path, monkeypatch):
+    import chatsift.vault as vault
+
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    kb = tmp_path / "chatsift-knowledge"
+
+    assert vault.vault_path() == kb
+    assert vault.layout().is_knowledge
+    assert vault.day_dir(date(2026, 12, 5)) == kb / "raw" / "sessions" / "2026-12-05"
+    assert vault.wiki_summary_path(date(2026, 12, 5)) == kb / "wiki" / "sources" / "2026-12-05.md"
+    assert vault.todo_summary_path(date(2026, 12, 5)) == kb / "raw" / "todo" / "2026-12-05.md"
+    assert vault.compiled_dir() == kb / "wiki"
+    assert vault.raw_dir() == kb / "raw"
+    assert vault.outputs_dir() == kb / "outputs"
+
+
+def test_compiled_dir_honours_wiki_override(tmp_path, monkeypatch):
+    import chatsift.vault as vault
+
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    monkeypatch.setenv("SIFT_WIKI_DIR", str(tmp_path / "别处"))
+
+    assert vault.compiled_dir() == tmp_path / "别处"
+    assert vault.wiki_root() == tmp_path / "别处"
+    # 显式传 root 时以 root 为准（测试 / 批处理）
+    assert vault.compiled_dir(root=tmp_path) == tmp_path / "wiki"
+
+
+def test_iter_notes_reads_raw_sessions_in_knowledge_layout(tmp_path, monkeypatch):
+    import chatsift.vault as vault
+
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    folder = tmp_path / "chatsift-knowledge" / "raw" / "sessions" / "2026-12-01"
+    folder.mkdir(parents=True)
+    (folder / "claude.md").write_text("x", encoding="utf-8")
+
+    notes = vault.iter_notes()
+
+    assert [path.name for path in notes] == ["claude.md"]

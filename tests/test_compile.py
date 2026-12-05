@@ -371,3 +371,22 @@ def test_compile_writes_map_page(vault, monkeypatch):
     assert "flowchart LR" in text
     assert "Git worktree" in text and "另一个 Git 页" in text
     assert "## 孤岛页面" in text
+
+
+def test_compile_writes_into_knowledge_layout(tmp_path, monkeypatch):
+    from datetime import date as _date
+
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    kb = tmp_path / "chatsift-knowledge"
+    sources = kb / "wiki" / "sources"
+    sources.mkdir(parents=True)
+    (sources / f"{DAY}.md").write_text(DIGEST, encoding="utf-8")
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    result = wiki_compile.compile_wiki(_date(2026, 11, 30))
+
+    assert (kb / "wiki" / "concepts" / "git-worktree.md").is_file()
+    assert (kb / "wiki" / "log.md").is_file()
+    assert (kb / "wiki" / "map.md").is_file()
+    assert not (kb / "SiftWiki").exists()
+    assert result.pages[0].parent.parent == kb / "wiki"
