@@ -343,6 +343,7 @@ def cmd_compile(args: argparse.Namespace) -> None:
                     "pages": [str(path) for path in result.pages],
                     "skipped": result.skipped,
                     "log": result.log,
+                    "linked": result.linked,
                     "input_chars": result.input_chars,
                     "output_chars": result.output_chars,
                 },
@@ -369,6 +370,8 @@ def cmd_compile(args: argparse.Namespace) -> None:
     print(style.ok(f"页面：{len(result.pages)}"))
     for path in result.pages:
         print(style.info(f"  {path}"))
+    if result.linked:
+        print(style.dim(f"相关页面：{len(result.linked)} 页已刷新"))
     if result.log:
         print(style.dim(f"日志：{result.log}"))
 
@@ -425,6 +428,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
             "pages": [str(path) for path in compiled.pages],
             "skipped": compiled.skipped,
             "log": compiled.log,
+            "linked": compiled.linked,
         }
         if not args.json:
             if compiled.skipped:
@@ -435,6 +439,8 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                 print(style.ok(f"编译：{len(compiled.pages)} 页"))
                 for path in compiled.pages:
                     print(style.info(f"      {path}"))
+                if compiled.linked:
+                    print(style.dim(f"      相关页面：{len(compiled.linked)} 页已刷新"))
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

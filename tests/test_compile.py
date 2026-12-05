@@ -314,3 +314,46 @@ def test_compile_abort_skips_write(vault, monkeypatch):
         wiki_compile.compile_wiki(date(2026, 11, 30), abort=abort)
 
     assert not (vault / "SiftWiki" / "concepts").exists()
+
+
+def _seed_other_page(vault):
+    other = vault / "SiftWiki" / "concepts" / "other-git.md"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(PAGE.replace("Git worktree", "另一个 Git 页"), encoding="utf-8")
+    return other
+
+
+def test_compile_refreshes_related_pages(vault, monkeypatch):
+    other = _seed_other_page(vault)
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    from datetime import date
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    page = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    text = page.read_text(encoding="utf-8")
+    assert "<!-- sift:related:start -->" in text
+    assert "[[concepts/other-git|另一个 Git 页]]" in text
+    assert "concepts/other-git.md" in result.linked
+    assert "[[concepts/git-worktree|Git worktree]]" in other.read_text(encoding="utf-8")
+
+
+def test_compile_skip_still_refreshes_related_pages(vault, monkeypatch):
+    other = _seed_other_page(vault)
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    from datetime import date
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+    page = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    page.write_text(PAGE, encoding="utf-8")  # 模拟手工编辑把自动块删掉
+    assert "sift:related" not in page.read_text(encoding="utf-8")
+
+    second = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert second.skipped
+    assert "concepts/git-worktree.md" in second.linked
+    assert "sift:related:start" in page.read_text(encoding="utf-8")
+    assert "[[concepts/other-git|另一个 Git 页]]" in page.read_text(encoding="utf-8")
+    assert "[[concepts/git-worktree|Git worktree]]" in other.read_text(encoding="utf-8")

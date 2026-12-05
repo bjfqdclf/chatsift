@@ -22,7 +22,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 
-from chatsift import api
+from chatsift import api, wiki_link
 from chatsift.digest import (
     _render_code,
     _render_decisions,
@@ -67,6 +67,7 @@ class CompileResult:
     prompt: str | None = None
     input_chars: int = 0
     output_chars: int = 0
+    linked: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +412,9 @@ def compile_wiki(
     state = _load_state(root)
     if not force and state.get(target.isoformat()) == digest_hash:
         result.skipped = True
+        # 输入没变，但其它页面或手工编辑可能变过，关系块仍要跟得上
+        if not dry_run:
+            result.linked = wiki_link.refresh(root=root).changed
         return result
 
     prompt = _build_prompt(target, entries, related, catalog)
@@ -449,6 +453,7 @@ def compile_wiki(
     result.pages = write_compiled_pages(compiled, root=root.parent)
     _prune_backups(root)
     write_index(today=target)
+    result.linked = wiki_link.refresh(root=root).changed
 
     log_text = log_line or "更新 " + "、".join(sorted(compiled))
     append_compiled_log(f"- {datetime.now():%Y-%m-%d %H:%M} · {target.isoformat()} · {log_text}", root=root.parent)
