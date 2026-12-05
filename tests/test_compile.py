@@ -398,3 +398,47 @@ def test_compile_writes_into_knowledge_layout(tmp_path, monkeypatch):
     assert (kb / "wiki" / "map.md").is_file()
     assert not (kb / "SiftWiki").exists()
     assert result.pages[0].parent.parent == kb / "wiki"
+
+
+def _page_info(i, *, tag="other", updated="2026-01-01"):
+    return wiki_compile.PageInfo(
+        relative=f"concepts/p{i:03d}.md",
+        title=f"页面 {i}",
+        tags=(tag,),
+        text="",
+        updated=updated,
+    )
+
+
+def test_catalog_lists_every_page_when_small():
+    pages = [_page_info(0), _page_info(1)]
+
+    text = wiki_compile._catalog(pages)
+
+    assert text.count("\n") == 1
+    assert "未列出" not in text
+
+
+def test_catalog_truncates_by_relevance_and_reports_remainder(monkeypatch):
+    monkeypatch.setattr(wiki_compile, "CATALOG_LIMIT", 3)
+    pages = [_page_info(i) for i in range(9)]
+    pages.append(_page_info(9, tag="git"))  # 只有这一页命中当天标签
+
+    text = wiki_compile._catalog(pages, {"git"})
+
+    assert "concepts/p009.md" in text  # 相关页优先保留
+    assert "另有 7 页未列出" in text
+    assert text.count("- `") == 3  # 3 条页面 + 1 条截断提示（提示不带路径反引号）
+
+
+def test_catalog_prefers_newer_pages_on_ties(monkeypatch):
+    monkeypatch.setattr(wiki_compile, "CATALOG_LIMIT", 1)
+    pages = [
+        _page_info(0, updated="2026-01-01"),
+        _page_info(1, updated="2026-12-01"),
+    ]
+
+    text = wiki_compile._catalog(pages, set())
+
+    assert "concepts/p001.md" in text
+    assert "concepts/p000.md" not in text

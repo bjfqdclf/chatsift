@@ -255,7 +255,6 @@ def ingest(
 
     state = _load_state(wiki)
     pages_index = _scan_pages(wiki)
-    catalog = _catalog(pages_index)
     target = date.today()
     result = IngestResult(root=wiki, dry_run=dry_run)
 
@@ -280,6 +279,9 @@ def ingest(
             continue
 
         related = _related(pages_index, title, tags)
+        tokens = {title.strip().lower(), *(tag.lstrip("#").lower() for tag in tags)}
+        tokens.discard("")
+        catalog = _catalog(pages_index, tokens)
         prompt = _build_prompt(relative, title, body, related, catalog, target)
         item.prompt_chars = len(prompt)
         if dry_run:
@@ -334,7 +336,6 @@ def ingest(
 
         # 后续文档能看到刚写入的页，避免同一批里重复建页
         pages_index = _scan_pages(wiki)
-        catalog = _catalog(pages_index)
         result.items.append(item)
         notify(on_stage, f"{relative}：写入 {len(item.pages)} 页")
 

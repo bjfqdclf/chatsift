@@ -479,7 +479,8 @@ sift pipeline --date 2026-11-30 --skip-digest   # 只编译
 - 页面只能落在 `concepts/`、`entities/`、`skills/`、`synthesis/`，`..`、绝对路径、超大页面一律拒绝；
 - 拿不准建哪种页时：能抽象复用 → 概念；指向具体对象 → 实体；能照着做 → 流程；跨来源结论 → 合成；
 - 覆盖前把旧版本备份到 `SiftWiki/.backups/<时间戳>/`，只保留最近 20 份；
-- 输入没变时跳过（`SiftWiki/.state.json` 记 hash），`--force` 可强制重跑。
+- 输入没变时跳过（`SiftWiki/.state.json` 记 hash），`--force` 可强制重跑；
+- 现有页面清单超过 200 页时按当天标签 / 标题相关度截断，页数少时行为不变。
 
 ## 摄入 raw/（sift ingest）
 

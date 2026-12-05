@@ -127,6 +127,7 @@ class PageInfo:
     title: str
     tags: tuple[str, ...]
     text: str
+    updated: str = ""
 
 
 def _scan_pages(root: Path) -> list[PageInfo]:
@@ -154,6 +155,7 @@ def _scan_pages(root: Path) -> list[PageInfo]:
                 title=str(meta.get("title") or path.stem),
                 tags=tuple(str(tag) for tag in (tags or [])),
                 text=text,
+                updated=str(meta.get("updated") or "").strip(),
             )
         )
     return pages
@@ -192,10 +194,31 @@ def _related_pages(pages: list[PageInfo], summary: SessionSummary) -> list[PageI
     return [page for _, page in scored[:MAX_RELATED]]
 
 
-def _catalog(pages: list[PageInfo]) -> str:
+CATALOG_LIMIT = 200
+
+
+def _catalog(pages: list[PageInfo], tokens: set[str] | None = None) -> str:
+    """现有页面清单：路径 + 标题。
+
+    页数超过 ``CATALOG_LIMIT`` 时按当天标签 / 标题相关度截断，避免提示词
+    随库体积无限增长；截断时注明还有多少页没列出。
+    """
     if not pages:
         return "（还没有任何页面）"
-    return "\n".join(f"- `{page.relative}` — {page.title}" for page in pages)
+    shown = pages
+    hidden = 0
+    if len(pages) > CATALOG_LIMIT:
+        # 先按更新时间倒序，再按相关度稳定排序：相关度相同时新的在前
+        by_date = sorted(pages, key=lambda page: (page.updated, page.relative), reverse=True)
+        ranked = sorted(by_date, key=lambda page: -_score(page, tokens or set()))
+        shown = ranked[:CATALOG_LIMIT]
+        hidden = len(pages) - CATALOG_LIMIT
+    lines = [f"- `{page.relative}` — {page.title}" for page in shown]
+    if hidden:
+        lines.append(
+            f"- …另有 {hidden} 页未列出（按相关度截断；需要时查 `wiki/index.md` 或用标签检索）"
+        )
+    return "\n".join(lines)
 
 
 def _build_prompt(
@@ -409,7 +432,7 @@ def compile_wiki(
     root = compiled_dir()
     pages = _scan_pages(root)
     related = _related_pages(pages, summary)
-    catalog = _catalog(pages)
+    catalog = _catalog(pages, _tokens(summary))
     notify(
         on_stage,
         f"读条目：{len(entries):,} 字符 · 现有 {len(pages)} 页 · 相关 {len(related)} 页",
