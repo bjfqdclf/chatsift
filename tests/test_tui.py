@@ -1324,3 +1324,45 @@ def test_action_web_port_stops_running_server(cfg_env, monkeypatch, capsys):
     assert fake.stopped is True
     assert tui._WEB is None
     assert "新端口" in capsys.readouterr().out
+
+
+def test_render_menu_never_exceeds_terminal_width():
+    """窄终端下也不能让终端自动换行，否则重绘的光标上移会算错。"""
+    subtitle = "知识库：" + "很长的路径/" * 12 + "（/Users/you/.config/chatsift/.env） · Web 端口：8766（未设置）"
+    lines = tui.render_menu(
+        0, tui.SETTINGS_MENU, title="设置", subtitle=subtitle, columns=60
+    )
+
+    assert all(tui.display_width(line) <= 59 for line in lines)
+    joined = "\n".join(lines)
+    for item in tui.SETTINGS_MENU:
+        assert item.label in joined
+
+
+def test_render_menu_wraps_long_subtitle_into_extra_lines():
+    subtitle = "笔记库：" + "x" * 200
+
+    lines = tui.render_menu(0, tui.MENU, title="设置", subtitle=subtitle, columns=40)
+
+    assert sum(1 for line in lines if "x" in line) >= 5  # 200 列 / 39 ≈ 6 行
+    assert all(tui.display_width(line) <= 39 for line in lines)
+
+
+def test_render_menu_without_columns_keeps_old_shape():
+    lines = tui.render_menu(0)
+
+    assert lines[0] == tui.TITLE
+    assert lines[1] == tui.SUBTITLE
+    assert len(lines) == len(tui.MENU) + 5
+
+
+def test_render_many_never_exceeds_terminal_width():
+    lines = tui.render_many(
+        0,
+        ["claude — /very/long/path/to/a/command/that/keeps/going/and/going"],
+        set(),
+        title="目标 agent",
+        columns=40,
+    )
+
+    assert all(tui.display_width(line) <= 39 for line in lines)

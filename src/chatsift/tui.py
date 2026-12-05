@@ -143,6 +143,51 @@ def pad_to(text: str, column: int) -> str:
 
 TITLE = "ChatSift · 筛知"
 SUBTITLE = "每天和 AI 的对话，沉淀成 Obsidian 笔记"
+FOOTER = " ↑↓ 选择 · Enter 确认 · q 退出"
+
+
+def terminal_columns(default: int = 80) -> int:
+    """当前终端列数；拿不到（管道 / CI）时用默认值。"""
+    try:
+        return max(20, shutil.get_terminal_size((default, 24)).columns)
+    except OSError:
+        return default
+
+
+def _clip(text: str, columns: int) -> str:
+    """按显示列截断，超宽时以 ``…`` 结尾。"""
+    if columns <= 0:
+        return ""
+    if display_width(text) <= columns:
+        return text
+    out = ""
+    width = 0
+    for char in text:
+        step = display_width(char)
+        if width + step > columns - 1:
+            break
+        out += char
+        width += step
+    return out + "…"
+
+
+def _wrap(text: str, columns: int) -> list[str]:
+    """按显示列折成多行；每行都不超过 ``columns``，避免终端自动换行。"""
+    if columns <= 0:
+        return [text]
+    parts: list[str] = []
+    current = ""
+    width = 0
+    for char in text:
+        step = display_width(char)
+        if current and width + step > columns:
+            parts.append(current)
+            current = ""
+            width = 0
+        current += char
+        width += step
+    parts.append(current)
+    return parts
 
 
 def render_menu(
@@ -151,20 +196,41 @@ def render_menu(
     *,
     title: str = TITLE,
     subtitle: str = SUBTITLE,
+    columns: int | None = None,
 ) -> list[str]:
-    """把菜单渲染成若干行；非 TTY 不加色，方便测试与管道。"""
-    lines = [style.title(title), style.dim(subtitle), ""]
+    """把菜单渲染成若干行；非 TTY 不加色，方便测试与管道。
+
+    ``columns`` 给定时按终端宽度折行 / 截断，保证返回的行数就是屏幕实际占用
+    的行数——否则终端自动换行会让重绘时的光标上移算错，旧内容越积越多。
+    """
+    limit = max(10, columns - 1) if columns else 0
+    if limit:
+        lines = [style.title(_clip(title, limit))]
+        lines.extend(style.dim(part) for part in _wrap(subtitle, limit))
+        lines.append("")
+    else:
+        lines = [style.title(title), style.dim(subtitle), ""]
+
     for index, item in enumerate(items):
         cursor = "❯" if index == selected else " "
-        line = f" {cursor} {item.label}"
-        if item.hint:
-            line = pad_to(line, HINT_COLUMN)
+        head = f" {cursor} {item.label}"
+        hint = item.hint
+        if hint and limit:
+            head = pad_to(head, HINT_COLUMN)
+            room = limit - display_width(head)
+            hint = _clip(hint, room) if room > 1 else ""
+        elif hint:
+            head = pad_to(head, HINT_COLUMN)
+        if limit:
+            head = _clip(head, limit)
         if index == selected:
-            line = style.title(line)
-        if item.hint:
-            line += style.dim(item.hint)
-        lines.append(line)
-    lines.extend(["", style.dim(" ↑↓ 选择 · Enter 确认 · q 退出")])
+            head = style.title(head)
+        if hint:
+            head += style.dim(hint)
+        lines.append(head)
+
+    footer = _clip(FOOTER, limit) if limit else FOOTER
+    lines.extend(["", style.dim(footer)])
     return lines
 
 
@@ -349,7 +415,14 @@ def choose(
     with raw_keys():
         try:
             while True:
-                lines = render_menu(selected, items, title=title, subtitle=subtitle)
+                # 每帧重新取宽度：中途拉宽 / 缩窄窗口也不会让自动换行破坏重绘
+                lines = render_menu(
+                    selected,
+                    items,
+                    title=title,
+                    subtitle=subtitle,
+                    columns=terminal_columns(),
+                )
                 _draw(lines, drawn)
                 drawn = len(lines)
 
@@ -409,21 +482,27 @@ def render_many(
     title: str,
     confirm_label: str = "确认开始",
     warn: bool = False,
+    columns: int | None = None,
 ) -> list[str]:
     """多选清单的渲染；非 TTY 不加色，方便测试与管道。"""
-    lines = [style.title(title), ""]
+    limit = max(10, columns - 1) if columns else 0
+
+    def fit(text: str) -> str:
+        return _clip(text, limit) if limit else text
+
+    lines = [style.title(fit(title)), ""]
     for index, text in enumerate(options):
         pointer = "❯" if index == cursor else " "
         box = "[x]" if index in chosen else "[ ]"
-        line = f" {pointer} {box} {text}"
+        line = fit(f" {pointer} {box} {text}")
         lines.append(style.ok(line) if index in chosen else line)
     pointer = "❯" if cursor == len(options) else " "
-    lines.append(style.accent(f" {pointer}   {confirm_label}"))
+    lines.append(style.accent(fit(f" {pointer}   {confirm_label}")))
     lines.append("")
     if warn:
-        lines.append(style.warn(" 至少选择一个（空格打勾，q 退出）"))
+        lines.append(style.warn(fit(" 至少选择一个（空格打勾，q 退出）")))
     else:
-        lines.append(style.dim(" ↑↓ 移动 · 空格 选择 / 取消 · Enter 确认 · q 退出"))
+        lines.append(style.dim(fit(" ↑↓ 移动 · 空格 选择 / 取消 · Enter 确认 · q 退出")))
     return lines
 
 
@@ -484,6 +563,7 @@ def choose_many(
                     title=title,
                     confirm_label=confirm_label,
                     warn=warn,
+                    columns=terminal_columns(),
                 )
                 _draw(lines, drawn)
                 drawn = len(lines)
@@ -1100,9 +1180,10 @@ def action_uninstall() -> None:
     print(style.dim("    uv tool uninstall chatsift"))
 
 
-def web_status_line() -> str:
-    """一行说明当前 Web 端口与来源，给设置页当副标题/提示。"""
-    return f"Web 端口：{web_port()}（{web_port_origin()}）"
+def web_status_line(*, origin: bool = False) -> str:
+    """一行说明当前 Web 端口；``origin`` 为真时附带配置来源。"""
+    value = f"Web 端口：{web_port()}"
+    return f"{value}（{web_port_origin()}）" if origin else value
 
 
 # 交互界面里后台跑的图谱服务；退出 sift 时一并停掉
@@ -1153,7 +1234,7 @@ def action_web_open() -> None:
 def action_web_port() -> None:
     """设置：改图谱网页端口，写进用户级 .env。"""
     print()
-    print(style.info(f"  当前：{web_status_line()}"))
+    print(style.info(f"  当前：{web_status_line(origin=True)}"))
     print(style.dim(f"  配置：{user_config_path()}"))
     if web_port_origin() == "环境变量":
         print(style.warn("  注意：当前值来自 shell 环境变量 SIFT_WEB_PORT，优先级高于配置文件；"))
