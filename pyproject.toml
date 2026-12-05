@@ -1,7 +1,34 @@
 [project]
 name = "chatsift"
 version = "0.1.0"
+description = "把每天和 AI 的对话沉淀成可检索的 Obsidian 知识库：hook 驱动、agent 自总结、LLM Wiki 编译。"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+authors = [{ name = "Leianhua", email = "bjfqdclf@icloud.com" }]
+keywords = [
+    "obsidian",
+    "llm-wiki",
+    "knowledge-base",
+    "claude-code",
+    "codex",
+    "opencode",
+    "gemini-cli",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Text Processing :: Markup",
+    "Topic :: Utilities",
+]
 dependencies = [
     "mcp>=2,<3",
     "pydantic>=2.14.3",
@@ -11,6 +38,12 @@ dependencies = [
 
 [project.scripts]
 sift = "chatsift.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/bjfqdclf/chatsift"
+Repository = "https://github.com/bjfqdclf/chatsift"
+Issues = "https://github.com/bjfqdclf/chatsift/issues"
+Changelog = "https://github.com/bjfqdclf/chatsift/releases"
 
 [build-system]
 requires = ["hatchling"]
@@ -22,5 +55,18 @@ packages = ["src/chatsift"]
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "ruff>=0.17,<0.19",
 ]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true

@@ -19,8 +19,8 @@ from chatsift.hook_setup import (
     _entry_has_sift,
 )
 from chatsift.mcp_install import (
-    AGENTS as MCP_AGENTS,
     AGENT_LABELS as MCP_LABELS,
+    AGENTS as MCP_AGENTS,
     SERVER_NAME as MCP_SERVER_NAME,
     config_path as mcp_config_path,
     configured_env,

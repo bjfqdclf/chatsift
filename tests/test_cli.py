@@ -1,7 +1,6 @@
 import json
 
 
-
 def test_setup_hooks_command_does_not_clobber_subcommand_name():
     """--command 曾把子命令名覆盖成 None，导致 `sift` 误判为无子命令而打印帮助。"""
     from chatsift.cli import build_parser

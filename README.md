@@ -6,16 +6,24 @@
 
 不扫盘、不读会话文件、不额外调用大模型 —— 借 agent 自己的 hook 与提示词，让 agent 自己总结，ChatSift 只负责落盘。
 
+[![CI](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml/badge.svg)](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
-![Schema](https://img.shields.io/badge/schema-2-informational)
-![Tests](https://img.shields.io/badge/tests-57%20passed-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 
-[为什么](#为什么) · [特性](#特性) · [工作原理](#工作原理) · [安装](#安装) · [快速开始](#快速开始) · [编译](#编译sift-compile) · [接入 agent](#接入-agentmcp) · [命令参考](#命令参考) · [输出格式](#输出格式) · [常见问题](#常见问题)
+[界面](#界面) · [为什么](#为什么) · [特性](#特性) · [工作原理](#工作原理) · [安装](#安装) · [快速开始](#快速开始) · [编译](#编译sift-compile) · [接入 agent](#接入-agentmcp) · [命令参考](#命令参考) · [输出格式](#输出格式) · [常见问题](#常见问题)
 
 </div>
 
 ---
+
+## 界面
+
+| 交互界面（`sift`） | Wiki 图谱（`sift wiki serve`） |
+| --- | --- |
+| [![交互界面](docs/images/tui.png)](docs/images/tui.png) | [![Wiki 图谱](docs/images/graph.png)](docs/images/graph.png) |
+
+菜单里的每一项都能用键盘上下选、回车执行；图谱是本地网页，零前端依赖，点节点就能读整页原文。
 
 ## 为什么
 
@@ -37,7 +45,7 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 - **提示词即 skill**：提示词按 `SKILL.md` + 片段组织，改一个板块只动一个文件，也能一键装进 agent 当斜杠命令用。
 - **配置幂等**：`setup-hooks` / `setup-skills` 自动合并进已有配置，不覆盖第三方 hook，写盘前备份。
 - **可补跑**：某天漏了或格式旧了，拿当天真实记录重跑即可，不需要重新对话。
-- **Wiki 也能给 agent 用**：`sift mcp install` 把 `SiftWiki/` 以只读 MCP 服务接进四个 agent，检索 / 读页 / 双链查询都在本机完成。
+- **Wiki 也能给 agent 用**：`sift mcp install` 把 `wiki/` 以只读 MCP 服务接进四个 agent，检索 / 读页 / 双链查询都在本机完成。
 
 ## 工作原理
 
@@ -76,9 +84,15 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 需要 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)（macOS：`brew install uv`）。
 
 ```bash
-git clone ssh://git@192.168.100.248:2224/fq_dev/chatsift.git
+git clone https://github.com/bjfqdclf/chatsift.git
 cd chatsift
 ./scripts/install.sh
+```
+
+不想 clone 也可以直接从仓库装：
+
+```bash
+uv tool install git+https://github.com/bjfqdclf/chatsift
 ```
 
 一行搞定：拉最新代码 → 装成全局命令 → 校验版本。之后再也不用记安装参数。
@@ -89,7 +103,7 @@ Already up to date.
 → uv tool install --force .
 Installed 1 executable: sift
 
-✅ sift 0.1.0 → 0.2.0
+✅ sift 0.1.0
    命令：/Users/you/.local/bin/sift
 
 下一步：
@@ -254,10 +268,10 @@ ChatSift · 筛知
  ❯ 一键总结             选 agent 和日期，总结后自动汇总并生成 Wiki 页面
    总结今天             直接调 agent 跑完并写入笔记，带进度
    按日期总结           补某一天漏掉的总结（同样直接跑）
-   汇总当天             把各 agent 的总结合并成 DailySiftWiki / DailySiftTODO
-   编译 Wiki            把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面
+   汇总当天             把各 agent 的总结合并成来源页与待办
+   编译 Wiki            把来源页编译成按概念组织的 wiki 页面
    生成提示词           只渲染提示词，自己粘贴给 agent
-   查看笔记             浏览 Daily/ 下的每日总结
+   查看笔记             浏览已落盘的每日总结
    打开 Wiki 图谱       后台起本地网页并自动打开浏览器
    解析笔记             还原成结构化数据（摘要 / JSON）
    设置                 笔记库路径、hook、skill、大模型接口、Web 端口、体检
@@ -268,13 +282,13 @@ ChatSift · 筛知
 
 | 菜单 | 实际做的事 |
 |------|-----------|
-| 一键总结 | 选 agent + 日期 → 逐个跑总结 → 自动汇总当天 → 自动编译 `SiftWiki/` |
+| 一键总结 | 选 agent + 日期 → 逐个跑总结 → 自动汇总当天 → 自动编译 `wiki/` |
 | 总结今天 | 选 agent → 读当天会话 → 调 agent 总结 → 写入笔记，全程显示进度 |
 | 按日期总结 | 同上，日期可选「今天 / 昨天 / 手动输入」 |
-| 汇总当天 | 选日期 → 合并多来源 → `DailySiftWiki/` + `DailySiftTODO/`，可接着编译 |
-| 编译 Wiki | 选日期 → 把 `DailySiftWiki/` 编译成 `SiftWiki/` 概念页 |
+| 汇总当天 | 选日期 → 合并多来源 → `wiki/sources/` + `raw/todo/`，可接着编译 |
+| 编译 Wiki | 选日期 → 把 `wiki/sources/` 编译成 `wiki/` 概念页 |
 | 生成提示词 | 选来源 + 日期 → 渲染提示词并复制到剪贴板（不调 agent） |
-| 查看笔记 | 列出 `Daily/` 下的笔记，选中后用 `$PAGER` / `less` 打开 |
+| 查看笔记 | 列出已落盘的每日总结，选中后用 `$PAGER` / `less` 打开 |
 | 打开 Wiki 图谱 | 后台启动 `sift wiki serve`（端口读 `SIFT_WEB_PORT`）并打开浏览器；再次选中只重新打开页面，不会重复起服务 |
 | 解析笔记 | 选中一篇 → 打印条目统计与待办，可选输出完整 JSON |
 | 设置 | 二级菜单：笔记库路径 / 配置 hook / 配置 skill / 大模型接口 / Web 端口 / 体检 |
@@ -348,10 +362,10 @@ uv tool uninstall chatsift
   ⠼ 合并中… 41s
 拆分 WIKI / TODO 两段，写盘…
 
-  Wiki：/path/to/vault/DailySiftWiki/2026-11-30.md
-  TODO：/path/to/vault/DailySiftTODO/2026-11-30.md
+  Wiki：<知识库>/wiki/sources/2026-11-30.md
+  TODO：<知识库>/raw/todo/2026-11-30.md
   来源：claude、codex、opencode
-接着编译进 SiftWiki 吗？ [Y/n]
+接着编译进 Wiki 吗？ [Y/n]
 ```
 
 ```text
@@ -361,7 +375,7 @@ uv tool uninstall chatsift
 已写入 3 页，索引已刷新
 
   页面：3
-    /path/to/vault/SiftWiki/skills/git-dual-push.md
+    <知识库>/wiki/skills/git-dual-push.md
 ```
 
 `Ctrl-C` 随时可中断；写盘是最后一步，中断时原文和已有页面都不会被改动。
@@ -428,10 +442,13 @@ sift summarize --source codex --no-write  # 只跑一遍不写盘，调提示词
 各 agent 的总结落盘后，用 `sift digest` 把它们合并成两份，存进两个文件夹：
 
 ```text
-$SIFT_VAULT/
-├── DailySiftWiki/2026-11-30.md     # 问答 / 知识点 / 技能 / 代码 / 决策
-└── DailySiftTODO/2026-11-30.md     # 今日完成 / 待办 / 未解决
+<知识库>/
+├── wiki/sources/2026-11-30.md     # 问答 / 知识点 / 技能 / 代码 / 决策
+└── raw/todo/2026-11-30.md         # 今日完成 / 待办 / 未解决
 ```
+
+> 下面用 `<知识库>` 指 `$SIFT_HOME/chatsift-knowledge/`；旧布局（只配了 `SIFT_VAULT`）
+> 则是 Obsidian 库根，文件名仍是 `DailySiftWiki/`、`DailySiftTODO/`、`SiftWiki/`。
 
 ```bash
 sift digest --date 2026-11-30           # 合并当天所有来源
@@ -449,9 +466,9 @@ sift digest --date 2026-11-30 --force   # 输入没变也强制重跑
 汇总还是按天切，`sift compile` 把当天的知识条目编译成按概念组织的页面：
 
 ```text
-$SIFT_VAULT/
-├── DailySiftWiki/2026-11-30.md          # 输入：按天切的条目
-└── SiftWiki/                            # 输出：按主题切
+<知识库>/
+├── wiki/sources/2026-11-30.md           # 输入：按天切的条目
+└── wiki/                                # 输出：按主题切
     ├── concepts/chatsift-hook-driven-summary.md
     ├── entities/anthropic.md
     ├── skills/git-dual-push.md
@@ -483,8 +500,8 @@ sift pipeline --date 2026-11-30 --skip-digest   # 只编译
 - 输出是 JSON：整页重写的文件内容 + 一行变更日志，程序校验路径与 frontmatter 后写盘；
 - 页面只能落在 `concepts/`、`entities/`、`skills/`、`synthesis/`，`..`、绝对路径、超大页面一律拒绝；
 - 拿不准建哪种页时：能抽象复用 → 概念；指向具体对象 → 实体；能照着做 → 流程；跨来源结论 → 合成；
-- 覆盖前把旧版本备份到 `SiftWiki/.backups/<时间戳>/`，只保留最近 20 份；
-- 输入没变时跳过（`SiftWiki/.state.json` 记 hash），`--force` 可强制重跑；
+- 覆盖前把旧版本备份到 `wiki/.backups/<时间戳>/`，只保留最近 20 份；
+- 输入没变时跳过（`wiki/.state.json` 记 hash），`--force` 可强制重跑；
 - 现有页面清单超过 200 页时按当天标签 / 标题相关度截断，页数少时行为不变。
 
 ## 摄入 raw/（sift ingest）
@@ -523,7 +540,7 @@ sift wiki lint --strict     # 有警告也返回非零退出码
 
 ## 接入 agent（MCP）
 
-`SiftWiki/` 编译页可以只读地暴露成 MCP 服务 `chatsift-wiki`，Claude Code、Codex、OpenCode、Gemini CLI 都能直接检索：
+`wiki/` 编译页可以只读地暴露成 MCP 服务 `chatsift-wiki`，Claude Code、Codex、OpenCode、Gemini CLI 都能直接检索：
 
 ```bash
 sift mcp install                 # 合并进四家的 MCP 配置（写前备份）
@@ -554,7 +571,7 @@ HTTP 默认只绑 `127.0.0.1`：服务只读但没有鉴权，不要直接暴露
 
 ## 可视化 Wiki
 
-`SiftWiki/` 提供两种看法：库内一张 Obsidian / GitHub 直接渲染的结构图，库外一个可搜索、可点开的交互式网页。两者共用同一套关系数据，不调模型、不引入向量库。
+`wiki/` 提供两种看法：库内一张 Obsidian / GitHub 直接渲染的结构图，库外一个可搜索、可点开的交互式网页。两者共用同一套关系数据，不调模型、不引入向量库。
 
 ### 先补「边」
 
@@ -664,7 +681,7 @@ projects:
 | `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
 | `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `DailySiftWiki/` + `DailySiftTODO/` |
-| `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `DailySiftWiki/` 编译成 `SiftWiki/` 知识页 |
+| `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `wiki/sources/` 编译成 `wiki/` 知识页 |
 | `sift ingest [<路径> ...] [--force] [--dry-run] [--json]` | 把 `raw/` 里的 Markdown 摄入成 `wiki/` 页面 |
 | `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile]` | 一条龙：汇总 + 编译 |
 | `sift mcp install [--agent <名>] [--transport stdio\|http] [--url] [--dry-run] [--remove]` | 把 `chatsift-wiki` MCP 服务注册进各 agent（写前备份） |
@@ -797,7 +814,7 @@ src/chatsift/
 - [x] `sift summarize`：终端里直接调 agent 跑完并写笔记（带进度）
 - [x] 笔记按日期分文件夹（`Daily/<日期>/<来源>.md`）+ `sift migrate` 迁移旧布局
 - [x] OpenAI 兼容模型配置：地址 / Key / 自动拉取模型列表并选择 / 保存后测试连接
-- [x] `sift mcp`：把 `SiftWiki/` 以只读 MCP 服务接入 Claude Code / Codex / OpenCode / Gemini
+- [x] `sift mcp`：把 `wiki/` 以只读 MCP 服务接入 Claude Code / Codex / OpenCode / Gemini
 - [x] 标准 LLM Wiki 布局：`raw/` → `wiki/`（concepts / entities / skills / synthesis）+ `outputs/`
 - [x] `sift ingest`：把 `raw/` 的 Markdown 摄入成 wiki 页面
 - [x] `sift wiki lint`：静态检查并输出 `outputs/lint.md`
@@ -872,8 +889,8 @@ Gemini 的 hook 超时单位是毫秒，默认给了 60 秒。若 CLI 本身报�
 
 ## 文档
 
-更细的设计文档（架构、数据源调研、决策记录、开发日志）放在 Obsidian 库里，入口是 `<SIFT_VAULT>/00-项目总览.md`。
+更细的设计文档（架构、数据源调研、决策记录、开发日志）是作者自己的 Obsidian 笔记，不随仓库发布；仓库内的 `README.md` 与各模块 docstring 是公开契约。
 
 ## License
 
-尚未指定开源许可证。如果要公开发布，建议补一个（例如 MIT）。
+[MIT](LICENSE) © 2026 Leianhua

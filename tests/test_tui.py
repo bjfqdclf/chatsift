@@ -728,7 +728,7 @@ def test_render_menu_aligns_custom_items():
         tui.Item("b", "很长很长的标签名字", "提示二"),
     )
     lines = tui.render_menu(0, items)
-    widths = {tui.display_width(line[: -len(item.hint)]) for line, item in zip(lines[3:], items)}
+    widths = {tui.display_width(line[: -len(item.hint)]) for line, item in zip(lines[3:], items, strict=False)}
     assert widths == {tui.HINT_COLUMN}
 
 

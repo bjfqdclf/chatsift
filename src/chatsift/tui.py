@@ -18,11 +18,10 @@ import unicodedata
 import webbrowser
 from dataclasses import dataclass
 from datetime import date, timedelta
-from threading import Event
 from pathlib import Path
+from threading import Event
 
-from chatsift import api, digest, status, style, summarize, wiki_view
-from chatsift import compile as wiki_compile
+from chatsift import api, compile as wiki_compile, digest, status, style, summarize, wiki_view
 from chatsift.config import (
     knowledge_mode,
     set_api_config,
@@ -88,10 +87,10 @@ MENU: tuple[Item, ...] = (
     Item("summarize_all", "一键总结", "选 agent 和日期，总结后自动汇总并生成 Wiki 页面"),
     Item("summarize", "总结今天", "直接调 agent 跑完并写入笔记，带进度"),
     Item("summarize_date", "按日期总结", "补某一天漏掉的总结（同样直接跑）"),
-    Item("digest", "汇总当天", "把各 agent 的总结合并成 DailySiftWiki / DailySiftTODO"),
-    Item("compile", "编译 Wiki", "把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面"),
+    Item("digest", "汇总当天", "把各 agent 的总结合并成来源页与待办"),
+    Item("compile", "编译 Wiki", "把来源页编译成按概念组织的 wiki 页面"),
     Item("prompt", "生成提示词", "只渲染提示词，自己粘贴给 agent"),
-    Item("browse", "查看笔记", "浏览 Daily/ 下的每日总结"),
+    Item("browse", "查看笔记", "浏览已落盘的每日总结"),
     Item("web", "打开 Wiki 图谱", "后台起本地网页并自动打开浏览器"),
     Item("parse", "解析笔记", "还原成结构化数据（摘要 / JSON）"),
     Item("settings", "设置", "笔记库路径、hook、skill、大模型接口、Web 端口、体检"),
@@ -902,7 +901,7 @@ def action_digest() -> None:
     day_iso = pick_date()
     if not day_iso:
         return
-    if run_digest(day_iso) == "ok" and confirm("接着编译进 SiftWiki 吗？", default=True):
+    if run_digest(day_iso) == "ok" and confirm("接着编译进 Wiki 吗？", default=True):
         run_compile(day_iso)
 
 
@@ -947,7 +946,7 @@ def note_choices(notes: list[Path]) -> list[str]:
     width = max((display_width(label) for label in labels), default=0) + 4
     return [
         f"{pad_to(label, width)}{p.stat().st_size // 1024 or 1} KB"
-        for label, p in zip(labels, limited)
+        for label, p in zip(labels, limited, strict=True)
     ]
 
 

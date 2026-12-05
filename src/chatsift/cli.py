@@ -3,8 +3,8 @@
 import argparse
 import json
 import sys
-from importlib.metadata import PackageNotFoundError, version
 from datetime import date, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -55,8 +55,10 @@ def today_shanghai() -> str:
 def valid_date(value: str) -> str:
     try:
         date.fromisoformat(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"日期格式应为 YYYY-MM-DD，收到：{value}")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"日期格式应为 YYYY-MM-DD，收到：{value}"
+        ) from exc
     return value
 
 
@@ -599,7 +601,7 @@ def cmd_init(args: argparse.Namespace) -> None:
             dry_run=args.dry_run,
         )
     except ValueError as exc:
-        raise SystemExit(str(exc))
+        raise SystemExit(str(exc)) from exc
 
     plan = result.plan
     prefix = "将创建" if args.dry_run else "已创建"
