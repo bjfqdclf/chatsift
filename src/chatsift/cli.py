@@ -8,7 +8,15 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import api, compile as wiki_compile, digest, status, style, summarize
+from chatsift import (
+    api,
+    compile as wiki_compile,
+    digest,
+    status,
+    style,
+    summarize,
+    wiki_link,
+)
 from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
 from chatsift.hook import (
     extract_summary,
@@ -113,6 +121,44 @@ def cmd_setup_hooks(args: argparse.Namespace) -> None:
 
     if not args.dry_run and not args.remove and "codex" in agents:
         print(style.dim("提示：Codex 需在下次启动 `codex` 时于 /hooks 界面信任 sift hook，否则不会执行。"))
+
+
+def cmd_wiki_link(args: argparse.Namespace) -> None:
+    """刷新 SiftWiki 页面的「相关页面」块。"""
+    result = wiki_link.refresh(dry_run=args.dry_run, remove=args.remove)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "changed": result.changed,
+                    "unchanged": result.unchanged,
+                    "skipped": result.skipped,
+                    "dry_run": result.dry_run,
+                    "remove": result.remove,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    verb = "将移除" if result.remove else "将更新"
+    if args.dry_run:
+        print(style.info(f"[dry-run] {verb} {len(result.changed)} 页的相关页面"))
+    elif result.changed:
+        print(style.ok(f"{'移除' if result.remove else '更新'} {len(result.changed)} 页的相关页面"))
+    else:
+        print(style.dim("相关页面没有变化"))
+
+    for relative in result.changed:
+        print(style.info(f"  {relative}"))
+    if result.unchanged:
+        print(style.dim(f"未变：{result.unchanged} 页"))
+    if result.skipped:
+        print(style.warn(f"跳过：{len(result.skipped)} 页有手工「相关页面」小节"))
+        for relative in result.skipped:
+            print(style.dim(f"  {relative}"))
 
 
 def cmd_skills_list(args: argparse.Namespace) -> None:
@@ -713,6 +759,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pipeline.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_pipeline.set_defaults(func=cmd_pipeline)
+
+    p_wiki = subparsers.add_parser("wiki", help="维护 / 可视化 SiftWiki")
+    p_wiki.set_defaults(func=cmd_wiki_link, dry_run=False, remove=False, json=False)
+    wiki_sub = p_wiki.add_subparsers(dest="action")
+    p_wiki_link = wiki_sub.add_parser(
+        "link", help="按共享标签 / 双链 / 同来源自动补「相关页面」（写前备份）"
+    )
+    p_wiki_link.add_argument("--dry-run", action="store_true", help="只报告将改哪些页，不写盘")
+    p_wiki_link.add_argument("--remove", action="store_true", help="移除自动写入的关系块")
+    p_wiki_link.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    p_wiki_link.set_defaults(func=cmd_wiki_link)
 
     p_skills = subparsers.add_parser("skills", help="查看内置 skill")
     skills_sub = p_skills.add_subparsers(dest="action", required=True)

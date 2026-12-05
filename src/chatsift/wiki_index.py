@@ -165,6 +165,12 @@ def _bigrams(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(grams))
 
 
+def wikilinks(text: str) -> tuple[str, ...]:
+    """提取 ``[[目标]]`` / ``[[目标|别名]]`` / ``[[目标#标题]]`` 里的目标，去重保序。"""
+    targets = (match.group(1).strip() for match in _WIKILINK_RE.finditer(text))
+    return tuple(dict.fromkeys(target for target in targets if target))
+
+
 def _snippet(body: str, needles: list[str], width: int = MAX_SNIPPET_WIDTH) -> str:
     """取命中位置前后一段，避免把整页塞给模型。"""
     flat = re.sub(r"\s+", " ", body).strip()
@@ -253,9 +259,7 @@ class WikiIndex:
         meta, body = parse_frontmatter(text)
         kind = _norm_kind(meta.get("type")) or "other"
         title = str(meta.get("title") or Path(relative).stem).strip()
-        links = tuple(
-            dict.fromkeys(match.group(1).strip() for match in _WIKILINK_RE.finditer(text))
-        )
+        links = wikilinks(text)
         return Page(
             relative=relative,
             title=title,

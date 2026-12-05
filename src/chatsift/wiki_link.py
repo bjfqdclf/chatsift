@@ -1,0 +1,268 @@
+"""自动维护 SiftWiki 页面的「相关页面」块。
+
+关系来源全部可解释，不调模型：
+
+- 显式 ``[[双链]]``（出链或反链）：权重 6；
+- 共享标签：每个标签权重 3；
+- 同一天沉淀（``sources`` 交集）：权重 2，只作加分，单独不够入选。
+
+写入只动带标记的块，正文与手工写的 ``## 相关页面`` 一律不碰::
+
+    ## 相关页面
+
+    <!-- sift:related:start -->
+    - [[concepts/x|标题]] — 共享标签：git
+    <!-- sift:related:end -->
+
+幂等：第二次跑没有变化就不写盘。覆盖前把旧文件备份到
+``SiftWiki/.backups/<时间戳>/``，只保留最近 20 份（与 ``compile`` 一致）。
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from chatsift.vault import append_compiled_log
+from chatsift.wiki_index import Page, WikiIndex, wikilinks
+
+RELATED_HEADING = "## 相关页面"
+BLOCK_START = "<!-- sift:related:start -->"
+BLOCK_END = "<!-- sift:related:end -->"
+
+MAX_RELATED = 5
+MIN_SCORE = 3
+SCORE_LINK = 6
+SCORE_TAG = 3
+SCORE_SOURCE = 2
+MAX_BACKUPS = 20
+
+_MANAGED_RE = re.compile(
+    r"(?:\n+##[ \t]*相关页面[ \t]*\n+)?"
+    r"<!--\s*sift:related:start\s*-->.*?<!--\s*sift:related:end\s*-->\s*",
+    re.DOTALL,
+)
+_HEADING_RE = re.compile(r"^##[ \t]*相关页面[ \t]*$", re.MULTILINE)
+
+
+# ---------------------------------------------------------------------------
+# 关系计算
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Relation:
+    """一条相关页面候选。"""
+
+    page: Page
+    score: int
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LinkResult:
+    """一次刷新结果。"""
+
+    changed: list[str] = field(default_factory=list)
+    unchanged: int = 0
+    skipped: list[str] = field(default_factory=list)
+    dry_run: bool = False
+    remove: bool = False
+
+
+def _tag_map(tags: tuple[str, ...]) -> dict[str, str]:
+    """归一化标签 -> 原样写法。"""
+    return {tag.lstrip("#").strip().lower(): tag.lstrip("#").strip() for tag in tags if tag.strip()}
+
+
+def _explicit_links(pages: list[Page], index: WikiIndex) -> dict[str, set[str]]:
+    """解析正文（去掉自动块）里的双链，得到页 -> 目标页集合。"""
+    outgoing: dict[str, set[str]] = {}
+    for page in pages:
+        text = _MANAGED_RE.sub("", page.text)
+        targets: set[str] = set()
+        for link in wikilinks(text):
+            target = index.get(link)
+            if target is not None and target.relative != page.relative:
+                targets.add(target.relative)
+        outgoing[page.relative] = targets
+    return outgoing
+
+
+def build_relations(index: WikiIndex | None = None) -> dict[str, list[Relation]]:
+    """算出每页的相关页面，按分数从高到低，最多 ``MAX_RELATED`` 条。"""
+    idx = index if index is not None else WikiIndex()
+    pages = idx.pages()
+    outgoing = _explicit_links(pages, idx)
+    incoming: dict[str, set[str]] = defaultdict(set)
+    for source, targets in outgoing.items():
+        for target in targets:
+            incoming[target].add(source)
+
+    result: dict[str, list[Relation]] = {}
+    for page in pages:
+        page_tags = _tag_map(page.tags)
+        page_sources = set(page.sources)
+        candidates: list[Relation] = []
+
+        for other in pages:
+            if other.relative == page.relative:
+                continue
+            other_tags = _tag_map(other.tags)
+            shared_keys = sorted(set(page_tags) & set(other_tags))
+            shared_tags = [other_tags[key] for key in shared_keys]
+            same_sources = sorted(page_sources & set(other.sources))
+            linked = other.relative in outgoing[page.relative] or page.relative in outgoing[other.relative]
+
+            score = 0
+            reasons: list[str] = []
+            if linked:
+                score += SCORE_LINK
+                reasons.append("互链")
+            if shared_tags:
+                score += SCORE_TAG * len(shared_tags)
+                reasons.append("共享标签：" + "、".join(shared_tags))
+            if same_sources:
+                score += SCORE_SOURCE
+                shown = "、".join(same_sources[:2])
+                reasons.append(f"同来自 {shown}" + (" 等" if len(same_sources) > 2 else ""))
+
+            if score < MIN_SCORE:
+                continue
+            candidates.append(Relation(page=other, score=score, reasons=tuple(reasons)))
+
+        candidates.sort(key=lambda item: (-item.score, item.page.relative))
+        if candidates:
+            result[page.relative] = candidates[:MAX_RELATED]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 文本改写
+# ---------------------------------------------------------------------------
+
+
+def _link_target(page: Page) -> str:
+    return page.relative[: -len(".md")] if page.relative.endswith(".md") else page.relative
+
+
+def render_block(relations: list[Relation]) -> str:
+    """渲染标记块（不含标题）。"""
+    lines = [BLOCK_START]
+    for relation in relations:
+        reason = " · ".join(relation.reasons)
+        lines.append(f"- [[{_link_target(relation.page)}|{relation.page.title}]] — {reason}")
+    lines.append(BLOCK_END)
+    return "\n".join(lines)
+
+
+def apply_relations(
+    text: str,
+    relations: list[Relation],
+    *,
+    remove: bool = False,
+) -> tuple[str, str]:
+    """把相关页面块写进页面文本。
+
+    返回 ``(新文本, 状态)``，状态是 ``updated`` / ``unchanged`` / ``manual``。
+    页面已有手工写的 ``## 相关页面`` 而没有标记块时返回 ``manual``，原样不动。
+    """
+    stripped, count = _MANAGED_RE.subn("", text)
+    if count == 0:
+        if _HEADING_RE.search(text) or BLOCK_START in text:
+            return text, "manual"
+        stripped = text
+
+    base = stripped.rstrip()
+    if remove or not relations:
+        new_text = base + "\n" if base else ""
+    else:
+        block = render_block(relations)
+        new_text = f"{base}\n\n{RELATED_HEADING}\n\n{block}\n" if base else f"{RELATED_HEADING}\n\n{block}\n"
+    return new_text, "updated" if new_text != text else "unchanged"
+
+
+# ---------------------------------------------------------------------------
+# 备份
+# ---------------------------------------------------------------------------
+
+
+def _backup(root: Path, relatives: list[str], stamp: str) -> list[Path]:
+    backups: list[Path] = []
+    for relative in relatives:
+        source = root / relative
+        if not source.is_file():
+            continue
+        target = root / ".backups" / stamp / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        backups.append(target)
+    return backups
+
+
+def _prune_backups(root: Path, keep: int = MAX_BACKUPS) -> None:
+    folder = root / ".backups"
+    if not folder.is_dir():
+        return
+    stamps = sorted(path for path in folder.iterdir() if path.is_dir())
+    for old in stamps[:-keep]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+
+def refresh(
+    root: Path | None = None,
+    *,
+    dry_run: bool = False,
+    remove: bool = False,
+) -> LinkResult:
+    """刷新全部页面的相关页面块。"""
+    index = WikiIndex(root)
+    base = index.root
+    relations = build_relations(index)
+
+    changes: list[tuple[str, str]] = []
+    unchanged = 0
+    skipped: list[str] = []
+    for page in index.pages():
+        new_text, status = apply_relations(
+            page.text, relations.get(page.relative, []), remove=remove
+        )
+        if status == "manual":
+            skipped.append(page.relative)
+            continue
+        if status == "unchanged":
+            unchanged += 1
+            continue
+        changes.append((page.relative, new_text))
+
+    result = LinkResult(
+        changed=[relative for relative, _ in changes],
+        unchanged=unchanged,
+        skipped=skipped,
+        dry_run=dry_run,
+        remove=remove,
+    )
+    if not changes or dry_run:
+        return result
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    _backup(base, [relative for relative, _ in changes], stamp)
+    for relative, new_text in changes:
+        (base / relative).write_text(new_text, encoding="utf-8")
+    _prune_backups(base)
+
+    action = "移除" if remove else "更新"
+    append_compiled_log(
+        f"- {datetime.now():%Y-%m-%d %H:%M} · link · {action} {len(changes)} 页的相关页面",
+        root=base.parent,
+    )
+    return result
