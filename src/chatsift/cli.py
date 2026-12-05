@@ -21,7 +21,7 @@ from chatsift import (
     wiki_map,
     wiki_view,
 )
-from chatsift.config import clear_api_config, set_api_config, user_config_path
+from chatsift.config import clear_api_config, set_api_config, user_config_path, web_port
 from chatsift.hook import (
     extract_summary,
     is_internal_run,
@@ -221,8 +221,9 @@ def cmd_wiki_lint(args: argparse.Namespace) -> None:
 
 def cmd_wiki_serve(args: argparse.Namespace) -> None:
     """启动本地交互式图谱。"""
+    port = args.port if args.port is not None else web_port()
     try:
-        wiki_view.serve(host=args.host, port=args.port, open_browser=not args.no_open)
+        wiki_view.serve(host=args.host, port=port, open_browser=not args.no_open)
     except OSError as exc:
         raise SystemExit(f"无法启动图谱服务：{exc}") from exc
 
@@ -963,7 +964,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wiki_serve = wiki_sub.add_parser("serve", help="启动交互式图谱（本地网页，只读）")
     p_wiki_serve.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
-    p_wiki_serve.add_argument("--port", type=int, default=8766, help="监听端口，默认 8766，被占用自动后移")
+    p_wiki_serve.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="监听端口，默认读 SIFT_WEB_PORT（8766），被占用自动后移",
+    )
     p_wiki_serve.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
     p_wiki_serve.set_defaults(func=cmd_wiki_serve)
 

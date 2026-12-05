@@ -547,3 +547,29 @@ def test_init_without_home_exits_with_hint(monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         args.func(args)
     assert "home" in str(excinfo.value)
+
+
+def test_wiki_serve_uses_configured_port(monkeypatch):
+    from chatsift import cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "web_port", lambda: 9111)
+    monkeypatch.setattr(cli.wiki_view, "serve", lambda **kwargs: seen.update(kwargs))
+
+    args = cli.build_parser().parse_args(["wiki", "serve", "--no-open"])
+    args.func(args)
+
+    assert seen == {"host": "127.0.0.1", "port": 9111, "open_browser": False}
+
+
+def test_wiki_serve_explicit_port_wins(monkeypatch):
+    from chatsift import cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "web_port", lambda: 9111)
+    monkeypatch.setattr(cli.wiki_view, "serve", lambda **kwargs: seen.update(kwargs))
+
+    args = cli.build_parser().parse_args(["wiki", "serve", "--port", "9222"])
+    args.func(args)
+
+    assert seen["port"] == 9222

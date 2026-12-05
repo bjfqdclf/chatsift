@@ -15,6 +15,13 @@ def _index(key: str) -> int:
     return next(i for i, item in enumerate(tui.MENU) if item.key == key)
 
 
+@pytest.fixture
+def cfg_env(tmp_path, monkeypatch):
+    """把用户级配置指到临时目录，并清掉端口环境变量。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SIFT_WEB_PORT", raising=False)
+
+
 def test_render_menu_marks_only_selected_item():
     lines = tui.render_menu(_index("parse"))
     marked = [line for line in lines if line.startswith(" ❯")]
@@ -173,7 +180,8 @@ def test_main_menu_no_longer_holds_setup_or_doctor():
 
 
 @pytest.mark.parametrize(
-    "key", ["summarize", "summarize_date", "prompt", "browse", "parse", "settings"]
+    "key",
+    ["summarize", "summarize_date", "prompt", "browse", "web", "parse", "settings"],
 )
 def test_menu_keys_are_unique_and_known(key):
     assert [item.key for item in tui.MENU].count(key) == 1
@@ -1203,3 +1211,116 @@ def test_pick_agent_multiselect(monkeypatch):
 
     monkeypatch.setattr(tui, "choose_many", lambda options, title, **k: None)
     assert tui.pick_agent() is None
+
+
+class _FakeThread:
+    def __init__(self) -> None:
+        self.alive = True
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+
+class _FakeWeb:
+    """替身：记录是否被停止，url / 端口与真实 RunningServer 一致。"""
+
+    def __init__(self, port: int = 9000) -> None:
+        self.thread = _FakeThread()
+        self.url = f"http://127.0.0.1:{port}/"
+        self.server = type("Server", (), {"server_address": ("127.0.0.1", port)})()
+        self.stopped = False
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.thread.alive = False
+
+
+def test_action_web_open_starts_once_then_reuses(tmp_path, monkeypatch, capsys):
+    page = tmp_path / "concepts" / "a.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("---\ntitle: A\n---\n", encoding="utf-8")
+
+    started: list[int] = []
+    fake = _FakeWeb()
+    tui.stop_web()
+    monkeypatch.setattr(tui, "compiled_dir", lambda: tmp_path)
+    monkeypatch.setattr(tui, "web_port", lambda: 9000)
+    monkeypatch.setattr(
+        tui.wiki_view, "start_background", lambda **kwargs: started.append(kwargs["port"]) or fake
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(tui.webbrowser, "open", lambda url: opened.append(url) or True)
+
+    tui.action_web_open()
+    tui.action_web_open()
+    out = capsys.readouterr().out
+    tui.stop_web()
+
+    assert started == [9000]  # 第二次复用，不再起新服务
+    assert opened == [fake.url, fake.url]
+    assert fake.stopped is True
+    assert "服务已在运行" in out
+
+
+def test_action_web_open_warns_when_wiki_is_empty(tmp_path, monkeypatch, capsys):
+    tui.stop_web()
+    monkeypatch.setattr(tui, "compiled_dir", lambda: tmp_path)
+    started: list[int] = []
+    monkeypatch.setattr(tui.wiki_view, "start_background", lambda **kwargs: started.append(1))
+
+    tui.action_web_open()
+
+    assert started == []
+    assert "还没有页面" in capsys.readouterr().out
+
+
+def test_action_web_open_reports_start_failure(tmp_path, monkeypatch, capsys):
+    page = tmp_path / "concepts" / "a.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("x", encoding="utf-8")
+    tui.stop_web()
+    monkeypatch.setattr(tui, "compiled_dir", lambda: tmp_path)
+
+    def boom(**kwargs):
+        raise OSError("端口被占用")
+
+    monkeypatch.setattr(tui.wiki_view, "start_background", boom)
+
+    tui.action_web_open()
+
+    assert "启动失败" in capsys.readouterr().out
+
+
+def test_action_web_port_writes_valid_value(cfg_env, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "8899")
+
+    tui.action_web_port()
+
+    from chatsift import config
+
+    assert config.web_port() == 8899
+    assert "已写入" in capsys.readouterr().out
+
+
+def test_action_web_port_rejects_junk_without_writing(cfg_env, monkeypatch, capsys):
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "abc")
+
+    tui.action_web_port()
+
+    from chatsift import config
+
+    assert not config.user_config_path().exists()
+    assert "1–65535" in capsys.readouterr().out
+
+
+def test_action_web_port_stops_running_server(cfg_env, monkeypatch, capsys):
+    fake = _FakeWeb()
+    tui.stop_web()
+    monkeypatch.setattr(tui, "_WEB", fake)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "8899")
+
+    tui.action_web_port()
+
+    assert fake.stopped is True
+    assert tui._WEB is None
+    assert "新端口" in capsys.readouterr().out

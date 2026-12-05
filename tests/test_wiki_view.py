@@ -166,3 +166,17 @@ def test_create_server_falls_back_when_port_busy(tmp_path):
             second.server_close()
     finally:
         first.server_close()
+
+
+def test_start_background_serves_then_stops(tmp_path):
+    handle = wiki_view.start_background(WikiIndex(_wiki(tmp_path)), port=0)
+    try:
+        assert handle.url.startswith("http://127.0.0.1:")
+        status, body = _get(handle.url + "api/graph")
+        assert status == 200
+        assert json.loads(body)["stats"]["edges"] == 2
+    finally:
+        handle.stop()
+        handle.thread.join(timeout=5)
+
+    assert handle.thread.is_alive() is False

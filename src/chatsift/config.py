@@ -222,6 +222,43 @@ def set_home_path(path: str | Path) -> Path:
     return update_env({"SIFT_HOME": str(target)}, remove=("SIFT_VAULT",))
 
 
+# 交互式图谱（sift wiki serve / 交互界面「打开 Wiki 图谱」）的默认端口
+WEB_PORT_ENV = "SIFT_WEB_PORT"
+WEB_PORT_DEFAULT = 8766
+
+# 图谱服务只在本机用，端口被占用时 create_server 会往后找 PORT_SPAN 个
+PORT_MIN = 1
+PORT_MAX = 65535
+
+
+def web_port() -> int:
+    """图谱网页端口：读 ``SIFT_WEB_PORT``，没配或非法就回退 8766。"""
+    raw = os.getenv(WEB_PORT_ENV, "").strip()
+    if not raw:
+        return WEB_PORT_DEFAULT
+    try:
+        port = int(raw)
+    except ValueError:
+        return WEB_PORT_DEFAULT
+    return port if PORT_MIN <= port <= PORT_MAX else WEB_PORT_DEFAULT
+
+
+def web_port_origin() -> str:
+    """端口配置从哪儿来：环境变量 / 某个 .env / 未设置。"""
+    return _env_origin(WEB_PORT_ENV)
+
+
+def set_web_port(port: int) -> Path:
+    """保存图谱网页端口到用户级 .env；非法端口直接拒绝。"""
+    try:
+        value = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("端口必须是整数") from exc
+    if not PORT_MIN <= value <= PORT_MAX:
+        raise ValueError(f"端口要在 {PORT_MIN}–{PORT_MAX} 之间")
+    return update_env({WEB_PORT_ENV: str(value)})
+
+
 # OpenAI 兼容接口的三项配置：地址 / Key / 模型。
 API_BASE_URL_ENV = "SIFT_API_BASE_URL"
 API_KEY_ENV = "SIFT_API_KEY"

@@ -15,21 +15,25 @@ import shutil
 import subprocess
 import sys
 import unicodedata
+import webbrowser
 from dataclasses import dataclass
 from datetime import date, timedelta
 from threading import Event
 from pathlib import Path
 
-from chatsift import api, digest, status, style, summarize
+from chatsift import api, digest, status, style, summarize, wiki_view
 from chatsift import compile as wiki_compile
 from chatsift.config import (
     knowledge_mode,
     set_api_config,
     set_vault_path,
+    set_web_port,
     update_env,
     user_config_path,
     vault_origin,
     vault_path,
+    web_port,
+    web_port_origin,
 )
 from chatsift.hook import today
 from chatsift.hook_setup import configure, resolve_sift_command
@@ -43,7 +47,7 @@ from chatsift.skills import (
     install,
     render_body,
 )
-from chatsift.vault import iter_notes, note_label
+from chatsift.vault import compiled_dir, iter_notes, note_label
 
 DEFAULT_SKILL = "sift-daily-summary"
 
@@ -88,8 +92,9 @@ MENU: tuple[Item, ...] = (
     Item("compile", "编译 Wiki", "把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面"),
     Item("prompt", "生成提示词", "只渲染提示词，自己粘贴给 agent"),
     Item("browse", "查看笔记", "浏览 Daily/ 下的每日总结"),
+    Item("web", "打开 Wiki 图谱", "后台起本地网页并自动打开浏览器"),
     Item("parse", "解析笔记", "还原成结构化数据（摘要 / JSON）"),
-    Item("settings", "设置", "笔记库路径、hook、skill、大模型接口、体检"),
+    Item("settings", "设置", "笔记库路径、hook、skill、大模型接口、Web 端口、体检"),
     Item("quit", "退出", ""),
 )
 
@@ -99,6 +104,7 @@ SETTINGS_MENU: tuple[Item, ...] = (
     Item("hook", "配置 hook", "让总结自动落盘：安装 / 移除 / 预览"),
     Item("skill", "配置 skill", "装提示词：安装 / 移除 / 预览"),
     Item("model", "大模型接口", "OpenAI 兼容：自动拉模型列表并选一个"),
+    Item("web", "Web 端口", "图谱网页端口，写进 ~/.config/chatsift/.env"),
     Item("doctor", "体检", "库目录、agent、hook、skill 的当前状态"),
     Item("uninstall", "卸载 sift", "移除 hook 与 skill，笔记和配置都保留"),
     Item("back", "返回", "回到主菜单"),
@@ -1094,11 +1100,95 @@ def action_uninstall() -> None:
     print(style.dim("    uv tool uninstall chatsift"))
 
 
+def web_status_line() -> str:
+    """一行说明当前 Web 端口与来源，给设置页当副标题/提示。"""
+    return f"Web 端口：{web_port()}（{web_port_origin()}）"
+
+
+# 交互界面里后台跑的图谱服务；退出 sift 时一并停掉
+_WEB: wiki_view.RunningServer | None = None
+
+
+def stop_web() -> None:
+    """停掉后台图谱服务（没启动过就是空操作）。"""
+    global _WEB
+    if _WEB is not None:
+        _WEB.stop()
+        _WEB = None
+
+
+def action_web_open() -> None:
+    """主菜单：后台起服务并打开浏览器，重复点不会重复起。"""
+    global _WEB
+    print()
+    try:
+        wiki = compiled_dir()
+    except SystemExit as exc:
+        print(style.warn(f"  {exc}"))
+        return
+
+    if not wiki.is_dir() or not any(wiki.rglob("*.md")):
+        print(style.warn(f"  {wiki} 里还没有页面，先编译一次再看图谱。"))
+        return
+
+    if _WEB is not None and _WEB.thread.is_alive():
+        print(style.info(f"  服务已在运行：{_WEB.url}"))
+    else:
+        try:
+            _WEB = wiki_view.start_background(port=web_port())
+        except OSError as exc:
+            print(style.error(f"  启动失败：{exc}"))
+            return
+        print(style.ok(f"  已启动：{_WEB.url}"))
+        actual = _WEB.server.server_address[1]
+        hint = f"  端口 {actual}（配置值 {web_port()}，被占用会自动后移）"
+        print(style.dim(hint))
+
+    if webbrowser.open(_WEB.url):
+        print(style.dim("  浏览器已打开；退出 sift 时服务自动停止。"))
+    else:
+        print(style.dim("  浏览器没打开的话，手动访问上面的地址。"))
+
+
+def action_web_port() -> None:
+    """设置：改图谱网页端口，写进用户级 .env。"""
+    print()
+    print(style.info(f"  当前：{web_status_line()}"))
+    print(style.dim(f"  配置：{user_config_path()}"))
+    if web_port_origin() == "环境变量":
+        print(style.warn("  注意：当前值来自 shell 环境变量 SIFT_WEB_PORT，优先级高于配置文件；"))
+        print(style.warn("        如果一直 export 旧端口，改了这里也不会生效。"))
+    print()
+
+    raw = ask("新的端口（1–65535，回车保持不变）：").strip()
+    if not raw:
+        return
+    if not raw.isdigit() or not (1 <= int(raw) <= 65535):
+        print(style.warn("端口要是 1–65535 之间的整数。"))
+        return
+
+    try:
+        config_file = set_web_port(int(raw))
+    except ValueError as exc:
+        print(style.warn(str(exc)))
+        return
+
+    was_running = _WEB is not None
+    stop_web()
+    print()
+    print(style.ok(f"  已写入：{config_file}"))
+    print(style.info(f"  Web 端口：{int(raw)}"))
+    hint = "  下次「打开 Wiki 图谱」或 sift wiki serve 生效。"
+    if was_running:
+        hint = "  正在运行的服务已停止，下次打开会用新端口。"
+    print(style.dim(hint))
+
+
 def action_settings() -> None:
     """设置二级菜单：改配置、装 hook / skill、体检。"""
     while True:
         print()
-        key = choose(SETTINGS_MENU, title="设置", subtitle=vault_status_line())
+        key = choose(SETTINGS_MENU, title="设置", subtitle=f"{vault_status_line()} · {web_status_line()}")
         if key is None:  # 在设置里按 q 也是直接退出整个程序
             raise QuitRequested
         if key == "back":
@@ -1134,6 +1224,7 @@ ACTIONS = {
     "compile": action_compile,
     "prompt": action_prompt,
     "browse": action_browse,
+    "web": action_web_open,
     "parse": action_parse,
     "settings": action_settings,
 }
@@ -1143,6 +1234,7 @@ SETTINGS_ACTIONS = {
     "hook": action_setup_hook,
     "skill": action_setup_skill,
     "model": action_model,
+    "web": action_web_port,
     "doctor": action_doctor,
     "uninstall": action_uninstall,
 }
@@ -1177,6 +1269,8 @@ def run() -> int:
             print()
     except QuitRequested:
         print()
+    finally:
+        stop_web()
 
     print(style.dim("再见。"))
     return 0

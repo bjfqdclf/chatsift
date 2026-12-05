@@ -129,6 +129,7 @@ echo 'SIFT_VAULT="$HOME/Documents/我的知识库"' > ~/.config/chatsift/.env
 
 读取优先级：**环境变量 > 项目 `.env` > `~/.config/chatsift/.env`**；
 路径解析优先级：**`SIFT_KB_DIR` > `SIFT_HOME/chatsift-knowledge` > `SIFT_VAULT`**。
+图谱网页端口用 `SIFT_WEB_PORT`（默认 8766），也可以在交互界面「设置 → Web 端口」里改。
 
 ### 2. 配置 hook（让 agent 的总结能落盘）
 
@@ -257,8 +258,9 @@ ChatSift · 筛知
    编译 Wiki            把 DailySiftWiki 编译成按概念组织的 SiftWiki 页面
    生成提示词           只渲染提示词，自己粘贴给 agent
    查看笔记             浏览 Daily/ 下的每日总结
+   打开 Wiki 图谱       后台起本地网页并自动打开浏览器
    解析笔记             还原成结构化数据（摘要 / JSON）
-   设置                 笔记库路径、hook、skill、大模型接口、体检
+   设置                 笔记库路径、hook、skill、大模型接口、Web 端口、体检
    退出
 
  ↑↓ 选择 · Enter 确认 · q 退出
@@ -273,19 +275,21 @@ ChatSift · 筛知
 | 编译 Wiki | 选日期 → 把 `DailySiftWiki/` 编译成 `SiftWiki/` 概念页 |
 | 生成提示词 | 选来源 + 日期 → 渲染提示词并复制到剪贴板（不调 agent） |
 | 查看笔记 | 列出 `Daily/` 下的笔记，选中后用 `$PAGER` / `less` 打开 |
+| 打开 Wiki 图谱 | 后台启动 `sift wiki serve`（端口读 `SIFT_WEB_PORT`）并打开浏览器；再次选中只重新打开页面，不会重复起服务 |
 | 解析笔记 | 选中一篇 → 打印条目统计与待办，可选输出完整 JSON |
-| 设置 | 二级菜单：笔记库路径 / 配置 hook / 配置 skill / 大模型接口 / 体检 |
+| 设置 | 二级菜单：笔记库路径 / 配置 hook / 配置 skill / 大模型接口 / Web 端口 / 体检 |
 
 「设置」是二级菜单，抬头会显示当前笔记库从哪来：
 
 ```text
 设置
-笔记库：/Users/you/Library/.../chatsift（/Users/you/.config/chatsift/.env）
+笔记库：/Users/you/Library/.../chatsift（/Users/you/.config/chatsift/.env） · Web 端口：8766（未设置）
 
  ❯ 笔记库路径           Obsidian 库放哪，写进 ~/.config/chatsift/.env
    配置 hook            让总结自动落盘：安装 / 移除 / 预览
    配置 skill           装提示词：安装 / 移除 / 预览
    大模型接口           OpenAI 兼容：自动拉模型列表并选一个
+   Web 端口             图谱网页端口，写进 ~/.config/chatsift/.env
    体检                 库目录、agent、hook、skill 的当前状态
    卸载 sift            移除 hook 与 skill，笔记和配置都保留
    返回                 回到主菜单
@@ -299,6 +303,7 @@ ChatSift · 筛知
 | 配置 hook | 选操作（安装 / 移除 / 预览）→ 选 agent → 合并写入并备份 |
 | 配置 skill | 同上，对象是提示词 skill |
 | 大模型接口 | 填 OpenAI 兼容的地址与 Key → 自动 `GET {base}/models` 拉列表 → 选一个模型存进 `.env` → 立刻调一次对话接口测试连接 |
+| Web 端口 | 输入 1–65535 → 写进 `~/.config/chatsift/.env`；正在运行的图谱服务会停掉，下次打开用新端口 |
 | 体检 | 一次性检查库路径、agent 命令行、hook、skill、大模型接口、笔记布局 |
 | 卸载 sift | 二次确认后移除两个 agent 的 hook 与 skill，**笔记和配置不动** |
 
@@ -587,10 +592,11 @@ sift wiki map --output /tmp/map.md
 ### 库外：`sift wiki serve`
 
 ```bash
-sift wiki serve                  # http://127.0.0.1:8766/
+sift wiki serve                  # http://127.0.0.1:8766/（端口读 SIFT_WEB_PORT）
 sift wiki serve --port 8800 --no-open
 ```
 
+- 端口默认 8766，可以在 `~/.config/chatsift/.env` 里设 `SIFT_WEB_PORT`，或在交互界面「设置 → Web 端口」里改；
 - 单文件网页，零前端依赖、离线可用：canvas 力导向图，节点按类型着色、按度数变大；
 - 双链 / 同标签 / 同来源三类边可单独开关；
 - 搜索标题 / 标签 / 路径，按类型和标签筛选，拖拽、滚轮缩放、点击节点读整页原文，`[[双链]]` 可继续跳转；
@@ -667,7 +673,7 @@ projects:
 | `sift wiki link [--dry-run] [--remove] [--json]` | 按共享标签 / 双链 / 同来源自动补「相关页面」（写前备份） |
 | `sift wiki map [--output] [--dry-run]` | 生成 `wiki/map.md`：Mermaid 结构图 + 按标签 + 孤岛 |
 | `sift wiki lint [--output] [--dry-run] [--json] [--strict]` | 静态检查页面，报告写到 `outputs/lint.md`；有错误退出码非 0 |
-| `sift wiki serve [--host] [--port] [--no-open]` | 启动交互式图谱（本地网页，只读） |
+| `sift wiki serve [--host] [--port] [--no-open]` | 启动交互式图谱（本地网页，只读）；端口默认读 `SIFT_WEB_PORT`（8766），被占用自动后移 |
 | `sift prompt --source <名> [--date <日期>] [--skill <名>]` | 渲染某天的总结提示词，供粘贴给 agent |
 | `sift doctor` | 体检：库路径、hook、skill 状态；有 fail 时退出码非 0 |
 | `sift hook [--source <名>]` | 作为 agent 的 Stop / AfterAgent hook：识别并写入总结 |

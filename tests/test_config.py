@@ -14,7 +14,13 @@ from chatsift import config
 def cfg(tmp_path, monkeypatch):
     """把用户级配置指到临时目录，并清掉环境里的库路径与接口配置。"""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    for key in ("SIFT_VAULT", "SIFT_API_BASE_URL", "SIFT_API_KEY", "SIFT_API_MODEL"):
+    for key in (
+        "SIFT_VAULT",
+        "SIFT_API_BASE_URL",
+        "SIFT_API_KEY",
+        "SIFT_API_MODEL",
+        "SIFT_WEB_PORT",
+    ):
         monkeypatch.delenv(key, raising=False)
     return tmp_path / "config" / "chatsift" / ".env"
 
@@ -225,3 +231,42 @@ def test_update_env_escapes_quotes_and_backslashes(cfg):
 
     assert 'SIFT_API_KEY="a\\"b\\\\c"' in cfg.read_text(encoding="utf-8")
     assert os.environ["SIFT_API_KEY"] == 'a"b\\c'
+
+
+def test_web_port_defaults_when_unset(cfg):
+    assert config.web_port() == config.WEB_PORT_DEFAULT
+
+
+def test_web_port_reads_environment(cfg, monkeypatch):
+    monkeypatch.setenv("SIFT_WEB_PORT", "9123")
+
+    assert config.web_port() == 9123
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-1", "70000", ""])
+def test_web_port_falls_back_on_invalid_values(cfg, monkeypatch, bad):
+    monkeypatch.setenv("SIFT_WEB_PORT", bad)
+
+    assert config.web_port() == config.WEB_PORT_DEFAULT
+
+
+def test_set_web_port_writes_user_config(cfg):
+    written = config.set_web_port(8899)
+
+    assert written == cfg
+    assert 'SIFT_WEB_PORT="8899"' in cfg.read_text(encoding="utf-8")
+    assert os.environ["SIFT_WEB_PORT"] == "8899"
+
+
+@pytest.mark.parametrize("bad", [0, -1, 65536])
+def test_set_web_port_rejects_out_of_range(cfg, bad):
+    with pytest.raises(ValueError, match="1–65535"):
+        config.set_web_port(bad)
+
+    assert not cfg.exists()
+
+
+def test_web_port_origin_reports_user_config(cfg):
+    config.set_web_port(8899)
+
+    assert config.web_port_origin() == str(cfg)

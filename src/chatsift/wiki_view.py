@@ -291,6 +291,37 @@ def create_server(
     raise OSError(f"{host}:{port}-{port + PORT_SPAN - 1} 都被占用了") from last
 
 
+@dataclass
+class RunningServer:
+    """后台运行的图谱服务：用于交互界面「一键打开」，可随时停止。"""
+
+    server: WikiViewServer
+    thread: threading.Thread
+
+    @property
+    def url(self) -> str:
+        host, port = self.server.server_address[:2]
+        shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        return f"http://{shown}:{port}/"
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def start_background(
+    index: WikiIndex | None = None,
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+) -> RunningServer:
+    """在后台线程里启动服务，立即返回；调用方负责 ``stop()``。"""
+    server = create_server(index, host, port)
+    thread = threading.Thread(target=server.serve_forever, name="sift-wiki-web", daemon=True)
+    thread.start()
+    return RunningServer(server=server, thread=thread)
+
+
 def serve(
     index: WikiIndex | None = None,
     *,
