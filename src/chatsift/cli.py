@@ -19,7 +19,7 @@ from chatsift import (
     wiki_map,
     wiki_view,
 )
-from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
+from chatsift.config import clear_api_config, set_api_config, user_config_path
 from chatsift.hook import (
     extract_summary,
     is_internal_run,
@@ -32,7 +32,7 @@ from chatsift.hook_setup import configure
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner, spin
 from chatsift.skills import install, list_skills, render_body, render_skill_document
-from chatsift.vault import migrate_flat_notes, note_path, write_daily_summary
+from chatsift.vault import daily_dir, migrate_flat_notes, note_path, write_daily_summary
 
 TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_SKILL = "sift-daily-summary"
@@ -226,7 +226,7 @@ def cmd_parse(args: argparse.Namespace) -> None:
         target = datetime.strptime(args.date, "%Y-%m-%d").date()
         path = note_path(target, args.source)
         if not path.is_file():  # 旧版扁平布局
-            legacy = vault_path() / "Daily" / f"{args.date}-{args.source}.md"
+            legacy = daily_dir() / f"{args.date}-{args.source}.md"
             if legacy.is_file():
                 path = legacy
 
@@ -492,6 +492,60 @@ def cmd_migrate(args: argparse.Namespace) -> None:
     else:
         tail = f"，{skipped} 篇跳过" if skipped else ""
         print(style.ok(f"\n完成：{moved} 篇已移动{tail}。"))
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """建标准知识库（可选把旧布局搬进来）。"""
+    from chatsift import kb
+
+    home = Path(args.home).expanduser() if args.home else None
+    kb_dir = Path(args.kb).expanduser() if args.kb else None
+    try:
+        result = kb.init(
+            home=home,
+            kb=kb_dir,
+            migrate_old=args.migrate,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
+    plan = result.plan
+    prefix = "将创建" if args.dry_run else "已创建"
+    where = f"（项目地址：{plan.home}）" if plan.home else ""
+    print(style.info(f"知识库：{plan.root}{where}"))
+
+    folders = len(result.created_dirs)
+    files = len(result.created_files)
+    if folders:
+        print(style.dim(f"{prefix} {folders} 个目录：raw/ wiki/ outputs/ scripts/"))
+    if files:
+        print(style.dim(f"{prefix} {files} 个文件：README / AGENTS.md / CLAUDE.md / 模板 / 脚本"))
+    kept = len(result.kept_files)
+    if kept:
+        print(style.dim(f"保留已有文件 {kept} 个（不覆盖）"))
+
+    for move in result.moves:
+        if move.done:
+            verb = "将移动" if args.dry_run else "已移动"
+            print(style.info(f"{verb}：{move.src} → {move.dst}"))
+        else:
+            print(style.warn(f"跳过：{move.src}（{move.reason}）"))
+    if result.backup is not None:
+        print(style.dim(f"回滚备份：{result.backup}"))
+    if result.config_file is not None:
+        print(style.ok(f"已写入配置：{result.config_file}"))
+    if result.generated:
+        print(style.ok(f"已生成：{'、'.join(path.name for path in result.generated)}"))
+
+    if args.dry_run:
+        print(style.warn("\n预览：去掉 --dry-run 才会真的建目录、写配置、搬文件。"))
+        return
+
+    print(style.dim("\n下一步："))
+    print(style.dim(f"  open \"{plan.root}\"        # 用 Obsidian 打开这个库"))
+    print(style.dim("  sift doctor              # 体检，确认路径与 MCP"))
+    print(style.dim("  sift mcp install         # 让 agent 读到新知识库（路径是快照，必须重跑）"))
 
 
 def cmd_model_show(args: argparse.Namespace) -> None:
@@ -869,6 +923,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_migrate.add_argument("--dry-run", action="store_true", help="只预览，不移动文件")
     p_migrate.set_defaults(func=cmd_migrate)
+
+    p_init = subparsers.add_parser(
+        "init", help="建标准知识库（chatsift-knowledge），可选迁移旧数据"
+    )
+    p_init.add_argument("--home", help="项目地址；知识库固定建在其下 chatsift-knowledge/")
+    p_init.add_argument("--kb", help="直接指定知识库目录（高级用法，等同 SIFT_KB_DIR）")
+    p_init.add_argument(
+        "--migrate",
+        action="store_true",
+        help="把旧布局的 Daily / DailySiftWiki / DailySiftTODO / SiftWiki 搬进知识库",
+    )
+    p_init.add_argument(
+        "--dry-run", action="store_true", help="只打印计划，不建目录、不写配置、不搬文件"
+    )
+    p_init.set_defaults(func=cmd_init)
 
     p_model = subparsers.add_parser(
         "model", help="配置并测试 OpenAI 兼容模型接口（地址 / Key / 模型）"

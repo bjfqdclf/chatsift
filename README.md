@@ -110,16 +110,25 @@ Installed 1 executable: sift
 
 ## 快速开始
 
-### 1. 指向你的 Obsidian 库
+### 1. 建知识库 / 指向它
 
-全局安装后用用户级配置，任何目录都能读到：
+推荐一条命令建标准结构（项目地址下固定生成 `chatsift-knowledge/`，是独立 Obsidian 库）：
+
+```bash
+uv run sift init --home ~/项目/chatsift --dry-run   # 先看清单
+uv run sift init --home ~/项目/chatsift --migrate   # 建库 + 把旧的 Daily / SiftWiki 搬进去
+```
+
+它会写用户级配置 `~/.config/chatsift/.env`（写前备份），所以任何目录都能读到。
+已经有旧库、只想要兼容模式？直接写：
 
 ```bash
 mkdir -p ~/.config/chatsift
 echo 'SIFT_VAULT="$HOME/Documents/我的知识库"' > ~/.config/chatsift/.env
 ```
 
-在仓库里开发时也可以写项目根目录的 `.env`（参考 `.env.example`）。读取优先级：**环境变量 > 项目 `.env` > `~/.config/chatsift/.env`**。
+读取优先级：**环境变量 > 项目 `.env` > `~/.config/chatsift/.env`**；
+路径解析优先级：**`SIFT_KB_DIR` > `SIFT_HOME/chatsift-knowledge` > `SIFT_VAULT`**。
 
 ### 2. 配置 hook（让 agent 的总结能落盘）
 
@@ -173,6 +182,59 @@ uv run sift prompt --source codex --date 2026-11-30
 ```
 
 把输出复制给 agent，再让它「按上面格式总结今天的对话」。
+
+## 知识库结构（LLM Wiki）
+
+`sift init` 按 LLM Wiki 的标准布局建库：`raw/` 人类所有、`wiki/` 由 LLM 维护、
+`outputs/` 放检查结果。三层所有权写死在文档和 `AGENTS.md` 里，agent 不该越界。
+
+```text
+<项目地址>/
+└── chatsift-knowledge/            # 独立 Obsidian 库
+    ├── raw/                       # 人类所有，sift 只读
+    │   ├── articles/ clippings/ images/ pdfs/ notes/ personal/
+    │   ├── sessions/<日期>/<来源>.md   # 原 Daily/
+    │   └── todo/<日期>.md              # 原 DailySiftTODO/
+    ├── wiki/                      # sift 所有
+    │   ├── index.md               # 全量目录
+    │   ├── overview.md            # 概览：页数 / 标签 / 孤岛
+    │   ├── QUESTIONS.md           # 从 todo 的「未解决」聚合
+    │   ├── sources/               # 一天一个来源页（原 DailySiftWiki/）
+    │   ├── concepts/ skills/      # 编译出的概念页与流程页
+    │   ├── entities/ synthesis/   # 预留：实体页 / 跨来源合成
+    │   ├── templates/             # 页面骨架
+    │   └── map.md                 # Mermaid 结构图
+    ├── outputs/                   # lint / query 结果
+    ├── scripts/                   # 薄封装：lint.sh / reindex.sh
+    ├── AGENTS.md  CLAUDE.md       # 行为契约（托管块可升级）
+    └── README.md
+```
+
+| 操作 | 现在的入口 | 说明 |
+| --- | --- | --- |
+| Ingest | agent hook → `raw/sessions/` | 会话总结落盘，`raw/` 不可变 |
+| Compile | `sift compile` | 来源页 → 概念 / 技能页，收尾自动补关系与图谱 |
+| Query | `sift mcp serve` / `sift wiki serve` | 只读 `wiki/` |
+| Lint | `sift doctor` | 路径 / hook / MCP / 图谱页一致性 |
+
+### 从旧布局迁移
+
+| 旧位置 | 新位置 |
+| --- | --- |
+| `Daily/<日期>/<来源>.md` | `raw/sessions/<日期>/<来源>.md` |
+| `DailySiftWiki/<日期>.md` | `wiki/sources/<日期>.md` |
+| `DailySiftTODO/<日期>.md` | `raw/todo/<日期>.md` |
+| `SiftWiki/concepts/`、`skills/` | `wiki/concepts/`、`wiki/skills/` |
+| `SiftWiki/index.md`、`log.md`、`map.md`、`.state.json`、`.backups/` | `wiki/` 下同名 |
+| 旧库 `.obsidian/` | 复制到 `chatsift-knowledge/.obsidian/`（旧库保留） |
+
+`sift init --migrate` 默认先打印清单；真正搬之前会把旧内容备份到
+旧库根的 `.chatsift-migrate-backups/<时间戳>/`，目标已存在的文件一律跳过不覆盖。
+搬完会自动重建 `index.md`、`overview.md`、`QUESTIONS.md`、`map.md`，并提示重跑
+`sift mcp install` —— MCP 配置里的库路径是**快照**，换目录后必须重装。
+
+> 只是想兼容旧用法？什么都不用改：没有 `SIFT_HOME` 时仍然读 `SIFT_VAULT`，
+> 目录继续是 `Daily/` + `SiftWiki/`。`sift doctor` 会显示当前实际布局。
 
 ## 交互式界面
 
@@ -395,6 +457,9 @@ sift compile --date 2026-11-30 --dry-run # 只看提示词，不调模型
 sift compile --date 2026-11-30 --force   # 输入没变也强制重跑
 ```
 
+> 用 `sift init` 建的新布局里，上面两个目录分别落在
+> `chatsift-knowledge/wiki/sources/` 和 `chatsift-knowledge/wiki/`，命令和参数完全一样。
+
 一条龙：
 
 ```bash
@@ -569,6 +634,7 @@ projects:
 | `sift skills list` | 列出内置 skill |
 | `sift skills show <名>` | 打印某个 skill 渲染后的完整内容 |
 | `sift parse <路径> [--date] [--source] [--json]` | 把笔记解析回结构化数据 |
+| `sift init [--home <目录>] [--kb <目录>] [--migrate] [--dry-run]` | 建标准知识库 `chatsift-knowledge/`，可选迁移旧布局 |
 | `sift migrate [--dry-run]` | 把旧版扁平笔记搬进 `Daily/<日期>/` |
 | `sift model [show]` | 显示 OpenAI 兼容接口的地址 / Key（掩码）/ 模型 |
 | `sift model list [--base-url] [--api-key]` | 拉取接口支持的模型列表 |

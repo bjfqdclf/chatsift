@@ -1,0 +1,639 @@
+"""知识库脚手架：建标准结构、补齐说明文件、迁移旧数据。
+
+对应 ``sift init``：
+
+1. 在项目地址下建 ``chatsift-knowledge/``（独立 Obsidian 库）；
+2. 按 LLM Wiki 的标准布局建 ``raw/``、``wiki/``、``outputs/``、``scripts/``；
+3. 生成 README / AGENTS.md / CLAUDE.md / 模板 / 薄封装脚本（只补缺，不覆盖）；
+4. ``--migrate`` 把旧布局的数据搬进来，搬之前留一份回滚备份。
+
+写入的知识库只由这里和 ``compile`` 负责；``raw/`` 永远只读。
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+
+from chatsift.config import KB_DIRNAME, home_path, set_home_path, update_env
+from chatsift.vault import Move, compiled_dir
+
+RAW_DIRS = ("articles", "clippings", "images", "pdfs", "notes", "personal", "sessions", "todo")
+WIKI_DIRS = ("concepts", "entities", "skills", "synthesis", "sources", "templates")
+
+MANAGED_START = "<!-- sift:kb:start -->"
+MANAGED_END = "<!-- sift:kb:end -->"
+
+BACKUP_DIRNAME = ".chatsift-migrate-backups"
+
+PENDING_HEADING = re.compile(r"^##\s+.*(未解决|待确认)")
+
+README = """# chatsift-knowledge
+
+ChatSift 的知识库：一个可以直接用 Obsidian 打开的独立库。
+
+## 目录分工
+
+| 目录 | 谁所有 | 说明 |
+| --- | --- | --- |
+| `raw/` | 人类 | 文章、剪藏、笔记、PDF、会话原文。sift 只读，不改一个字节 |
+| `wiki/` | sift / LLM | 编译层：来源页、概念页、实体页、技能页、合成页、图谱 |
+| `outputs/` | sift | lint / 查询结果，可随时删掉重生成 |
+| `scripts/` | 人类 | 薄封装，逻辑都在 `sift`，升级不用改这里 |
+
+`raw/` 是输入，`wiki/` 是唯一可查询的产物：agent 只读 `wiki/`，
+原话留在 `raw/` 里备查。
+
+## 常用命令
+
+```bash
+sift compile          # 把某天的来源页编译成概念 / 技能页，并刷新关系和图谱
+sift wiki link        # 补「相关页面」块
+sift wiki map         # 重写 wiki/map.md（Mermaid 结构图）
+sift wiki serve       # 本地交互式图谱
+sift doctor           # 体检：路径 / hook / MCP / 图谱页
+```
+
+## 在 Obsidian 里看图
+
+图谱搜索框建议固定填 `path:wiki`，`raw/` 里的长文不会把结构图撑乱。
+"""
+
+RAW_README = """# raw/：人类所有，sift 只读
+
+| 子目录 | 放什么 |
+| --- | --- |
+| `articles/` | 手动保存的 Markdown 文章 |
+| `clippings/` | Web Clipper 剪藏（Obsidian 插件直接存这里） |
+| `notes/` | 随手记录、灵感 |
+| `personal/` | 自己写的分析 / 报告 |
+| `images/` | 图片附件（二期再做 OCR / 视觉） |
+| `pdfs/` | PDF 原文（二期再做提取） |
+| `sessions/` | agent 会话原文，`<日期>/<来源>.md` |
+| `todo/` | 每日待办汇总，`<日期>.md` |
+
+约定：这里的文件不会被 `sift` 修改，也不要在这里写 `[[双链]]` 以外的结构；
+需要沉淀成知识，交给 `sift compile` 写进 `wiki/`。
+"""
+
+AGENTS_RULES = f"""{MANAGED_START}
+# 知识库行为契约
+
+- `raw/` 是人类所有：只读，不改写、不删除、不重命名。
+- `wiki/` 是唯一可查询的产物；回答问题时优先读 `wiki/`，需要原文再去 `raw/` 找。
+- 一页只讲一件事；页面之间用 `[[相对路径|标题]]` 互链。
+- 新概念 / 实体至少被两个来源提到才单独建页，避免图谱噪音。
+- 来源页（`wiki/sources/`）只记录「这篇讲了什么」，不做跨来源结论。
+- 跨来源结论写进 `wiki/synthesis/`，并注明用了哪些来源页。
+- 页面 frontmatter 至少保留 `title` / `type` / `updated`，`type` 取
+  `source | entity | concept | skill | synthesis`。
+- 改页面前先读原页；不确定是否该删时，保留并标记 `status: review`。
+{MANAGED_END}
+
+## 自定义规则
+
+（在下面追加你自己的规则；上面的托管块会被 `sift init` 更新，下面的不会。）
+"""
+
+CLAUDE_MD = f"""# CLAUDE.md
+
+这个库的行为契约在 `AGENTS.md`，两边内容一致。Codex / OpenCode 读 `AGENTS.md`，
+Claude Code 读本文件。
+
+## 速览
+
+- `raw/` 只读，`wiki/` 可写；
+- 查询只读 `wiki/`，回答要给出页面路径；
+- 一页一概念，页面之间用 `[[双链]]`。
+
+{AGENTS_RULES}
+"""
+
+GITIGNORE = """# Obsidian 的窗口状态与缓存（每台机器不同）
+.obsidian/workspace*.json
+.obsidian/cache
+
+# sift 的隐藏产物
+wiki/.backups/
+wiki/.state.json
+
+.DS_Store
+"""
+
+SCRIPTS_README = """# scripts/
+
+逻辑都在 `sift`，这里只是给习惯敲脚本的人一个入口。
+
+| 脚本 | 等价命令 |
+| --- | --- |
+| `lint.sh` | `sift doctor` |
+| `reindex.sh` | `sift wiki link && sift wiki map` |
+"""
+
+LINT_SH = """#!/bin/sh
+# 等价于 sift doctor；有 fail 时退出码非零
+exec sift doctor "$@"
+"""
+
+REINDEX_SH = """#!/bin/sh
+# 重刷「相关页面」块与结构图
+set -e
+sift wiki link "$@"
+sift wiki map "$@"
+"""
+
+TEMPLATES = {
+    "concept.md": """---
+title: "{{title}}"
+type: concept
+tags: []
+sources: []
+confidence: medium
+created: {{date}}
+updated: {{date}}
+---
+
+# {{title}}
+
+## 一句话
+
+（用一句话说清这个概念是什么。）
+
+## 要点
+
+- 
+
+## 边界
+
+- 适用：
+- 不适用：
+
+## 常见问题
+
+- **问：** 
+  **答：** 
+
+## 来源
+
+- 
+
+## 相关页面
+
+- 
+""",
+    "entity.md": """---
+title: "{{title}}"
+type: entity
+tags: []
+sources: []
+created: {{date}}
+updated: {{date}}
+---
+
+# {{title}}
+
+## 是什么
+
+（人 / 工具 / 机构 / 论文，一句话定位。）
+
+## 关键事实
+
+- 
+
+## 和我的关系
+
+- 
+
+## 来源
+
+- 
+
+## 相关页面
+
+- 
+""",
+    "skill.md": """---
+title: "{{title}}"
+type: skill
+tags: []
+sources: []
+created: {{date}}
+updated: {{date}}
+---
+
+# {{title}}
+
+## 适用场景
+
+（什么情况下按这套流程做。）
+
+## 步骤
+
+1. 
+
+## 验证
+
+- 
+
+## 坑
+
+- 
+
+## 来源
+
+- 
+
+## 相关页面
+
+- 
+""",
+    "synthesis.md": """---
+title: "{{title}}"
+type: synthesis
+tags: []
+sources: []
+created: {{date}}
+updated: {{date}}
+---
+
+# {{title}}
+
+## 结论
+
+（跨来源得出的判断。）
+
+## 依据
+
+- 
+
+## 反例 / 不确定
+
+- 
+
+## 用到的来源页
+
+- 
+
+## 相关页面
+
+- 
+""",
+}
+
+
+@dataclass
+class InitPlan:
+    """一次建库计划：要建的目录与要写的文件。"""
+
+    root: Path
+    home: Path | None
+    dirs: list[Path] = field(default_factory=list)
+    files: dict[Path, str] = field(default_factory=dict)
+
+
+@dataclass
+class InitResult:
+    """建库结果。"""
+
+    plan: InitPlan
+    created_dirs: list[Path] = field(default_factory=list)
+    created_files: list[Path] = field(default_factory=list)
+    kept_files: list[Path] = field(default_factory=list)
+    moves: list[Move] = field(default_factory=list)
+    backup: Path | None = None
+    config_file: Path | None = None
+    generated: list[Path] = field(default_factory=list)
+
+
+def knowledge_root(home: Path | None = None, kb: Path | None = None) -> Path:
+    """知识库根：``--kb`` 优先，否则 ``<项目地址>/chatsift-knowledge``。"""
+    if kb is not None:
+        return Path(kb).expanduser().resolve()
+    base = home if home is not None else home_path()
+    if base is None:
+        raise ValueError("还没有项目地址：先给 --home <目录>，或先设置 SIFT_HOME")
+    return (Path(base).expanduser().resolve() / KB_DIRNAME)
+
+
+def plan_init(home: Path | None = None, kb: Path | None = None) -> InitPlan:
+    """算出要建哪些目录、写哪些文件（不落盘）。"""
+    root = knowledge_root(home, kb)
+    plan = InitPlan(root=root, home=Path(home).expanduser().resolve() if home else home_path())
+
+    plan.dirs = [
+        root / "raw" / name for name in RAW_DIRS
+    ] + [
+        root / "wiki" / name for name in WIKI_DIRS
+    ] + [root / "outputs", root / "scripts"]
+
+    today = date.today().isoformat()
+    plan.files = {
+        root / "README.md": README,
+        root / "AGENTS.md": AGENTS_RULES,
+        root / "CLAUDE.md": CLAUDE_MD,
+        root / "raw" / "README.md": RAW_README,
+        root / "scripts" / "README.md": SCRIPTS_README,
+        root / "scripts" / "lint.sh": LINT_SH,
+        root / "scripts" / "reindex.sh": REINDEX_SH,
+        root / ".gitignore": GITIGNORE,
+    }
+    for name, body in TEMPLATES.items():
+        plan.files[root / "wiki" / "templates" / name] = body.replace("{{date}}", today)
+    return plan
+
+
+def apply_init(plan: InitPlan, *, dry_run: bool = False) -> InitResult:
+    """按计划建目录、写文件；已存在的文件原样保留。"""
+    result = InitResult(plan=plan)
+    for folder in plan.dirs:
+        if folder.is_dir():
+            continue
+        if not dry_run:
+            folder.mkdir(parents=True, exist_ok=True)
+        result.created_dirs.append(folder)
+
+    for path, text in plan.files.items():
+        if path.is_file():
+            result.kept_files.append(path)
+            continue
+        if not dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text.rstrip() + "\n", encoding="utf-8")
+            if path.suffix == ".sh":
+                path.chmod(0o755)
+        result.created_files.append(path)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 迁移
+# ---------------------------------------------------------------------------
+
+
+def legacy_root(home: Path | None = None) -> Path | None:
+    """旧布局的数据根：``SIFT_VAULT``，或项目地址本身（当它是旧库时）。"""
+    import os
+
+    raw = os.getenv("SIFT_VAULT")
+    if raw and raw.strip():
+        return Path(raw).expanduser()
+    base = Path(home).expanduser() if home is not None else home_path()
+    if base is not None and (base / "Daily").is_dir():
+        return base
+    return None
+
+
+def _migration_pairs(old: Path, root: Path) -> list[tuple[Path, Path]]:
+    """旧目录 → 新目录的映射（只列真实存在的）。"""
+    pairs: list[tuple[Path, Path]] = []
+    candidates = (
+        (old / "Daily", root / "raw" / "sessions"),
+        (old / "DailySiftWiki", root / "wiki" / "sources"),
+        (old / "DailySiftTODO", root / "raw" / "todo"),
+    )
+    for src, dst in candidates:
+        if src.is_dir():
+            pairs.append((src, dst))
+
+    wiki = old / "SiftWiki"
+    if wiki.is_dir():
+        for name in ("concepts", "skills", "entities", "synthesis", "sources"):
+            if (wiki / name).is_dir():
+                pairs.append((wiki / name, root / "wiki" / name))
+        for name in ("index.md", "log.md", "map.md", ".state.json", ".backups"):
+            if (wiki / name).exists():
+                pairs.append((wiki / name, root / "wiki" / name))
+    return pairs
+
+
+def _backup_tree(src: Path, backup_root: Path, stamp: str, old: Path) -> Path:
+    """把一项搬前内容复制到备份目录，保留相对位置。"""
+    try:
+        relative = src.relative_to(old)
+    except ValueError:
+        relative = Path(src.name)
+    target = backup_root / stamp / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():
+        shutil.copytree(src, target, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, target)
+    return target
+
+
+def _move_item(
+    src: Path,
+    dst: Path,
+    *,
+    old: Path,
+    backup_root: Path,
+    stamp: str,
+    dry_run: bool,
+    moves: list[Move],
+) -> None:
+    """移动一项；目标非空时逐个子项合并，冲突项跳过。"""
+    if not src.exists():
+        return
+
+    if dst.exists() and dst.is_dir() and any(dst.iterdir()):
+        for item in sorted(src.iterdir()):
+            _move_item(
+                item,
+                dst / item.name,
+                old=old,
+                backup_root=backup_root,
+                stamp=stamp,
+                dry_run=dry_run,
+                moves=moves,
+            )
+        if not dry_run and src.is_dir() and not any(src.iterdir()):
+            src.rmdir()
+        return
+
+    if not dry_run:
+        _backup_tree(src, backup_root, stamp, old)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            if dst.is_dir() and not any(dst.iterdir()):
+                dst.rmdir()
+            else:
+                moves.append(Move(src, dst, False, "目标已存在，保留原文件"))
+                return
+        shutil.move(str(src), str(dst))
+    moves.append(Move(src, dst, True))
+
+
+def migrate(old: Path, root: Path, *, dry_run: bool = False) -> tuple[list[Move], Path | None]:
+    """把旧布局的数据搬进知识库，返回 (移动清单, 备份目录)。
+
+    备份放在旧库根的 ``.chatsift-migrate-backups/<时间戳>/``，可整体回滚。
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_root = old / BACKUP_DIRNAME
+    moves: list[Move] = []
+    for src, dst in _migration_pairs(old, root):
+        _move_item(
+            src,
+            dst,
+            old=old,
+            backup_root=backup_root,
+            stamp=stamp,
+            dry_run=dry_run,
+            moves=moves,
+        )
+
+    # 旧库的 Obsidian 配置复制一份，新库打开时插件 / 图谱设置不丢
+    obsidian = old / ".obsidian"
+    if obsidian.is_dir() and not dry_run:
+        shutil.copytree(obsidian, root / ".obsidian", dirs_exist_ok=True)
+
+    return moves, (backup_root / stamp if backup_root.exists() else None)
+
+
+# ---------------------------------------------------------------------------
+# 生成文件
+# ---------------------------------------------------------------------------
+
+
+def _scan_pending(root: Path) -> list[tuple[str, str]]:
+    """从 raw/todo 的「未解决 / 待确认」小节里收集开放问题。"""
+    pending: list[tuple[str, str]] = []
+    todo = root / "raw" / "todo"
+    if not todo.is_dir():
+        return pending
+    for path in sorted(todo.glob("*.md")):
+        inside = False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("## "):
+                inside = bool(PENDING_HEADING.match(line))
+                continue
+            if inside and line.strip().startswith(("-", "*")):
+                text = line.strip().lstrip("-* ").strip()
+                if text and text not in ("（暂无）", "无"):
+                    pending.append((path.stem, text))
+    return pending
+
+
+def render_questions(root: Path) -> str:
+    """生成 ``wiki/QUESTIONS.md``：开放问题队列。"""
+    pending = _scan_pending(root)
+    lines = [
+        "---",
+        "title: 开放问题",
+        "type: wiki-questions",
+        f"updated: {date.today().isoformat()}",
+        "---",
+        "",
+        "# 开放问题",
+        "",
+        f"待解决 {len(pending)} 条（从 `raw/todo/` 的「未解决 / 待确认」聚合）。",
+    ]
+    if pending:
+        lines.extend(["", "## 待解决", ""])
+        lines.extend(f"- {text}（来源：`{stem}`）" for stem, text in pending)
+    else:
+        lines.extend(["", "当前没有未解决条目。"])
+    return "\n".join(lines) + "\n"
+
+
+def render_overview(root: Path) -> str:
+    """生成 ``wiki/overview.md``：页数 / 标签 / 最近更新。"""
+    from chatsift.wiki_index import WikiIndex
+
+    index = WikiIndex(compiled_dir(root=root))
+    stats = index.stats()
+    pages = index.pages()
+    isolates = []
+    for page in pages:
+        links = index.links(page.relative)
+        if links is not None and not links.out and not links.back:
+            isolates.append(page)
+
+    kinds: dict[str, int] = {}
+    for page in pages:
+        kinds[page.kind] = kinds.get(page.kind, 0) + 1
+    kind_text = " / ".join(f"{key} {value}" for key, value in sorted(kinds.items()))
+    page_line = f"- 页面：{stats.total}" + (f"（{kind_text}）" if kind_text else "")
+
+    lines = [
+        "---",
+        "title: 知识库概览",
+        "type: wiki-overview",
+        f"updated: {date.today().isoformat()}",
+        "---",
+        "",
+        "# 知识库概览",
+        "",
+        page_line,
+        f"- 标签：{len(stats.tags)}",
+        f"- 孤岛：{len(isolates)}",
+        f"- 最近更新：{stats.latest or '—'}",
+    ]
+    if stats.tags:
+        lines.extend(["", "## 高频标签", ""])
+        lines.extend(f"- `#{tag}`（{count}）" for tag, count in stats.tags[:10])
+    if isolates:
+        lines.extend(["", "## 孤岛页面", ""])
+        lines.extend(f"- [[{page.relative[:-3]}|{page.title}]]" for page in isolates[:20])
+    return "\n".join(lines) + "\n"
+
+
+def write_generated(root: Path) -> list[Path]:
+    """重写 index / overview / QUESTIONS，并刷新关系块与结构图。"""
+    from chatsift import wiki_link, wiki_map
+    from chatsift.compile import write_index
+
+    written = [write_index(root=root)]
+    for name, text in (
+        ("overview.md", render_overview(root)),
+        ("QUESTIONS.md", render_questions(root)),
+    ):
+        path = compiled_dir(root=root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        written.append(path)
+
+    wiki = compiled_dir(root=root)
+    wiki_link.refresh(root=wiki)
+    written.append(wiki_map.write_map(root=wiki)[0])
+    return written
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+
+def init(
+    home: Path | None = None,
+    kb: Path | None = None,
+    *,
+    migrate_old: bool = False,
+    dry_run: bool = False,
+) -> InitResult:
+    """建库（可选迁移）并写入配置。"""
+    plan = plan_init(home, kb)
+    old = legacy_root(plan.home) if migrate_old else None
+    result = apply_init(plan, dry_run=dry_run)
+    if dry_run:
+        if old is not None:
+            result.moves, result.backup = migrate(old, plan.root, dry_run=True)
+        return result
+
+    if plan.home is not None:
+        result.config_file = set_home_path(plan.home)
+    else:
+        result.config_file = update_env({"SIFT_KB_DIR": str(plan.root)})
+
+    if old is not None and old.resolve() != plan.root.resolve():
+        result.moves, result.backup = migrate(old, plan.root)
+        root = plan.root
+        from chatsift.vault import migrate_flat_notes
+
+        migrate_flat_notes(root=root)
+
+    result.generated = write_generated(plan.root)
+    return result

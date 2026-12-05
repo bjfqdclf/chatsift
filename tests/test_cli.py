@@ -499,3 +499,51 @@ def test_pipeline_without_notes_exits(tmp_path, monkeypatch):
     args = cli.build_parser().parse_args(["pipeline", "--date", "2026-11-30"])
     with pytest.raises(SystemExit, match="没有可汇总"):
         args.func(args)
+
+
+def test_init_dry_run_prints_plan_without_writing(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SIFT_HOME", raising=False)
+    monkeypatch.delenv("SIFT_VAULT", raising=False)
+
+    args = cli.build_parser().parse_args(["init", "--home", str(tmp_path / "项目"), "--dry-run"])
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "知识库" in out
+    assert "预览" in out
+    assert not (tmp_path / "项目" / "chatsift-knowledge").exists()
+
+
+def test_init_builds_structure_and_writes_config(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, config
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SIFT_HOME", raising=False)
+    monkeypatch.delenv("SIFT_VAULT", raising=False)
+
+    args = cli.build_parser().parse_args(["init", "--home", str(tmp_path / "项目")])
+    args.func(args)
+
+    root = tmp_path / "项目" / "chatsift-knowledge"
+    assert (root / "wiki" / "index.md").is_file()
+    assert config.vault_path() == root
+    out = capsys.readouterr().out
+    assert "已写入配置" in out
+    assert "sift mcp install" in out
+
+
+def test_init_without_home_exits_with_hint(monkeypatch):
+    import pytest
+
+    from chatsift import cli
+
+    monkeypatch.delenv("SIFT_HOME", raising=False)
+    monkeypatch.delenv("SIFT_VAULT", raising=False)
+
+    args = cli.build_parser().parse_args(["init", "--dry-run"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert "home" in str(excinfo.value)
