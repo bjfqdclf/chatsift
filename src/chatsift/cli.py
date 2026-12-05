@@ -16,6 +16,7 @@ from chatsift import (
     style,
     summarize,
     wiki_link,
+    wiki_view,
 )
 from chatsift.config import clear_api_config, set_api_config, user_config_path, vault_path
 from chatsift.hook import (
@@ -159,6 +160,14 @@ def cmd_wiki_link(args: argparse.Namespace) -> None:
         print(style.warn(f"跳过：{len(result.skipped)} 页有手工「相关页面」小节"))
         for relative in result.skipped:
             print(style.dim(f"  {relative}"))
+
+
+def cmd_wiki_serve(args: argparse.Namespace) -> None:
+    """启动本地交互式图谱。"""
+    try:
+        wiki_view.serve(host=args.host, port=args.port, open_browser=not args.no_open)
+    except OSError as exc:
+        raise SystemExit(f"无法启动图谱服务：{exc}") from exc
 
 
 def cmd_skills_list(args: argparse.Namespace) -> None:
@@ -776,6 +785,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiki_link.add_argument("--remove", action="store_true", help="移除自动写入的关系块")
     p_wiki_link.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_wiki_link.set_defaults(func=cmd_wiki_link)
+
+    p_wiki_serve = wiki_sub.add_parser("serve", help="启动交互式图谱（本地网页，只读）")
+    p_wiki_serve.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
+    p_wiki_serve.add_argument("--port", type=int, default=8766, help="监听端口，默认 8766，被占用自动后移")
+    p_wiki_serve.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
+    p_wiki_serve.set_defaults(func=cmd_wiki_serve)
 
     p_skills = subparsers.add_parser("skills", help="查看内置 skill")
     skills_sub = p_skills.add_subparsers(dest="action", required=True)
