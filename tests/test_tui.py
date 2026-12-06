@@ -320,6 +320,45 @@ def test_summarize_many_stops_on_interrupt(monkeypatch):
     assert interrupted is True
 
 
+def test_menu_has_one_click_quickstart():
+    assert "quickstart" in [item.key for item in tui.MENU]
+    assert "quickstart" in tui.ACTIONS
+
+
+def test_action_quickstart_previews_then_applies(monkeypatch, tmp_path):
+    from chatsift import setup as setup_mod
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+
+    def missing_vault():
+        raise SystemExit("未配置")
+
+    monkeypatch.setattr(tui, "vault_path", missing_vault)
+    monkeypatch.setattr(tui, "ask", lambda _prompt="", default="": str(tmp_path / "项目"))
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+    monkeypatch.setattr(tui, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(tui, "status", type("S", (), {"collect": staticmethod(lambda: [])}))
+    monkeypatch.setattr(setup_mod, "detect_agents", lambda: ["claude"])
+    monkeypatch.setattr(setup_mod.hook_setup, "configure", lambda *a: ["hook 装好"])
+    monkeypatch.setattr(setup_mod.skills, "install", lambda *a, **k: ["skill 装好"])
+
+    seen = []
+    real_run = setup_mod.run
+
+    def spy(home=None, **kwargs):
+        seen.append(kwargs.get("dry_run", False))
+        return real_run(home, **kwargs)
+
+    monkeypatch.setattr(tui.quickstart, "run", spy)
+
+    tui.action_quickstart()
+
+    assert seen == [True, False]
+    assert (tmp_path / "项目" / "chatsift-knowledge" / "wiki" / "index.md").is_file()
+
+
 def test_menu_has_one_click_summarize():
     assert "summarize_all" in [item.key for item in tui.MENU]
     assert "summarize_all" in tui.ACTIONS
