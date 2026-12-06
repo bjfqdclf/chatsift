@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from chatsift import hook_setup, kb, skills
+from chatsift import hook_setup, kb, mcp_install, skills
 from chatsift.config import KB_DIRNAME, home_path
 from chatsift.summarize import AGENTS, agent_available
 from chatsift.vault import vault_path
@@ -63,6 +63,8 @@ class SetupReport:
     hooks: tuple[str, ...] = ()
     skills: tuple[str, ...] = ()
     dry_run: bool = False
+    mcp_enabled: bool = False
+    mcp: tuple[str, ...] = ()
     skipped: tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -78,6 +80,7 @@ def run(
     agents: str | Iterable[str] | None = None,
     hooks: bool = True,
     skills_enabled: bool = True,
+    mcp: bool = False,
     dry_run: bool = False,
 ) -> SetupReport:
     """一次配完；``home`` 为空时沿用现有配置，不碰知识库。
@@ -115,6 +118,19 @@ def run(
         if skills_enabled:
             skill_lines = skills.install(set(picked), dry_run=dry_run)
 
+    mcp_lines: list[str] = []
+    wanted_mcp = mcp and bool(picked)
+    if wanted_mcp:
+        for plan in mcp_install.install(
+            tuple(picked), remove=False, dry_run=dry_run
+        ):
+            label = mcp_install.AGENT_LABELS[plan.agent]
+            if plan.changed:
+                verb = "将写入" if dry_run else "已写入"
+                mcp_lines.append(f"{label} {verb} MCP：{plan.path}")
+            else:
+                mcp_lines.append(f"{label} MCP 已配置，无需改动：{plan.path}")
+
     skipped: list[str] = []
     if not picked:
         skipped.append("没检测到可配置的 agent 命令行")
@@ -122,6 +138,8 @@ def run(
         skipped.append("hook（--no-hooks）")
     if not skills_enabled:
         skipped.append("skill（--no-skills）")
+    if mcp and not wanted_mcp:
+        skipped.append("MCP（没有可配置的 agent）")
 
     return SetupReport(
         home=target_home,
@@ -134,6 +152,8 @@ def run(
         hooks=tuple(hook_lines),
         skills=tuple(skill_lines),
         dry_run=dry_run,
+        mcp_enabled=wanted_mcp,
+        mcp=tuple(mcp_lines),
         skipped=tuple(skipped),
     )
 
@@ -143,7 +163,7 @@ def _lines(lines: Iterable[str], kind: str) -> list[tuple[str, str]]:
     changed: list[tuple[str, str]] = []
     unchanged = 0
     for line in lines:
-        if "无变更" in line:
+        if "无变更" in line or "无需改动" in line:
             unchanged += 1
         else:
             changed.append(("info", line))
@@ -183,6 +203,7 @@ def summary(report: SetupReport) -> list[tuple[str, str]]:
 
     rows.extend(_lines(report.hooks, "hook"))
     rows.extend(_lines(report.skills, "skill"))
+    rows.extend(_lines(report.mcp, "MCP"))
 
     if report.skipped:
         rows.append(("warn", "跳过：" + "、".join(report.skipped)))
@@ -196,8 +217,8 @@ def next_steps(report: SetupReport) -> list[str]:
         steps.append(f'open "{report.kb_root}"     # 用 Obsidian 打开这个库')
     steps.append("sift                        # 交互界面：总结 / 编译 / 图谱")
     steps.append("sift doctor                 # 随时重新体检")
-    if report.agents:
-        steps.append("sift mcp install            # 可选：让 agent 只读检索 wiki/")
+    if report.agents and not report.mcp_enabled:
+        steps.append("sift setup --with-mcp       # 可选：让 agent 只读检索 wiki/")
     if "codex" in report.agents:
         steps.append("codex                       # 首次配置后重启，在 /hooks 里信任 sift hook")
     return steps

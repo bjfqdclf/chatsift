@@ -65,6 +65,7 @@ def test_run_builds_kb_and_calls_hook_and_skill(isolated, monkeypatch):
     monkeypatch.setattr(setup.hook_setup, "configure", fake_configure)
     monkeypatch.setattr(setup.skills, "install", fake_install)
 
+
     report = setup.run(isolated / "项目", agents="claude")
 
     root = isolated / "项目" / "chatsift-knowledge"
@@ -140,7 +141,7 @@ def test_next_steps_mentions_obsidian_and_doctor(isolated, monkeypatch):
 
     assert "Obsidian" in steps
     assert "sift doctor" in steps
-    assert "sift mcp install" in steps
+    assert "sift setup --with-mcp" in steps
 
 
 def test_run_rebuilds_missing_kb_at_configured_path(isolated, monkeypatch):
@@ -168,3 +169,52 @@ def test_run_rebuilds_custom_kb_dir_in_place(isolated, monkeypatch):
     report = setup.run(dry_run=True)
 
     assert report.kb_root == custom
+
+
+def _fake_plans(changed: bool):
+    from chatsift.mcp_install import Plan
+
+    return [
+        Plan(
+            agent="claude",
+            path=Path("/tmp/claude.json"),
+            before="a",
+            after="b" if changed else "a",
+        )
+    ]
+
+
+def test_run_registers_mcp_when_asked(isolated, monkeypatch):
+    monkeypatch.setattr(setup.hook_setup, "configure", lambda *a: [])
+    monkeypatch.setattr(setup.skills, "install", lambda *a, **k: [])
+    monkeypatch.setattr(
+        setup.mcp_install, "install", lambda agents, remove=False, dry_run=False: _fake_plans(True)
+    )
+
+    report = setup.run(isolated / "项目", agents="claude", mcp=True)
+
+    assert report.mcp_enabled is True
+    assert any("已写入 MCP" in line for line in report.mcp)
+    steps = "\n".join(setup.next_steps(report))
+    assert "sift setup --with-mcp" not in steps
+
+
+def test_run_without_mcp_suggests_it(isolated, monkeypatch):
+    monkeypatch.setattr(setup.hook_setup, "configure", lambda *a: [])
+    monkeypatch.setattr(setup.skills, "install", lambda *a, **k: [])
+    monkeypatch.setattr(setup.mcp_install, "install", lambda *a, **k: [])
+
+    report = setup.run(isolated / "项目", agents="claude", dry_run=True)
+    steps = "\n".join(setup.next_steps(report))
+
+    assert report.mcp_enabled is False
+    assert "sift setup --with-mcp" in steps
+
+
+def test_mcp_without_agents_is_skipped(isolated, monkeypatch):
+    monkeypatch.setattr(setup, "detect_agents", lambda: [])
+
+    report = setup.run(isolated / "项目", mcp=True, dry_run=True)
+
+    assert report.mcp_enabled is False
+    assert any("MCP" in line for line in report.skipped)

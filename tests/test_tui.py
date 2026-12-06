@@ -343,19 +343,20 @@ def test_action_quickstart_previews_then_applies(monkeypatch, tmp_path):
     monkeypatch.setattr(setup_mod, "detect_agents", lambda: ["claude"])
     monkeypatch.setattr(setup_mod.hook_setup, "configure", lambda *a: ["hook 装好"])
     monkeypatch.setattr(setup_mod.skills, "install", lambda *a, **k: ["skill 装好"])
+    monkeypatch.setattr(setup_mod.mcp_install, "install", lambda *a, **k: [])
 
     seen = []
     real_run = setup_mod.run
 
     def spy(home=None, **kwargs):
-        seen.append(kwargs.get("dry_run", False))
+        seen.append((kwargs.get("dry_run", False), kwargs.get("mcp", False)))
         return real_run(home, **kwargs)
 
     monkeypatch.setattr(tui.quickstart, "run", spy)
 
     tui.action_quickstart()
 
-    assert seen == [True, False]
+    assert seen == [(True, True), (False, True)]
     assert (tmp_path / "项目" / "chatsift-knowledge" / "wiki" / "index.md").is_file()
 
 
