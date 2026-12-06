@@ -14,6 +14,7 @@ from chatsift import (
     digest,
     ingest as wiki_ingest,
     lint as wiki_lint,
+    setup as quickstart,
     status,
     style,
     summarize,
@@ -21,7 +22,14 @@ from chatsift import (
     wiki_map,
     wiki_view,
 )
-from chatsift.config import clear_api_config, set_api_config, user_config_path, web_port
+from chatsift.config import (
+    clear_api_config,
+    home_path,
+    set_api_config,
+    user_config_path,
+    vault_path,
+    web_port,
+)
 from chatsift.hook import (
     extract_summary,
     is_internal_run,
@@ -641,6 +649,82 @@ def cmd_init(args: argparse.Namespace) -> None:
     print(style.dim("  sift mcp install         # 让 agent 读到新知识库（路径是快照，必须重跑）"))
 
 
+def _setup_target_home(args: argparse.Namespace) -> Path | None:
+    """一键配置要建库用哪个目录；已有配置返回 None（沿用，不重建）。"""
+    if args.home:
+        return Path(args.home).expanduser()
+
+    if home_path() is not None:
+        return None
+    try:
+        vault_path()  # 兼容模式：旧库已配置，只补 hook / skill
+        return None
+    except SystemExit:
+        pass
+
+    default = quickstart.default_home()
+    if args.yes or not sys.stdin.isatty():
+        if args.yes:
+            return default
+        raise SystemExit(
+            f"还没配置知识库：给 --home <目录>，或加 --yes 用默认 {default}"
+        )
+
+    print(style.info("还没有知识库，先建一个。"))
+    raw = input(f"项目地址（知识库建在 <项目地址>/chatsift-knowledge）[{default}]：")
+    raw = raw.strip()
+    return Path(raw).expanduser() if raw else default
+
+
+def _setup_agents(args: argparse.Namespace) -> str | None:
+    """命令行里点名的 agent；一个都没点名时返回 None（交给自动检测）。"""
+    flagged = {key for key in quickstart.AGENT_KEYS if getattr(args, key, False)}
+    picked = set(quickstart.parse_agents(args.agents)) | flagged
+    return ",".join(key for key in quickstart.AGENT_KEYS if key in picked) or None
+
+
+def cmd_setup(args: argparse.Namespace) -> None:
+    """一键配置：建库 + 装 hook + 装 skill + 体检。"""
+    home = _setup_target_home(args)
+    try:
+        report = quickstart.run(
+            home,
+            migrate=args.migrate,
+            agents=_setup_agents(args),
+            hooks=not args.no_hooks,
+            skills_enabled=not args.no_skills,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print(style.title("ChatSift 一键配置"))
+    if report.home is not None:
+        print(style.dim(f"项目地址：{report.home}"))
+    if report.kb_root is not None:
+        print(style.dim(f"知识库：{report.kb_root}"))
+    print()
+
+    for tone, text in quickstart.summary(report):
+        print(getattr(style, tone)(text))
+
+    if args.dry_run:
+        print(style.warn("\n预览：去掉 --dry-run 才会真的写配置、装 hook / skill。"))
+        return
+
+    checks = status.collect()
+    bad = [check for check in checks if check.level != status.OK]
+    print()
+    print(style.info(f"体检：{len(checks) - len(bad)}/{len(checks)} 项通过"))
+    for check in bad:
+        detail = f"：{check.detail}" if check.detail else ""
+        print(style.warn(f"  {check.icon} {check.title}{detail}"))
+
+    print(style.dim("\n下一步："))
+    for line in quickstart.next_steps(report):
+        print(style.dim(f"  {line}"))
+
+
 def cmd_model_show(args: argparse.Namespace) -> None:
     """显示当前 OpenAI 兼容接口配置。"""
     info = api.current()
@@ -1062,6 +1146,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="只打印计划，不建目录、不写配置、不搬文件"
     )
     p_init.set_defaults(func=cmd_init)
+
+    p_quick = subparsers.add_parser(
+        "setup", help="一键配置：建库 + 装 hook + 装 skill（刚装好 sift 直接用这个）"
+    )
+    p_quick.add_argument(
+        "--home", help="项目地址；知识库固定建在其下 chatsift-knowledge/（已有配置时省略）"
+    )
+    p_quick.add_argument(
+        "--migrate",
+        action="store_true",
+        help="建库时顺手把旧布局的 Daily / SiftWiki 搬进来",
+    )
+    p_quick.add_argument(
+        "--agents", help="只配置这些 agent，逗号分隔：claude,codex,opencode,gemini"
+    )
+    p_quick.add_argument("--claude", action="store_true", help="只配置 Claude Code")
+    p_quick.add_argument("--codex", action="store_true", help="只配置 Codex")
+    p_quick.add_argument("--opencode", action="store_true", help="只配置 OpenCode")
+    p_quick.add_argument("--gemini", action="store_true", help="只配置 Gemini CLI")
+    p_quick.add_argument("--no-hooks", action="store_true", help="只装 skill，不写 hook")
+    p_quick.add_argument("--no-skills", action="store_true", help="只写 hook，不装 skill")
+    p_quick.add_argument("--yes", action="store_true", help="不问问题，新库默认建在 ~/chatsift")
+    p_quick.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
+    p_quick.set_defaults(func=cmd_setup)
 
     p_model = subparsers.add_parser(
         "model", help="配置并测试 OpenAI 兼容模型接口（地址 / Key / 模型）"

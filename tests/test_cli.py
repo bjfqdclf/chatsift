@@ -548,6 +548,82 @@ def test_init_without_home_exits_with_hint(monkeypatch):
     assert "home" in str(excinfo.value)
 
 
+def test_setup_dry_run_prints_plan_without_writing(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(cli.quickstart, "detect_agents", lambda: ["claude"])
+    monkeypatch.setattr(cli.quickstart.hook_setup, "configure", lambda *a: ["hook 装好"])
+    monkeypatch.setattr(cli.quickstart.skills, "install", lambda *a, **k: ["skill 装好"])
+
+    args = cli.build_parser().parse_args(
+        ["setup", "--home", str(tmp_path / "项目"), "--dry-run"]
+    )
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "一键配置" in out
+    assert "将创建目录" in out
+    assert "hook 装好" in out
+    assert "预览" in out
+    assert not (tmp_path / "项目" / "chatsift-knowledge").exists()
+
+
+def test_setup_builds_kb_and_reports_doctor(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, config, status
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(cli.quickstart.hook_setup, "configure", lambda *a: ["hook 装好"])
+    monkeypatch.setattr(cli.quickstart.skills, "install", lambda *a, **k: ["skill 装好"])
+
+    args = cli.build_parser().parse_args(
+        ["setup", "--home", str(tmp_path / "项目"), "--claude"]
+    )
+    args.func(args)
+
+    root = tmp_path / "项目" / "chatsift-knowledge"
+    assert (root / "wiki" / "index.md").is_file()
+    assert config.vault_path() == root
+    out = capsys.readouterr().out
+    assert "已创建目录" in out
+    assert "体检：" in out
+    assert "sift doctor" in out
+    assert status is not None
+
+
+def test_setup_without_home_hints_home_flag(monkeypatch):
+    import pytest
+
+    from chatsift import cli
+
+    monkeypatch.delenv("SIFT_HOME", raising=False)
+    monkeypatch.delenv("SIFT_KB_DIR", raising=False)
+    monkeypatch.delenv("SIFT_VAULT", raising=False)
+
+    args = cli.build_parser().parse_args(["setup", "--dry-run"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert "--home" in str(excinfo.value)
+
+
+def test_setup_yes_uses_default_home(monkeypatch, tmp_path):
+    from chatsift import cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(cli.quickstart, "default_home", lambda: tmp_path / "默认")
+
+    args = cli.build_parser().parse_args(["setup", "--yes", "--dry-run"])
+    args.func(args)
+
+    assert not (tmp_path / "默认").exists()
+
+
 def test_wiki_serve_uses_configured_port(monkeypatch):
     from chatsift import cli
 

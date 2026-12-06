@@ -21,7 +21,16 @@ from datetime import date, timedelta
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, compile as wiki_compile, digest, status, style, summarize, wiki_view
+from chatsift import (
+    api,
+    compile as wiki_compile,
+    digest,
+    setup as quickstart,
+    status,
+    style,
+    summarize,
+    wiki_view,
+)
 from chatsift.config import (
     knowledge_mode,
     set_api_config,
@@ -84,6 +93,11 @@ class Item:
 
 
 MENU: tuple[Item, ...] = (
+    Item(
+        "quickstart",
+        "一键配置",
+        "刚装好 sift？建库、装 hook 和 skill 一步到位",
+    ),
     Item("summarize_all", "一键总结", "选 agent 和日期，总结后自动汇总并生成 Wiki 页面"),
     Item("summarize", "总结今天", "直接调 agent 跑完并写入笔记，带进度"),
     Item("summarize_date", "按日期总结", "补某一天漏掉的总结（同样直接跑）"),
@@ -1296,7 +1310,70 @@ def action_doctor() -> None:
         print(style.ok("\n  一切正常。"))
 
 
+def action_quickstart() -> None:
+    """一键配置：建库 → 装 hook → 装 skill → 体检，给刚装好 sift 的人。"""
+    print()
+
+    try:
+        current = vault_path()
+    except SystemExit:
+        current = None
+
+    home: Path | None = None
+    if current is None:
+        default = quickstart.default_home()
+        raw = ask(f"项目地址（知识库建在 <项目地址>/chatsift-knowledge）[{default}]：")
+        home = Path(raw or default).expanduser()
+        print(style.dim(f"  知识库：{home / 'chatsift-knowledge'}"))
+    else:
+        print(style.dim(f"  已有知识库：{current}"))
+
+    detected = quickstart.detect_agents()
+    auto = "、".join(AGENT_LABELS.get(key, key) for key in detected) or "没检测到"
+    options = [
+        f"自动检测：{auto}",
+        "全部四个：Claude Code、Codex、OpenCode、Gemini CLI",
+        "手动选择",
+    ]
+    index = choose_from(options, "配置哪些 agent")
+    if index is None:
+        return
+
+    agents: str | None = None
+    if index == 1:
+        agents = ",".join(AGENT_KEYS)
+    elif index == 2:
+        picked = pick_agent()
+        if not picked:
+            return
+        agents = ",".join(key for key in AGENT_KEYS if key in picked)
+
+    try:
+        preview = quickstart.run(home, agents=agents, dry_run=True)
+        for tone, text in quickstart.summary(preview):
+            print(getattr(style, tone)(f"  {text}"))
+        if not confirm("\n按上面的计划配置吗？", default=True):
+            return
+        report = quickstart.run(home, agents=agents)
+    except ValueError as exc:
+        print(style.error(str(exc)))
+        return
+
+    print()
+    for tone, text in quickstart.summary(report):
+        print(getattr(style, tone)(f"  {text}"))
+
+    checks = status.collect()
+    bad = [check for check in checks if check.level != status.OK]
+    print()
+    print(style.info(f"  体检：{len(checks) - len(bad)}/{len(checks)} 项通过"))
+    print(style.dim("\n  下一步："))
+    for line in quickstart.next_steps(report):
+        print(style.dim(f"    {line}"))
+
+
 ACTIONS = {
+    "quickstart": action_quickstart,
     "summarize_all": action_summarize_all,
     "summarize": action_summarize,
     "summarize_date": action_summarize_date,

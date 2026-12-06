@@ -124,6 +124,24 @@ Installed 1 executable: sift
 
 ## 快速开始
 
+### 0. 一条命令全配好（推荐）
+
+刚装好 sift 不用分别记 `init` / `setup-hooks` / `setup-skills`：
+
+```bash
+sift setup --dry-run    # 先看计划，不写盘
+sift setup              # 建库 + 装 hook + 装 skill，最后自动体检
+```
+
+- 还没配置知识库时，问你项目地址（默认 `~/chatsift`），在其下建 `chatsift-knowledge/`；
+- 只配置本机真的装了命令行的 agent；也可以用 `--agents claude,codex` 指定；
+- 每一步都幂等：重复跑只补缺，不覆盖已有配置，写前照常备份；
+- 已经有知识库时直接跑 `sift setup` 即可，它只补 hook / skill，不动库。
+
+交互界面里也有同样的入口：`sift` → 第一项「一键配置」。
+
+下面是手动分步版本，排错或想精细控制时用。
+
 ### 1. 建知识库 / 指向它
 
 推荐一条命令建标准结构（项目地址下固定生成 `chatsift-knowledge/`，是独立 Obsidian 库）：
@@ -265,7 +283,8 @@ sift
 ChatSift · 筛知
 每天和 AI 的对话，沉淀成 Obsidian 笔记
 
- ❯ 一键总结             选 agent 和日期，总结后自动汇总并生成 Wiki 页面
+ ❯ 一键配置             刚装好 sift？建库、装 hook 和 skill 一步到位
+   一键总结             选 agent 和日期，总结后自动汇总并生成 Wiki 页面
    总结今天             直接调 agent 跑完并写入笔记，带进度
    按日期总结           补某一天漏掉的总结（同样直接跑）
    汇总当天             把各 agent 的总结合并成来源页与待办
@@ -282,6 +301,7 @@ ChatSift · 筛知
 
 | 菜单 | 实际做的事 |
 |------|-----------|
+| 一键配置 | 建库 → 装 hook → 装 skill → 体检；已在用旧配置时只补 hook / skill，不动库 |
 | 一键总结 | 选 agent + 日期 → 逐个跑总结 → 自动汇总当天 → 自动编译 `wiki/` |
 | 总结今天 | 选 agent → 读当天会话 → 调 agent 总结 → 写入笔记，全程显示进度 |
 | 按日期总结 | 同上，日期可选「今天 / 昨天 / 手动输入」 |
@@ -680,7 +700,8 @@ projects:
 | `sift` / `sift ui` | 进交互式界面（不带子命令时默认进入） |
 | `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
-| `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `DailySiftWiki/` + `DailySiftTODO/` |
+| `sift setup [--home <目录>] [--migrate] [--agents <名>] [--claude\|--codex\|--opencode\|--gemini] [--no-hooks] [--no-skills] [--yes] [--dry-run]` | 一键配置：建库 + 装 hook + 装 skill + 体检（幂等，自动检测已装 agent） |
+| `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `wiki/sources/` + `raw/todo/` |
 | `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `wiki/sources/` 编译成 `wiki/` 知识页 |
 | `sift ingest [<路径> ...] [--force] [--dry-run] [--json]` | 把 `raw/` 里的 Markdown 摄入成 `wiki/` 页面 |
 | `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile]` | 一条龙：汇总 + 编译 |
