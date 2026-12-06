@@ -4,7 +4,7 @@
 
 **把每天和 AI 的对话，沉淀成可检索的 Obsidian 知识库。**
 
-不扫盘、不读会话文件、不额外调用大模型 —— 借 agent 自己的 hook 与提示词，让 agent 自己总结，ChatSift 只负责落盘。
+默认链路不扫盘、不读会话文件、不额外调用大模型 —— 借 agent 自己的 hook 与提示词，让 agent 自己总结，ChatSift 只负责落盘。
 
 [![CI](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml/badge.svg)](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -38,10 +38,10 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 
 ## 特性
 
-- **零额外成本**：不调用第二个模型，不产生额外 API 费用，总结用的是你已经在付费的那个会话。
-- **不扫盘**：不遍历、不加载会话文件，只在 Stop 事件里读 agent 主动交过来的那句总结。
+- **总结零额外成本**：当天总结由 agent 自己的模型产出，不额外调用第二个模型；只有 `digest` / `compile` / `ingest` 才用你配置的接口。
+- **不扫盘**：不遍历、不加载会话文件，只在 Stop / AfterAgent / session.idle 事件里读 agent 主动交过来的那句总结。
 - **结构化而非散文**：固定八个板块、一行一条、字段名固定，既能人读，也能被脚本解析。
-- **一处沉淀，多工具汇聚**：Claude Code、Codex、OpenCode、Gemini CLI 的总结写进同一个 Obsidian 库，按 `日期-来源` 归档。
+- **一处沉淀，多工具汇聚**：Claude Code、Codex、OpenCode、Gemini CLI 的总结写进同一个 Obsidian 库，按日期归档成 `raw/sessions/<日期>/<来源>.md`。
 - **提示词即 skill**：提示词按 `SKILL.md` + 片段组织，改一个板块只动一个文件，也能一键装进 agent 当斜杠命令用。
 - **配置幂等**：`setup-hooks` / `setup-skills` 自动合并进已有配置，不覆盖第三方 hook，写盘前备份。
 - **可补跑**：某天漏了或格式旧了，拿当天真实记录重跑即可，不需要重新对话。
@@ -65,18 +65,18 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 │                                                              │
 │   不是总结？ ── 静默退出，零副作用                           │
 │   是总结？   ── 补齐 frontmatter → 写入 Obsidian             │
-│                  Daily/YYYY-MM-DD/<来源>.md                  │
+│                  raw/sessions/YYYY-MM-DD/<来源>.md           │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-三条原则决定了它的形状：
+五条原则决定了它的形状：
 
 | 原则 | 含义 |
 |------|------|
 | **靠格式识别，不靠指令** | hook 每轮都触发，只有同时含 `date:` frontmatter 和板块标题的回复才落盘，其余静默跳过 |
 | **agent 写内容，ChatSift 写文件** | agent 只输出文字，不碰文件系统；写入由 hook 脚本完成，路径与覆盖策略只有一个实现 |
 | **同一天同来源后写覆盖** | 重跑、修正都不会堆出重复笔记 |
-| **一天一个文件夹** | `Daily/<日期>/<来源>.md`，按天归档，翻起来不混在一起 |
+| **一天一个文件夹** | `raw/sessions/<日期>/<来源>.md`（旧布局 `Daily/<日期>/<来源>.md`），按天归档，翻起来不混在一起 |
 | **被动链路不扫盘** | 只有用户主动要求「立即总结」时才读会话文件，日常零成本 |
 
 ## 安装
@@ -193,11 +193,11 @@ uv run sift setup-skills --opencode --gemini   # 也可以只装其中几个
 /sift-daily-summary
 ```
 
-生成完的总结会在会话结束时自动出现在 `$SIFT_VAULT/Daily/<日期>/<来源>.md`，
-一天一个文件夹，比如：
+生成完的总结会在会话结束时自动落到知识库的 `raw/sessions/<日期>/<来源>.md`
+（旧布局仍是 `Daily/<日期>/<来源>.md`），一天一个文件夹，比如：
 
 ```text
-Daily/
+raw/sessions/
 ├── 2026-12-01/
 │   ├── claude.md
 │   └── codex.md
@@ -206,7 +206,7 @@ Daily/
 ```
 
 > 更早的版本用扁平命名 `Daily/2026-12-01-claude.md`。读取（查看笔记、解析、体检）两种都认；
-> 想把旧的搬进新布局，跑一次 `sift migrate`（先加 `--dry-run` 看清单）。
+> 想把扁平的搬进按日期分文件夹的布局，跑一次 `sift migrate`（先加 `--dry-run` 看清单）。
 
 ### 不想装 skill？也可以手动粘
 
@@ -264,7 +264,7 @@ uv run sift prompt --source codex --date 2026-11-30
 | `SiftWiki/index.md`、`log.md`、`map.md`、`.state.json`、`.backups/` | `wiki/` 下同名 |
 | 旧库 `.obsidian/` | 复制到 `chatsift-knowledge/.obsidian/`（旧库保留） |
 
-`sift init --migrate` 默认先打印清单；真正搬之前会把旧内容备份到
+`sift init --migrate --dry-run` 先打印清单；真正搬之前会把旧内容备份到
 旧库根的 `.chatsift-migrate-backups/<时间戳>/`，目标已存在的文件一律跳过不覆盖。
 搬完会自动重建 `index.md`、`overview.md`、`QUESTIONS.md`、`map.md`，并提示重跑
 `sift mcp install` —— MCP 配置里的库路径是**快照**，换目录后必须重装。
@@ -314,11 +314,11 @@ ChatSift · 筛知
 | 解析笔记 | 选中一篇 → 打印条目统计与待办，可选输出完整 JSON |
 | 设置 | 二级菜单：笔记库路径 / 配置 hook / 配置 skill / 大模型接口 / Web 端口 / 体检 |
 
-「设置」是二级菜单，抬头会显示当前笔记库从哪来：
+「设置」是二级菜单，抬头会显示当前知识库从哪来：
 
 ```text
 设置
-笔记库：/Users/you/Library/.../chatsift（/Users/you/.config/chatsift/.env） · Web 端口：8766（未设置）
+知识库：/Users/you/项目/chatsift/chatsift-knowledge（/Users/you/.config/chatsift/.env） · Web 端口：8766（未设置）
 
  ❯ 笔记库路径           Obsidian 库放哪，写进 ~/.config/chatsift/.env
    配置 hook            让总结自动落盘：安装 / 移除 / 预览
@@ -334,13 +334,13 @@ ChatSift · 筛知
 
 | 设置项 | 实际做的事 |
 |--------|-----------|
-| 笔记库路径 | 输入新路径（不存在可代建）→ 写进 `~/.config/chatsift/.env`，写前自动备份 |
+| 笔记库路径 | 输入新路径（不存在可代建）→ 写进 `~/.config/chatsift/.env`（新布局写 `SIFT_KB_DIR`），写前自动备份 |
 | 配置 hook | 选操作（安装 / 移除 / 预览）→ 选 agent → 合并写入并备份 |
 | 配置 skill | 同上，对象是提示词 skill |
 | 大模型接口 | 填 OpenAI 兼容的地址与 Key → 自动 `GET {base}/models` 拉列表 → 选一个模型存进 `.env` → 立刻调一次对话接口测试连接 |
 | Web 端口 | 输入 1–65535 → 写进 `~/.config/chatsift/.env`；正在运行的图谱服务会停掉，下次打开用新端口 |
-| 体检 | 一次性检查库路径、agent 命令行、hook、skill、大模型接口、笔记布局 |
-| 卸载 sift | 二次确认后移除两个 agent 的 hook 与 skill，**笔记和配置不动** |
+| 体检 | 一次性检查库路径、agent 命令行、hook、skill、大模型接口、MCP、图谱、笔记布局 |
+| 卸载 sift | 二次确认后移除四个 agent 的 hook 与 skill，**笔记和配置不动** |
 
 修改 hook / skill 配置前会先备份；改「笔记库路径」同样先备份 `.env`
 （放在同目录的 `.codex-backups/`，只留最近 20 份）。「大模型接口」写的也是这个
@@ -350,8 +350,8 @@ ChatSift · 筛知
 网关）；结尾多写 `/models`、`/chat/completions` 会自动去掉。拉不到模型列表时
 可以手动输入模型名。保存后会立刻发一次最小的对话请求（`max_tokens=1`）验证连接：
 成功显示「连接成功：模型 可用（x.x 秒）」，失败显示「连接失败：原因」，两种情况
-都会回到设置菜单；失败不会丢掉已经保存的配置，可以改完再测。**这一步只保存配置**：
-每个 agent 的总结仍由它自己做，配好的模型留给之后的「跨 agent 整体总结」。
+都会回到设置菜单；失败不会丢掉已经保存的配置，可以改完再测。当天总结仍由各 agent
+自己做，配好的模型用于「汇总当天」「编译 Wiki」「摄入 raw/」这三条链路。
 
 「卸载 sift」只清掉 sift 写进 agent 配置的东西（hook + skill），**不删笔记、不删配置**，
 想重新用回来点一次「配置 hook」「配置 skill」即可。要把命令本身也卸掉，它会提示你运行：
@@ -368,10 +368,10 @@ uv tool uninstall chatsift
 提示词：48,019 字符
 启动 Claude Code（sonnet）…
   ⠹ 生成中… 34s · 已收到 16,474 字符
-已写入 /path/to/vault/Daily/2026-12-01/claude.md
+已写入 /path/to/chatsift-knowledge/raw/sessions/2026-12-01/claude.md
 完成：82.7 秒 · 8,523 字符 · 8 个板块
 
-  笔记：/path/to/vault/Daily/2026-12-01/claude.md
+  笔记：/path/to/chatsift-knowledge/raw/sessions/2026-12-01/claude.md
   条目：done=9  qa=5  knowledge=7  skills=3  code_snippets=4  decisions=5  todos=5  pending=3
 ```
 
@@ -405,7 +405,7 @@ uv tool uninstall chatsift
 
 ```bash
 sift doctor
-# ✅ 库目录可用：/path/to/vault
+# ✅ 知识库可用：/path/to/chatsift-knowledge
 # ✅ Claude Code hook 已配置
 # ⚠️  Codex hook 尚未信任
 ```
@@ -440,7 +440,8 @@ sift summarize --source codex --no-write  # 只跑一遍不写盘，调提示词
    `opencode run --format json --agent plan`、`gemini -p ... --output-format json --approval-mode plan`；
    `claude` / `codex` 的提示词走 stdin，`opencode` / `gemini` 走位置参数；
 4. **校验并落盘**：去掉整体包裹的代码围栏、补齐 frontmatter 结束符、校正 `date` / `source`，
-   确认是总结才写入 `Daily/`，否则把原文存到临时文件并报错。
+   确认是总结才写入每日笔记（新布局 `raw/sessions/<日期>/<来源>.md`，旧布局 `Daily/<日期>/<来源>.md`），
+   否则把原文存到临时文件并报错。
 
 模型可以用环境变量改，不必每次带参数：`SIFT_CLAUDE_MODEL` / `SIFT_CODEX_MODEL` /
 `SIFT_OPENCODE_MODEL` / `SIFT_GEMINI_MODEL`。
@@ -517,7 +518,7 @@ sift pipeline --date 2026-11-30 --skip-digest   # 只编译
 
 交互界面（`sift` 不带子命令）里对应「汇总当天」「编译 Wiki」两项，汇总完会问要不要接着编译。
 
-- 只吃 `今日完成` 以外的板块（问答 / 知识点 / 技能 / 代码 / 决策），待办留在 `DailySiftTODO`；
+- 只吃 `今日完成` 以外的板块（问答 / 知识点 / 技能 / 代码 / 决策），待办留在 `raw/todo/`（旧布局 `DailySiftTODO/`）；
 - 输出是 JSON：整页重写的文件内容 + 一行变更日志，程序校验路径与 frontmatter 后写盘；
 - 页面只能落在 `concepts/`、`entities/`、`skills/`、`synthesis/`，`..`、绝对路径、超大页面一律拒绝；
 - 拿不准建哪种页时：能抽象复用 → 概念；指向具体对象 → 实体；能照着做 → 流程；跨来源结论 → 合成；
@@ -532,7 +533,7 @@ sift pipeline --date 2026-11-30 --skip-digest   # 只编译
 
 ```bash
 sift ingest --dry-run              # 列出会摄入哪些原文，不调模型
-sift ingest                        # 摄入 raw/ 下全部 Markdown
+sift ingest                        # 摄入 raw/ 下四个资料目录的全部 Markdown
 sift ingest raw/articles/xxx.md    # 只摄入一篇
 sift ingest --force                # 内容没变也重跑
 ```
@@ -702,10 +703,10 @@ projects:
 | `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
 | `sift setup [--home <目录>] [--migrate] [--agents <名>] [--claude\|--codex\|--opencode\|--gemini] [--no-hooks] [--no-skills] [--with-mcp] [--yes] [--dry-run]` | 一键配置：建库 + 装 hook + 装 skill + 体检（幂等，自动检测已装 agent） |
-| `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `wiki/sources/` + `raw/todo/` |
-| `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `wiki/sources/` 编译成 `wiki/` 知识页 |
-| `sift ingest [<路径> ...] [--force] [--dry-run] [--json]` | 把 `raw/` 里的 Markdown 摄入成 `wiki/` 页面 |
-| `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile]` | 一条龙：汇总 + 编译 |
+| `sift digest [--date <日期>] [--force] [--dry-run] [--model] [--timeout] [--json]` | 合并当天多来源总结 → `wiki/sources/` + `raw/todo/` |
+| `sift compile [--date <日期>] [--force] [--dry-run] [--model] [--timeout] [--json]` | 把当天 `wiki/sources/` 编译成 `wiki/` 知识页 |
+| `sift ingest [<路径> ...] [--force] [--dry-run] [--model] [--timeout] [--json]` | 把 `raw/` 里的 Markdown 摄入成 `wiki/` 页面 |
+| `sift pipeline [--date <日期>] [--force] [--skip-digest] [--skip-compile] [--model] [--timeout] [--json]` | 一条龙：汇总 + 编译 |
 | `sift mcp install [--agent <名>] [--transport stdio\|http] [--url] [--dry-run] [--remove]` | 把 `chatsift-wiki` MCP 服务注册进各 agent（写前备份） |
 | `sift mcp print [--agent <名>] [--transport stdio\|http] [--url]` | 只打印各家 MCP 配置片段，不写盘 |
 | `sift mcp serve [--transport stdio\|http] [--host] [--port] [--path]` | 启动 MCP 服务；stdio 由 agent 拉起，http 监听端口 |
@@ -722,7 +723,7 @@ projects:
 | `sift skills show <名>` | 打印某个 skill 渲染后的完整内容 |
 | `sift parse <路径> [--date] [--source] [--json]` | 把笔记解析回结构化数据 |
 | `sift init [--home <目录>] [--kb <目录>] [--migrate] [--dry-run]` | 建标准知识库 `chatsift-knowledge/`，可选迁移旧布局 |
-| `sift migrate [--dry-run]` | 把旧版扁平笔记搬进 `Daily/<日期>/` |
+| `sift migrate [--dry-run]` | 把旧版扁平笔记（`<日期>-<来源>.md`）搬进按日期分文件夹的布局 |
 | `sift model [show]` | 显示 OpenAI 兼容接口的地址 / Key（掩码）/ 模型 |
 | `sift model list [--base-url] [--api-key]` | 拉取接口支持的模型列表 |
 | `sift model set [--base-url] [--api-key] [--model]` | 保存接口配置；省略 `--model` 时交互选择；保存后自动测一次连接 |
@@ -738,7 +739,7 @@ projects:
 ```bash
 # 摘要视图
 uv run sift parse --date 2026-11-30 --source claude
-# 2026-11-30 · claude · schema 2 · 2026-11-30-claude.md
+# 2026-11-30 · claude · schema 2 · claude.md
 #   条目：done=12  qa=6  knowledge=4  skills=4  code_snippets=2 …
 #   待办：
 #     [ ] 真机验证全屏图片浏览的手感
@@ -817,11 +818,23 @@ src/chatsift/
 ├── parse.py          # 笔记 → 结构化对象
 ├── collect.py        # 从会话文件按日期提取素材（仅「立即总结」用）
 ├── summarize.py      # 立即总结：读素材 → 调 agent → 校验 → 写笔记
-├── api.py            # OpenAI 兼容接口：配置读取、/models 拉取、连接测试（整体总结备用）
+├── digest.py         # 多来源汇总 → wiki/sources + raw/todo
+├── compile.py        # 来源页 → 概念 / 实体 / 技能 / 合成页
+├── ingest.py         # raw/ 原文 → wiki 页面
+├── vault.py          # 每日笔记 / 汇总 / 编译页的路径与写入
+├── kb.py             # 建标准知识库、迁移旧布局、生成索引与图谱
+├── setup.py          # 一键配置（建库 + hook + skill + 体检）
+├── api.py            # OpenAI 兼容接口：配置读取、/models 拉取、连接测试
+├── mcp_server.py     # chatsift-wiki MCP 服务（只读）
+├── mcp_install.py    # 把 MCP 注册进各 agent
+├── wiki_index.py     # wiki 页面索引与关系
+├── wiki_link.py      # 「相关页面」关系块
+├── wiki_map.py       # wiki/map.md
+├── wiki_view.py      # sift wiki serve 本地网页
+├── lint.py           # sift wiki lint
 ├── progress.py       # 终端进度：阶段日志 + 原地刷新的转圈
 ├── status.py         # 体检：只读检查库路径 / agent / hook / skill / 接口
 ├── tui.py            # 交互式界面（方向键菜单，非 TTY 退化为编号）
-├── vault.py          # 唯一写笔记的地方
 └── skills/           # 提示词资产（见上一节）
 ```
 
@@ -834,32 +847,35 @@ src/chatsift/
 - [x] schema 2 结构化输出 + `sift parse`
 - [x] 交互式界面 + `sift doctor` 体检
 - [x] `sift summarize`：终端里直接调 agent 跑完并写笔记（带进度）
-- [x] 笔记按日期分文件夹（`Daily/<日期>/<来源>.md`）+ `sift migrate` 迁移旧布局
+- [x] 笔记按日期分文件夹（新布局 `raw/sessions/<日期>/<来源>.md`，旧布局 `Daily/<日期>/<来源>.md`）+ `sift migrate` 迁移扁平命名
 - [x] OpenAI 兼容模型配置：地址 / Key / 自动拉取模型列表并选择 / 保存后测试连接
 - [x] `sift mcp`：把 `wiki/` 以只读 MCP 服务接入 Claude Code / Codex / OpenCode / Gemini
 - [x] 标准 LLM Wiki 布局：`raw/` → `wiki/`（concepts / entities / skills / synthesis）+ `outputs/`
 - [x] `sift ingest`：把 `raw/` 的 Markdown 摄入成 wiki 页面
 - [x] `sift wiki lint`：静态检查并输出 `outputs/lint.md`
-- [ ] `sift index`：扫 `Daily/` 建问答与技能索引，支持关键词 / 标签检索
-- [ ] `sift-daily-merge`：多来源同日汇总去重
-- [ ] 更多来源：Cursor、Gemini CLI
+- [x] 多来源同日汇总：`sift digest` 合并成来源页与待办
+- [ ] `sift index`：扫每日笔记（`raw/sessions/` 或 `Daily/`）建问答与技能索引，支持关键词 / 标签检索
+- [ ] 更多来源：Cursor
 
 ## 常见问题
 
 **会不会重复写？**
-同一天同一来源覆盖写入，后写生效。路径是 `Daily/<日期>/<来源>.md`，所以同一天多个 agent
-各写各的文件，不会互相覆盖。
+同一天同一来源覆盖写入，后写生效。路径是 `raw/sessions/<日期>/<来源>.md`（旧布局
+`Daily/<日期>/<来源>.md`），所以同一天多个 agent 各写各的文件，不会互相覆盖。
 
 **旧版笔记会被自动搬走吗？**
-不会自动动你的文件。跑 `sift migrate --dry-run` 先看清单，确认后去掉 `--dry-run` 再执行；
-目标已存在时会保留旧文件不覆盖。
+不会自动动你的文件。扁平命名搬进日期文件夹用 `sift migrate --dry-run` 先看清单；从旧布局
+（`Daily/` + `SiftWiki/`）升级到标准知识库用 `sift init --migrate --dry-run`。确认后去掉
+`--dry-run` 再执行，目标已存在时会保留旧文件不覆盖。
 
 **每条回复都会触发吗？会不会刷屏？**
 会触发，但不是总结就静默退出（stdout 保持空，不干扰 agent）。判断依据是 `date:` frontmatter + 板块标题。
 
 **需要额外配置 API Key 吗？**
-不需要。总结用的是 agent 自己的模型，ChatSift 不调用任何模型——`sift summarize` 只是把提示词交给
+当天总结不需要。总结用的是 agent 自己的模型，`sift summarize` 只是把提示词交给
 `claude` / `codex` / `opencode` / `gemini` 命令行，用的还是你已登录的凭据。
+只有「汇总当天」「编译 Wiki」「摄入 raw/」会调用你在 `sift model` 里配置的
+OpenAI 兼容接口，那三项需要地址 / Key / 模型。
 
 **「总结今天」跑很久是什么情况？**
 素材大、输出长，几分钟是正常的（实测 4.5 万字符素材约 80 秒）。默认超时 900 秒，可用 `--timeout` 调；
@@ -874,17 +890,18 @@ src/chatsift/
 界面只会列出装了命令行的 agent。装好 `claude`、`codex`、`opencode` 或 `gemini` 后重开 `sift`；
 不装也能用「生成提示词」把提示词复制到任意 agent 里自己粘。
 
-**全局安装后 `sift doctor` 说 SIFT_VAULT 未设置？**
+**全局安装后 `sift doctor` 说「项目地址未设置」？**
 配置只从项目 `.env` 和 `~/.config/chatsift/.env` 读，不读当前目录的 `.env`。
-最快的方式是跑 `sift` → 「设置」→「笔记库路径」，填一个路径就会写进用户级配置（写前自动备份）。
+最快的方式是跑 `sift` → 「设置」→「笔记库路径」，填一个路径就会写进用户级配置（写前自动备份）；
+也可以直接 `sift init --home <项目目录>`，它会写 `SIFT_HOME`。
 
 **改了库路径，但好像没生效？**
-环境变量优先级最高。如果你在 shell 里 `export SIFT_VAULT=...` 了，那个值会盖过配置文件；
-`sift` 的设置页会显示当前值「来自哪儿」，来自「环境变量」时就说明是这种情况。
+环境变量优先级最高。如果你在 shell 里 `export SIFT_HOME=...` 或 `export SIFT_VAULT=...` 了，
+那个值会盖过配置文件；`sift` 的设置页会显示当前值「来自哪儿」，来自「环境变量」时就说明是这种情况。
 
-**配了大模型接口，为什么总结还是 claude / codex / opencode / gemini 做的？**
-目前先把配置做好：地址、Key、模型列表拉取与选择，保存后还会自动测一次连接。
-每个 agent 的当天总结仍交给它自己，这个模型留给之后的「把多份总结再整体总结一次」。
+**配了大模型接口，为什么当天总结还是 claude / codex / opencode / gemini 做的？**
+因为当天总结刻意交给 agent 自己做：它上下文最全，也不额外花钱。你配的接口用于
+`digest`（汇总多来源）/ `compile`（编译 wiki）/ `ingest`（摄入 raw/）这三条链路。
 也可以不走界面，直接存配置：
 
 ```bash
@@ -896,7 +913,8 @@ sift model clear  # 删掉这三项
 ```
 
 **笔记必须放 iCloud 里的 Obsidian 库吗？**
-不必，`SIFT_VAULT` 指向任意目录即可，只要 Obsidian 能打开它。
+不必。`sift init --home <项目地址>` 会把知识库建在 `<项目地址>/chatsift-knowledge/`，
+也可以用 `SIFT_KB_DIR` 直接指向任意目录；只要 Obsidian 能打开它即可。
 
 **Codex 那边没反应？**
 先确认在 `/hooks` 界面信任了 sift hook —— Codex 的信任是人工的。
