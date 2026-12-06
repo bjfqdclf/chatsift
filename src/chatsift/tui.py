@@ -1305,7 +1305,8 @@ def action_doctor() -> None:
         if check.detail:
             print(style.dim(f"     {check.detail}"))
     if status.has_problem(checks):
-        print(style.warn("\n  有需要处理的项目，回「设置」里修（笔记库路径 / 配置 hook / 配置 skill）。"))
+        print(style.warn("\n  有需要处理的项目：主菜单「一键配置」可以一次修完，"))
+        print(style.warn("  也可以回「设置」里逐项修（笔记库路径 / hook / skill / MCP）。"))
     else:
         print(style.ok("\n  一切正常。"))
 
@@ -1348,13 +1349,18 @@ def action_quickstart() -> None:
             return
         agents = ",".join(key for key in AGENT_KEYS if key in picked)
 
+    picked = quickstart.parse_agents(agents) or quickstart.detect_agents()
+    with_mcp = bool(picked) and confirm(
+        "顺便注册 chatsift-wiki MCP（让 agent 只读检索 wiki/）吗？", default=True
+    )
+
     try:
-        preview = quickstart.run(home, agents=agents, dry_run=True)
+        preview = quickstart.run(home, agents=agents, mcp=with_mcp, dry_run=True)
         for tone, text in quickstart.summary(preview):
             print(getattr(style, tone)(f"  {text}"))
         if not confirm("\n按上面的计划配置吗？", default=True):
             return
-        report = quickstart.run(home, agents=agents)
+        report = quickstart.run(home, agents=agents, mcp=with_mcp)
     except ValueError as exc:
         print(style.error(str(exc)))
         return

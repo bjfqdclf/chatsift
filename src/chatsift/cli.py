@@ -693,6 +693,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
             agents=_setup_agents(args),
             hooks=not args.no_hooks,
             skills_enabled=not args.no_skills,
+            mcp=args.with_mcp,
             dry_run=args.dry_run,
         )
     except ValueError as exc:
@@ -846,6 +847,13 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         print(head)
         if check.detail:
             print(style.dim(f"   {check.detail}"))
+    if any(check.level != status.OK for check in checks):
+        print(style.dim("\n一次修完（建库 / hook / skill / MCP）：sift setup"))
+        print(
+            style.dim(
+                "只修某类：sift setup-hooks / sift setup-skills / sift mcp install"
+            )
+        )
     if any(check.level == status.FAIL for check in checks):
         raise SystemExit(1)
 
@@ -1167,6 +1175,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_quick.add_argument("--gemini", action="store_true", help="只配置 Gemini CLI")
     p_quick.add_argument("--no-hooks", action="store_true", help="只装 skill，不写 hook")
     p_quick.add_argument("--no-skills", action="store_true", help="只写 hook，不装 skill")
+    p_quick.add_argument(
+        "--with-mcp", action="store_true", help="顺手注册 chatsift-wiki MCP，让 agent 只读检索 wiki/"
+    )
     p_quick.add_argument("--yes", action="store_true", help="不问问题，新库默认建在 ~/chatsift")
     p_quick.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_quick.set_defaults(func=cmd_setup)

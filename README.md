@@ -136,7 +136,8 @@ sift setup              # 建库 + 装 hook + 装 skill，最后自动体检
 - 还没配置知识库时，问你项目地址（默认 `~/chatsift`），在其下建 `chatsift-knowledge/`；
 - 只配置本机真的装了命令行的 agent；也可以用 `--agents claude,codex` 指定；
 - 每一步都幂等：重复跑只补缺，不覆盖已有配置，写前照常备份；
-- 已经有知识库时直接跑 `sift setup` 即可，它只补 hook / skill，不动库。
+- 已经有知识库时直接跑 `sift setup` 即可，它只补 hook / skill，不动库；
+- 加 `--with-mcp` 顺手注册 `chatsift-wiki` MCP，让 agent 只读检索 `wiki/`。
 
 交互界面里也有同样的入口：`sift` → 第一项「一键配置」。
 
@@ -700,7 +701,7 @@ projects:
 | `sift` / `sift ui` | 进交互式界面（不带子命令时默认进入） |
 | `sift --version` | 打印版本号 |
 | `sift summarize [--source <名>] [--date <日期>] [--model] [--timeout] [--no-write]` | 立即总结：读当天会话 → 调 agent → 写笔记，带进度 |
-| `sift setup [--home <目录>] [--migrate] [--agents <名>] [--claude\|--codex\|--opencode\|--gemini] [--no-hooks] [--no-skills] [--yes] [--dry-run]` | 一键配置：建库 + 装 hook + 装 skill + 体检（幂等，自动检测已装 agent） |
+| `sift setup [--home <目录>] [--migrate] [--agents <名>] [--claude\|--codex\|--opencode\|--gemini] [--no-hooks] [--no-skills] [--with-mcp] [--yes] [--dry-run]` | 一键配置：建库 + 装 hook + 装 skill + 体检（幂等，自动检测已装 agent） |
 | `sift digest [--date <日期>] [--force] [--dry-run] [--json]` | 合并当天多来源总结 → `wiki/sources/` + `raw/todo/` |
 | `sift compile [--date <日期>] [--force] [--dry-run] [--json]` | 把当天 `wiki/sources/` 编译成 `wiki/` 知识页 |
 | `sift ingest [<路径> ...] [--force] [--dry-run] [--json]` | 把 `raw/` 里的 Markdown 摄入成 `wiki/` 页面 |
