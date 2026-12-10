@@ -1,5 +1,7 @@
 """mcp_server 测试：用 SDK 的内存客户端直接连服务器对象，不起进程、不占端口。"""
 
+from datetime import date, timedelta
+
 import anyio
 from mcp import Client
 
@@ -49,8 +51,16 @@ def _build_index(tmp_path) -> WikiIndex:
     root = tmp_path / "SiftWiki"
     (root / "concepts").mkdir(parents=True)
     (root / "skills").mkdir(parents=True)
-    (root / "concepts" / "chatsift-hook-driven-summary.md").write_text(HOOK_PAGE, encoding="utf-8")
-    (root / "skills" / "git-dual-push.md").write_text(GIT_PAGE, encoding="utf-8")
+    # 「最近更新」按今天回推，测试才不会随真实日期漂移
+    today = date.today()
+    hook_page = HOOK_PAGE.replace(
+        "updated: 2026-12-03", f"updated: {(today - timedelta(days=1)).isoformat()}"
+    )
+    git_page = GIT_PAGE.replace(
+        "updated: 2026-11-30", f"updated: {(today - timedelta(days=2)).isoformat()}"
+    )
+    (root / "concepts" / "chatsift-hook-driven-summary.md").write_text(hook_page, encoding="utf-8")
+    (root / "skills" / "git-dual-push.md").write_text(git_page, encoding="utf-8")
     (root / "concepts" / "lonely.md").write_text(
         "---\ntitle: 孤立页\ntype: concept\ntags: [misc]\nupdated: 2020-01-01\n---\n\n只有一句话\n",
         encoding="utf-8",
