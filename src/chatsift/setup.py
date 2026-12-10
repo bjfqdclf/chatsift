@@ -217,6 +217,12 @@ def next_steps(report: SetupReport) -> list[str]:
         steps.append(f'open "{report.kb_root}"     # 用 Obsidian 打开这个库')
     steps.append("sift                        # 交互界面：总结 / 编译 / 图谱")
     steps.append("sift doctor                 # 随时重新体检")
+    from chatsift import api
+
+    if not all(api.current().values()):
+        steps.append(
+            "sift model set              # 汇总 / 编译 / 摄入用（当天总结不需要）"
+        )
     if report.agents and not report.mcp_enabled:
         steps.append("sift setup --with-mcp       # 可选：让 agent 只读检索 wiki/")
     if "codex" in report.agents:

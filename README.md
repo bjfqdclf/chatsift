@@ -4,7 +4,7 @@
 
 **把每天和 AI 的对话，沉淀成可检索的 Obsidian 知识库。**
 
-默认链路不扫盘、不读会话文件、不额外调用大模型 —— 借 agent 自己的 hook 与提示词，让 agent 自己总结，ChatSift 只负责落盘。
+总结链路不扫盘、不读会话文件、不额外调用大模型 —— 借 agent 自己的 hook 与提示词，让 agent 自己总结，ChatSift 只负责落盘；汇总 / 编译 / 摄入再用你在 `sift model` 里配置的接口。
 
 [![CI](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml/badge.svg)](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -38,7 +38,8 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 
 ## 特性
 
-- **总结零额外成本**：当天总结由 agent 自己的模型产出，不额外调用第二个模型；只有 `digest` / `compile` / `ingest` 才用你配置的接口。
+- **总结不额外调模型**：当天总结由 agent 自己的模型产出，用的是你已经在付的那次会话，ChatSift 不再起第二个模型。
+- **Wiki 编译走你自备的接口**：`digest` / `compile` / `ingest` 调用 `sift model` 配置的 OpenAI 兼容 API —— 官方、中转或本地 Ollama 都行，用哪个模型、花多少成本由你定。
 - **不扫盘**：不遍历、不加载会话文件，只在 Stop / AfterAgent / session.idle 事件里读 agent 主动交过来的那句总结。
 - **结构化而非散文**：固定八个板块、一行一条、字段名固定，既能人读，也能被脚本解析。
 - **一处沉淀，多工具汇聚**：Claude Code、Codex、OpenCode、Gemini CLI 的总结写进同一个 Obsidian 库，按日期归档成 `raw/sessions/<日期>/<来源>.md`。
@@ -77,7 +78,7 @@ ChatSift 走第三条路：**在对话结束的那一刻，让 agent 顺手把�
 | **agent 写内容，ChatSift 写文件** | agent 只输出文字，不碰文件系统；写入由 hook 脚本完成，路径与覆盖策略只有一个实现 |
 | **同一天同来源后写覆盖** | 重跑、修正都不会堆出重复笔记 |
 | **一天一个文件夹** | `raw/sessions/<日期>/<来源>.md`（旧布局 `Daily/<日期>/<来源>.md`），按天归档，翻起来不混在一起 |
-| **被动链路不扫盘** | 只有用户主动要求「立即总结」时才读会话文件，日常零成本 |
+| **被动链路不扫盘** | 只有用户主动要求「立即总结」时才读会话文件，日常不产生额外调用 |
 
 ## 安装
 

@@ -219,7 +219,7 @@ def check_api() -> Check:
         return Check(
             OK,
             "大模型接口未配置",
-            "可选：设置 → 大模型接口，填地址 / Key 并选一个模型",
+            "「汇总当天」「编译 Wiki」「摄入 raw/」要用：sift model set 填地址 / Key / 模型（当天总结不需要）",
         )
 
     missing = {
