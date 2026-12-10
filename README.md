@@ -592,6 +592,18 @@ sift mcp install --transport http --url http://127.0.0.1:8765/mcp
 
 HTTP 默认只绑 `127.0.0.1`：服务只读但没有鉴权，不要直接暴露到公网。所有 MCP 配置写前都会备份到同目录 `.codex-backups/`，`sift doctor` 会显示各 agent 的注册状态。
 
+### 让 agent「想得起」查 wiki（skill）
+
+光注册 MCP 还不够：模型不一定知道什么时候该调这些工具。`sift setup-skills` 会一并装上 `sift-wiki-lookup`，
+它的 `description` 写明「回答技术问题、排查报错、给配置前先检索 SiftWiki」，正文则规定「第一步必须调 `wiki_search`」：
+
+- skill 是提示词，不是硬触发；命中与否仍由模型判断，但比 MCP 工具描述更容易被想起；
+- `description` 写「什么时候用」，`when_to_use` 补触发短语（Claude Code 会把两者拼进技能清单）；
+- `allowed-tools` 预授权了五个 wiki 工具，Claude Code 不会为每次检索弹权限确认（其余 agent 忽略该字段）；
+- 要求 100% 必触发时只能用 hook 注入上下文，skill 做不到。
+
+想覆盖更多场景，直接改 `src/chatsift/skills/sift-wiki-lookup/SKILL.md` 的 `description` 再跑一次 `sift setup-skills`。
+
 ## 可视化 Wiki
 
 `wiki/` 提供两种看法：库内一张 Obsidian / GitHub 直接渲染的结构图，库外一个可搜索、可点开的交互式网页。两者共用同一套关系数据，不调模型、不引入向量库。

@@ -20,6 +20,7 @@ skills/sift-daily-summary/
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from dataclasses import dataclass
@@ -45,6 +46,20 @@ SKILL_MODE_VARS = {"date": "今天", "source": "本来源名"}
 
 
 @dataclass(frozen=True)
+class RawBlock:
+    """解析器无法结构化的嵌套块：原样保存，渲染时逐行写回，避免丢字段。"""
+
+    lines: tuple[str, ...]
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+FrontValue = str | list[str] | RawBlock
+
+
+@dataclass(frozen=True)
 class Skill:
     """一个可渲染、可安装的提示词单元。"""
 
@@ -52,7 +67,7 @@ class Skill:
     description: str
     version: str
     path: Path
-    frontmatter: dict[str, str]
+    frontmatter: dict[str, FrontValue]
     body: str
 
     @property
@@ -60,8 +75,72 @@ class Skill:
         return self.path.parent
 
 
-def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """拆出顶层 `key: value` 形式的 frontmatter，返回 (字段, 正文)。"""
+def _strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _front_text(value: FrontValue | None) -> str:
+    """把 frontmatter 值压成纯文本，供 name / description / version 使用。"""
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "；".join(value)
+    if isinstance(value, RawBlock):
+        return value.text
+    return value
+
+
+def _indented_block(lines: list[str], start: int) -> tuple[list[str], int]:
+    """从 start 起收集缩进块（保留内部空行，遇到顶格行停止），返回 (块, 下一行下标)。"""
+    block: list[str] = []
+    i = start
+    while i < len(lines):
+        line = lines[i].rstrip("\n")
+        if line.strip() and not line.startswith((" ", "\t")):
+            break
+        block.append(line)
+        i += 1
+    while block and not block[-1].strip():
+        block.pop()
+    return block, i
+
+
+def _fold_block_scalar(block: list[str], *, folded: bool) -> str:
+    """把 `|` / `>` 块标量折成字符串：`|` 保留换行，`>` 段内用空格连接。"""
+    indents = [len(line) - len(line.lstrip()) for line in block if line.strip()]
+    indent = min(indents) if indents else 0
+    lines = [line[indent:] if line.strip() else "" for line in block]
+    if not folded:
+        return "\n".join(lines).strip("\n")
+
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if line.strip():
+            current.append(line.strip())
+        elif current:
+            paragraphs.append(" ".join(current))
+            current = []
+    if current:
+        paragraphs.append(" ".join(current))
+    return "\n\n".join(paragraphs)
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, FrontValue], str]:
+    """拆出 frontmatter，返回 (字段, 正文)。
+
+    支持 agent 的 SKILL.md 里常见的四类写法：
+
+    - 标量：``name: x``、``version: "1.0.0"``
+    - 行内列表：``allowed-tools: [Read, Grep]``
+    - 块列表：``allowed-tools:`` 后跟 ``  - Read``
+    - 块标量：``description: >`` / ``|`` 后跟缩进正文
+
+    读不懂的嵌套映射会用 ``RawBlock`` 原样保留，渲染时逐行写回，不会悄悄丢字段。
+    """
     if not text.startswith("---"):
         return {}, text
 
@@ -74,14 +153,43 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     if end is None:
         return {}, text
 
-    meta: dict[str, str] = {}
-    for line in lines[1:end]:
-        if not line.strip() or line.startswith((" ", "\t")):
+    meta: dict[str, FrontValue] = {}
+    index = 1
+    while index < end:
+        line = lines[index].rstrip("\n")
+        index += 1
+        # 顶格行才是新字段；注释与被缩进的行由各自的收尾逻辑消费
+        if not line.strip() or line.lstrip().startswith("#") or line.startswith((" ", "\t")):
             continue
         key, sep, value = line.partition(":")
         if not sep:
             continue
-        meta[key.strip()] = value.strip().strip('"').strip("'")
+        key, value = key.strip(), value.strip()
+
+        if value in ("|", ">", "|-", ">-", "|+", ">+"):
+            block, index = _indented_block(lines, index)
+            meta[key] = _fold_block_scalar(block, folded=value.startswith(">"))
+            continue
+
+        if not value:
+            block, index = _indented_block(lines, index)
+            items = [
+                _strip_quotes(item.strip()[2:]) for item in block if item.strip().startswith("- ")
+            ]
+            if items and len(items) == len([item for item in block if item.strip()]):
+                meta[key] = items
+            elif block:
+                meta[key] = RawBlock(tuple(block))  # 嵌套映射：原样保留
+            else:
+                meta[key] = ""
+            continue
+
+        if value.startswith("[") and value.endswith("]"):
+            meta[key] = [_strip_quotes(item) for item in value[1:-1].split(",") if item.strip()]
+            continue
+
+        meta[key] = _strip_quotes(value)
+
     return meta, "".join(lines[end + 1 :]).lstrip("\n")
 
 
@@ -98,9 +206,7 @@ def _expand_includes(text: str, base: Path, stack: tuple[Path, ...] = ()) -> str
             raise FileNotFoundError(f"include 文件不存在：{target}")
         if target in stack:
             raise ValueError(f"include 循环引用：{target}")
-        return _expand_includes(
-            target.read_text(encoding="utf-8"), base, stack + (target,)
-        )
+        return _expand_includes(target.read_text(encoding="utf-8"), base, stack + (target,))
 
     return INCLUDE_RE.sub(replace, text)
 
@@ -118,9 +224,9 @@ def list_skills(root: Path | None = None) -> list[Skill]:
         meta, body = _parse_frontmatter(skill_file.read_text(encoding="utf-8"))
         skills.append(
             Skill(
-                name=meta.get("name") or entry.name,
-                description=meta.get("description", ""),
-                version=meta.get("version", ""),
+                name=_front_text(meta.get("name")) or entry.name,
+                description=_front_text(meta.get("description")),
+                version=_front_text(meta.get("version")),
                 path=skill_file,
                 frontmatter=meta,
                 body=body,
@@ -150,6 +256,19 @@ def render_body(
     return Template(expanded).safe_substitute(variables).strip() + "\n"
 
 
+def _yaml_scalar(value: str) -> str:
+    """按需给标量加引号，保证「渲染 → 再解析」后语义不变。"""
+    needs_quote = (
+        value == ""
+        or value[0] in "-?:,[]{}#&*!|>'\"%@` \t"
+        or value[-1] in " \t"
+        or ": " in value
+        or " #" in value
+        or value.lower() in {"true", "false", "yes", "no", "null", "~", "on", "off"}
+    )
+    return json.dumps(value, ensure_ascii=False) if needs_quote else value
+
+
 def render_skill_document(name: str, root: Path | None = None) -> str:
     """渲染成可直接安装的 SKILL.md：保留 frontmatter，占位符保留为业务语义。"""
     skill = get_skill(name, root)
@@ -160,7 +279,17 @@ def render_skill_document(name: str, root: Path | None = None) -> str:
     meta["name"] = skill.name
     front_lines = ["---"]
     for key, value in meta.items():
-        front_lines.append(f'{key}: "{value}"' if key == "version" else f"{key}: {value}")
+        if isinstance(value, list):
+            front_lines.append(f"{key}:")
+            front_lines.extend(f"  - {_yaml_scalar(item)}" for item in value)
+        elif isinstance(value, RawBlock):
+            front_lines.append(f"{key}:")
+            front_lines.extend(value.lines)
+        elif key == "version":
+            # 版本号保持带引号，和已有 skill 的写法一致
+            front_lines.append(f"{key}: {json.dumps(value, ensure_ascii=False)}")
+        else:
+            front_lines.append(f"{key}: {_yaml_scalar(value)}")
     front_lines.append("---")
     return "\n".join(front_lines) + "\n\n" + body + "\n"
 

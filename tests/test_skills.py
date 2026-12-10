@@ -1,10 +1,10 @@
 """skill 渲染与安装测试：片段展开、占位符、循环检测、安装/幂等/移除/备份。"""
 
-
 import pytest
 
 from chatsift.skills import (
     BACKUP_DIR_NAME,
+    RawBlock,
     _expand_includes,
     _parse_frontmatter,
     get_skill,
@@ -15,6 +15,7 @@ from chatsift.skills import (
 )
 
 NAME = "sift-daily-summary"
+LOOKUP = "sift-wiki-lookup"
 
 
 def test_list_skills_finds_daily_summary():
@@ -39,6 +40,76 @@ def test_parse_frontmatter_without_block():
     meta, body = _parse_frontmatter("hello\n")
     assert meta == {}
     assert body == "hello\n"
+
+
+def test_parse_frontmatter_reads_block_list():
+    meta, _ = _parse_frontmatter(
+        '---\nname: x\nallowed-tools:\n  - Read\n  - "Bash(git add:*)"\n---\n'
+    )
+    assert meta["allowed-tools"] == ["Read", "Bash(git add:*)"]
+
+
+def test_parse_frontmatter_reads_inline_list():
+    meta, _ = _parse_frontmatter('---\nallowed-tools: [Read, Grep, "Glob"]\n---\n')
+    assert meta["allowed-tools"] == ["Read", "Grep", "Glob"]
+
+
+def test_parse_frontmatter_reads_block_scalars():
+    folded, _ = _parse_frontmatter("---\ndescription: >\n  两行\n  折成一行\n---\n")
+    assert folded["description"] == "两行 折成一行"
+
+    literal, _ = _parse_frontmatter("---\ndescription: |\n  第一行\n  第二行\n---\n")
+    assert literal["description"] == "第一行\n第二行"
+
+
+def test_parse_frontmatter_keeps_unknown_nested_block():
+    meta, _ = _parse_frontmatter("---\nmetadata:\n  owner: me\n  tier: 1\n---\n")
+    assert isinstance(meta["metadata"], RawBlock)
+    assert meta["metadata"].lines == ("  owner: me", "  tier: 1")
+
+
+def test_render_skill_document_keeps_allowed_tools_list():
+    doc = render_skill_document(LOOKUP)
+    assert "allowed-tools:\n  - mcp__chatsift-wiki__wiki_search" in doc
+
+    # 渲染后再解析仍拿到列表，而不是被压成字符串
+    meta, _ = _parse_frontmatter(doc)
+    assert meta["allowed-tools"] == [
+        "mcp__chatsift-wiki__wiki_search",
+        "mcp__chatsift-wiki__wiki_list",
+        "mcp__chatsift-wiki__wiki_read",
+        "mcp__chatsift-wiki__wiki_links",
+        "mcp__chatsift-wiki__wiki_recent",
+    ]
+
+
+def test_wiki_lookup_keeps_when_to_use_under_claude_cap():
+    """Claude Code 把 description + when_to_use 合并成技能清单，上限 1536 字符。"""
+    skill = get_skill(LOOKUP)
+    trigger = _parse_frontmatter(render_skill_document(LOOKUP))[0]["when_to_use"]
+    assert isinstance(trigger, str) and trigger
+    assert len(skill.description) + len(trigger) <= 1536
+
+
+def test_render_skill_document_quotes_ambiguous_scalars(tmp_path):
+    skill_dir = tmp_path / "x"
+    (skill_dir / "fragments").mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        '---\nname: x\ndescription: 用法: 先跑 # 再停\nversion: "1.0.0"\n---\n\nhello\n',
+        encoding="utf-8",
+    )
+
+    doc = render_skill_document("x", tmp_path)
+    assert 'description: "用法: 先跑 # 再停"' in doc
+    meta, _ = _parse_frontmatter(doc)
+    assert meta["description"] == "用法: 先跑 # 再停"
+
+
+def test_list_skills_includes_wiki_lookup():
+    skill = get_skill(LOOKUP)
+    assert skill.version == "1.1.0"
+    assert "fragments/flow.md" in skill.body
+    assert "fragments/rules.md" in skill.body
 
 
 def test_render_body_substitutes_placeholders():
