@@ -44,9 +44,12 @@ struct ChatSiftApp: App {
             }
         }
 
-        MenuBarExtra("ChatSift", systemImage: "square.stack.3d.up.fill") {
+        MenuBarExtra {
             MenuBarContent()
                 .environmentObject(model)
+        } label: {
+            Image(nsImage: BrandMenuBarIcon.image)
+                .accessibilityLabel("ChatSift")
         }
         .menuBarExtraStyle(.menu)
     }
