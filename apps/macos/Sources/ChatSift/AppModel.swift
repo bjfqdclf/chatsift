@@ -64,6 +64,10 @@ final class AppModel: ObservableObject {
     @Published var summarizeSource: AgentSource
     @Published var summarizeDate: Date = Date()
     @Published var summarizeModel: String = ""
+    /// 总结页多选的来源。空集合时不会启动任何步骤。
+    @Published var summarizeSelection: Set<AgentSource>
+    /// 流水线队列进度；非空表示正在跑一串命令。
+    @Published private(set) var queueStatus: QueueStatus?
 
     private let defaults = UserDefaults.standard
     private let runner = SiftRunner()
@@ -74,6 +78,9 @@ final class AppModel: ObservableObject {
     private var runCommand = ""
     private var runTitle = ""
     private var cancelledRun = false
+    private var queue: [PlannedCommand] = []
+    private var queueDone = 0
+    private var queueTotal = 0
     private var wikiPollTask: Task<Void, Never>?
 
     private enum Keys {
@@ -89,6 +96,7 @@ final class AppModel: ObservableObject {
         homeOverride = defaults.string(forKey: Keys.home) ?? ""
         defaultSource = savedSource
         summarizeSource = savedSource
+        summarizeSelection = [savedSource]
         let savedPort = defaults.integer(forKey: Keys.port)
         webPort = savedPort == 0 ? 8766 : savedPort
         reload()
@@ -221,7 +229,21 @@ final class AppModel: ObservableObject {
         isCancelling = false
         lastExit = code
         append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
+        let wasCancelled = cancelledRun
+        cancelledRun = false
+        if wasCancelled {
+            abortQueue(reason: "已中断")
+        } else if code != 0 {
+            abortQueue(reason: "上一步退出码 \(code)")
+        }
         reload()
+        if !wasCancelled, code == 0, !queue.isEmpty {
+            startNextInQueue()
+        } else if queue.isEmpty {
+            // 队列跑完：把「第 n/m 步」的角标收掉。
+            queueStatus = nil
+            queueTotal = 0
+        }
     }
 
     func cancel() {
@@ -258,6 +280,87 @@ final class AppModel: ObservableObject {
             current = ProgressPlan.advance(current, to: index)
         }
         progress = current
+    }
+
+    // MARK: - 流水线
+
+    /// 多选来源：点一下加入、再点一下移除；允许清空，界面据此禁用步骤。
+    func toggleSummarySource(_ source: AgentSource) {
+        if summarizeSelection.contains(source) {
+            summarizeSelection.remove(source)
+        } else {
+            summarizeSelection.insert(source)
+        }
+    }
+
+    func setAllSources(selected: Bool) {
+        summarizeSelection = selected ? Set(AgentSource.allCases) : []
+    }
+
+    /// 按界面顺序（而不是 Set 的哈希顺序）展开，日志里才不会跳来跳去。
+    var orderedSelection: [AgentSource] {
+        AgentSource.allCases.filter { summarizeSelection.contains($0) }
+    }
+
+    /// 某一步要跑的命令；总结一步会摊平成「每个来源一条」。
+    func plannedCommands(for step: PipelineStep, date: Date) -> [PlannedCommand] {
+        PipelinePlan.commands(
+            steps: [step],
+            date: date,
+            sources: orderedSelection,
+            model: summarizeModel
+        )
+    }
+
+    /// 顺序执行若干步；前一步失败或中断就停下，不再往下跑。
+    func runPipeline(_ steps: [PipelineStep]) {
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        let commands = PipelinePlan.commands(
+            steps: steps,
+            date: summarizeDate,
+            sources: orderedSelection,
+            model: summarizeModel
+        )
+        guard !commands.isEmpty else {
+            append("先选至少一个来源，再跑这一步。", kind: .notice)
+            return
+        }
+        enqueue(commands)
+    }
+
+    private func enqueue(_ commands: [PlannedCommand]) {
+        queue = commands
+        queueTotal = commands.count
+        queueDone = 0
+        append("排入 \(commands.count) 个步骤：\(commands.map(\.title).joined(separator: " → "))", kind: .notice)
+        startNextInQueue()
+    }
+
+    private func startNextInQueue() {
+        guard !queue.isEmpty else {
+            queueTotal = 0
+            queueStatus = nil
+            return
+        }
+        let command = queue.removeFirst()
+        queueDone += 1
+        queueStatus = QueueStatus(done: queueDone, total: queueTotal)
+        let prefix = queueTotal > 1 ? "第 \(queueDone)/\(queueTotal) 步 · " : ""
+        append(prefix + command.title, kind: .notice)
+        run(prefix + command.title, arguments: command.arguments)
+    }
+
+    private func abortQueue(reason: String) {
+        guard !queue.isEmpty || queueStatus != nil else { return }
+        if !queue.isEmpty {
+            append("跳过剩余 \(queue.count) 个步骤：\(reason)", kind: .notice)
+        }
+        queue.removeAll()
+        queueTotal = 0
+        queueStatus = nil
     }
 
     // MARK: - 常用动作

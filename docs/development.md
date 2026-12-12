@@ -58,6 +58,7 @@ cd apps/macos
 ./scripts/build-app.sh                  # 产出 dist/ChatSift.app（ad-hoc 签名）
 CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 配置 / 路径自检
 CHATSIFT_SMOKE=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 真跑一次 sift doctor，验证子进程链路
+CHATSIFT_PLAN=1 dist/ChatSift.app/Contents/MacOS/ChatSift        # 打印总结页流水线会执行的命令
 ```
 
 细节见 [`apps/macos/README.md`](../apps/macos/README.md)。

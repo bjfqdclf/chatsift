@@ -22,7 +22,7 @@ struct RootView: View {
             .navigationTitle(model.section.title)
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    if model.section != .dashboard {
+                    if model.section != .dashboard, model.section != .summarize {
                         Button {
                             model.summarizeToday()
                         } label: {

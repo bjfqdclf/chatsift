@@ -152,6 +152,13 @@ enum SiftDate {
     static func day(for date: Date) -> String { dayFormatter.string(from: date) }
     static var today: String { day(for: Date()) }
 
+    /// 按自然日偏移（-1 = 昨天），用上海时区的日历，避免跨时区算错天。
+    static func offset(_ days: Int, from date: Date = Date()) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = shanghai
+        return calendar.date(byAdding: .day, value: days, to: date) ?? date
+    }
+
     static let displayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
