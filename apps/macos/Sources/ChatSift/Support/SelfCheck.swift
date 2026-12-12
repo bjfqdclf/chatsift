@@ -30,6 +30,74 @@ enum SelfCheck {
         return true
     }
 
+    /// 模型配置自检：在隔离的 XDG 目录里走一遍 `model set` / `model clear`，
+    /// 验证「环境变量传 Key → CLI 写 .env（0600、带备份）→ 清除」整条链路，
+    /// 不碰用户真实的 ~/.config/chatsift/.env。
+    static func runModelIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_MODEL"] == "1" else { return false }
+        guard let binary = SiftLocator.detect(manual: nil) else {
+            print("找不到 sift 可执行文件")
+            return true
+        }
+
+        let saved = ModelConfigStore.load()
+        print("当前 .env：")
+        print("  地址：\(saved.baseURL.isEmpty ? "（未设置）" : saved.baseURL)")
+        print("  Key ：\(saved.maskedKey)")
+        print("  模型：\(saved.model.isEmpty ? "（未设置）" : saved.model)")
+
+        let temp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("chatsift-model-selfcheck-\(UUID().uuidString)")
+        let configHome = temp.appendingPathComponent("config")
+        let envFile = configHome.appendingPathComponent("chatsift/.env")
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        var env = SiftEnvironment.resolved(overrides: [:])
+        env["XDG_CONFIG_HOME"] = configHome.path
+        env["SIFT_API_BASE_URL"] = "http://127.0.0.1:9/v1"
+        env["SIFT_API_KEY"] = "sk-selfcheck-0123456789"
+        env["SIFT_API_MODEL"] = "selfcheck-model"
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+
+        func runModel(_ arguments: [String]) -> String {
+            let proc = Process()
+            proc.executableURL = binary
+            proc.arguments = arguments
+            proc.environment = env
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            proc.standardInput = FileHandle.nullDevice
+            guard (try? proc.run()) != nil else { return "（启动失败）" }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            print("  exit \(proc.terminationStatus)")
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        print("隔离目录：\(temp.path)")
+        print("model set：")
+        print(runModel(["model", "set", "--model", "selfcheck-model"]))
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: envFile.path) {
+            let box = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            print("  写入权限：\(String(box, radix: 8))（期望 600）")
+            print("  文件存在：是")
+        } else {
+            print("  文件存在：否 —— 环境变量没有传进去")
+        }
+        let written = SiftEnvironment.fileValues(at: envFile)
+        print("  落盘地址：\(written["SIFT_API_BASE_URL"] ?? "—")")
+        print("  落盘 Key ：\(ModelConfig(apiKey: written["SIFT_API_KEY"] ?? "").maskedKey)")
+        print("  落盘模型：\(written["SIFT_API_MODEL"] ?? "—")")
+
+        print("model clear：")
+        print(runModel(["model", "clear"]))
+        let cleared = SiftEnvironment.fileValues(at: envFile)
+        print("  剩余接口键：\([ModelConfigStore.baseURLKey, ModelConfigStore.apiKeyKey, ModelConfigStore.modelKey].filter { cleared[$0] != nil })")
+        return true
+    }
+
     /// 打印流水线计划：验证「多选来源 + 步骤」展开成命令的顺序与参数。
     static func runPlanIfRequested() -> Bool {
         guard ProcessInfo.processInfo.environment["CHATSIFT_PLAN"] == "1" else { return false }
