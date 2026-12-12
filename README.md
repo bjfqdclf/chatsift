@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/logo.svg" alt="ChatSift Logo" width="112" height="112">
+
 # ChatSift · 筛知
 
 **把每天和 AI 的对话整理成 Obsidian 笔记，让不同日期、不同工具里的经验按主题汇集到 Wiki。**

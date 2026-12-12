@@ -8,6 +8,8 @@
 	<string>ChatSift</string>
 	<key>CFBundleExecutable</key>
 	<string>ChatSift</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>ai.flkj.chatsift</string>
 	<key>CFBundleInfoDictionaryVersion</key>

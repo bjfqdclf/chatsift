@@ -52,11 +52,7 @@ struct RootView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 9))
+                BrandBadge(size: 32)
                     .accessibilityHidden(true)
                 Text("ChatSift")
                     .font(.system(size: 18, weight: .semibold, design: .rounded))
