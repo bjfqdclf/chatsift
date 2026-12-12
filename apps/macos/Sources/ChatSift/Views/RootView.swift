@@ -6,7 +6,7 @@ struct RootView: View {
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 176, ideal: 190, max: 250)
+                .navigationSplitViewColumnWidth(min: 176, ideal: 204, max: 250)
         } detail: {
             Group {
                 switch model.section {
@@ -22,15 +22,11 @@ struct RootView: View {
             .navigationTitle(model.section.title)
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    if model.section != .dashboard, model.section != .summarize, model.section != .activity {
-                        Button {
-                            model.summarizeToday()
-                        } label: {
-                            Label("总结今天", systemImage: "sparkles")
+                    if model.section == .dashboard {
+                        Button { model.reload() } label: {
+                            Label("刷新总览", systemImage: "arrow.clockwise")
                         }
-                        .buttonStyle(.pressableProminent)
-                        .disabled(model.isRunning || model.binaryURL == nil)
-                        .help("用 \(model.summarizeSource.title) 总结今天")
+                        .help("刷新总览（⌘R）")
                     }
                 }
                 ToolbarItem(placement: .status) {
@@ -55,8 +51,21 @@ struct RootView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 9))
+                    .accessibilityHidden(true)
+                Text("ChatSift")
+                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+            }
+            .padding(.horizontal, DS.Space.lg)
+            .padding(.vertical, DS.Space.md)
+
             List(selection: $model.section) {
-                Section {
+                Section("工作区") {
                     ForEach(AppSection.workspace, id: \.self) { section in
                         row(for: section)
                     }
@@ -70,52 +79,101 @@ struct RootView: View {
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
 
-            Divider().opacity(0.5)
-
             SidebarStatus()
-                .padding(.horizontal, DS.Space.md)
-                .padding(.vertical, DS.Space.md)
+                .padding(DS.Space.md)
         }
         .background(.ultraThinMaterial)
     }
 
     private func row(for section: AppSection) -> some View {
-        HStack(spacing: DS.Space.sm) {
-            Label(section.title, systemImage: section.symbol)
-                .tag(section)
+        let selected = model.section == section
+        return HStack(spacing: 10) {
+            Image(systemName: section.symbol)
+                .font(.system(size: 16, weight: .medium))
+                .symbolVariant(selected ? .fill : .none)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            Text(section.title)
+                .font(.system(size: 14, weight: selected ? .semibold : .regular))
             Spacer(minLength: 0)
-            if section == .activity, model.isRunning {
-                ProgressView().controlSize(.mini)
+            if (section == .activity && model.isRunning) || (section == .graph && model.wikiState.isBusy) {
+                ProgressView().controlSize(.small)
+            } else {
+                Text(section.shortcutHint)
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 19)
+                    .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+                    .accessibilityHidden(true)
             }
         }
+        .frame(minHeight: 34)
+        .contentShape(Rectangle())
+        .help("\(section.title)（\(section.shortcutHint)）")
+        .tag(section)
     }
 }
 
-/// 侧边栏底部：一行回答「现在能不能用、库在哪」。
 private struct SidebarStatus: View {
     @EnvironmentObject private var model: AppModel
 
+    private var ready: Bool { model.binaryURL != nil && model.knowledgeRoot != nil }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
-            HStack(spacing: DS.Space.sm) {
-                StatusDot(color: model.binaryURL == nil ? DS.StatusColor.fail : DS.StatusColor.ok, size: 6)
-                Text(model.binaryURL == nil ? "未找到 sift" : "sift 就绪")
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
+        HStack(spacing: DS.Space.xs) {
+            Button {
+                if ready {
+                    model.openKnowledgeRoot()
+                } else {
+                    model.section = .settings
+                }
+            } label: {
+                HStack(spacing: DS.Space.sm) {
+                    Image(systemName: ready ? "folder.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(ready ? Color.accentColor : DS.StatusColor.warn)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: DS.Space.xs) {
+                        Text(ready ? "知识库" : "前往设置")
+                            .font(DS.Typo.rowTitle)
+                        HStack(spacing: DS.Space.xs) {
+                            StatusDot(color: ready ? DS.StatusColor.ok : DS.StatusColor.warn, size: 6)
+                            Text(model.binaryURL == nil ? "未找到 sift" : ready ? "sift 就绪" : "未配置库")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            if let root = model.snapshot.knowledgeRoot {
-                Text(root.lastPathComponent)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } else {
-                Text("知识库未配置")
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.tertiary)
+            .buttonStyle(.plain)
+            .help(ready ? "在 Finder 中打开 \(model.knowledgeRoot?.path ?? "")" : "打开设置")
+
+            Menu {
+                if let root = model.knowledgeRoot {
+                    Text(root.lastPathComponent)
+                    Button("打开知识库目录") { model.openKnowledgeRoot() }
+                }
+                Button("打开今日目录") { model.openTodayFolder() }
+                    .disabled(model.snapshot.dailyRoot == nil)
+                Divider()
+                Button("刷新知识库") { model.reload() }
+                Button("知识库设置…") { model.section = .settings }
+            } label: {
+                Label("知识库操作", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+                    .font(.system(size: 16))
+                    .frame(width: 24, height: 30)
+                    .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("今日目录、刷新与设置")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: DS.Radius.card))
     }
 }
 
@@ -125,11 +183,12 @@ private struct ActivityBadge: View {
 
     var body: some View {
         if let task = model.runningTask {
-            Text(task)
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(maxWidth: 220, alignment: .trailing)
+            Button { model.section = .activity } label: {
+                Text(task).font(DS.Typo.caption).lineLimit(1)
+                    .frame(maxWidth: 220, alignment: .trailing)
+            }
+            .buttonStyle(.plain)
+            .help("查看活动与日志")
         } else if model.wikiState.isBusy {
             Text("图谱启动中")
                 .font(DS.Typo.caption)

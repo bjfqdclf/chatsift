@@ -47,6 +47,10 @@ from chatsift.vault import daily_dir, migrate_flat_notes, note_path, write_daily
 TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_SKILL = "sift-daily-summary"
 
+# summarize 当天该来源没有对话记录时的专用退出码：
+# 属于「空」而不是失败，流水线（桌面端队列 / 脚本）据此跳过、继续后面的步骤。
+EMPTY_SOURCE_EXIT_CODE = 3
+
 
 def package_version() -> str:
     """安装后的版本号；源码目录未安装时退回 pyproject 里的值。"""
@@ -318,6 +322,10 @@ def cmd_summarize(args: argparse.Namespace) -> None:
             timeout=args.timeout,
             write=not args.no_write,
         )
+    except summarize.EmptySourceError as exc:
+        spinner.done()
+        print(style.dim(f"跳过：{exc}"), file=sys.stderr)
+        raise SystemExit(EMPTY_SOURCE_EXIT_CODE) from exc
     except summarize.SummarizeError as exc:
         spinner.done()
         raise SystemExit(str(exc)) from exc

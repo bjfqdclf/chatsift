@@ -2,18 +2,20 @@
 
 原生 SwiftUI 客户端：窗口 + 菜单栏常驻，业务全部交给 `sift` 命令行，不重复实现总结 / 编译 / 体检逻辑。
 
-下载安装包：[ChatSift-1.0.0.dmg](https://github.com/bjfqdclf/chatsift/releases/latest)（约 0.6 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。
+下载安装包：[ChatSift-1.0.1.dmg](https://github.com/bjfqdclf/chatsift/releases/latest)（约 0.6 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。
 
 ## 能做什么
 
 | 页面 | 内容 |
 | --- | --- |
-| 总览 | 今日完成度 / 笔记总数 / 最近一份三块统计，今日各来源列表，流水线（汇总 → 编译 → 图谱），知识库，最近一篇 |
-| 总结 | 先选日期，再**多选来源**（胶囊开关 / 全选 / 清空），模型可留空；流水线分三步（总结 → 合并汇总 → 编译 Wiki），每步可单独跑，也可一键跑完，队列显示第 n/m 步 |
+| 总览 | 今日完成环、累计笔记数、各来源状态与最近笔记。点「去总结」预选今天和该来源，点「选择来源」保留当前选择。切回总览窗口会自动刷新，也可按 ⌘R。 |
+| 总结 | 在同一张卡里选日期和来源，查看同名笔记覆盖提示。三步可单独运行，底栏「运行全部」（⌘↩）依次总结、合并汇总和编译 Wiki。可展开查看待执行命令。 |
 | 活动 | 当前任务的阶段进度 + 已用时间 + 中断，完整日志，最近 20 次运行的历史与输出尾部 |
-| 图谱 | 拉起 `sift wiki serve --no-open`，内嵌 WKWebView 看图谱，可停止 / 外部浏览器打开 |
-| 体检 | 跑 `sift doctor`，把输出解析成通过 / 提醒 / 失败三组结果，附 `setup` / `setup-hooks` / `setup-skills` 修复入口与原始输出开关 |
-| 设置 | 原生分组表单：sift 路径探测、**接入模型（地址 / API Key / 模型名，可编辑、拉列表、保存并测试、清除）**、SIFT_HOME 覆盖、默认来源、图谱端口、只读环境视图 |
+| 图谱 | 启动本地只读图谱，支持刷新画布、在浏览器打开、展开独立服务日志。刷新不重启服务，离开页面会自动停止。 |
+| 体检 | 运行只读环境检查，按失败、提醒、通过分组，点统计卡片单独筛选。展开运行日志查看输出，右上角「…」可执行 Wiki 体检和配置修复。 |
+| 设置 | 接入模型可获取并搜索模型、测试连接、修改后保存。右上角「…」可重新读取、打开 .env 或清除配置。常用设置可多选默认来源（至少一项）和切换知识库，高级设置可调整 sift 路径、SIFT_HOME、图谱端口及查看生效环境。 |
+
+总结页启动时勾选默认来源，临时选择不会写回设置。点「恢复默认」可重新套用。菜单栏「总结今天」按界面顺序逐个总结默认来源，失败或中断后停止，不执行汇总或编译。
 
 菜单栏：实时状态（正在跑 / 图谱运行中 / 今日日期）、总结今天、中断、体检、打开今日目录 / 今日笔记 / 知识库、启停图谱、退出。
 
@@ -47,15 +49,15 @@ open dist/ChatSift.app
 
 ## 发布
 
-1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 1.0.0）。
+1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 1.0.1）。
 2. 写一版说明：`docs/release/v<版本>.md`。
 3. 打包并上传：
 
 ```bash
 ./scripts/build-dmg.sh release
-gh release create v1.0.0 "dist/ChatSift-1.0.0.dmg" \
-  --title "ChatSift 1.0.0" \
-  --notes-file ../../docs/release/v1.0.0.md
+gh release create v1.0.1 "dist/ChatSift-1.0.1.dmg" \
+  --title "ChatSift 1.0.1" \
+  --notes-file ../../docs/release/v1.0.1.md
 ```
 
 `dist/` 在 `.gitignore` 里，DMG 不进仓库，只挂在 release 附件上。

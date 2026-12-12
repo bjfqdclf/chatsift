@@ -21,6 +21,17 @@ enum AppSection: String, CaseIterable, Identifiable {
         }
     }
 
+    var shortcutHint: String {
+        switch self {
+        case .dashboard: "⌘1"
+        case .summarize: "⌘2"
+        case .activity: "⌘3"
+        case .graph: "⌘4"
+        case .doctor: "⌘5"
+        case .settings: "⌘,"
+        }
+    }
+
     var symbol: String {
         switch self {
         case .dashboard: "square.grid.2x2"

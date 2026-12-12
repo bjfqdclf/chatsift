@@ -6,6 +6,9 @@ struct LogConsole: View {
     var title: String = "运行日志"
     /// 活动页自己有一张进度卡，避免重复渲染。
     var showsProgress = true
+    var wikiOnly = false
+
+    private var entries: [LogEntry] { wikiOnly ? model.wikiLogs : model.logs }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -36,14 +39,14 @@ struct LogConsole: View {
             Text(title)
                 .font(DS.Typo.caption)
                 .foregroundStyle(.secondary)
-            if !model.logs.isEmpty {
-                Text("\(model.logs.count)")
+            if !entries.isEmpty {
+                Text("\(entries.count)")
                     .font(DS.Typo.caption)
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
             }
             Spacer(minLength: DS.Space.sm)
-            if model.isRunning {
+            if !wikiOnly, model.isRunning {
                 Button {
                     model.cancel()
                 } label: {
@@ -62,7 +65,7 @@ struct LogConsole: View {
             .buttonStyle(.pressable)
             .help("复制全部")
             Button {
-                model.clearLogs()
+                if wikiOnly { model.clearWikiLogs() } else { model.clearLogs() }
             } label: {
                 Image(systemName: "trash")
             }
@@ -77,14 +80,14 @@ struct LogConsole: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
-                    if model.logs.isEmpty {
+                    if entries.isEmpty {
                         Text("还没有输出")
                             .font(DS.Typo.mono)
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, DS.Space.md)
                             .padding(.vertical, DS.Space.md)
                     }
-                    ForEach(model.logs) { entry in
+                    ForEach(entries) { entry in
                         LogRow(entry: entry)
                             .id(entry.id)
                     }
@@ -94,7 +97,8 @@ struct LogConsole: View {
                 .padding(.horizontal, DS.Space.md)
                 .padding(.vertical, DS.Space.sm)
             }
-            .onChange(of: model.logs.count) {
+            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: entries.last?.id) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
@@ -102,7 +106,7 @@ struct LogConsole: View {
 
     private func copyAll() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(model.logs.map(\.text).joined(separator: "\n"), forType: .string)
+        NSPasteboard.general.setString(entries.map(\.text).joined(separator: "\n"), forType: .string)
     }
 }
 

@@ -62,6 +62,26 @@ enum VaultScanner {
         return snapshot
     }
 
+    /// 指定日期下已有的来源总结（来源名 → 文件），新布局 `raw/sessions/<day>/` 优先，旧布局 `Daily/` 兜底。
+    /// 空文件不算有效总结，避免「之前跑空了也照样合并」。
+    static func summaryNotes(day: String, env: [String: String]) -> [String: NoteInfo] {
+        guard let root = knowledgeRoot(env: env),
+              let daily = dailyRoot(knowledgeRoot: root) else { return [:] }
+        let dir = daily.appendingPathComponent(day)
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+        var notes: [String: NoteInfo] = [:]
+        for file in files where file.pathExtension == "md" {
+            guard let info = noteInfo(file, day: day), info.bytes > 0 else { continue }
+            notes[file.deletingPathExtension().lastPathComponent] = info
+        }
+        return notes
+    }
+
     private static func noteInfo(_ url: URL, day: String) -> NoteInfo? {
         guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else {
             return nil

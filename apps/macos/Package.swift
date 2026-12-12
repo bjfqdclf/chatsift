@@ -12,6 +12,7 @@ let package = Package(
             name: "ChatSift",
             path: "Sources/ChatSift",
             swiftSettings: [.swiftLanguageMode(.v5)]
-        )
+        ),
+        .testTarget(name: "ChatSiftTests", dependencies: ["ChatSift"])
     ]
 )
