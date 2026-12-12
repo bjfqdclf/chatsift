@@ -59,6 +59,7 @@ cd apps/macos
 CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 配置 / 路径自检
 CHATSIFT_SMOKE=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 真跑一次 sift doctor，验证子进程链路
 CHATSIFT_PLAN=1 dist/ChatSift.app/Contents/MacOS/ChatSift        # 打印总结页流水线会执行的命令
+CHATSIFT_MODEL=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 在隔离 XDG 目录验证 model set / clear
 ```
 
 细节见 [`apps/macos/README.md`](../apps/macos/README.md)。

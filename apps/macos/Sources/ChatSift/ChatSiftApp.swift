@@ -8,6 +8,7 @@ struct ChatSiftApp: App {
         if SelfCheck.runIfRequested() { exit(0) }
         if SelfCheck.runSmokeIfRequested() { exit(0) }
         if SelfCheck.runPlanIfRequested() { exit(0) }
+        if SelfCheck.runModelIfRequested() { exit(0) }
     }
 
     var body: some Scene {

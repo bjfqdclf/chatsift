@@ -11,7 +11,7 @@
 | 活动 | 当前任务的阶段进度 + 已用时间 + 中断，完整日志，最近 20 次运行的历史与输出尾部 |
 | 图谱 | 拉起 `sift wiki serve --no-open`，内嵌 WKWebView 看图谱，可停止 / 外部浏览器打开 |
 | 体检 | 跑 `sift doctor`，把输出解析成通过 / 提醒 / 失败三组结果，附 `setup` / `setup-hooks` / `setup-skills` 修复入口与原始输出开关 |
-| 设置 | 原生分组表单：sift 路径探测、SIFT_HOME 覆盖、默认来源、图谱端口、只读环境视图 |
+| 设置 | 原生分组表单：sift 路径探测、**接入模型（地址 / API Key / 模型名，可编辑、拉列表、保存并测试、清除）**、SIFT_HOME 覆盖、默认来源、图谱端口、只读环境视图 |
 
 菜单栏：实时状态（正在跑 / 图谱运行中 / 今日日期）、总结今天、中断、体检、打开今日目录 / 今日笔记 / 知识库、启停图谱、退出。
 
@@ -20,6 +20,7 @@
 - 长任务的阶段是显式渲染的：`summarize` 为 读素材 → 拼提示词 → 跑 agent → 写笔记，`digest` / `compile` / `ingest` / `setup` 各有自己的阶段；匹配不到阶段时退化为转圈 + 已用时间 + 最后一行输出，不做假百分比。
 - 中断作用于**整棵进程树**：`sift` 会再拉起 agent 子进程，所以先对父进程和所有子孙发 SIGINT，2.5 秒未退出升级 SIGTERM，再 5 秒 SIGKILL；中断后该次运行在历史里标记为「已中断」。
 - 流水线（总结页）：步骤摊平成命令后**串行入队**，总结一步按「每个来源一条」展开；某一步退出码非 0 或被中断，剩余步骤直接跳过并在日志里说明原因，不会静默继续。多选来源的顺序按 `AgentSource.allCases`，不随 Set 哈希漂移。
+- 接入模型（设置页）：地址 / Key / 模型名三项直接编辑，保存交给 `sift model set`（先备份 `.env`、写 0600、再真调一次对话接口）；Key 通过**子进程环境变量**传入，不出现在命令行参数里，界面上默认打码。
 - 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘5` 切换页面。
 
 ## 构建与运行
@@ -40,6 +41,7 @@ open dist/ChatSift.app
 CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 配置与路径
 CHATSIFT_SMOKE=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 真跑一次 sift doctor
 CHATSIFT_PLAN=1 dist/ChatSift.app/Contents/MacOS/ChatSift        # 打印流水线会执行的命令
+CHATSIFT_MODEL=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 在隔离目录验证 model set/clear
 ```
 
 `SELFCHECK` 打印探测到的 `sift` 路径、`SIFT_HOME` / `SIFT_VAULT`、知识库与笔记计数；`SMOKE` 会真的启动子进程跑 `sift doctor`，打印退出码和解析出的检查项，用来验证「子进程 + 流式输出 + 结果解析」整条链路。两者都不启动 GUI。

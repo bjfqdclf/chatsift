@@ -59,7 +59,12 @@ enum SiftEnvironment {
 
     /// 读 .env（KEY=VALUE），不做覆盖。
     static func fileValues() -> [String: String] {
-        guard let text = try? String(contentsOf: envPath, encoding: .utf8) else { return [:] }
+        fileValues(at: envPath)
+    }
+
+    /// 同上，但读指定文件（自检用隔离目录验证落盘内容）。
+    static func fileValues(at url: URL) -> [String: String] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
         var result: [String: String] = [:]
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)

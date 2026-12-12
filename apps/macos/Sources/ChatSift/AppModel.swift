@@ -69,6 +69,14 @@ final class AppModel: ObservableObject {
     /// 流水线队列进度；非空表示正在跑一串命令。
     @Published private(set) var queueStatus: QueueStatus?
 
+    // 接入模型（草稿值，保存后由 CLI 写入 .env）
+    @Published var modelBaseURL: String = ""
+    @Published var modelAPIKey: String = ""
+    @Published var modelName: String = ""
+    @Published private(set) var savedModel = ModelConfig()
+    @Published private(set) var modelStatus: ModelStatusNote?
+    @Published private(set) var modelList: [String] = []
+
     private let defaults = UserDefaults.standard
     private let runner = SiftRunner()
     private let wikiRunner = SiftRunner()
@@ -81,6 +89,8 @@ final class AppModel: ObservableObject {
     private var queue: [PlannedCommand] = []
     private var queueDone = 0
     private var queueTotal = 0
+    private var runArguments: [String] = []
+    private var modelListBuffer: [String] = []
     private var wikiPollTask: Task<Void, Never>?
 
     private enum Keys {
@@ -99,6 +109,11 @@ final class AppModel: ObservableObject {
         summarizeSelection = [savedSource]
         let savedPort = defaults.integer(forKey: Keys.port)
         webPort = savedPort == 0 ? 8766 : savedPort
+        let loadedModel = ModelConfigStore.load()
+        savedModel = loadedModel
+        modelBaseURL = loadedModel.baseURL
+        modelAPIKey = loadedModel.apiKey
+        modelName = loadedModel.model
         reload()
     }
 
@@ -155,6 +170,7 @@ final class AppModel: ObservableObject {
                 advanceProgress(with: line)
                 recordTail(line)
                 ingestDoctor(line)
+                ingestModel(line)
             }
         }
     }
@@ -167,7 +183,12 @@ final class AppModel: ObservableObject {
 
     // MARK: - 跑命令
 
-    func run(_ title: String, arguments: [String], workingDirectory: URL? = nil) {
+    func run(
+        _ title: String,
+        arguments: [String],
+        workingDirectory: URL? = nil,
+        envOverrides: [String: String] = [:]
+    ) {
         guard !isRunning else {
             append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
             return
@@ -183,9 +204,14 @@ final class AppModel: ObservableObject {
         cancelledRun = false
         runStartedAt = Date()
         runTitle = title
+        runArguments = arguments
         let command = arguments.first ?? ""
         runCommand = command
         if command == "doctor" { doctorChecks.removeAll() }
+        if command == "model" {
+            modelListBuffer.removeAll()
+            if arguments.dropFirst().first == "list" { modelList.removeAll() }
+        }
         progress = TaskProgress(
             title: title,
             command: command,
@@ -193,11 +219,13 @@ final class AppModel: ObservableObject {
             steps: ProgressPlan.steps(for: arguments)
         )
         append("$ sift " + arguments.joined(separator: " "), kind: .command)
+        var env = envForChild
+        for (key, value) in envOverrides { env[key] = value }
         do {
             try runner.start(
                 binary: binary,
                 arguments: arguments,
-                environment: envForChild,
+                environment: env,
                 workingDirectory: workingDirectory,
                 onOutput: { [weak self] chunk in self?.consume(chunk) },
                 onExit: { [weak self] code in self?.finish(code) }
@@ -229,6 +257,7 @@ final class AppModel: ObservableObject {
         isCancelling = false
         lastExit = code
         append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
+        if runCommand == "model" { finishModel(code: code) }
         let wasCancelled = cancelledRun
         cancelledRun = false
         if wasCancelled {
@@ -280,6 +309,88 @@ final class AppModel: ObservableObject {
             current = ProgressPlan.advance(current, to: index)
         }
         progress = current
+    }
+
+    // MARK: - 接入模型
+
+    var modelConfigFilled: Bool {
+        !modelBaseURL.trimmingCharacters(in: .whitespaces).isEmpty
+            && !modelAPIKey.trimmingCharacters(in: .whitespaces).isEmpty
+            && !modelName.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// 从 `.env` 重新读一遍；保存或清除之后调用，保证界面显示的是文件里的真值。
+    func reloadModelConfig() {
+        modelStatus = nil
+        let config = ModelConfigStore.load()
+        savedModel = config
+        modelBaseURL = config.baseURL
+        modelAPIKey = config.apiKey
+        modelName = config.model
+    }
+
+    /// 草稿值作为子进程环境变量传入，Key 不会出现在命令行参数里。
+    private func modelOverrides() -> [String: String] {
+        var overrides: [String: String] = [:]
+        let base = modelBaseURL.trimmingCharacters(in: .whitespaces)
+        let key = modelAPIKey.trimmingCharacters(in: .whitespaces)
+        let name = modelName.trimmingCharacters(in: .whitespaces)
+        if !base.isEmpty { overrides[ModelConfigStore.baseURLKey] = base }
+        if !key.isEmpty { overrides[ModelConfigStore.apiKeyKey] = key }
+        if !name.isEmpty { overrides[ModelConfigStore.modelKey] = name }
+        return overrides
+    }
+
+    /// 交给 `sift model set`：它会先备份 `.env`、写完设 0600，再真调一次对话接口。
+    func saveModelConfig() {
+        guard modelConfigFilled else {
+            modelStatus = ModelStatusNote(level: .warn, text: "接口地址、API Key、模型名都要填才能保存")
+            return
+        }
+        let name = modelName.trimmingCharacters(in: .whitespaces)
+        run(
+            "保存模型配置",
+            arguments: ["model", "set", "--model", name],
+            envOverrides: modelOverrides()
+        )
+    }
+
+    func testModelConfig() {
+        run("测试模型连接", arguments: ["model", "test"], envOverrides: modelOverrides())
+    }
+
+    func listModels() {
+        run("拉取模型列表", arguments: ["model", "list"], envOverrides: modelOverrides())
+    }
+
+    func clearModelConfig() {
+        run("清除模型配置", arguments: ["model", "clear"])
+    }
+
+    private func ingestModel(_ line: String) {
+        guard runCommand == "model" else { return }
+        if runArguments.dropFirst().first == "list" {
+            let name = line.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { modelListBuffer.append(name) }
+        }
+        if let note = ModelConfigStore.note(for: line) { modelStatus = note }
+    }
+
+    private func finishModel(code: Int32) {
+        let sub = runArguments.dropFirst().first ?? ""
+        switch (sub, code) {
+        case ("list", 0):
+            modelList = modelListBuffer
+            modelStatus = ModelStatusNote(level: .ok, text: "拉到 \(modelList.count) 个模型")
+        case ("set", 0), ("clear", 0):
+            reloadModelConfig()
+        case ("list", _):
+            if modelList.isEmpty {
+                modelStatus = ModelStatusNote(level: .fail, text: "拉取失败，看一眼日志里的接口报错")
+            }
+        default:
+            break
+        }
     }
 
     // MARK: - 流水线
