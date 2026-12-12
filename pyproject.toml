@@ -1,6 +1,6 @@
 [project]
 name = "chatsift"
-version = "1.0.1"
+version = "1.1.0"
 description = "把每天和 AI 的对话沉淀成可检索的 Obsidian 知识库：hook 驱动、agent 自总结、LLM Wiki 编译。"
 readme = "README.md"
 license = "MIT"
