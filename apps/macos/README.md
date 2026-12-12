@@ -60,6 +60,19 @@ apps/macos/
     └── Views/                     # 总览 / 总结 / 图谱 / 体检 / 设置 / 菜单栏 / 日志
 ```
 
+## 设计约定
+
+界面按 [emilkowalski/skills](https://github.com/emilkowalski/skills) 的 `apple-design` + `emil-design-eng` 重做过一轮，规则集中在 `Design/DesignSystem.swift`，新页面只从那里取令牌：
+
+- **材质分层**：侧边栏 `.ultraThinMaterial`，内容区窗口背景，卡片半透明 + 柔和阴影 + 极轻描边，不用重边框分区。
+- **反馈优先**：所有可点元素用 `PressableStyle`，按下立即 `scale(0.97)`（120ms ease-out），悬浮只改背景不改布局。
+- **动效克制**：键盘触发的动作一律不做动画；其余状态变化用临界阻尼弹簧 `response 0.34 / damping 1`，并遵守 `accessibilityReduceMotion`。
+- **排版**：系统字体；大字收紧字距（`tracking(-0.7)`），正文接近 0；数字等宽；层级靠字重 + 字号 + 留白，而不是彩色块。
+- **颜色语义**：绿 / 橙 / 红只出现在 `StatusDot`，文字永远是 primary / secondary / tertiary。
+- **留白尺度**：4 / 8 / 12 / 16 / 24 / 32，卡片内边距统一 16。
+
+改界面时先看 `DesignSystem.swift`，不要在页面里写魔法数字。
+
 ## 已知限制
 
 - 只支持 macOS 14 及以上；未做 Universal 双架构打包（默认本机架构）。
