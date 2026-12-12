@@ -22,14 +22,16 @@ struct RootView: View {
             .navigationTitle(model.section.title)
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        model.summarizeToday()
-                    } label: {
-                        Label("总结今天", systemImage: "sparkles")
+                    if model.section != .dashboard {
+                        Button {
+                            model.summarizeToday()
+                        } label: {
+                            Label("总结今天", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.pressableProminent)
+                        .disabled(model.isRunning || model.binaryURL == nil)
+                        .help("用 \(model.summarizeSource.title) 总结今天")
                     }
-                    .buttonStyle(.pressableProminent)
-                    .disabled(model.isRunning || model.binaryURL == nil)
-                    .help("用 \(model.summarizeSource.title) 总结今天")
                 }
                 ToolbarItem(placement: .status) {
                     HStack(spacing: DS.Space.sm) {
