@@ -9,6 +9,11 @@ state/
 logs/
 *.log
 
+# 访问令牌：只放本地，绝不入库
+github_token
+github-token
+.github_token
+
 # 系统与工具产物
 .DS_Store
 .idea/
