@@ -97,19 +97,6 @@ struct SummarizeView: View {
                     .font(DS.Typo.caption)
                     .foregroundStyle(DS.StatusColor.warn)
             }
-
-            Divider().opacity(0.4)
-
-            HStack(alignment: .firstTextBaseline, spacing: DS.Space.md) {
-                Text("模型")
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 44, alignment: .leading)
-                TextField("留空用 agent 默认，例如 sonnet / gpt-5.6-sol", text: $model.summarizeModel)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 340)
-                Spacer(minLength: 0)
-            }
         }
         .cardSurface(padding: DS.Space.lg)
     }
