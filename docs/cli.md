@@ -37,6 +37,22 @@
 
 在仓库里用 `uv run sift ...`；也可以用 `uv tool install .` 装成全局命令后直接用 `sift ...`。
 
+## 失败留档
+
+任何子命令非 0 退出（`summarize` 的「空来源」退出码 3 除外）都会把报错原文追加到
+`<知识库>/outputs/logs/<当天>.log`，并在 stderr 末尾点一句路径：
+
+```text
+## 2026-12-13 00:21:07 +0800 · sift digest --date 2026-12-12 · exit 1
+  调用大模型失败：连不上 https://…：nodename nor servname provided, or not known
+```
+
+- 一条失败一段，带时间、完整命令行与退出码；未预期异常还会附上 traceback 缩进行。
+- `--api-key` 的值写入前自动掩码；日志只增不改，单文件超过 256 KB 时只保留后一半。
+- 没配知识库（`SIFT_HOME` / `SIFT_VAULT` 都缺）时退回 `~/.config/chatsift/logs/`，保证「没配置」这件事也查得到。
+
+桌面端某一步失败时，活动页日志里同样会出现一行 `完整报错：<路径>`。
+
 ## 立即总结
 
 默认链路是「agent 自己总结，hook 只负责落盘」——不读会话文件、不跑 LLM。想在终端里
