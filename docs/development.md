@@ -48,6 +48,10 @@ src/chatsift/
 
 `tests/test_contract.py` 校验片段标题与 `schemas.SECTION_FIELDS` 完全一致，防止提示词和解析器各改一半。
 
+## 开发日志
+
+每个版本一个文件，写在 `docs/devlog/v<版本>.md`（例如 `docs/devlog/v1.0.0.md`），整版按时间顺序追加记录：做了什么、为什么、涉及的文件与命令、遗留待办。约定细节见根目录 `AGENTS.md`。
+
 ## Roadmap
 
 - [x] hook 驱动、agent 自总结
