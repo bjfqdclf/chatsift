@@ -2,179 +2,217 @@ import SwiftUI
 
 struct DoctorView: View {
     @EnvironmentObject private var model: AppModel
-    @State private var showRaw = false
+    @State private var filter: DoctorCheck.Level?
+    @State private var showLogs = false
+
+    private let levels: [DoctorCheck.Level] = [.fail, .warn, .ok]
+
+    private var checking: Bool { model.progress?.command == "doctor" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.lg) {
-            header
-            results
-            rawToggle
-            if showRaw {
-                LogConsole(minHeight: 240)
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.lg) {
+                header
+                DisclosureGroup(isExpanded: $showLogs) {
+                    LogConsole(minHeight: 220, showsProgress: false)
+                        .frame(height: 240)
+                        .padding(.top, DS.Space.md)
+                } label: {
+                    Label("运行日志", systemImage: "text.alignleft")
+                        .font(DS.Typo.sectionTitle)
+                }
+                .cardSurface()
+                if model.doctorChecks.isEmpty {
+                    emptyResults
+                } else {
+                    results
+                }
             }
-            actions
+            .padding(DS.Space.xl)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, DS.Space.xl)
-        .padding(.vertical, DS.Space.xl)
-        .frame(maxWidth: 820, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .onChange(of: checking) { _, active in
+            if active { filter = nil }
+        }
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(spacing: DS.Space.lg) {
+            Image(systemName: "stethoscope")
+                .font(.system(size: 23, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 48, height: 48)
+                .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: DS.Radius.well))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: DS.Space.xs) {
-                Text("体检")
-                    .font(DS.Typo.display(20))
-                    .tracking(-0.4)
-                Text("只读检查库路径、agent、hook、skill 与模型接口，不改任何配置。")
+                Text("环境体检").font(DS.Typo.display(22))
+                Text("检查知识库、Agent、Hook、Skill 和模型配置。")
                     .font(DS.Typo.body)
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: DS.Space.lg)
-            if model.isRunning {
-                HStack(spacing: DS.Space.sm) {
-                    ProgressView().controlSize(.small)
-                    Text("检查中")
-                        .font(DS.Typo.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        model.cancel()
-                    } label: {
-                        Label("中断", systemImage: "stop.fill")
-                    }
+            Spacer(minLength: 0)
+            if checking {
+                ProgressView().controlSize(.small)
+                Button(model.isCancelling ? "中断中…" : "中断体检") { model.cancel() }
                     .buttonStyle(.pressable)
                     .disabled(model.isCancelling)
-                }
+            } else if model.binaryURL == nil {
+                Button("去设置") { model.section = .settings }
+                    .buttonStyle(.pressableProminent)
             } else {
                 Button {
+                    filter = nil
                     model.doctor()
                 } label: {
-                    Label("开始体检", systemImage: "play.fill")
+                    Label(model.doctorChecks.isEmpty ? "开始体检" : "重新体检", systemImage: "play.fill")
                 }
                 .buttonStyle(.pressableProminent)
-                .disabled(model.binaryURL == nil)
+                .disabled(model.isRunning)
+                .help(model.isRunning ? "等待当前任务结束" : "运行只读体检")
             }
+            toolsMenu
         }
+        .cardSurface()
+    }
+
+    private var toolsMenu: some View {
+        Menu {
+            Button("Wiki 体检") {
+                showLogs = true
+                model.wikiLint()
+            }
+            Divider()
+            Button("一键配置") { runRepair("一键配置", command: "setup") }
+            Button("修复 Hook") { runRepair("修复 hook", command: "setup-hooks") }
+            Button("修复 Skill") { runRepair("修复 skill", command: "setup-skills") }
+        } label: {
+            Label("更多体检操作", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(model.isRunning || model.binaryURL == nil)
+        .help("Wiki 体检和环境修复")
+    }
+
+    private func runRepair(_ title: String, command: String) {
+        showLogs = true
+        model.run(title, arguments: [command])
+    }
+
+    private var emptyResults: some View {
+        let latest = model.history.first { $0.command == "doctor" }
+        return EmptyState(
+            title: checking ? "正在检查…" : "暂无体检结果",
+            detail: model.binaryURL == nil ? "在设置中指定 sift 路径后即可开始体检。"
+                : latest == nil || checking ? "体检结果会在这里按失败、提醒和通过显示。"
+                : "最近一次体检没有返回检查项，可展开运行日志查看详情。"
+        )
+        .cardSurface()
     }
 
     private var results: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
-            if !model.doctorChecks.isEmpty {
-                HStack(spacing: DS.Space.md) {
-                    SummaryChip(count: model.doctorChecks.filter { $0.level == .ok }.count, level: .ok, label: "通过")
-                    SummaryChip(count: model.doctorChecks.filter { $0.level == .warn }.count, level: .warn, label: "提醒")
-                    SummaryChip(count: model.doctorChecks.filter { $0.level == .fail }.count, level: .fail, label: "失败")
-                    Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            HStack(spacing: DS.Space.md) {
+                ForEach(levels, id: \.self) { level in
+                    filterTile(level, count: model.doctorChecks.filter { $0.level == level }.count)
                 }
             }
-
-            if model.doctorChecks.isEmpty {
-                EmptyState(
-                    title: model.isRunning ? "正在读取检查项…" : "还没有体检结果",
-                    detail: "点右上角「开始体检」，结果会按通过 / 提醒 / 失败分组显示。"
-                )
-                .cardSurface()
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(model.doctorChecks) { check in
-                        HStack(alignment: .firstTextBaseline, spacing: DS.Space.md) {
-                            StatusDot(color: color(check.level), size: 6)
-                                .frame(width: 12)
-                                .padding(.top, 5)
-                            VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                                Text(check.title)
-                                    .font(DS.Typo.rowTitle)
-                                if !check.detail.isEmpty {
-                                    Text(check.detail)
-                                        .font(DS.Typo.caption)
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, DS.Space.md)
-                        .padding(.vertical, DS.Space.sm)
-                        if check.id != model.doctorChecks.last?.id {
-                            Divider().padding(.leading, 34).opacity(0.35)
-                        }
-                    }
+            HStack {
+                CardHeader("检查结果", symbol: "list.bullet.clipboard")
+                if checking {
+                    Text("检查中…").font(DS.Typo.caption).foregroundStyle(.secondary)
+                } else if let latest = model.history.first(where: { $0.command == "doctor" }), latest.cancelled {
+                    Text("体检已中断").font(DS.Typo.caption).foregroundStyle(.secondary)
                 }
-                .cardSurface(padding: DS.Space.sm)
+                if filter != nil {
+                    Button("显示全部") { filter = nil }.buttonStyle(.pressable)
+                }
+            }
+            ForEach(filter.map { [$0] } ?? levels, id: \.self) { level in
+                let checks = model.doctorChecks.filter { $0.level == level }
+                if !checks.isEmpty {
+                    checkGroup(level, checks: checks)
+                }
             }
         }
     }
 
-    private var rawToggle: some View {
-        HStack(spacing: DS.Space.sm) {
-            Toggle("显示原始输出", isOn: $showRaw)
-                .toggleStyle(.checkbox)
-                .font(DS.Typo.caption)
-            Spacer(minLength: 0)
-            if !model.logs.isEmpty {
-                Text("\(model.logs.count) 行")
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.tertiary)
+    private func filterTile(_ level: DoctorCheck.Level, count: Int) -> some View {
+        let selected = filter == level
+        return Button {
+            filter = selected ? nil : level
+        } label: {
+            HStack(spacing: DS.Space.md) {
+                Image(systemName: symbol(level))
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(color(level))
+                    .accessibilityHidden(true)
+                Text(label(level)).font(DS.Typo.rowTitle)
+                Spacer(minLength: DS.Space.sm)
+                Text(count, format: .number)
+                    .font(DS.Typo.display(20))
                     .monospacedDigit()
             }
+            .padding(DS.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(color(level).opacity(selected ? 0.19 : 0.08),
+                        in: RoundedRectangle(cornerRadius: DS.Radius.card))
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(count == 0)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(selected ? "清除筛选" : "仅显示\(label(level))项")
     }
 
-    private var actions: some View {
-        HStack(spacing: DS.Space.sm) {
-            Text("需要修的时候")
-                .font(DS.Typo.caption)
-                .foregroundStyle(.tertiary)
-            Button("一键配置") { model.run("一键配置", arguments: ["setup"]) }
-                .buttonStyle(.pressable)
-            Button("只修 hook") { model.run("修复 hook", arguments: ["setup-hooks"]) }
-                .buttonStyle(.pressable)
-            Button("只修 skill") { model.run("修复 skill", arguments: ["setup-skills"]) }
-                .buttonStyle(.pressable)
-            Divider().frame(height: 14)
-            Button("Wiki 体检") { model.wikiLint() }
-                .buttonStyle(.pressable)
-            Spacer(minLength: 0)
+    private func checkGroup(_ level: DoctorCheck.Level, checks: [DoctorCheck]) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            Label(label(level), systemImage: symbol(level))
+                .font(DS.Typo.sectionTitle)
+                .foregroundStyle(color(level))
+            ForEach(checks) { check in
+                if check.id != checks.first?.id {
+                    Divider().opacity(0.5)
+                }
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text(check.title).font(DS.Typo.rowTitle)
+                    if !check.detail.isEmpty {
+                        Text(check.detail)
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.vertical, DS.Space.xs)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .disabled(model.isRunning || model.binaryURL == nil)
+        .cardSurface()
+    }
+
+    private func label(_ level: DoctorCheck.Level) -> String {
+        switch level {
+        case .fail: "失败"
+        case .warn: "提醒"
+        case .ok: "通过"
+        }
     }
 
     private func color(_ level: DoctorCheck.Level) -> Color {
         switch level {
-        case .ok: DS.StatusColor.ok
-        case .warn: DS.StatusColor.warn
         case .fail: DS.StatusColor.fail
-        }
-    }
-}
-
-private struct SummaryChip: View {
-    let count: Int
-    let level: DoctorCheck.Level
-    let label: String
-
-    var body: some View {
-        HStack(spacing: DS.Space.xs) {
-            StatusDot(color: color, size: 6)
-            Text("\(count)")
-                .font(.system(size: 12, weight: .semibold))
-                .monospacedDigit()
-            Text(label)
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, DS.Space.sm)
-        .padding(.vertical, 3)
-        .background {
-            Capsule().fill(Color.primary.opacity(0.05))
+        case .warn: DS.StatusColor.warn
+        case .ok: DS.StatusColor.ok
         }
     }
 
-    private var color: Color {
+    private func symbol(_ level: DoctorCheck.Level) -> String {
         switch level {
-        case .ok: DS.StatusColor.ok
-        case .warn: DS.StatusColor.warn
-        case .fail: DS.StatusColor.fail
+        case .fail: "xmark.octagon"
+        case .warn: "exclamationmark.triangle"
+        case .ok: "checkmark.circle"
         }
     }
 }

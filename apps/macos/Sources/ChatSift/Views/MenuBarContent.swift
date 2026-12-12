@@ -14,7 +14,7 @@ struct MenuBarContent: View {
         }
         Divider()
 
-        Button("总结今天（\(model.summarizeSource.title)）") { model.summarizeToday() }
+        Button("总结今天（\(model.orderedDefaults.map(\.title).joined(separator: "、"))）") { model.summarizeToday() }
             .disabled(model.isRunning || model.binaryURL == nil)
 
         if model.isRunning {
@@ -29,8 +29,10 @@ struct MenuBarContent: View {
 
         Button("打开今日目录") { model.openTodayFolder() }
             .disabled(model.snapshot.dailyRoot == nil)
-        if let today = model.snapshot.todayNote(model.summarizeSource) {
-            Button("打开今天的 \(model.summarizeSource.title) 笔记") { model.openNote(today) }
+        ForEach(model.orderedDefaults) { source in
+            if let today = model.snapshot.todayNote(source) {
+                Button("打开今天的 \(source.title) 笔记") { model.openNote(today) }
+            }
         }
         Button("打开知识库目录") { model.openKnowledgeRoot() }
             .disabled(model.snapshot.knowledgeRoot == nil)

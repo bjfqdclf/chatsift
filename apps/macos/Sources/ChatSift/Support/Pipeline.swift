@@ -4,6 +4,12 @@ import Foundation
 struct PlannedCommand: Equatable {
     let title: String
     let arguments: [String]
+    /// 仅「总结来源」这一步带来源；队列据此区分「空」（跳过）与失败（重试）。
+    var source: AgentSource? = nil
+    /// 这条命令针对的日期（yyyy-MM-dd），用于判断当天是否已有可用总结。
+    var day: String? = nil
+    /// 这条命令属于流水线的哪一步；nil 表示不是流水线里的命令。
+    var step: PipelineStep? = nil
 }
 
 /// 总结页的三个步骤：总结 → 合并汇总 → 编译 Wiki。
@@ -65,6 +71,12 @@ struct QueueStatus: Equatable {
     var label: String { "第 \(done)/\(total) 步" }
 }
 
+/// 与 CLI 的约定：summarize 当天该来源没有对话记录时返回这个退出码，
+/// 队列据此把它当成「空」而不是失败。
+enum PipelineExit {
+    static let emptySource: Int32 = 3
+}
+
 /// 把「步骤 + 日期 + 来源」翻译成真正要跑的命令。
 /// 纯函数，自检和无界面测试可以直接调用，不必造一个 AppModel。
 enum PipelinePlan {
@@ -83,12 +95,28 @@ enum PipelinePlan {
                 for source in sources {
                     var args = ["summarize", "--source", source.rawValue, "--date", day]
                     if !trimmed.isEmpty { args += ["--model", trimmed] }
-                    result.append(PlannedCommand(title: "总结 \(source.title) · \(day)", arguments: args))
+                    result.append(PlannedCommand(
+                        title: "总结 \(source.title) · \(day)",
+                        arguments: args,
+                        source: source,
+                        day: day,
+                        step: .summarize
+                    ))
                 }
             case .digest:
-                result.append(PlannedCommand(title: "合并汇总 · \(day)", arguments: ["digest", "--date", day]))
+                result.append(PlannedCommand(
+                    title: "合并汇总 · \(day)",
+                    arguments: ["digest", "--date", day],
+                    day: day,
+                    step: .digest
+                ))
             case .compile:
-                result.append(PlannedCommand(title: "编译 Wiki · \(day)", arguments: ["compile", "--date", day]))
+                result.append(PlannedCommand(
+                    title: "编译 Wiki · \(day)",
+                    arguments: ["compile", "--date", day],
+                    day: day,
+                    step: .compile
+                ))
             }
         }
         return result

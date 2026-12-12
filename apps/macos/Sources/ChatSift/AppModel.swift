@@ -41,9 +41,22 @@ final class AppModel: ObservableObject {
     @Published var homeOverride: String {
         didSet { defaults.set(homeOverride, forKey: Keys.home) }
     }
-    @Published var defaultSource: AgentSource {
-        didSet { defaults.set(defaultSource.rawValue, forKey: Keys.source) }
+    @Published private(set) var defaultSources: Set<AgentSource> {
+        didSet {
+            defaults.set(orderedDefaults.map(\.rawValue), forKey: Keys.sources)
+            if summarizeSelection == oldValue { summarizeSelection = defaultSources }
+        }
     }
+
+    var orderedDefaults: [AgentSource] {
+        AgentSource.allCases.filter { defaultSources.contains($0) }
+    }
+
+    func toggleDefaultSource(_ source: AgentSource) {
+        guard defaultSources != [source] else { return }
+        defaultSources.formSymmetricDifference([source])
+    }
+
     @Published var webPort: Int {
         didSet { defaults.set(webPort, forKey: Keys.port) }
     }
@@ -61,7 +74,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var wikiState: WikiState = .stopped
 
     // 总结表单
-    @Published var summarizeSource: AgentSource
     @Published var summarizeDate: Date = Date()
     @Published var summarizeModel: String = ""
     /// 总结页多选的来源。空集合时不会启动任何步骤。
@@ -70,14 +82,20 @@ final class AppModel: ObservableObject {
     @Published private(set) var queueStatus: QueueStatus?
 
     // 接入模型（草稿值，保存后由 CLI 写入 .env）
-    @Published var modelBaseURL: String = ""
-    @Published var modelAPIKey: String = ""
-    @Published var modelName: String = ""
+    @Published var modelBaseURL: String = "" {
+        didSet { if modelBaseURL != oldValue { modelStatus = nil; modelList.removeAll() } }
+    }
+    @Published var modelAPIKey: String = "" {
+        didSet { if modelAPIKey != oldValue { modelStatus = nil; modelList.removeAll() } }
+    }
+    @Published var modelName: String = "" {
+        didSet { if modelName != oldValue { modelStatus = nil } }
+    }
     @Published private(set) var savedModel = ModelConfig()
     @Published private(set) var modelStatus: ModelStatusNote?
     @Published private(set) var modelList: [String] = []
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let runner = SiftRunner()
     private let wikiRunner = SiftRunner()
     private var lineBuffer = ""
@@ -89,24 +107,51 @@ final class AppModel: ObservableObject {
     private var queue: [PlannedCommand] = []
     private var queueDone = 0
     private var queueTotal = 0
+    /// 正在跑（或等待重试）的命令；重试与「空结果」判定都靠它。
+    private var currentCommand: PlannedCommand?
+    /// 当前命令已经尝试过几次（从 1 开始）。
+    private var attempts = 0
+    /// 队列里是否有「总结来源」步骤；只有这种队列在全部为空时才跳过合并与编译。
+    private var queueHasSummarize = false
+    /// 队列针对的日期；判断「当天是否已有可用总结」时用。
+    private var queueDay: String?
+    /// 每个来源本轮总结的结局：成功 / 空 / 失败。
+    private var summarizeOutcomes: [AgentSource: SummarizeOutcome] = [:]
+    /// 单条总结命令最多尝试 4 次：首次 + 3 次重试。
+    private static let maxAttemptsPerCommand = 4
     private var runArguments: [String] = []
     private var modelListBuffer: [String] = []
+    @Published private(set) var wikiLogs: [LogEntry] = []
+    private var wikiSession = UUID()
+    private var wikiBuffer = ""
+    private var wikiEndpoint: URL?
     private var wikiPollTask: Task<Void, Never>?
 
     private enum Keys {
         static let binary = "siftBinaryPath"
         static let home = "siftHomeOverride"
-        static let source = "defaultSource"
+        static let legacySource = "defaultSource"
+        static let sources = "defaultSources"
         static let port = "wikiPort"
     }
 
-    init() {
-        let savedSource = defaults.string(forKey: Keys.source).flatMap(AgentSource.init(rawValue:)) ?? .claude
+    /// 单个来源一轮总结的结局。
+    private enum SummarizeOutcome {
+        case ok
+        case empty
+        case failed
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let stored = defaults.stringArray(forKey: Keys.sources) ?? []
+        let sources = Set(stored.compactMap(AgentSource.init(rawValue:)))
+        let legacy = defaults.string(forKey: Keys.legacySource).flatMap(AgentSource.init(rawValue:))
+        let initial: Set<AgentSource> = sources.isEmpty ? [legacy ?? .claude] : sources
         binaryPathSetting = defaults.string(forKey: Keys.binary) ?? ""
         homeOverride = defaults.string(forKey: Keys.home) ?? ""
-        defaultSource = savedSource
-        summarizeSource = savedSource
-        summarizeSelection = [savedSource]
+        defaultSources = initial
+        summarizeSelection = initial
         let savedPort = defaults.integer(forKey: Keys.port)
         webPort = savedPort == 0 ? 8766 : savedPort
         let loadedModel = ModelConfigStore.load()
@@ -209,6 +254,7 @@ final class AppModel: ObservableObject {
         runCommand = command
         if command == "doctor" { doctorChecks.removeAll() }
         if command == "model" {
+            modelStatus = nil
             modelListBuffer.removeAll()
             if arguments.dropFirst().first == "list" { modelList.removeAll() }
         }
@@ -258,21 +304,54 @@ final class AppModel: ObservableObject {
         lastExit = code
         append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
         if runCommand == "model" { finishModel(code: code) }
+        let command = currentCommand
+        currentCommand = nil
         let wasCancelled = cancelledRun
         cancelledRun = false
+
         if wasCancelled {
             abortQueue(reason: "已中断")
+            reload()
+            return
+        }
+
+        if let source = command?.source {
+            // 总结来源这一步：空 = 跳过继续；普通异常 = 重试，仍失败才标记错误并继续。
+            if code == 0 {
+                summarizeOutcomes[source] = .ok
+            } else if code == PipelineExit.emptySource {
+                summarizeOutcomes[source] = .empty
+                append("\(source.title)：当天没有对话记录，标记为空并继续。", kind: .notice)
+                reload()
+                startNextInQueue()
+                return
+            } else if attempts < Self.maxAttemptsPerCommand, let command {
+                attempts += 1
+                append(
+                    "\(source.title) 失败（exit \(code)），第 \(attempts)/\(Self.maxAttemptsPerCommand) 次尝试…",
+                    kind: .failure
+                )
+                launch(command)
+                return
+            } else {
+                summarizeOutcomes[source] = .failed
+                append(
+                    "\(source.title) 已尝试 \(attempts) 次仍失败，标记为错误并继续后续步骤。",
+                    kind: .failure
+                )
+                reload()
+                startNextInQueue()
+                return
+            }
         } else if code != 0 {
+            // 合并 / 编译等步骤失败就停下：后面没有意义了。
             abortQueue(reason: "上一步退出码 \(code)")
+            reload()
+            return
         }
+
         reload()
-        if !wasCancelled, code == 0, !queue.isEmpty {
-            startNextInQueue()
-        } else if queue.isEmpty {
-            // 队列跑完：把「第 n/m 步」的角标收掉。
-            queueStatus = nil
-            queueTotal = 0
-        }
+        startNextInQueue()
     }
 
     func cancel() {
@@ -383,7 +462,9 @@ final class AppModel: ObservableObject {
             modelList = modelListBuffer
             modelStatus = ModelStatusNote(level: .ok, text: "拉到 \(modelList.count) 个模型")
         case ("set", 0), ("clear", 0):
+            let result = modelStatus
             reloadModelConfig()
+            modelStatus = result
         case ("list", _):
             if modelList.isEmpty {
                 modelStatus = ModelStatusNote(level: .fail, text: "拉取失败，看一眼日志里的接口报错")
@@ -423,7 +504,8 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// 顺序执行若干步；前一步失败或中断就停下，不再往下跑。
+    /// 顺序执行若干步。总结来源是容错的：空结果跳过、异常重试 3 次后记为错误，
+    /// 都继续往下跑；合并 / 编译失败或中断才停下。
     func runPipeline(_ steps: [PipelineStep]) {
         guard !isRunning else {
             append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
@@ -440,28 +522,62 @@ final class AppModel: ObservableObject {
             return
         }
         enqueue(commands)
+        // 运行后直接看进度与日志：总结页只负责配置，活动页才是执行现场。
+        section = .activity
     }
 
     private func enqueue(_ commands: [PlannedCommand]) {
         queue = commands
         queueTotal = commands.count
         queueDone = 0
+        attempts = 0
+        currentCommand = nil
+        queueHasSummarize = commands.contains { $0.step == .summarize }
+        queueDay = commands.first?.day
+        summarizeOutcomes.removeAll()
         append("排入 \(commands.count) 个步骤：\(commands.map(\.title).joined(separator: " → "))", kind: .notice)
         startNextInQueue()
     }
 
     private func startNextInQueue() {
         guard !queue.isEmpty else {
+            currentCommand = nil
             queueTotal = 0
             queueStatus = nil
+            queueHasSummarize = false
+            queueDay = nil
             return
         }
+        if skipDownstreamIfNothingSummarized() { return }
         let command = queue.removeFirst()
+        currentCommand = command
+        attempts = 1
         queueDone += 1
         queueStatus = QueueStatus(done: queueDone, total: queueTotal)
+        launch(command)
+    }
+
+    private func launch(_ command: PlannedCommand) {
         let prefix = queueTotal > 1 ? "第 \(queueDone)/\(queueTotal) 步 · " : ""
         append(prefix + command.title, kind: .notice)
         run(prefix + command.title, arguments: command.arguments)
+    }
+
+    /// 合并与编译只在「当天没有任何可用来源总结」时才跳过。
+    /// 不能只看本轮结果：之前单独总结过 Claude、这次只跑 Codex 且为空时，仍应继续合并与编译。
+    private func skipDownstreamIfNothingSummarized() -> Bool {
+        guard queueHasSummarize else { return false }
+        guard let next = queue.first, next.step != .summarize else { return false }
+        guard !summarizeOutcomes.values.contains(.ok) else { return false }
+        if let day = queueDay, !VaultScanner.summaryNotes(day: day, env: envForChild).isEmpty {
+            append("当天已有其他来源的总结，继续合并与编译。", kind: .notice)
+            return false
+        }
+        let reason = summarizeOutcomes.values.contains(.empty)
+            ? "当天没有任何可用的来源总结"
+            : "所有来源都执行失败且当天没有可用总结"
+        abortQueue(reason: "\(reason)，跳过合并与编译")
+        return true
     }
 
     private func abortQueue(reason: String) {
@@ -470,21 +586,22 @@ final class AppModel: ObservableObject {
             append("跳过剩余 \(queue.count) 个步骤：\(reason)", kind: .notice)
         }
         queue.removeAll()
+        currentCommand = nil
+        attempts = 0
         queueTotal = 0
         queueStatus = nil
+        queueHasSummarize = false
+        queueDay = nil
+        summarizeOutcomes.removeAll()
     }
 
     // MARK: - 常用动作
 
     func summarizeToday() {
-        summarize(date: Date(), source: summarizeSource)
-    }
-
-    func summarize(date: Date, source: AgentSource) {
-        var args = ["summarize", "--source", source.rawValue, "--date", SiftDate.day(for: date)]
-        let model = summarizeModel.trimmingCharacters(in: .whitespaces)
-        if !model.isEmpty { args += ["--model", model] }
-        run("总结 \(source.title) · \(SiftDate.day(for: date))", arguments: args)
+        guard !isRunning, binaryURL != nil else { return }
+        enqueue(PipelinePlan.commands(
+            steps: [.summarize], date: Date(), sources: orderedDefaults, model: summarizeModel
+        ))
     }
 
     func doctor() {
@@ -542,54 +659,81 @@ final class AppModel: ObservableObject {
 
     // MARK: - 图谱服务
 
+    func clearWikiLogs() { wikiLogs.removeAll() }
+
+    private func logWiki(_ text: String, kind: LogEntry.Kind = .output) {
+        wikiLogs.append(LogEntry(text: text, kind: kind))
+        if wikiLogs.count > 200 { wikiLogs.removeFirst() }
+        append(text, kind: kind)
+    }
+
+    // 服务可以和体检、模型列表同时运行，避免串入它们的结构化输出。
+    private func consumeWiki(_ chunk: String) {
+        wikiBuffer += chunk
+        while let end = wikiBuffer.firstIndex(of: "\n") {
+            let line = String(wikiBuffer[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            wikiBuffer.removeSubrange(...end)
+            guard !line.isEmpty else { continue }
+            logWiki(line)
+            // CLI 在端口被占用时可能顺延，只连接它实际报告的本机地址。
+            if wikiEndpoint == nil, line.hasPrefix("SiftWiki 图谱：http://127.0.0.1:"),
+               let port = Int(line.dropFirst("SiftWiki 图谱：http://127.0.0.1:".count).prefix(while: { $0.isNumber })),
+               (1...65535).contains(port) {
+                wikiEndpoint = URL(string: "http://127.0.0.1:\(port)/")
+            }
+        }
+    }
+
     func startWiki() {
         guard let binary = binaryURL else {
-            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            logWiki("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
             return
         }
         stopWiki()
+        clearWikiLogs()
+        let session = wikiSession
         wikiState = .starting
-        append("$ sift wiki serve --no-open --port \(webPort)", kind: .command)
+        logWiki("$ sift wiki serve --no-open --port \(webPort)", kind: .command)
         let args = ["wiki", "serve", "--no-open", "--port", String(webPort)]
-        let target = URL(string: "http://127.0.0.1:\(webPort)/")!
         do {
             try wikiRunner.start(
                 binary: binary,
                 arguments: args,
                 environment: envForChild,
-                onOutput: { [weak self] chunk in self?.consume(chunk) },
+                onOutput: { [weak self] chunk in
+                    guard let self, self.wikiSession == session else { return }
+                    self.consumeWiki(chunk)
+                },
                 onExit: { [weak self] code in
-                    guard let self else { return }
-                    self.append("图谱服务已退出（exit \(code)）", kind: code == 0 ? .notice : .failure)
-                    if case .running = self.wikiState { self.wikiState = .failed("服务退出（exit \(code)）") }
-                    if case .starting = self.wikiState { self.wikiState = .failed("服务启动失败（exit \(code)）") }
+                    guard let self, self.wikiSession == session else { return }
+                    self.wikiPollTask?.cancel()
+                    self.logWiki("图谱服务已退出（exit \(code)）", kind: code == 0 ? .notice : .failure)
+                    self.wikiState = .failed("服务已退出（exit \(code)），请查看服务日志。")
                 }
             )
         } catch {
             wikiState = .failed(error.localizedDescription)
-            append("启动图谱失败：\(error.localizedDescription)", kind: .failure)
+            logWiki("启动图谱失败：\(error.localizedDescription)", kind: .failure)
             return
         }
-        waitForWiki(target)
+        waitForWiki()
     }
 
-    private func waitForWiki(_ url: URL) {
-        wikiPollTask?.cancel()
+    private func waitForWiki() {
         wikiPollTask = Task { [weak self] in
             for _ in 0..<40 {
                 if Task.isCancelled { return }
-                if let ok = await Self.ping(url), ok {
-                    guard let self else { return }
+                if let url = self?.wikiEndpoint, await Self.ping(url) == true {
+                    guard let self, !Task.isCancelled, self.wikiState.isBusy else { return }
                     self.wikiState = .running(url)
-                    self.append("图谱就绪：\(url.absoluteString)", kind: .success)
+                    self.logWiki("图谱就绪：\(url.absoluteString)", kind: .success)
                     return
                 }
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
-            guard let self else { return }
-            if self.wikiState.isBusy {
-                self.wikiState = .failed("等待服务超时，看看日志里的报错")
-            }
+            guard let self, !Task.isCancelled, self.wikiState.isBusy else { return }
+            self.stopWiki()
+            self.wikiState = .failed("等待服务超时，请查看服务日志。")
         }
     }
 
@@ -606,11 +750,14 @@ final class AppModel: ObservableObject {
     }
 
     func stopWiki() {
+        wikiSession = UUID()
+        wikiEndpoint = nil
+        wikiBuffer = ""
         wikiPollTask?.cancel()
         wikiPollTask = nil
         if wikiRunner.isRunning {
             wikiRunner.terminateAll()
-            append("图谱服务已停止", kind: .notice)
+            logWiki("图谱服务已停止", kind: .notice)
         }
         if wikiState != .stopped { wikiState = .stopped }
     }

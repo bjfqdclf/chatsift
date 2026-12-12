@@ -93,6 +93,10 @@ class SummarizeError(RuntimeError):
     """总结失败（缺素材、agent 不可用、输出不是总结等）。"""
 
 
+class EmptySourceError(SummarizeError):
+    """当天该来源没有任何对话记录——不是失败，流水线里按「空」跳过即可。"""
+
+
 @dataclass
 class RunResult:
     """一次子进程执行的结果。"""
@@ -481,7 +485,7 @@ def summarize(
     stage(f"读取 {source} 在 {day.isoformat()} 的会话记录…")
     materials = collect.extract(source, day)
     if materials.empty:
-        raise SummarizeError(
+        raise EmptySourceError(
             f"{day.isoformat()} 没有找到 {source} 的对话记录，换个来源或日期试试"
         )
     stage(f"素材：{materials.describe()}")

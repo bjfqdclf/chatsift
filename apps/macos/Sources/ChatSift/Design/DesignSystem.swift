@@ -23,10 +23,10 @@ enum DS {
         static func display(_ size: CGFloat = 26) -> Font {
             .system(size: size, weight: .semibold)
         }
-        static let sectionTitle = Font.system(size: 13, weight: .semibold)
+        static let sectionTitle = Font.system(size: 14, weight: .semibold)
         static let rowTitle = Font.system(size: 13, weight: .medium)
         static let body = Font.system(size: 12.5)
-        static let caption = Font.system(size: 11.5)
+        static let caption = Font.system(size: 12)
         static let mono = Font.system(size: 11.5, design: .monospaced)
     }
 
@@ -58,6 +58,7 @@ struct PressableStyle: ButtonStyle {
         let configuration: Configuration
         let prominent: Bool
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var hovering = false
 
         var body: some View {
@@ -68,8 +69,9 @@ struct PressableStyle: ButtonStyle {
                 .padding(.vertical, prominent ? 6.5 : 5)
                 .background(background)
                 .opacity(isEnabled ? 1 : 0.45)
-                .scaleEffect(configuration.isPressed ? 0.97 : 1)
-                .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+                .contentShape(Rectangle())
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
                 .onHover { hovering = $0 }
         }
 
@@ -101,12 +103,12 @@ struct CardSurface: ViewModifier {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
-                    .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.88))
+                    .shadow(color: .black.opacity(0.04), radius: 5, y: 2)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.045))
+                    .strokeBorder(Color.primary.opacity(0.08))
             }
     }
 }
@@ -135,8 +137,8 @@ struct CardHeader: View {
         HStack(spacing: DS.Space.sm) {
             if let symbol {
                 Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.tint)
             }
             Text(title)
                 .font(DS.Typo.sectionTitle)
