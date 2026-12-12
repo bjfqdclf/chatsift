@@ -2,6 +2,8 @@
 
 原生 SwiftUI 客户端：窗口 + 菜单栏常驻，业务全部交给 `sift` 命令行，不重复实现总结 / 编译 / 体检逻辑。
 
+下载安装包：[ChatSift-1.0.0.dmg](https://github.com/bjfqdclf/chatsift/releases/latest)（约 0.6 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。
+
 ## 能做什么
 
 | 页面 | 内容 |
