@@ -16,6 +16,7 @@ uv build                      # 打包，验证 skill 资产是否随 wheel 一�
 目录结构：
 
 ```text
+apps/macos/           # 原生 SwiftUI 客户端（窗口 + 菜单栏，包装 sift 命令）
 src/chatsift/
 ├── cli.py            # 命令入口：summarize / prompt / hook / setup-* / skills / parse / doctor / ui
 ├── config.py         # 唯一读配置的地方：环境变量 / 项目 .env / ~/.config/chatsift/.env
@@ -47,6 +48,18 @@ src/chatsift/
 ```
 
 `tests/test_contract.py` 校验片段标题与 `schemas.SECTION_FIELDS` 完全一致，防止提示词和解析器各改一半。
+
+## macOS 客户端
+
+原生 SwiftUI 客户端在 `apps/macos/`，只包装 `sift` 命令，不复制业务逻辑。要求 macOS 14+ 与 Xcode 命令行工具（Swift 6）。
+
+```bash
+cd apps/macos
+./scripts/build-app.sh                  # 产出 dist/ChatSift.app（ad-hoc 签名）
+CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 无界面自检
+```
+
+细节见 [`apps/macos/README.md`](../apps/macos/README.md)。
 
 ## 开发日志
 

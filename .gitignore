@@ -16,4 +16,6 @@ logs/
 .codex-backups/
 dist/
 build/
+.build/
+.swiftpm/
 *.egg-info/
