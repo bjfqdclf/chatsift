@@ -131,6 +131,9 @@ struct DoctorView: View {
                 .buttonStyle(.pressable)
             Button("只修 skill") { model.run("修复 skill", arguments: ["setup-skills"]) }
                 .buttonStyle(.pressable)
+            Divider().frame(height: 14)
+            Button("Wiki 体检") { model.wikiLint() }
+                .buttonStyle(.pressable)
             Spacer(minLength: 0)
         }
         .disabled(model.isRunning || model.binaryURL == nil)

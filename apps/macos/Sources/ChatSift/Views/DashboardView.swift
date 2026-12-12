@@ -9,7 +9,6 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: DS.Space.xl) {
                 hero
                 todaySection
-                pipelineSection
                 knowledgeSection
                 recentSection
             }
@@ -105,53 +104,6 @@ struct DashboardView: View {
                 }
             }
             .cardSurface(padding: DS.Space.sm)
-        }
-    }
-
-    // MARK: - 流水线
-
-    private var pipelineSection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("流水线", symbol: "arrow.triangle.branch")
-            HStack(spacing: DS.Space.sm) {
-                PipelineStep(
-                    index: 1,
-                    title: "合并汇总",
-                    detail: "多个来源合成一份",
-                    symbol: "arrow.triangle.merge"
-                ) { model.digestToday() }
-                Arrow()
-                PipelineStep(
-                    index: 2,
-                    title: "编译 Wiki",
-                    detail: "一概念一页",
-                    symbol: "square.stack.3d.up"
-                ) { model.compileWiki() }
-                Arrow()
-                PipelineStep(
-                    index: 3,
-                    title: "看图谱",
-                    detail: "关系与孤岛",
-                    symbol: "point.3.connected.trianglepath.dotted"
-                ) {
-                    model.section = .graph
-                    model.startWiki()
-                }
-            }
-            .disabled(model.isRunning || model.binaryURL == nil)
-            .opacity(model.isRunning ? 0.55 : 1)
-
-            HStack(spacing: DS.Space.xs) {
-                Text("另外两个只读检查：")
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.tertiary)
-                Button("Wiki 体检") { model.wikiLint() }
-                    .buttonStyle(.pressable)
-                Button("环境体检") { model.doctor() }
-                    .buttonStyle(.pressable)
-                Spacer(minLength: 0)
-            }
-            .disabled(model.isRunning || model.binaryURL == nil)
         }
     }
 
@@ -288,68 +240,6 @@ struct StatTile: View {
             RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.045))
         }
-    }
-}
-
-private struct PipelineStep: View {
-    let index: Int
-    let title: String
-    let detail: String
-    let symbol: String
-    let action: () -> Void
-
-    @State private var hovering = false
-
-    init(index: Int, title: String, detail: String, symbol: String, action: @escaping () -> Void) {
-        self.index = index
-        self.title = title
-        self.detail = detail
-        self.symbol = symbol
-        self.action = action
-    }
-
-    var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: DS.Space.xs) {
-                HStack(spacing: DS.Space.xs) {
-                    Text("\(index)")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 14, height: 14)
-                        .background {
-                            Circle().fill(Color.primary.opacity(0.07))
-                        }
-                    Image(systemName: symbol)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 0)
-                }
-                Text(title)
-                    .font(DS.Typo.rowTitle)
-                Text(detail)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .padding(DS.Space.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
-                    .fill(Color.primary.opacity(hovering ? 0.07 : 0.035))
-            }
-            .contentShape(RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovering)
-    }
-}
-
-private struct Arrow: View {
-    var body: some View {
-        Image(systemName: "chevron.right")
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(.quaternary)
     }
 }
 
