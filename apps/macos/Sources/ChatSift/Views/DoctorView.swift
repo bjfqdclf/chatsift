@@ -4,61 +4,45 @@ struct DoctorView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Card(title: "体检", systemImage: "stethoscope") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("只读检查库路径、agent、hook、skill 与模型接口，给出修复入口，不改任何配置。")
-                        .font(.callout)
+        VStack(alignment: .leading, spacing: DS.Space.lg) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text("体检")
+                        .font(DS.Typo.display(20))
+                        .tracking(-0.4)
+                    Text("只读检查库路径、agent、hook、skill 与模型接口，不改任何配置。")
+                        .font(DS.Typo.body)
                         .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        Button {
-                            model.doctor()
-                        } label: {
-                            Label("开始体检", systemImage: "play.fill")
-                        }
-                        .disabled(model.isRunning || model.binaryURL == nil)
-                        Button {
-                            model.section = .settings
-                        } label: {
-                            Label("设置", systemImage: "gearshape")
-                        }
-                        Spacer()
-                        if let exit = model.lastExit, !model.isRunning {
-                            Text(exit == 0 ? "全部通过" : "有问题（exit \(exit)）")
-                                .font(.caption)
-                                .foregroundStyle(exit == 0 ? .green : .orange)
-                        }
-                    }
-                    .controlSize(.small)
                 }
+                Spacer(minLength: DS.Space.lg)
+                Button {
+                    model.doctor()
+                } label: {
+                    Label("开始体检", systemImage: "play.fill")
+                }
+                .buttonStyle(.pressableProminent)
+                .disabled(model.isRunning || model.binaryURL == nil)
             }
 
-            LogConsole(minHeight: 300)
+            LogConsole(minHeight: 320)
 
-            HStack(spacing: 8) {
-                Text("需要修的时候：")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button("一键配置 sift setup") {
-                    model.run("一键配置", arguments: ["setup"])
-                }
-                .controlSize(.small)
-                .disabled(model.isRunning || model.binaryURL == nil)
-                Button("只修 hook") {
-                    model.run("修复 hook", arguments: ["setup-hooks"])
-                }
-                .controlSize(.small)
-                .disabled(model.isRunning || model.binaryURL == nil)
-                Button("只修 skill") {
-                    model.run("修复 skill", arguments: ["setup-skills"])
-                }
-                .controlSize(.small)
-                .disabled(model.isRunning || model.binaryURL == nil)
-                Spacer()
+            HStack(spacing: DS.Space.sm) {
+                Text("需要修的时候")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.tertiary)
+                Button("一键配置") { model.run("一键配置", arguments: ["setup"]) }
+                    .buttonStyle(.pressable)
+                Button("只修 hook") { model.run("修复 hook", arguments: ["setup-hooks"]) }
+                    .buttonStyle(.pressable)
+                Button("只修 skill") { model.run("修复 skill", arguments: ["setup-skills"]) }
+                    .buttonStyle(.pressable)
+                Spacer(minLength: 0)
             }
+            .disabled(model.isRunning || model.binaryURL == nil)
         }
-        .padding(20)
-        .frame(maxWidth: 900, alignment: .leading)
+        .padding(.horizontal, DS.Space.xl)
+        .padding(.vertical, DS.Space.xl)
+        .frame(maxWidth: 820, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }

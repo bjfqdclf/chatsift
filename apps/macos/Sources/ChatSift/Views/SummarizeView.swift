@@ -2,69 +2,103 @@ import SwiftUI
 
 struct SummarizeView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Card(title: "立即总结", systemImage: "wand.and.stars") {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 16) {
-                        Picker("来源", selection: $model.summarizeSource) {
-                            ForEach(AgentSource.allCases) { source in
-                                Text(source.title).tag(source)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 420)
-                    }
-                    HStack(spacing: 16) {
-                        DatePicker(
-                            "日期",
-                            selection: $model.summarizeDate,
-                            displayedComponents: .date
-                        )
-                        .frame(maxWidth: 220)
-                        TextField("模型（可选，例如 sonnet / gpt-5.6-sol）", text: $model.summarizeModel)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(maxWidth: 300)
-                    }
-                    Text("等价命令：sift summarize --source \(model.summarizeSource.rawValue) --date \(SiftDate.day(for: model.summarizeDate))")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                    HStack(spacing: 8) {
-                        Button {
-                            model.summarize(date: model.summarizeDate, source: model.summarizeSource)
-                        } label: {
-                            Label("开始总结", systemImage: "play.fill")
-                        }
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(model.isRunning || model.binaryURL == nil)
-                        Button {
-                            model.cancel()
-                        } label: {
-                            Label("中断", systemImage: "stop.fill")
-                        }
-                        .disabled(!model.isRunning)
-                        Spacer()
-                        if let exit = model.lastExit, !model.isRunning {
-                            Label(exit == 0 ? "上次成功" : "上次退出码 \(exit)",
-                                  systemImage: exit == 0 ? "checkmark.circle" : "xmark.circle")
-                                .font(.caption)
-                                .foregroundStyle(exit == 0 ? .green : .red)
+        VStack(alignment: .leading, spacing: DS.Space.lg) {
+            CardHeader("选一个来源，让 agent 自己写完", symbol: "wand.and.stars")
+
+            VStack(alignment: .leading, spacing: DS.Space.lg) {
+                field("来源") {
+                    Picker("", selection: $model.summarizeSource) {
+                        ForEach(AgentSource.allCases) { source in
+                            Text(source.title).tag(source)
                         }
                     }
-                    .controlSize(.regular)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 420)
+                }
+
+                field("日期") {
+                    HStack(spacing: DS.Space.md) {
+                        DatePicker("", selection: $model.summarizeDate, displayedComponents: .date)
+                            .labelsHidden()
+                            .frame(width: 130)
+                        Text(SiftDate.day(for: model.summarizeDate))
+                            .font(DS.Typo.mono)
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                    }
+                }
+
+                field("模型") {
+                    TextField("留空用 agent 默认，例如 sonnet / gpt-5.6-sol", text: $model.summarizeModel)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 340)
+                }
+
+                Divider().opacity(0.4)
+
+                HStack(spacing: DS.Space.sm) {
+                    Button {
+                        model.summarize(date: model.summarizeDate, source: model.summarizeSource)
+                    } label: {
+                        Label("开始总结", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.pressableProminent)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(model.isRunning || model.binaryURL == nil)
+
+                    Button {
+                        model.cancel()
+                    } label: {
+                        Label("中断", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(!model.isRunning)
+
+                    Spacer(minLength: DS.Space.sm)
+
+                    if !model.isRunning, let exit = model.lastExit {
+                        HStack(spacing: DS.Space.xs) {
+                            StatusDot(color: exit == 0 ? DS.StatusColor.ok : DS.StatusColor.fail, size: 6)
+                            Text(exit == 0 ? "上次成功" : "上次退出码 \(exit)")
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .transition(.opacity)
+                        .animation(DS.Motion.state(reduceMotion), value: exit)
+                    }
                 }
             }
+            .cardSurface(padding: DS.Space.lg)
+
+            Text("等价命令  sift summarize --source \(model.summarizeSource.rawValue) --date \(SiftDate.day(for: model.summarizeDate))")
+                .font(DS.Typo.mono)
+                .foregroundStyle(.tertiary)
+                .textSelection(.enabled)
 
             LogConsole(minHeight: 260)
 
-            Text("提示：总结会调用对应 agent 自身完成，记得它已登录且能正常对话；输出写到 raw/sessions/<日期>/<来源>.md。")
-                .font(.caption)
+            Text("总结由该 agent 自己完成，需要它已登录；结果写入 raw/sessions/<日期>/<来源>.md，重复总结会覆盖原笔记。")
+                .font(DS.Typo.caption)
                 .foregroundStyle(.tertiary)
         }
-        .padding(20)
-        .frame(maxWidth: 900, alignment: .leading)
+        .padding(.horizontal, DS.Space.xl)
+        .padding(.vertical, DS.Space.xl)
+        .frame(maxWidth: 780, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.Space.md) {
+            Text(label)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .leading)
+            content()
+            Spacer(minLength: 0)
+        }
     }
 }
