@@ -215,7 +215,7 @@ struct DashboardView: View {
         return VStack(alignment: .leading, spacing: DS.Space.sm) {
             CardHeader("最近一篇", symbol: "clock.arrow.circlepath")
             if items.isEmpty {
-                EmptyState(title: "还没有笔记", detail: "在任意 agent 里做一次今日总结，或点右上角「总结今天」。")
+                EmptyState(title: "还没有笔记", detail: "到「总结」页跑一次，或在任意 agent 里让它自己写完。")
                     .cardSurface()
             } else {
                 VStack(spacing: 0) {
@@ -395,14 +395,6 @@ private struct SourceRow: View {
                 Button("打开") { model.openNote(note) }
                     .buttonStyle(.pressable)
             }
-            Button {
-                model.summarize(date: Date(), source: source)
-            } label: {
-                Image(systemName: "sparkles")
-            }
-            .buttonStyle(.pressable)
-            .disabled(model.isRunning || model.binaryURL == nil)
-            .help("总结 \(source.title)")
         }
         .hoverRow()
     }
