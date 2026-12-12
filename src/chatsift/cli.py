@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import traceback
 from datetime import date, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -14,6 +15,7 @@ from chatsift import (
     digest,
     ingest as wiki_ingest,
     lint as wiki_lint,
+    runlog,
     setup as quickstart,
     status,
     style,
@@ -1302,7 +1304,61 @@ def main() -> None:
 
         raise SystemExit(run())
 
-    args.func(args)
+    try:
+        args.func(args)
+    except SystemExit as exc:
+        _log_failure(args, exc)
+        raise
+    except Exception as exc:  # 未预期异常也留一份栈，再照原样抛出
+        _log_failure(args, exc, traceback_text=traceback.format_exc())
+        raise
+
+
+def _log_failure(
+    args: argparse.Namespace,
+    exc: BaseException,
+    *,
+    traceback_text: str | None = None,
+) -> None:
+    """命令失败时把报错原文落到知识库日志，并在 stderr 点一句路径。
+
+    留档本身不能改变退出码，所以这里只做「写文件 + 打一行」，任何异常都吞掉。
+    """
+    code: int | None = 1
+    message = ""
+    if isinstance(exc, SystemExit):
+        exit_code = exc.code
+        if exit_code in (None, 0):
+            return
+        if exit_code == EMPTY_SOURCE_EXIT_CODE:
+            return  # 「空来源」是约定，不是失败
+        if isinstance(exit_code, str):
+            message = exit_code
+        else:
+            code = int(exit_code)
+    else:
+        message = f"{type(exc).__name__}: {exc}"
+
+    try:
+        path = runlog.record(
+            args.command or "",
+            _command_arguments(args),
+            message,
+            code=code,
+            traceback_text=traceback_text,
+        )
+        if path is not None:
+            print(style.dim(f"报错原文已写入 {path}"), file=sys.stderr)
+    except Exception:  # noqa: BLE001 - 留档失败绝不能盖住真正的报错
+        pass
+
+
+def _command_arguments(args: argparse.Namespace) -> list[str]:
+    """命令行里子命令之后的参数，用来在日志里复现这条命令。"""
+    tail = list(sys.argv[1:])
+    if tail and tail[0] == args.command:
+        tail = tail[1:]
+    return tail
 
 
 if __name__ == "__main__":

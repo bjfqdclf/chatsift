@@ -13,6 +13,15 @@ enum VaultScanner {
         return nil
     }
 
+    /// 失败留档：`sift` 把报错原文追加到 `<知识库>/outputs/logs/<今天>.log`。
+    static func runLogPath(env: [String: String]) -> URL? {
+        guard let root = knowledgeRoot(env: env) else { return nil }
+        return root
+            .appendingPathComponent("outputs")
+            .appendingPathComponent("logs")
+            .appendingPathComponent("\(SiftDate.today).log")
+    }
+
     /// 新布局 `raw/sessions/` 优先，旧布局 `Daily/` 兜底。
     static func dailyRoot(knowledgeRoot: URL) -> URL? {
         let fm = FileManager.default

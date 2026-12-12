@@ -41,7 +41,7 @@ ChatSift 的知识库：一个可以直接用 Obsidian 打开的独立库。
 | --- | --- | --- |
 | `raw/` | 人类 | 文章、剪藏、笔记、PDF、会话原文。sift 只读，不改一个字节 |
 | `wiki/` | sift / LLM | 编译层：来源页、概念页、实体页、技能页、合成页、图谱 |
-| `outputs/` | sift | lint / 查询结果，可随时删掉重生成 |
+| `outputs/` | sift | lint / 查询结果与 `logs/` 失败留档，可随时删掉重生成 |
 | `scripts/` | 人类 | 薄封装，逻辑都在 `sift`，升级不用改这里 |
 
 `raw/` 是输入，`wiki/` 是唯一可查询的产物：agent 只读 `wiki/`，
@@ -335,7 +335,7 @@ def plan_init(home: Path | None = None, kb: Path | None = None) -> InitPlan:
         root / "raw" / name for name in RAW_DIRS
     ] + [
         root / "wiki" / name for name in WIKI_DIRS
-    ] + [root / "outputs", root / "scripts"]
+    ] + [root / "outputs", root / "outputs" / "logs", root / "scripts"]
 
     today = date.today().isoformat()
     plan.files = {

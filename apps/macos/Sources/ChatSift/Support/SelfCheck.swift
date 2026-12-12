@@ -20,6 +20,7 @@ enum SelfCheck {
         print("SIFT_VAULT  : \(env["SIFT_VAULT"] ?? "—")")
         print("知识库      : \(snapshot.knowledgeRoot?.path ?? "未解析")")
         print("每日笔记目录: \(snapshot.dailyRoot?.path ?? "未解析")")
+        print("失败留档    : \(VaultScanner.runLogPath(env: env)?.path ?? "未解析")")
         print("今天        : \(snapshot.today)")
         print("今日笔记    : \(snapshot.todayNotes.count) 篇 \(snapshot.todayNotes.keys.sorted())")
         print("笔记总数    : \(snapshot.totalNotes)")
