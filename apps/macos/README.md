@@ -33,7 +33,30 @@ open dist/ChatSift.app
 
 调试版：`./scripts/build-app.sh debug`；只想编译：`swift build`。
 
+打包 DMG：
+
+```bash
+./scripts/build-dmg.sh            # 产出 dist/ChatSift-<版本>.dmg，末尾打印体积与 SHA-256
+```
+
+镜像里放了 `ChatSift.app`、`安装说明.txt`，正常桌面会话下还会带一个 `Applications` 快捷方式（沙箱没有 DiskArbitration，会自动降级成 `makehybrid` 路径，此时没有快捷方式）。版本号取自 `Resources/Info.plist` 的 `CFBundleShortVersionString`。
+
 要求 macOS 14+、Xcode 命令行工具（Swift 6）。构建脚本会用 ad-hoc 签名，不需要开发者证书；沙箱环境里签名失败会自动跳过，仍可运行。
+
+## 发布
+
+1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 1.0.0）。
+2. 写一版说明：`docs/release/v<版本>.md`。
+3. 打包并上传：
+
+```bash
+./scripts/build-dmg.sh release
+gh release create v1.0.0 "dist/ChatSift-1.0.0.dmg" \
+  --title "ChatSift 1.0.0" \
+  --notes-file ../../docs/release/v1.0.0.md
+```
+
+`dist/` 在 `.gitignore` 里，DMG 不进仓库，只挂在 release 附件上。
 
 ## 无界面自检
 
