@@ -56,7 +56,8 @@ src/chatsift/
 ```bash
 cd apps/macos
 ./scripts/build-app.sh                  # 产出 dist/ChatSift.app（ad-hoc 签名）
-CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 无界面自检
+CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 配置 / 路径自检
+CHATSIFT_SMOKE=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 真跑一次 sift doctor，验证子进程链路
 ```
 
 细节见 [`apps/macos/README.md`](../apps/macos/README.md)。

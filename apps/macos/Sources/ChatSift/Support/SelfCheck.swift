@@ -30,6 +30,58 @@ enum SelfCheck {
         return true
     }
 
+    /// 无 GUI 端到端自检：真的跑一次 `sift doctor`，验证子进程、流式输出与结果解析。
+    static func runSmokeIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_SMOKE"] == "1" else { return false }
+        guard let binary = SiftLocator.detect(manual: nil) else {
+            print("找不到 sift 可执行文件")
+            return true
+        }
+        print("跑 \(binary.path) doctor …")
+        let proc = Process()
+        proc.executableURL = binary
+        proc.arguments = ["doctor"]
+        var env = SiftEnvironment.resolved(overrides: [:])
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        proc.environment = env
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        guard (try? proc.run()) != nil else {
+            print("启动失败")
+            return true
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+
+        let text = String(decoding: data, as: UTF8.self)
+        var checks: [DoctorCheck] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            if let (level, title) = DoctorParser.parseHeader(line) {
+                checks.append(DoctorCheck(level: level, title: title))
+            } else if DoctorParser.isDetail(line), !checks.isEmpty, var last = checks.last {
+                let detail = line.trimmingCharacters(in: .whitespaces)
+                last.detail = last.detail.isEmpty ? detail : last.detail + " " + detail
+                checks[checks.count - 1] = last
+            }
+        }
+
+        print("退出码：\(proc.terminationStatus)")
+        print("解析到 \(checks.count) 条检查：")
+        for check in checks {
+            let label: String
+            switch check.level {
+            case .ok: label = "通过"
+            case .warn: label = "提醒"
+            case .fail: label = "失败"
+            }
+            let detail = check.detail.isEmpty ? "" : " — \(check.detail)"
+            print("  [\(label)] \(check.title)\(detail)")
+        }
+        return true
+    }
+
     private static let stamp: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

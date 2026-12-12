@@ -4,10 +4,17 @@ struct LogConsole: View {
     @EnvironmentObject private var model: AppModel
     var minHeight: CGFloat = 160
     var title: String = "运行日志"
+    /// 活动页自己有一张进度卡，避免重复渲染。
+    var showsProgress = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if showsProgress, let progress = model.progress {
+                Divider().opacity(0.35)
+                TaskProgressStrip(progress: progress)
+                    .transition(.opacity)
+            }
             Divider().opacity(0.4)
             console
         }
@@ -21,6 +28,7 @@ struct LogConsole: View {
                 .strokeBorder(Color.primary.opacity(0.045))
         }
         .clipShape(RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous))
+        .animation(.easeOut(duration: 0.15), value: model.progress == nil)
     }
 
     private var header: some View {
@@ -39,9 +47,12 @@ struct LogConsole: View {
                 Button {
                     model.cancel()
                 } label: {
-                    Label("中断", systemImage: "stop.circle")
+                    Label(model.isCancelling ? "中断中…" : "中断", systemImage: "stop.circle")
                 }
                 .buttonStyle(.pressable)
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(model.isCancelling)
+                .help("中断当前任务（⌘.）：先 SIGINT 整棵进程树，不退出再升级")
             }
             Button {
                 copyAll()
@@ -92,6 +103,81 @@ struct LogConsole: View {
     private func copyAll() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(model.logs.map(\.text).joined(separator: "\n"), forType: .string)
+    }
+}
+
+/// 进度条：阶段用小圆点串起来，右边是已用时间；不做假百分比。
+struct TaskProgressStrip: View {
+    @EnvironmentObject private var model: AppModel
+    let progress: TaskProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            HStack(spacing: DS.Space.sm) {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.9)
+                Text(progress.title)
+                    .font(DS.Typo.rowTitle)
+                    .lineLimit(1)
+                Spacer(minLength: DS.Space.sm)
+                TimelineView(.periodic(from: progress.startedAt, by: 0.5)) { context in
+                    Text(Self.elapsed(from: progress.startedAt, to: context.date))
+                        .font(DS.Typo.mono)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+
+            if !progress.steps.isEmpty {
+                HStack(spacing: DS.Space.xs) {
+                    ForEach(Array(progress.steps.enumerated()), id: \.offset) { index, step in
+                        Text(step)
+                            .font(.system(size: 10.5, weight: index == progress.stepIndex ? .semibold : .regular))
+                            .foregroundStyle(color(for: index))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background {
+                                Capsule().fill(background(for: index))
+                            }
+                        if index < progress.steps.count - 1 {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: 10, height: 1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+
+            if !progress.detail.isEmpty {
+                Text(progress.detail)
+                    .font(DS.Typo.mono)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(.horizontal, DS.Space.md)
+        .padding(.vertical, DS.Space.sm)
+    }
+
+    private func color(for index: Int) -> Color {
+        if index < progress.stepIndex { return .secondary }
+        if index == progress.stepIndex { return .white }
+        return .secondary.opacity(0.55)
+    }
+
+    private func background(for index: Int) -> Color {
+        if index == progress.stepIndex { return Color.accentColor }
+        if index < progress.stepIndex { return Color.primary.opacity(0.07) }
+        return Color.primary.opacity(0.035)
+    }
+
+    static func elapsed(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        if seconds < 60 { return "\(seconds)s" }
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }
 

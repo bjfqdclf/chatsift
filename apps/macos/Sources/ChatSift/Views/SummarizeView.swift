@@ -74,10 +74,24 @@ struct SummarizeView: View {
             }
             .cardSurface(padding: DS.Space.lg)
 
-            Text("等价命令  sift summarize --source \(model.summarizeSource.rawValue) --date \(SiftDate.day(for: model.summarizeDate))")
-                .font(DS.Typo.mono)
-                .foregroundStyle(.tertiary)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                Text("sift summarize --source \(model.summarizeSource.rawValue) --date \(SiftDate.day(for: model.summarizeDate))")
+                    .font(DS.Typo.mono)
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+                HStack(spacing: DS.Space.xs) {
+                    Text("写入")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(targetPath)
+                        .font(DS.Typo.mono)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("活动页看日志") { model.section = .activity }
+                        .buttonStyle(.pressable)
+                }
+            }
 
             LogConsole(minHeight: 260)
 
@@ -89,6 +103,14 @@ struct SummarizeView: View {
         .padding(.vertical, DS.Space.xl)
         .frame(maxWidth: 780, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var targetPath: String {
+        guard let daily = model.snapshot.dailyRoot else { return "raw/sessions/<日期>/<来源>.md" }
+        return daily
+            .appendingPathComponent(SiftDate.day(for: model.summarizeDate))
+            .appendingPathComponent(model.summarizeSource.rawValue + ".md")
+            .path
     }
 
     private func field<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {

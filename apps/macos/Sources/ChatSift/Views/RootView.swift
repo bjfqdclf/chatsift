@@ -6,12 +6,13 @@ struct RootView: View {
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 172, ideal: 186, max: 240)
+                .navigationSplitViewColumnWidth(min: 176, ideal: 190, max: 250)
         } detail: {
             Group {
                 switch model.section {
                 case .dashboard: DashboardView()
                 case .summarize: SummarizeView()
+                case .activity: ActivityView()
                 case .graph: GraphView()
                 case .doctor: DoctorView()
                 case .settings: SettingsView()
@@ -31,7 +32,20 @@ struct RootView: View {
                     .help("用 \(model.summarizeSource.title) 总结今天")
                 }
                 ToolbarItem(placement: .status) {
-                    ActivityBadge()
+                    HStack(spacing: DS.Space.sm) {
+                        if model.isRunning {
+                            Button {
+                                model.section = .activity
+                                model.cancel()
+                            } label: {
+                                Label(model.isCancelling ? "中断中…" : "中断", systemImage: "stop.fill")
+                            }
+                            .buttonStyle(.pressable)
+                            .disabled(model.isCancelling)
+                            .help("中断当前任务（⌘.）")
+                        }
+                        ActivityBadge()
+                    }
                 }
             }
         }
@@ -41,15 +55,13 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 0) {
             List(selection: $model.section) {
                 Section {
-                    ForEach([AppSection.dashboard, .summarize, .graph], id: \.self) { section in
-                        Label(section.title, systemImage: section.symbol)
-                            .tag(section)
+                    ForEach(AppSection.workspace, id: \.self) { section in
+                        row(for: section)
                     }
                 }
                 Section("维护") {
-                    ForEach([AppSection.doctor, .settings], id: \.self) { section in
-                        Label(section.title, systemImage: section.symbol)
-                            .tag(section)
+                    ForEach(AppSection.maintenance, id: \.self) { section in
+                        row(for: section)
                     }
                 }
             }
@@ -64,6 +76,17 @@ struct RootView: View {
         }
         .background(.ultraThinMaterial)
     }
+
+    private func row(for section: AppSection) -> some View {
+        HStack(spacing: DS.Space.sm) {
+            Label(section.title, systemImage: section.symbol)
+                .tag(section)
+            Spacer(minLength: 0)
+            if section == .activity, model.isRunning {
+                ProgressView().controlSize(.mini)
+            }
+        }
+    }
 }
 
 /// 侧边栏底部：一行回答「现在能不能用、库在哪」。
@@ -73,7 +96,7 @@ private struct SidebarStatus: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
             HStack(spacing: DS.Space.sm) {
-                StatusDot(color: model.binaryURL == nil ? DS.StatusColor.fail : DS.StatusColor.ok)
+                StatusDot(color: model.binaryURL == nil ? DS.StatusColor.fail : DS.StatusColor.ok, size: 6)
                 Text(model.binaryURL == nil ? "未找到 sift" : "sift 就绪")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
@@ -100,13 +123,11 @@ private struct ActivityBadge: View {
 
     var body: some View {
         if let task = model.runningTask {
-            HStack(spacing: DS.Space.sm) {
-                ProgressView().controlSize(.small)
-                Text(task)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            Text(task)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: 220, alignment: .trailing)
         } else if model.wikiState.isBusy {
             Text("图谱启动中")
                 .font(DS.Typo.caption)

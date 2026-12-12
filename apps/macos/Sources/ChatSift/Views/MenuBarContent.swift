@@ -16,8 +16,14 @@ struct MenuBarContent: View {
 
         Button("总结今天（\(model.summarizeSource.title)）") { model.summarizeToday() }
             .disabled(model.isRunning || model.binaryURL == nil)
-        Button("体检") { model.doctor() }
-            .disabled(model.isRunning || model.binaryURL == nil)
+
+        if model.isRunning {
+            Button(model.isCancelling ? "中断中…" : "中断当前任务") { model.cancel() }
+                .disabled(model.isCancelling)
+        } else {
+            Button("体检") { model.doctor() }
+                .disabled(model.binaryURL == nil)
+        }
 
         Divider()
 
@@ -32,8 +38,7 @@ struct MenuBarContent: View {
         Divider()
 
         Button(model.wikiState.url == nil ? "启动图谱" : "查看图谱") {
-            showMainWindow()
-            model.section = .graph
+            showMainWindow(.graph)
             if model.wikiState.url == nil { model.startWiki() }
         }
         .disabled(model.wikiState.isBusy)
@@ -43,13 +48,15 @@ struct MenuBarContent: View {
 
         Divider()
 
-        Button("打开主窗口") { showMainWindow() }
+        Button("活动") { showMainWindow(.activity) }
+        Button("打开主窗口") { showMainWindow(model.section) }
         Button("退出 ChatSift") { model.quit() }
             .keyboardShortcut("q")
     }
 
-    private func showMainWindow() {
+    private func showMainWindow(_ section: AppSection? = nil) {
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
+        if let section { model.section = section }
     }
 }
