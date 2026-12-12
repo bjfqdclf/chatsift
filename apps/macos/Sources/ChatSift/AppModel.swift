@@ -1,0 +1,340 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+struct LogEntry: Identifiable, Equatable {
+    enum Kind { case command, output, success, failure, notice }
+    let id = UUID()
+    let time = Date()
+    var text: String
+    var kind: Kind
+}
+
+enum WikiState: Equatable {
+    case stopped
+    case starting
+    case running(URL)
+    case failed(String)
+
+    var isBusy: Bool {
+        switch self {
+        case .starting: true
+        default: false
+        }
+    }
+
+    var url: URL? {
+        if case let .running(url) = self { return url }
+        return nil
+    }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    // 界面状态
+    @Published var section: AppSection = .dashboard
+
+    // 设置
+    @Published var binaryPathSetting: String {
+        didSet { defaults.set(binaryPathSetting, forKey: Keys.binary) }
+    }
+    @Published var homeOverride: String {
+        didSet { defaults.set(homeOverride, forKey: Keys.home) }
+    }
+    @Published var defaultSource: AgentSource {
+        didSet { defaults.set(defaultSource.rawValue, forKey: Keys.source) }
+    }
+    @Published var webPort: Int {
+        didSet { defaults.set(webPort, forKey: Keys.port) }
+    }
+
+    // 运行状态
+    @Published private(set) var binaryURL: URL?
+    @Published private(set) var snapshot = VaultSnapshot(knowledgeRoot: nil, dailyRoot: nil, today: SiftDate.today)
+    @Published private(set) var logs: [LogEntry] = []
+    @Published private(set) var runningTask: String?
+    @Published private(set) var lastExit: Int32?
+    @Published private(set) var wikiState: WikiState = .stopped
+
+    // 总结表单
+    @Published var summarizeSource: AgentSource
+    @Published var summarizeDate: Date = Date()
+    @Published var summarizeModel: String = ""
+
+    private let defaults = UserDefaults.standard
+    private let runner = SiftRunner()
+    private let wikiRunner = SiftRunner()
+    private var lineBuffer = ""
+    private var wikiPollTask: Task<Void, Never>?
+
+    private enum Keys {
+        static let binary = "siftBinaryPath"
+        static let home = "siftHomeOverride"
+        static let source = "defaultSource"
+        static let port = "wikiPort"
+    }
+
+    init() {
+        let savedSource = defaults.string(forKey: Keys.source).flatMap(AgentSource.init(rawValue:)) ?? .claude
+        binaryPathSetting = defaults.string(forKey: Keys.binary) ?? ""
+        homeOverride = defaults.string(forKey: Keys.home) ?? ""
+        defaultSource = savedSource
+        summarizeSource = savedSource
+        let savedPort = defaults.integer(forKey: Keys.port)
+        webPort = savedPort == 0 ? 8766 : savedPort
+        reload()
+    }
+
+    // MARK: - 派生信息
+
+    var isRunning: Bool { runningTask != nil }
+
+    var knowledgeRoot: URL? { snapshot.knowledgeRoot }
+
+    var envForChild: [String: String] {
+        var overrides: [String: String] = [:]
+        if !homeOverride.isEmpty { overrides["SIFT_HOME"] = homeOverride }
+        var env = SiftEnvironment.resolved(overrides: overrides)
+        let path = env["PATH"] ?? "/usr/bin:/bin"
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] where !path.split(separator: ":").map(String.init).contains(extra) {
+            env["PATH"] = (env["PATH"].map { "\(extra):\($0)" }) ?? extra
+        }
+        env["TERM"] = "dumb"
+        env["NO_COLOR"] = "1"
+        return env
+    }
+
+    var envForDisplay: [String: String] {
+        var overrides: [String: String] = [:]
+        if !homeOverride.isEmpty { overrides["SIFT_HOME"] = homeOverride }
+        return SiftEnvironment.resolved(overrides: overrides)
+    }
+
+    // MARK: - 刷新
+
+    func reload() {
+        binaryURL = SiftLocator.detect(manual: binaryPathSetting)
+        let env = envForChild
+        let snapshot = VaultScanner.scan(env: env)
+        withAnimation(.easeOut(duration: 0.15)) { self.snapshot = snapshot }
+    }
+
+    // MARK: - 日志
+
+    func append(_ text: String, kind: LogEntry.Kind = .output) {
+        logs.append(LogEntry(text: text, kind: kind))
+        if logs.count > 800 { logs.removeFirst(logs.count - 800) }
+    }
+
+    func clearLogs() { logs.removeAll() }
+
+    private func consume(_ chunk: String) {
+        lineBuffer += chunk
+        while let idx = lineBuffer.firstIndex(of: "\n") {
+            let line = String(lineBuffer[lineBuffer.startIndex..<idx]).replacingOccurrences(of: "\r", with: "")
+            lineBuffer.removeSubrange(lineBuffer.startIndex...idx)
+            if !line.isEmpty { append(line) }
+        }
+    }
+
+    private func flushBuffer() {
+        let rest = lineBuffer.replacingOccurrences(of: "\r", with: "")
+        lineBuffer.removeAll()
+        if !rest.isEmpty { append(rest) }
+    }
+
+    // MARK: - 跑命令
+
+    func run(_ title: String, arguments: [String], workingDirectory: URL? = nil) {
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        guard let binary = binaryURL else {
+            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            return
+        }
+        lineBuffer.removeAll()
+        runningTask = title
+        append("$ sift " + arguments.joined(separator: " "), kind: .command)
+        do {
+            try runner.start(
+                binary: binary,
+                arguments: arguments,
+                environment: envForChild,
+                workingDirectory: workingDirectory,
+                onOutput: { [weak self] chunk in self?.consume(chunk) },
+                onExit: { [weak self] code in self?.finish(code) }
+            )
+        } catch {
+            runningTask = nil
+            append("启动失败：\(error.localizedDescription)", kind: .failure)
+        }
+    }
+
+    private func finish(_ code: Int32) {
+        flushBuffer()
+        runningTask = nil
+        lastExit = code
+        append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
+        reload()
+    }
+
+    func cancel() {
+        guard isRunning else { return }
+        append("正在中断…", kind: .notice)
+        runner.interrupt()
+    }
+
+    // MARK: - 常用动作
+
+    func summarizeToday() {
+        summarize(date: Date(), source: summarizeSource)
+    }
+
+    func summarize(date: Date, source: AgentSource) {
+        var args = ["summarize", "--source", source.rawValue, "--date", SiftDate.day(for: date)]
+        let model = summarizeModel.trimmingCharacters(in: .whitespaces)
+        if !model.isEmpty { args += ["--model", model] }
+        run("总结 \(source.title) · \(SiftDate.day(for: date))", arguments: args)
+    }
+
+    func doctor() {
+        run("体检", arguments: ["doctor"])
+    }
+
+    func digestToday() {
+        run("合并今日汇总", arguments: ["digest", "--date", SiftDate.today])
+    }
+
+    func compileWiki() {
+        run("编译 Wiki", arguments: ["compile"])
+    }
+
+    func wikiLint() {
+        run("Wiki 体检", arguments: ["wiki", "lint"])
+    }
+
+    func openKnowledgeRoot() {
+        guard let root = snapshot.knowledgeRoot else {
+            append("还没找到知识库目录，请先在「设置」里指定项目地址。", kind: .notice)
+            return
+        }
+        NSWorkspace.shared.open(root)
+    }
+
+    func openTodayFolder() {
+        guard let daily = snapshot.dailyRoot else { return }
+        let dir = daily.appendingPathComponent(snapshot.today)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            NSWorkspace.shared.open(dir)
+        } else {
+            NSWorkspace.shared.open(daily)
+        }
+    }
+
+    func openNote(_ note: NoteInfo?) {
+        guard let note else { return }
+        NSWorkspace.shared.open(note.url)
+    }
+
+    func openConfigFile() {
+        let url = SiftEnvironment.configFilePath
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url)
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
+    }
+
+    func revealInFinder(_ url: URL?) {
+        guard let url else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    // MARK: - 图谱服务
+
+    func startWiki() {
+        guard let binary = binaryURL else {
+            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            return
+        }
+        stopWiki()
+        wikiState = .starting
+        append("$ sift wiki serve --no-open --port \(webPort)", kind: .command)
+        let args = ["wiki", "serve", "--no-open", "--port", String(webPort)]
+        let target = URL(string: "http://127.0.0.1:\(webPort)/")!
+        do {
+            try wikiRunner.start(
+                binary: binary,
+                arguments: args,
+                environment: envForChild,
+                onOutput: { [weak self] chunk in self?.consume(chunk) },
+                onExit: { [weak self] code in
+                    guard let self else { return }
+                    self.append("图谱服务已退出（exit \(code)）", kind: code == 0 ? .notice : .failure)
+                    if case .running = self.wikiState { self.wikiState = .failed("服务退出（exit \(code)）") }
+                    if case .starting = self.wikiState { self.wikiState = .failed("服务启动失败（exit \(code)）") }
+                }
+            )
+        } catch {
+            wikiState = .failed(error.localizedDescription)
+            append("启动图谱失败：\(error.localizedDescription)", kind: .failure)
+            return
+        }
+        waitForWiki(target)
+    }
+
+    private func waitForWiki(_ url: URL) {
+        wikiPollTask?.cancel()
+        wikiPollTask = Task { [weak self] in
+            for _ in 0..<40 {
+                if Task.isCancelled { return }
+                if let ok = await Self.ping(url), ok {
+                    guard let self else { return }
+                    self.wikiState = .running(url)
+                    self.append("图谱就绪：\(url.absoluteString)", kind: .success)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+            guard let self else { return }
+            if self.wikiState.isBusy {
+                self.wikiState = .failed("等待服务超时，看看日志里的报错")
+            }
+        }
+    }
+
+    private static func ping(_ url: URL) async -> Bool? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 2
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse { return (200..<400).contains(http.statusCode) }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    func stopWiki() {
+        wikiPollTask?.cancel()
+        wikiPollTask = nil
+        if wikiRunner.isRunning {
+            wikiRunner.terminate()
+            append("图谱服务已停止", kind: .notice)
+        }
+        if wikiState != .stopped { wikiState = .stopped }
+    }
+
+    func openWikiInBrowser() {
+        guard let url = wikiState.url else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func quit() {
+        runner.terminate()
+        wikiRunner.terminate()
+        NSApplication.shared.terminate(nil)
+    }
+}

@@ -1,0 +1,162 @@
+import Foundation
+
+/// 一个可总结的来源（与 `sift summarize --source` 支持的取值保持一致）。
+enum AgentSource: String, CaseIterable, Identifiable {
+    case claude
+    case codex
+    case opencode
+    case gemini
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .claude: "Claude Code"
+        case .codex: "Codex"
+        case .opencode: "OpenCode"
+        case .gemini: "Gemini CLI"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .claude: "asterisk"
+        case .codex: "chevron.left.forwardslash.chevron.right"
+        case .opencode: "terminal"
+        case .gemini: "sparkles"
+        }
+    }
+}
+
+/// 单个每日笔记的信息。
+struct NoteInfo: Equatable {
+    let url: URL
+    let modified: Date
+    let bytes: Int
+    /// 所属日期目录（yyyy-MM-dd），即笔记对应的那一天。
+    let day: String
+}
+
+/// 知识库快照：路径、今日笔记、最近笔记。
+struct VaultSnapshot: Equatable {
+    var knowledgeRoot: URL?
+    var dailyRoot: URL?
+    var today: String
+    var todayNotes: [String: NoteInfo] = [:]
+    var latestNotes: [String: NoteInfo] = [:]
+    var totalNotes: Int = 0
+
+    var hasKnowledgeRoot: Bool { knowledgeRoot != nil }
+
+    func todayNote(_ source: AgentSource) -> NoteInfo? { todayNotes[source.rawValue] }
+    func latestNote(_ source: AgentSource) -> NoteInfo? { latestNotes[source.rawValue] }
+}
+
+/// 从 `~/.config/chatsift/.env` 与进程环境里解析配置。
+enum SiftEnvironment {
+    private static let envPath = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/chatsift/.env")
+
+    /// 读 .env（KEY=VALUE），不做覆盖。
+    static func fileValues() -> [String: String] {
+        guard let text = try? String(contentsOf: envPath, encoding: .utf8) else { return [:] }
+        var result: [String: String] = [:]
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[line.startIndex..<eq]).trimmingCharacters(in: .whitespaces)
+            var value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
+                value = String(value.dropFirst().dropLast())
+            } else if value.count >= 2, value.hasPrefix("'"), value.hasSuffix("'") {
+                value = String(value.dropFirst().dropLast())
+            }
+            guard !key.isEmpty else { continue }
+            result[key] = value
+        }
+        return result
+    }
+
+    /// 生效值：进程环境 > app 覆盖 > .env。
+    static func resolved(overrides: [String: String]) -> [String: String] {
+        var merged = fileValues()
+        for (key, value) in overrides where !value.isEmpty { merged[key] = value }
+        for (key, value) in ProcessInfo.processInfo.environment where merged[key] == nil {
+            merged[key] = value
+        }
+        return merged
+    }
+
+    /// XDG 配置文件路径，供「打开配置」用。
+    static var configFilePath: URL { envPath }
+}
+
+/// `sift` 可执行文件的定位。
+enum SiftLocator {
+    private static let candidates = [
+        "~/.local/share/uv/tools/chatsift/bin/sift",
+        "~/.local/bin/sift",
+        "/opt/homebrew/bin/sift",
+        "/usr/local/bin/sift",
+        "/usr/bin/sift",
+    ]
+
+    static func expand(_ path: String) -> URL {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+    }
+
+    static func isExecutable(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            && !isDir.boolValue
+            && FileManager.default.isExecutableFile(atPath: url.path)
+    }
+
+    /// 手动指定 > 环境变量 > 常见安装位置 > PATH。
+    static func detect(manual: String?) -> URL? {
+        if let manual, !manual.isEmpty {
+            let url = expand(manual)
+            if isExecutable(url) { return url }
+        }
+        if let env = ProcessInfo.processInfo.environment["CHATSIFT_BIN"], !env.isEmpty {
+            let url = expand(env)
+            if isExecutable(url) { return url }
+        }
+        for path in candidates {
+            let url = expand(path)
+            if isExecutable(url) { return url }
+        }
+        let searchPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+        for dir in searchPaths {
+            let url = URL(fileURLWithPath: dir).appendingPathComponent("sift")
+            if isExecutable(url) { return url }
+        }
+        return nil
+    }
+}
+
+/// 日期工具：CLI 默认按 Asia/Shanghai 算今天。
+enum SiftDate {
+    static let shanghai = TimeZone(identifier: "Asia/Shanghai") ?? .current
+
+    static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = shanghai
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    static func day(for date: Date) -> String { dayFormatter.string(from: date) }
+    static var today: String { day(for: Date()) }
+
+    static let displayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = shanghai
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter
+    }()
+}
