@@ -78,6 +78,6 @@ sift
 - [命令参考](docs/cli.md) · 脚本调用、总结格式、解析和自定义提示词
 - [开发指南](docs/development.md) · 本地运行、测试和项目结构
 - [macOS 客户端](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令（需 macOS 14+）
-- [下载 macOS 客户端](https://github.com/bjfqdclf/chatsift/releases/latest) · `ChatSift-1.0.1.dmg`，拖进「应用程序」即可
+- [下载 macOS 客户端](https://github.com/bjfqdclf/chatsift/releases/latest) · `ChatSift-1.1.0.dmg`，拖进「应用程序」即可
 
 [MIT](LICENSE) © 2026 Leianhua
