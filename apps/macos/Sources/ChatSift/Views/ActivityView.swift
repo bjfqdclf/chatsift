@@ -35,12 +35,11 @@ struct ActivityView: View {
             }
             Spacer(minLength: DS.Space.lg)
             Button {
-                model.summarizeToday()
+                model.section = .summarize
             } label: {
-                Label("总结今天", systemImage: "sparkles")
+                Label("去总结页", systemImage: "arrow.right")
             }
-            .buttonStyle(.pressableProminent)
-            .disabled(model.binaryURL == nil)
+            .buttonStyle(.pressable)
         }
     }
 

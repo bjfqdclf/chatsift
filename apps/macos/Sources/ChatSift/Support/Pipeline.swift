@@ -1,0 +1,96 @@
+import Foundation
+
+/// 一条排队等待执行的命令。流水线按顺序把命令塞进队列，前一步成功才跑下一步。
+struct PlannedCommand: Equatable {
+    let title: String
+    let arguments: [String]
+}
+
+/// 总结页的三个步骤：总结 → 合并汇总 → 编译 Wiki。
+/// 单独跑某一步和「一键跑完」共用同一份定义，避免两处文案漂移。
+enum PipelineStep: String, CaseIterable, Identifiable {
+    case summarize
+    case digest
+    case compile
+
+    var id: String { rawValue }
+
+    var index: Int {
+        switch self {
+        case .summarize: 1
+        case .digest: 2
+        case .compile: 3
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .summarize: "总结来源"
+        case .digest: "合并汇总"
+        case .compile: "编译 Wiki"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .summarize: "wand.and.stars"
+        case .digest: "arrow.triangle.merge"
+        case .compile: "square.stack.3d.up"
+        }
+    }
+
+    var command: String {
+        switch self {
+        case .summarize: "sift summarize"
+        case .digest: "sift digest"
+        case .compile: "sift compile"
+        }
+    }
+
+    /// 该步骤写到哪里，用来在页面上说清楚后果。
+    var writesTo: String {
+        switch self {
+        case .summarize: "raw/sessions/<日期>/<来源>.md"
+        case .digest: "DailySiftWiki / DailySiftTODO"
+        case .compile: "wiki/ 页面与索引"
+        }
+    }
+}
+
+/// 队列进度：第 done 步 / 共 total 步。
+struct QueueStatus: Equatable {
+    var done: Int
+    var total: Int
+
+    var label: String { "第 \(done)/\(total) 步" }
+}
+
+/// 把「步骤 + 日期 + 来源」翻译成真正要跑的命令。
+/// 纯函数，自检和无界面测试可以直接调用，不必造一个 AppModel。
+enum PipelinePlan {
+    static func commands(
+        steps: [PipelineStep],
+        date: Date,
+        sources: [AgentSource],
+        model: String
+    ) -> [PlannedCommand] {
+        let day = SiftDate.day(for: date)
+        let trimmed = model.trimmingCharacters(in: .whitespaces)
+        var result: [PlannedCommand] = []
+        for step in steps {
+            switch step {
+            case .summarize:
+                for source in sources {
+                    var args = ["summarize", "--source", source.rawValue, "--date", day]
+                    if !trimmed.isEmpty { args += ["--model", trimmed] }
+                    result.append(PlannedCommand(title: "总结 \(source.title) · \(day)", arguments: args))
+                }
+            case .digest:
+                result.append(PlannedCommand(title: "合并汇总 · \(day)", arguments: ["digest", "--date", day]))
+            case .compile:
+                result.append(PlannedCommand(title: "编译 Wiki · \(day)", arguments: ["compile", "--date", day]))
+            }
+        }
+        return result
+    }
+}

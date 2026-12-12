@@ -30,6 +30,30 @@ enum SelfCheck {
         return true
     }
 
+    /// 打印流水线计划：验证「多选来源 + 步骤」展开成命令的顺序与参数。
+    static func runPlanIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_PLAN"] == "1" else { return false }
+        let date = SiftDate.offset(0)
+        let sources = AgentSource.allCases
+        let commands = PipelinePlan.commands(
+            steps: PipelineStep.allCases,
+            date: date,
+            sources: sources,
+            model: ""
+        )
+        print("日期：\(SiftDate.day(for: date))")
+        print("来源：\(sources.map(\.title).joined(separator: "、"))")
+        print("一键展开为 \(commands.count) 条命令：")
+        for (index, command) in commands.enumerated() {
+            print("  \(index + 1). sift " + command.arguments.joined(separator: " "))
+        }
+        let single = PipelinePlan.commands(steps: [.digest], date: date, sources: [], model: "")
+        print("只跑第 2 步：\(single.map { "sift " + $0.arguments.joined(separator: " ") }.joined())")
+        let empty = PipelinePlan.commands(steps: [.summarize], date: date, sources: [], model: "")
+        print("没选来源时第 1 步命令数：\(empty.count)")
+        return true
+    }
+
     /// 无 GUI 端到端自检：真的跑一次 `sift doctor`，验证子进程、流式输出与结果解析。
     static func runSmokeIfRequested() -> Bool {
         guard ProcessInfo.processInfo.environment["CHATSIFT_SMOKE"] == "1" else { return false }
