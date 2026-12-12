@@ -6,13 +6,20 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| 总览 | 知识库路径、今日各来源笔记、笔记总数、各来源最近一篇、快捷一条龙 |
-| 总结 | 选来源 / 日期 / 模型，跑 `sift summarize`，日志实时滚动，可中断 |
+| 总览 | 今日完成度 / 笔记总数 / 最近一份三块统计，今日各来源列表，流水线（汇总 → 编译 → 图谱），知识库，最近一篇 |
+| 总结 | 选来源 / 日期 / 模型，跑 `sift summarize`，显示写入路径与上次结果 |
+| 活动 | 当前任务的阶段进度 + 已用时间 + 中断，完整日志，最近 20 次运行的历史与输出尾部 |
 | 图谱 | 拉起 `sift wiki serve --no-open`，内嵌 WKWebView 看图谱，可停止 / 外部浏览器打开 |
-| 体检 | 跑 `sift doctor`，直接给出 `sift setup` / `setup-hooks` / `setup-skills` 修复入口 |
-| 设置 | sift 路径探测与手动指定、SIFT_HOME 覆盖、默认来源、图谱端口、只读环境视图 |
+| 体检 | 跑 `sift doctor`，把输出解析成通过 / 提醒 / 失败三组结果，附 `setup` / `setup-hooks` / `setup-skills` 修复入口与原始输出开关 |
+| 设置 | 原生分组表单：sift 路径探测、SIFT_HOME 覆盖、默认来源、图谱端口、只读环境视图 |
 
-菜单栏：一键总结今天、体检、打开今日目录 / 今日笔记 / 知识库、启停图谱、退出。
+菜单栏：实时状态（正在跑 / 图谱运行中 / 今日日期）、总结今天、中断、体检、打开今日目录 / 今日笔记 / 知识库、启停图谱、退出。
+
+## 进度与中断
+
+- 长任务的阶段是显式渲染的：`summarize` 为 读素材 → 拼提示词 → 跑 agent → 写笔记，`digest` / `compile` / `ingest` / `setup` 各有自己的阶段；匹配不到阶段时退化为转圈 + 已用时间 + 最后一行输出，不做假百分比。
+- 中断作用于**整棵进程树**：`sift` 会再拉起 agent 子进程，所以先对父进程和所有子孙发 SIGINT，2.5 秒未退出升级 SIGTERM，再 5 秒 SIGKILL；中断后该次运行在历史里标记为「已中断」。
+- 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘5` 切换页面。
 
 ## 构建与运行
 
@@ -29,17 +36,18 @@ open dist/ChatSift.app
 ## 无界面自检
 
 ```bash
-CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift
+CHATSIFT_SELFCHECK=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 配置与路径
+CHATSIFT_SMOKE=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 真跑一次 sift doctor
 ```
 
-打印探测到的 `sift` 路径、`SIFT_HOME` / `SIFT_VAULT`、解析出的知识库与笔记计数，用来判断「找不到 sift」「知识库为空」这类问题，不启动 GUI。
+`SELFCHECK` 打印探测到的 `sift` 路径、`SIFT_HOME` / `SIFT_VAULT`、知识库与笔记计数；`SMOKE` 会真的启动子进程跑 `sift doctor`，打印退出码和解析出的检查项，用来验证「子进程 + 流式输出 + 结果解析」整条链路。两者都不启动 GUI。
 
 ## 设计约定
 
 - **只包装 CLI**：任何写盘、调模型、建库的动作都走 `sift` 子进程，app 里不做业务实现；改逻辑只改 Python 一处。
 - **不改用户配置**：`SIFT_HOME` 覆盖只作为环境变量传给子进程，不会改写 `~/.config/chatsift/.env`。
 - **读操作走原生**：知识库扫描（今日笔记、最近笔记、计数）用 FileManager 直接读，启动即渲染，不等待子进程。
-- **进程生命周期**：图谱服务随页面退出而停止；退出 app 时终止所有子进程。
+- **进程生命周期**：图谱服务随页面退出而停止；退出 app 时终止所有子进程（含 agent 孙进程）。
 - **ATS**：`Info.plist` 只放开 `NSAllowsLocalNetworking`，用于加载本机图谱服务。
 
 ## 目录

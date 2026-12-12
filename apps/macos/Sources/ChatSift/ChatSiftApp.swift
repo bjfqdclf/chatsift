@@ -6,26 +6,39 @@ struct ChatSiftApp: App {
 
     init() {
         if SelfCheck.runIfRequested() { exit(0) }
+        if SelfCheck.runSmokeIfRequested() { exit(0) }
     }
 
     var body: some Scene {
         WindowGroup("ChatSift", id: "main") {
             RootView()
                 .environmentObject(model)
-                .frame(minWidth: 920, minHeight: 600)
+                .frame(minWidth: 940, minHeight: 620)
         }
-        .defaultSize(width: 1080, height: 720)
+        .defaultSize(width: 1100, height: 740)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") { model.section = .settings }
                     .keyboardShortcut(",", modifiers: .command)
             }
-            CommandGroup(after: .toolbar) {
+            CommandMenu("视图") {
+                Button("总览") { model.section = .dashboard }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("总结") { model.section = .summarize }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("活动") { model.section = .activity }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("图谱") { model.section = .graph }
+                    .keyboardShortcut("4", modifiers: .command)
+                Button("体检") { model.section = .doctor }
+                    .keyboardShortcut("5", modifiers: .command)
+                Divider()
                 Button("刷新总览") { model.reload() }
                     .keyboardShortcut("r", modifiers: .command)
-                Button("立即体检") { model.section = .doctor; model.doctor() }
-                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                Button("中断当前任务") { model.cancel() }
+                    .keyboardShortcut(".", modifiers: .command)
+                    .disabled(!model.isRunning)
             }
         }
 

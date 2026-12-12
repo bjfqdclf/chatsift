@@ -53,7 +53,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var snapshot = VaultSnapshot(knowledgeRoot: nil, dailyRoot: nil, today: SiftDate.today)
     @Published private(set) var logs: [LogEntry] = []
     @Published private(set) var runningTask: String?
+    @Published private(set) var progress: TaskProgress?
+    @Published private(set) var isCancelling = false
     @Published private(set) var lastExit: Int32?
+    @Published private(set) var history: [RunRecord] = []
+    @Published private(set) var doctorChecks: [DoctorCheck] = []
     @Published private(set) var wikiState: WikiState = .stopped
 
     // 总结表单
@@ -65,6 +69,11 @@ final class AppModel: ObservableObject {
     private let runner = SiftRunner()
     private let wikiRunner = SiftRunner()
     private var lineBuffer = ""
+    private var outputTail: [String] = []
+    private var runStartedAt: Date?
+    private var runCommand = ""
+    private var runTitle = ""
+    private var cancelledRun = false
     private var wikiPollTask: Task<Void, Never>?
 
     private enum Keys {
@@ -133,7 +142,12 @@ final class AppModel: ObservableObject {
         while let idx = lineBuffer.firstIndex(of: "\n") {
             let line = String(lineBuffer[lineBuffer.startIndex..<idx]).replacingOccurrences(of: "\r", with: "")
             lineBuffer.removeSubrange(lineBuffer.startIndex...idx)
-            if !line.isEmpty { append(line) }
+            if !line.isEmpty {
+                append(line)
+                advanceProgress(with: line)
+                recordTail(line)
+                ingestDoctor(line)
+            }
         }
     }
 
@@ -155,7 +169,21 @@ final class AppModel: ObservableObject {
             return
         }
         lineBuffer.removeAll()
+        outputTail.removeAll()
         runningTask = title
+        isCancelling = false
+        cancelledRun = false
+        runStartedAt = Date()
+        runTitle = title
+        let command = arguments.first ?? ""
+        runCommand = command
+        if command == "doctor" { doctorChecks.removeAll() }
+        progress = TaskProgress(
+            title: title,
+            command: command,
+            startedAt: Date(),
+            steps: ProgressPlan.steps(for: arguments)
+        )
         append("$ sift " + arguments.joined(separator: " "), kind: .command)
         do {
             try runner.start(
@@ -174,16 +202,62 @@ final class AppModel: ObservableObject {
 
     private func finish(_ code: Int32) {
         flushBuffer()
+        if let started = runStartedAt {
+            let record = RunRecord(
+                title: runTitle,
+                command: runCommand,
+                startedAt: started,
+                duration: Date().timeIntervalSince(started),
+                exitCode: code,
+                cancelled: cancelledRun,
+                tail: outputTail
+            )
+            history.insert(record, at: 0)
+            if history.count > 20 { history.removeLast(history.count - 20) }
+        }
+        runStartedAt = nil
         runningTask = nil
+        progress = nil
+        isCancelling = false
         lastExit = code
         append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
         reload()
     }
 
     func cancel() {
-        guard isRunning else { return }
-        append("正在中断…", kind: .notice)
+        guard isRunning, !isCancelling else { return }
+        isCancelling = true
+        cancelledRun = true
+        append("正在中断：整棵进程树 SIGINT，2.5 秒不退出就升级 SIGTERM / SIGKILL…", kind: .notice)
         runner.interrupt()
+    }
+
+    private func recordTail(_ line: String) {
+        outputTail.append(line)
+        if outputTail.count > 60 { outputTail.removeFirst(outputTail.count - 60) }
+    }
+
+    /// 体检输出解析成结构化结果，供页面直接渲染。
+    private func ingestDoctor(_ line: String) {
+        guard runCommand == "doctor" else { return }
+        if let (level, title) = DoctorParser.parseHeader(line) {
+            doctorChecks.append(DoctorCheck(level: level, title: title))
+        } else if DoctorParser.isDetail(line), !doctorChecks.isEmpty {
+            let detail = line.trimmingCharacters(in: .whitespaces)
+            let last = doctorChecks.count - 1
+            let existing = doctorChecks[last].detail
+            doctorChecks[last].detail = existing.isEmpty ? detail : existing + " " + detail
+        }
+    }
+
+    /// 从 CLI 的阶段日志推断进度；匹配不到也不影响日志显示。
+    private func advanceProgress(with line: String) {
+        guard var current = progress else { return }
+        current.detail = line
+        if let index = ProgressPlan.match(line, command: current.command, stepCount: current.steps.count) {
+            current = ProgressPlan.advance(current, to: index)
+        }
+        progress = current
     }
 
     // MARK: - 常用动作
@@ -321,7 +395,7 @@ final class AppModel: ObservableObject {
         wikiPollTask?.cancel()
         wikiPollTask = nil
         if wikiRunner.isRunning {
-            wikiRunner.terminate()
+            wikiRunner.terminateAll()
             append("图谱服务已停止", kind: .notice)
         }
         if wikiState != .stopped { wikiState = .stopped }
@@ -333,8 +407,8 @@ final class AppModel: ObservableObject {
     }
 
     func quit() {
-        runner.terminate()
-        wikiRunner.terminate()
+        runner.terminateAll()
+        wikiRunner.terminateAll()
         NSApplication.shared.terminate(nil)
     }
 }
