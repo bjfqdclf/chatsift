@@ -43,7 +43,7 @@ struct GraphView: View {
             }
 
             if showLogs {
-                LogConsole(minHeight: 130, title: "图谱服务日志", showsProgress: false, wikiOnly: true)
+                LogConsole(minHeight: 130, title: "图谱服务日志", showsProgress: false, source: .wiki)
                     .frame(height: 154)
             }
         }

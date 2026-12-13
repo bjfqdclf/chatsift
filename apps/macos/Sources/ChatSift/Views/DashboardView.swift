@@ -7,6 +7,7 @@ struct DashboardView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.xl) {
+                if model.binaryURL == nil { cliBanner }
                 overview
                 VStack(spacing: DS.Space.sm) {
                     CardHeader("今日来源", symbol: "square.stack.3d.up", trailing: AnyView(
@@ -39,6 +40,50 @@ struct DashboardView: View {
         }
     }
 
+    private var cliBanner: some View {
+        HStack(alignment: .top, spacing: DS.Space.md) {
+            Image(systemName: "terminal.fill")
+                .font(.system(size: 19))
+                .foregroundStyle(DS.StatusColor.warn)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                Text("还没有安装 sift CLI").font(DS.Typo.rowTitle)
+                Text("总结、体检、图谱都靠它。装好后这里的来源状态才会动起来，之后可以在 CLI 页更新或卸载。")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: DS.Space.sm)
+            if model.isCLIRunning {
+                ProgressView().controlSize(.small)
+                Text(model.cliAction.map { "正在\($0.title)…" } ?? "")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            } else if model.uvURL != nil {
+                Button { model.installCLI() } label: {
+                    Label("一键安装", systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.pressableProminent)
+                .help("运行 uv tool install")
+            } else {
+                Button { model.section = .cli } label: {
+                    Label("先装 uv", systemImage: "shippingbox")
+                }
+                .buttonStyle(.pressableProminent)
+                .help("安装 sift 需要 uv，CLI 页里有安装说明")
+            }
+            Button("CLI 页") { model.section = .cli }
+                .buttonStyle(.pressable)
+                .help("查看安装状态与命令")
+        }
+        .padding(DS.Space.md)
+        .background(DS.StatusColor.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: DS.Radius.card))
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.card)
+                .strokeBorder(DS.StatusColor.warn.opacity(0.28))
+        }
+    }
+
     private var overview: some View {
         let done = AgentSource.allCases.filter { model.snapshot.todayNote($0) != nil }.count
         let total = AgentSource.allCases.count
@@ -65,8 +110,9 @@ struct DashboardView: View {
                     Label("查看进度", systemImage: "waveform.path.ecg")
                 }.buttonStyle(.pressableProminent)
             } else if model.binaryURL == nil || !model.snapshot.hasKnowledgeRoot {
-                Button { model.section = .settings } label: {
-                    Label(model.binaryURL == nil ? "配置 sift" : "配置知识库", systemImage: "gearshape")
+                Button { model.section = model.binaryURL == nil ? .cli : .settings } label: {
+                    Label(model.binaryURL == nil ? "安装 sift" : "配置知识库",
+                          systemImage: model.binaryURL == nil ? "arrow.down.circle" : "gearshape")
                 }.buttonStyle(.pressableProminent)
             } else {
                 Button {

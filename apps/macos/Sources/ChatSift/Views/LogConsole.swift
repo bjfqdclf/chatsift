@@ -1,14 +1,36 @@
 import SwiftUI
 
+/// 日志来源：普通命令、图谱服务、uv 安装动作各用一条流，互不串台。
+enum LogConsoleSource {
+    case run
+    case wiki
+    case cli
+}
+
 struct LogConsole: View {
     @EnvironmentObject private var model: AppModel
     var minHeight: CGFloat = 160
     var title: String = "运行日志"
     /// 活动页自己有一张进度卡，避免重复渲染。
     var showsProgress = true
-    var wikiOnly = false
+    var source: LogConsoleSource = .run
 
-    private var entries: [LogEntry] { wikiOnly ? model.wikiLogs : model.logs }
+    private var entries: [LogEntry] {
+        switch source {
+        case .run: model.logs
+        case .wiki: model.wikiLogs
+        case .cli: model.cliLogs
+        }
+    }
+
+    /// 只有真的有子进程在跑时才给「中断」，否则按钮会点不动。
+    private var isRunning: Bool {
+        switch source {
+        case .run: model.isRunning
+        case .cli: model.isCLIRunning
+        case .wiki: false
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -46,16 +68,16 @@ struct LogConsole: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer(minLength: DS.Space.sm)
-            if !wikiOnly, model.isRunning {
+            if isRunning {
                 Button {
-                    model.cancel()
+                    if source == .cli { model.cancelCLI() } else { model.cancel() }
                 } label: {
-                    Label(model.isCancelling ? "中断中…" : "中断", systemImage: "stop.circle")
+                    Label(source == .cli ? "中断" : (model.isCancelling ? "中断中…" : "中断"),
+                          systemImage: "stop.circle")
                 }
                 .buttonStyle(.pressable)
-                .keyboardShortcut(".", modifiers: .command)
                 .disabled(model.isCancelling)
-                .help("中断当前任务（⌘.）：先 SIGINT 整棵进程树，不退出再升级")
+                .help(source == .cli ? "中断正在跑的 uv 命令" : "中断当前任务（⌘.）：先 SIGINT 整棵进程树，不退出再升级")
             }
             Button {
                 copyAll()
@@ -65,7 +87,11 @@ struct LogConsole: View {
             .buttonStyle(.pressable)
             .help("复制全部")
             Button {
-                if wikiOnly { model.clearWikiLogs() } else { model.clearLogs() }
+                switch source {
+                case .run: model.clearLogs()
+                case .wiki: model.clearWikiLogs()
+                case .cli: model.clearCLILogs()
+                }
             } label: {
                 Image(systemName: "trash")
             }

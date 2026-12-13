@@ -15,6 +15,7 @@ struct RootView: View {
                 case .activity: ActivityView()
                 case .graph: GraphView()
                 case .doctor: DoctorView()
+                case .cli: CLIView()
                 case .settings: SettingsView()
                 }
             }
@@ -108,6 +109,9 @@ struct RootView: View {
             Spacer(minLength: 0)
             if (section == .activity && model.isRunning) || (section == .graph && model.wikiState.isBusy) {
                 ProgressView().controlSize(.small)
+            } else if section == .cli && model.binaryURL == nil {
+                StatusDot(color: DS.StatusColor.warn)
+                    .accessibilityLabel("CLI 未安装")
             } else {
                 Text(section.shortcutHint)
                     .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -129,11 +133,15 @@ private struct SidebarStatus: View {
     @EnvironmentObject private var model: AppModel
 
     private var ready: Bool { model.binaryURL != nil && model.knowledgeRoot != nil }
+    /// 连 CLI 都没装时，先把人送去 CLI 页装好，再去配知识库。
+    private var missingCLI: Bool { model.binaryURL == nil }
 
     var body: some View {
         HStack(spacing: DS.Space.xs) {
             Button {
-                if ready {
+                if missingCLI {
+                    model.section = .cli
+                } else if ready {
                     model.openKnowledgeRoot()
                 } else {
                     model.section = .settings
@@ -145,11 +153,11 @@ private struct SidebarStatus: View {
                         .foregroundStyle(ready ? Color.accentColor : DS.StatusColor.warn)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: DS.Space.xs) {
-                        Text(ready ? "知识库" : "前往设置")
+                        Text(missingCLI ? "安装 CLI" : ready ? "知识库" : "前往设置")
                             .font(DS.Typo.rowTitle)
                         HStack(spacing: DS.Space.xs) {
                             StatusDot(color: ready ? DS.StatusColor.ok : DS.StatusColor.warn, size: 6)
-                            Text(model.binaryURL == nil ? "未找到 sift" : ready ? "sift 就绪" : "未配置库")
+                            Text(missingCLI ? "未安装 sift" : ready ? "sift 就绪" : "未配置库")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -158,7 +166,7 @@ private struct SidebarStatus: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(ready ? "在 Finder 中打开 \(model.knowledgeRoot?.path ?? "")" : "打开设置")
+            .help(missingCLI ? "打开 CLI 页安装 sift" : ready ? "在 Finder 中打开 \(model.knowledgeRoot?.path ?? "")" : "打开设置")
 
             Menu {
                 if let root = model.knowledgeRoot {

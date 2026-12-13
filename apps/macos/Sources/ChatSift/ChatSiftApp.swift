@@ -10,6 +10,7 @@ struct ChatSiftApp: App {
         if SelfCheck.runPlanIfRequested() { exit(0) }
         if SelfCheck.runModelIfRequested() { exit(0) }
         if SelfCheck.runVersionIfRequested() { exit(0) }
+        if SelfCheck.runCLIIfRequested() { exit(0) }
     }
 
     var body: some Scene {
@@ -36,6 +37,8 @@ struct ChatSiftApp: App {
                     .keyboardShortcut("4", modifiers: .command)
                 Button("体检") { model.section = .doctor }
                     .keyboardShortcut("5", modifiers: .command)
+                Button("CLI") { model.section = .cli }
+                    .keyboardShortcut("6", modifiers: .command)
                 Divider()
                 Button("刷新总览") { model.reload() }
                     .keyboardShortcut("r", modifiers: .command)

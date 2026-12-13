@@ -38,6 +38,10 @@ final class AppModel: ObservableObject {
     @Published var binaryPathSetting: String {
         didSet { defaults.set(binaryPathSetting, forKey: Keys.binary) }
     }
+    /// 手动指定的 uv 路径；留空时自动探测。
+    @Published var uvPathSetting: String {
+        didSet { defaults.set(uvPathSetting, forKey: Keys.uv) }
+    }
     @Published var homeOverride: String {
         didSet { defaults.set(homeOverride, forKey: Keys.home) }
     }
@@ -65,6 +69,21 @@ final class AppModel: ObservableObject {
     @Published private(set) var binaryURL: URL?
     /// `sift --version` 报的 CLI 版本；探测不到时为 nil。
     @Published private(set) var cliVersion: String?
+
+    // CLI 管理
+    /// 找到的 uv；找不到就装不了 CLI，界面要提示先装 uv。
+    @Published private(set) var uvURL: URL?
+    @Published private(set) var uvVersion: String?
+    /// `uv tool list` 里登记的 chatsift 版本；装过才非空。
+    @Published private(set) var toolVersion: String?
+    @Published private(set) var cliLogs: [LogEntry] = []
+    /// 正在跑的 CLI 动作；非空表示 uv 子进程还活着。
+    @Published private(set) var cliAction: CLIAction?
+    @Published private(set) var cliNote: CLINote?
+    /// 非空时从本地目录安装（自己 clone 的仓库），否则走 GitHub。
+    @Published var cliLocalPath: String = "" {
+        didSet { if cliLocalPath != oldValue { cliNote = nil } }
+    }
     @Published private(set) var snapshot = VaultSnapshot(knowledgeRoot: nil, dailyRoot: nil, today: SiftDate.today)
     @Published private(set) var logs: [LogEntry] = []
     @Published private(set) var runningTask: String?
@@ -100,6 +119,8 @@ final class AppModel: ObservableObject {
     private let defaults: UserDefaults
     private let runner = SiftRunner()
     private let wikiRunner = SiftRunner()
+    private let cliRunner = SiftRunner()
+    private var cliBuffer = ""
     private var lineBuffer = ""
     private var outputTail: [String] = []
     private var runStartedAt: Date?
@@ -131,6 +152,7 @@ final class AppModel: ObservableObject {
 
     private enum Keys {
         static let binary = "siftBinaryPath"
+        static let uv = "uvBinaryPath"
         static let home = "siftHomeOverride"
         static let legacySource = "defaultSource"
         static let sources = "defaultSources"
@@ -151,6 +173,7 @@ final class AppModel: ObservableObject {
         let legacy = defaults.string(forKey: Keys.legacySource).flatMap(AgentSource.init(rawValue:))
         let initial: Set<AgentSource> = sources.isEmpty ? [legacy ?? .claude] : sources
         binaryPathSetting = defaults.string(forKey: Keys.binary) ?? ""
+        uvPathSetting = defaults.string(forKey: Keys.uv) ?? ""
         homeOverride = defaults.string(forKey: Keys.home) ?? ""
         defaultSources = initial
         summarizeSelection = initial
@@ -162,6 +185,7 @@ final class AppModel: ObservableObject {
         modelAPIKey = loadedModel.apiKey
         modelName = loadedModel.model
         reload()
+        refreshCLI()
     }
 
     // MARK: - 派生信息
@@ -621,6 +645,135 @@ final class AppModel: ObservableObject {
         summarizeOutcomes.removeAll()
     }
 
+    // MARK: - CLI 管理
+
+    var isCLIRunning: Bool { cliAction != nil }
+
+    /// 装没装过：能定位到可执行文件，或 uv 里登记了这个包，都算装过。
+    var cliInstalled: Bool { binaryURL != nil || toolVersion != nil }
+
+    /// 当前安装来源：填了本地目录就从目录装，否则走 GitHub。
+    var cliSource: CLIInstallSource {
+        let trimmed = cliLocalPath.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? .github : .local(SiftLocator.expand(trimmed))
+    }
+
+    /// 本地目录里有没有 `pyproject.toml`：没有就装不成，界面先提醒。
+    var cliLocalPathHasProject: Bool {
+        let trimmed = cliLocalPath.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return true }
+        let url = SiftLocator.expand(trimmed).appendingPathComponent("pyproject.toml")
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func installCLI() { runCLI(.install) }
+    func updateCLI() { runCLI(.update) }
+    func uninstallCLI() { runCLI(.uninstall) }
+
+    func clearCLILogs() { cliLogs.removeAll() }
+
+    func cancelCLI() {
+        guard isCLIRunning else { return }
+        appendCLI("正在中断 uv…", kind: .notice)
+        cliRunner.interrupt()
+    }
+
+    func openUVDocs() { NSWorkspace.shared.open(CLIManager.uvInstallURL) }
+
+    func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// 重新找 uv、读 uv 版本与 `uv tool list`；安装 / 卸载之后也要再调一次。
+    func refreshCLI() {
+        let located = CLIManager.locateUV(manual: uvPathSetting)
+        uvURL = located
+        guard let uv = located else {
+            uvVersion = nil
+            toolVersion = nil
+            return
+        }
+        Task.detached(priority: .utility) {
+            let version = CLIManager.parseUVVersion(CLIManager.capture(["--version"], uv: uv).text)
+            let tool = CLIManager.parseToolVersion(CLIManager.capture(["tool", "list"], uv: uv).text)
+            await MainActor.run { [weak self] in
+                guard let self, self.uvURL == uv else { return }
+                self.uvVersion = version
+                self.toolVersion = tool
+            }
+        }
+    }
+
+    private func appendCLI(_ text: String, kind: LogEntry.Kind = .output) {
+        cliLogs.append(LogEntry(text: text, kind: kind))
+        if cliLogs.count > 400 { cliLogs.removeFirst(cliLogs.count - 400) }
+    }
+
+    private func consumeCLI(_ chunk: String) {
+        cliBuffer += chunk
+        while let idx = cliBuffer.firstIndex(of: "\n") {
+            let line = String(cliBuffer[cliBuffer.startIndex..<idx]).replacingOccurrences(of: "\r", with: "")
+            cliBuffer.removeSubrange(cliBuffer.startIndex...idx)
+            if !line.isEmpty { appendCLI(line) }
+        }
+    }
+
+    private func runCLI(_ action: CLIAction) {
+        guard cliAction == nil else {
+            appendCLI("还有一个 CLI 动作在跑：\(cliAction?.title ?? "未知")", kind: .notice)
+            return
+        }
+        guard let uv = uvURL else {
+            cliNote = CLINote(level: .fail, text: "没有找到 uv。安装 sift 需要 uv，先按上面的提示装好 uv。")
+            return
+        }
+        let arguments = CLIManager.arguments(for: action, source: cliSource)
+        cliBuffer.removeAll()
+        cliAction = action
+        cliNote = nil
+        appendCLI("$ " + CLIManager.commandPreview(arguments, uv: uv.path), kind: .command)
+        var env = envForChild
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        do {
+            try cliRunner.start(
+                binary: uv,
+                arguments: arguments,
+                environment: env,
+                onOutput: { [weak self] chunk in self?.consumeCLI(chunk) },
+                onExit: { [weak self] code in self?.finishCLI(action, code: code) }
+            )
+        } catch {
+            cliAction = nil
+            cliNote = CLINote(level: .fail, text: "启动 uv 失败：\(error.localizedDescription)")
+            appendCLI("启动失败：\(error.localizedDescription)", kind: .failure)
+        }
+    }
+
+    private func finishCLI(_ action: CLIAction, code: Int32) {
+        let rest = cliBuffer.replacingOccurrences(of: "\r", with: "")
+        cliBuffer.removeAll()
+        if !rest.isEmpty { appendCLI(rest) }
+        cliAction = nil
+        switch (action, code) {
+        case (.install, 0):
+            cliNote = CLINote(level: .ok, text: "已安装 sift CLI。")
+        case (.update, 0):
+            cliNote = CLINote(level: .ok, text: "已更新到最新版本。")
+        case (.uninstall, 0):
+            cliNote = CLINote(level: .warn, text: "已卸载 sift CLI。")
+        case (_, 0):
+            cliNote = CLINote(level: .ok, text: "\(action.title)完成。")
+        default:
+            appendCLI("\(action.title)失败（exit \(code)）", kind: .failure)
+            cliNote = CLINote(level: .fail, text: "\(action.title)失败（exit \(code)），看一眼下面的日志。")
+        }
+        // 装 / 卸之后可执行文件和版本都会变，重新探测一遍。
+        reload()
+        refreshCLI()
+    }
+
     // MARK: - 常用动作
 
     func summarizeToday() {
@@ -796,6 +949,7 @@ final class AppModel: ObservableObject {
     func quit() {
         runner.terminateAll()
         wikiRunner.terminateAll()
+        cliRunner.terminateAll()
         NSApplication.shared.terminate(nil)
     }
 }

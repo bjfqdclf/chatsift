@@ -185,6 +185,26 @@ enum SelfCheck {
         return true
     }
 
+    /// CLI 管理自检：只读地查 uv、uv 版本、uv tool 里登记的 chatsift，并打印三条命令。
+    /// 用法：`CHATSIFT_CLI=1 ChatSift.app/Contents/MacOS/ChatSift`
+    static func runCLIIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_CLI"] == "1" else { return false }
+        let uv = CLIManager.locateUV(manual: UserDefaults.standard.string(forKey: "uvBinaryPath"))
+        print("uv       : \(uv?.path ?? "未找到")")
+        if let uv {
+            let version = CLIManager.capture(["--version"], uv: uv)
+            print("uv 版本  : \(CLIManager.parseUVVersion(version.text) ?? "未读到")")
+            let list = CLIManager.capture(["tool", "list"], uv: uv)
+            print("tool 列表: \(list.text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " | "))")
+            print("记录版本 : \(CLIManager.parseToolVersion(list.text) ?? "未安装")")
+        }
+        print("sift     : \(SiftLocator.detect(manual: UserDefaults.standard.string(forKey: "siftBinaryPath"))?.path ?? "未找到")")
+        for action in CLIAction.allCases {
+            print("\(action.title)     : \(CLIManager.commandPreview(CLIManager.arguments(for: action, source: .github)))")
+        }
+        return true
+    }
+
     private static let stamp: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

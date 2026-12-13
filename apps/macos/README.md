@@ -2,7 +2,7 @@
 
 原生 SwiftUI 客户端：窗口 + 菜单栏常驻，业务全部交给 `sift` 命令行，不重复实现总结 / 编译 / 体检逻辑。
 
-下载安装包：[ChatSift-1.0.1.dmg](https://github.com/bjfqdclf/chatsift/releases/latest)（约 0.6 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。
+下载安装包：[ChatSift-1.1.1.dmg](https://github.com/bjfqdclf/chatsift/releases/latest)（约 2.3 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。
 
 ## 能做什么
 
@@ -13,6 +13,7 @@
 | 活动 | 当前任务的阶段进度 + 已用时间 + 中断，完整日志，最近 20 次运行的历史与输出尾部 |
 | 图谱 | 启动本地只读图谱，支持刷新画布、在浏览器打开、展开独立服务日志。刷新不重启服务，离开页面会自动停止。 |
 | 体检 | 运行只读环境检查，按失败、提醒、通过分组，点统计卡片单独筛选。展开运行日志查看输出，右上角「…」可执行 Wiki 体检和配置修复。 |
+| CLI | 查看 sift 装在哪、CLI 与 uv 的版本；没装时顶部直接提示并给「一键安装」，装好后可更新、重新安装、卸载。安装来源可选 GitHub 仓库或本地目录，下方实时显示 `uv` 的输出。 |
 | 设置 | 接入模型可获取并搜索模型、测试连接、修改后保存。右上角「…」可重新读取、打开 .env 或清除配置。常用设置可多选默认来源（至少一项）和切换知识库，高级设置可调整 sift 路径、SIFT_HOME、图谱端口及查看生效环境。 |
 
 总结页启动时勾选默认来源，临时选择不会写回设置。点「恢复默认」可重新套用。菜单栏「总结今天」按界面顺序逐个总结默认来源，失败或中断后停止，不执行汇总或编译。
@@ -25,7 +26,8 @@
 - 中断作用于**整棵进程树**：`sift` 会再拉起 agent 子进程，所以先对父进程和所有子孙发 SIGINT，2.5 秒未退出升级 SIGTERM，再 5 秒 SIGKILL；中断后该次运行在历史里标记为「已中断」。
 - 流水线（总结页）：步骤摊平成命令后**串行入队**，总结一步按「每个来源一条」展开；某一步退出码非 0 或被中断，剩余步骤直接跳过并在日志里说明原因，不会静默继续。多选来源的顺序按 `AgentSource.allCases`，不随 Set 哈希漂移。
 - 接入模型（设置页）：地址 / Key / 模型名三项直接编辑，保存交给 `sift model set`（先备份 `.env`、写 0600、再真调一次对话接口）；Key 通过**子进程环境变量**传入，不出现在命令行参数里，界面上默认打码。
-- 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘5` 切换页面。
+- 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘6` 切换页面。
+- CLI 管理（CLI 页）：安装 / 更新 / 卸载都交给 `uv tool`（`uv tool install --force` / `upgrade` / `uninstall`），app 不搬文件、不改 PATH；装完自动重新探测 `sift` 路径与版本。`uv` 找不到时页面给出 `brew install uv` 与官方脚本，可复制。
 
 ## 构建与运行
 
@@ -70,6 +72,7 @@ CHATSIFT_SMOKE=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 真跑一次 
 CHATSIFT_PLAN=1 dist/ChatSift.app/Contents/MacOS/ChatSift        # 打印流水线会执行的命令
 CHATSIFT_MODEL=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 在隔离目录验证 model set/clear
 CHATSIFT_VERSION=1 dist/ChatSift.app/Contents/MacOS/ChatSift     # 打印客户端版本 + sift --version
+CHATSIFT_CLI=1 dist/ChatSift.app/Contents/MacOS/ChatSift         # 打印 uv / uv tool 状态与三条命令
 ```
 
 `SELFCHECK` 打印探测到的 `sift` 路径、`SIFT_HOME` / `SIFT_VAULT`、知识库与笔记计数；`SMOKE` 会真的启动子进程跑 `sift doctor`，打印退出码和解析出的检查项，用来验证「子进程 + 流式输出 + 结果解析」整条链路。两者都不启动 GUI。
@@ -96,8 +99,9 @@ apps/macos/
     │   ├── SiftEnvironment.swift  # 来源枚举、.env 解析、sift 定位、日期
     │   ├── VaultScanner.swift     # 知识库扫描（今日 / 最近 / 计数）
     │   ├── SiftRunner.swift       # Process + Pipe，输出流式回调
+    │   ├── CLIManager.swift       # uv 定位、tool 命令与版本解析
     │   └── SelfCheck.swift        # 无 GUI 自检
-    └── Views/                     # 总览 / 总结 / 图谱 / 体检 / 设置 / 菜单栏 / 日志
+    └── Views/                     # 总览 / 总结 / 图谱 / 体检 / CLI / 设置 / 菜单栏 / 日志
 ```
 
 ## 设计约定
@@ -116,5 +120,5 @@ apps/macos/
 ## 已知限制
 
 - 只支持 macOS 14 及以上；未做 Universal 双架构打包（默认本机架构）。
-- 尚未接入「模型接口配置」的图形化编辑，仍用 `sift model set`。
+- CLI 的安装 / 更新依赖本机 `uv` 与网络（GitHub 或 PyPI 拉不到时只能在终端里手动处理）。
 - 未做 App Store 沙箱化，因为需要 `Process` 执行 `sift`。

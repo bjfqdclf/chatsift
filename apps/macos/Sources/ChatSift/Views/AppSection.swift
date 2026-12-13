@@ -6,6 +6,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     case activity
     case graph
     case doctor
+    case cli
     case settings
 
     var id: String { rawValue }
@@ -17,6 +18,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .activity: "活动"
         case .graph: "图谱"
         case .doctor: "体检"
+        case .cli: "CLI"
         case .settings: "设置"
         }
     }
@@ -28,6 +30,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .activity: "⌘3"
         case .graph: "⌘4"
         case .doctor: "⌘5"
+        case .cli: "⌘6"
         case .settings: "⌘,"
         }
     }
@@ -39,10 +42,11 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .activity: "bolt.horizontal"
         case .graph: "point.3.connected.trianglepath.dotted"
         case .doctor: "stethoscope"
+        case .cli: "terminal"
         case .settings: "gearshape"
         }
     }
 
     static let workspace: [AppSection] = [.dashboard, .summarize, .activity, .graph]
-    static let maintenance: [AppSection] = [.doctor, .settings]
+    static let maintenance: [AppSection] = [.doctor, .cli, .settings]
 }

@@ -15,9 +15,14 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
                 if model.binaryURL == nil {
                     HStack {
-                        Label("未找到 sift，请选择可执行文件或检查安装。", systemImage: "exclamationmark.triangle")
+                        Label("未找到 sift，请先安装 CLI，或手动选择可执行文件。", systemImage: "exclamationmark.triangle")
                         Spacer()
                         Button("选择 sift…", action: pickBinary).buttonStyle(.pressable)
+                        Button { model.section = .cli } label: {
+                            Label("去安装", systemImage: "arrow.down.circle")
+                        }
+                        .buttonStyle(.pressableProminent)
+                        .help("在 CLI 页一键安装 sift")
                     }
                     .cardSurface()
                 }
@@ -250,6 +255,8 @@ struct SettingsView: View {
                 StatusDot(color: model.binaryURL == nil ? DS.StatusColor.fail : DS.StatusColor.ok)
                 path(model.binaryURL?.path ?? "未找到 sift")
                 Button("重新探测") { model.reload() }.buttonStyle(.pressable)
+                Button("安装 / 更新…") { model.section = .cli }.buttonStyle(.pressable)
+                    .help("打开 CLI 页")
             }
             if model.binaryURL == nil {
                 Text(verbatim: "uv tool install git+https://github.com/bjfqdclf/chatsift")
