@@ -1004,6 +1004,20 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(root)
     }
 
+    /// 选知识库所在的父目录（实际库是其中的 `chatsift-knowledge`），只覆盖本 App 的 SIFT_HOME。
+    func chooseHomeDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择知识库所在的父目录"
+        panel.message = "笔记会写到这个目录下的 chatsift-knowledge 里；只影响本 App。"
+        if panel.runModal() == .OK, let url = panel.url {
+            homeOverride = url.path
+            reload()
+        }
+    }
+
     func openTodayFolder() {
         guard let daily = snapshot.dailyRoot else { return }
         let dir = daily.appendingPathComponent(snapshot.today)

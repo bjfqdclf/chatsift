@@ -7,6 +7,8 @@ import SwiftUI
 struct GuideView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 串联安装会连续切换 isRunning，延迟一下只扫最后一次。
+    @State private var refreshTask: Task<Void, Never>?
 
     private var step: GuideStep { model.guideStep }
 
@@ -17,12 +19,59 @@ struct GuideView: View {
             content
                 .id(step)
                 .transition(.opacity)
+            if let activity { activityStrip(activity) }
             footer
         }
         .padding(DS.Space.xl)
         .frame(width: 660)
         .background(Color(nsColor: .windowBackgroundColor))
         .animation(DS.Motion.state(reduceMotion), value: step)
+        .onChange(of: model.isRunning) { _, running in
+            // 指引里装的 Hook / Skill / MCP 跑完就重扫一遍，状态点立刻变绿。
+            // 串联安装会连续切换 isRunning，延迟半秒只扫最后一次。
+            refreshTask?.cancel()
+            guard !running else { return }
+            refreshTask = Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                model.refreshIntegrations()
+            }
+        }
+        .onChange(of: model.isCLIRunning) { _, running in
+            if !running { model.reload() }
+        }
+        .onDisappear { refreshTask?.cancel() }
+    }
+
+    /// 安装动作在指引里跑，进度也留在指引里：标题 + 最后一行输出。
+    private var activity: (title: String, line: String)? {
+        if let action = model.cliAction {
+            return ("正在\(action.title)…", model.cliLogs.last?.text ?? "")
+        }
+        if let task = model.runningTask {
+            return (task, model.logs.last?.text ?? "")
+        }
+        return nil
+    }
+
+    private func activityStrip(_ activity: (title: String, line: String)) -> some View {
+        HStack(spacing: DS.Space.sm) {
+            ProgressView().controlSize(.small)
+            Text(activity.title)
+                .font(DS.Typo.caption)
+                .lineLimit(1)
+            Spacer(minLength: DS.Space.sm)
+            Text(activity.line)
+                .font(DS.Typo.mono)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 330, alignment: .trailing)
+                .help(activity.line)
+        }
+        .padding(.horizontal, DS.Space.sm)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: DS.Radius.control))
     }
 
     // MARK: - 头部与步骤条
@@ -127,7 +176,7 @@ struct GuideView: View {
         case .agents:
             "四个 agent 可以分开装；Codex 的 hook 要重启 codex 后在 /hooks 里信任，否则不会执行。"
         case .vault:
-            "库路径来自 sift 的配置；设置页可以覆盖它，只影响这个客户端。"
+            "只影响本 App，不改 sift 自己的配置；之后在设置页还能再换。"
         case .firstRun:
             "第一次跑会慢一些：总结要等 agent 回话，编译要逐篇写 wiki 页。"
         }
@@ -189,20 +238,67 @@ struct GuideView: View {
     // MARK: - 各步状态
 
     private var cliStatus: some View {
-        statusBox {
-            if let binary = model.binaryURL {
-                let version = model.cliVersion.map { " \($0)" } ?? ""
-                statusRow(.ok, title: "已安装 sift\(version)", detail: binary.path)
-            } else if model.uvURL != nil {
-                statusRow(.warn, title: "还没装 sift", detail: "本机已有 uv，可以在 CLI 页一键安装。")
-            } else {
-                statusRow(.warn, title: "还没装 uv", detail: "CLI 页给了 brew 与官方脚本两种装法，先装 uv 再装 sift。")
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            statusBox {
+                if let binary = model.binaryURL {
+                    let version = model.cliVersion.map { " \($0)" } ?? ""
+                    statusRow(.ok, title: "已安装 sift\(version)", detail: binary.path)
+                } else if model.uvURL != nil {
+                    statusRow(.warn, title: "还没装 sift", detail: "点右侧按钮直接装，装完这一步会自动变成「已安装」。")
+                } else {
+                    statusRow(.warn, title: "还没装 uv", detail: "sift 用 uv 安装。复制下面的命令到终端跑一遍，回来点「重新检测」。")
+                }
+            } action: {
+                if model.binaryURL == nil, model.uvURL != nil {
+                    Button { model.installCLI() } label: {
+                        Label("一键安装 sift", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.pressableProminent)
+                    .disabled(model.isCLIRunning)
+                } else if model.binaryURL == nil {
+                    Button("重新检测") {
+                        model.refreshCLI()
+                        model.reload()
+                    }
+                    .buttonStyle(.pressable)
+                } else {
+                    Button("重新安装") { model.installCLI() }
+                        .buttonStyle(.pressable)
+                        .disabled(model.isCLIRunning)
+                        .help("uv tool install --force，不动现有配置")
+                }
             }
-        } action: {
-            Button("去 CLI 页") { model.openSectionFromGuide(.cli) }
-                .buttonStyle(.pressable)
-                .help("安装或更新 sift")
+            if model.binaryURL == nil, model.uvURL == nil {
+                uvHint
+            }
         }
+    }
+
+    /// 没装 uv 时的两条装法：能复制命令，也能直接打开文档。
+    private var uvHint: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.sm) {
+                Text(verbatim: "$ " + CLIManager.homebrewCommand)
+                    .font(DS.Typo.mono)
+                    .textSelection(.enabled)
+                Button {
+                    model.copyToPasteboard(CLIManager.homebrewCommand)
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.pressable)
+                .help("复制 brew 命令")
+                Spacer(minLength: DS.Space.sm)
+                Button("安装文档") { model.openUVDocs() }
+                    .buttonStyle(.pressable)
+            }
+            Text("没有 Homebrew 时用官方脚本：curl -LsSf https://astral.sh/uv/install.sh | sh")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.tertiary)
+                .textSelection(.enabled)
+        }
+        .padding(DS.Space.sm)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: DS.Radius.control))
     }
 
     private var agentStatus: some View {
@@ -210,9 +306,12 @@ struct GuideView: View {
         let hooks = model.integrations.filter { $0.hook.state == .installed }.count
         let skills = model.integrations.filter { $0.skills.state == .installed }.count
         let mcp = model.integrations.filter { $0.mcp.state == .installed }.count
+        let allReady = total > 0 && hooks == total && skills == total && mcp == total
         return statusBox {
-            if total == 0 {
-                statusRow(.idle, title: "正在读取各 agent 的配置…", detail: "装好 CLI 后这一步才有内容。")
+            if model.binaryURL == nil {
+                statusRow(.idle, title: "先装好 sift CLI", detail: "上一步装完，这里才能读写各 agent 的配置。")
+            } else if total == 0 {
+                statusRow(.idle, title: "正在读取各 agent 的配置…", detail: "读完会显示每一项在几台 agent 上就绪。")
             } else {
                 VStack(spacing: DS.Space.sm) {
                     agentLine("Hook", ready: hooks, total: total,
@@ -224,9 +323,13 @@ struct GuideView: View {
                 }
             }
         } action: {
-            Button("去集成页") { model.openSectionFromGuide(.integrations) }
-                .buttonStyle(.pressable)
-                .help("安装、更新或移除 Hook / Skill / MCP")
+            Button { model.installAllIntegrations() } label: {
+                Label(allReady ? "全部重新安装" : "接入全部 Agent",
+                      systemImage: allReady ? "arrow.triangle.2.circlepath" : "puzzlepiece.extension")
+            }
+            .buttonStyle(.pressableProminent)
+            .disabled(model.binaryURL == nil || model.isRunning)
+            .help("依次写入 Hook、安装 Skill、注册 MCP；已装过的会覆盖成当前版本")
         }
     }
 
@@ -250,12 +353,14 @@ struct GuideView: View {
             if let root = model.knowledgeRoot {
                 statusRow(.ok, title: "知识库已就绪", detail: root.path)
             } else {
-                statusRow(.warn, title: "还没有指定知识库", detail: "默认写到 Obsidian 里的 chatsift 目录，想换位置在设置页改。")
+                statusRow(.warn, title: "还没有指定知识库", detail: "选一个父目录，笔记会写到它下面的 chatsift-knowledge。")
             }
         } action: {
-            Button("去设置") { model.openSectionFromGuide(.settings) }
-                .buttonStyle(.pressable)
-                .help("调整知识库、来源与模型")
+            Button(model.knowledgeRoot == nil ? "选择目录…" : "更换目录…") {
+                model.chooseHomeDirectory()
+            }
+            .buttonStyle(.pressableProminent)
+            .help("选择包含 chatsift-knowledge 的父目录，只影响本 App")
         }
     }
 

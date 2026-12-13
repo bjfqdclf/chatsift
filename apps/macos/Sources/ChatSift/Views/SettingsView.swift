@@ -233,7 +233,7 @@ struct SettingsView: View {
                     Text("尚未配置").foregroundStyle(.secondary)
                     Spacer()
                 }
-                Button("选择目录…", action: pickHome).buttonStyle(.pressable)
+                Button("选择目录…", action: model.chooseHomeDirectory).buttonStyle(.pressable)
                     .help("选择包含 chatsift-knowledge 的目录，仅在本 App 中生效")
             }
         }
@@ -348,18 +348,6 @@ struct SettingsView: View {
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin")
         if panel.runModal() == .OK, let url = panel.url {
             model.binaryPathSetting = url.path
-            model.reload()
-        }
-    }
-
-    private func pickHome() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "选择知识库所在的父目录"
-        if panel.runModal() == .OK, let url = panel.url {
-            model.homeOverride = url.path
             model.reload()
         }
     }
