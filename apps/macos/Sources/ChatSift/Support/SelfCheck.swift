@@ -288,6 +288,26 @@ enum SelfCheck {
                 print("\(step.title)：写入失败 \(error.localizedDescription)")
             }
         }
+
+        // 浮层整体（遮罩 + 卡片 + 投影）单独渲染一张，确认圆角和阴影没被裁掉。
+        model.jumpToGuideStep(.model)
+        trace("指引自检：渲染完整浮层")
+        let overlay = ImageRenderer(
+            content: GuideOverlay()
+                .environmentObject(model)
+                .frame(width: 900, height: 600)
+                .background(Color(nsColor: .windowBackgroundColor))
+        )
+        overlay.scale = 2
+        if let image = overlay.nsImage,
+           let tiff = image.tiffRepresentation,
+           let bitmap = NSBitmapImageRep(data: tiff),
+           let png = bitmap.representation(using: .png, properties: [:]) {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chatsift-guide-overlay.png")
+            try? png.write(to: url)
+            print("指引浮层：\(url.path)（\(Int(image.size.width))×\(Int(image.size.height))）")
+        }
         return true
     }
 

@@ -4,55 +4,55 @@ struct RootView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 176, ideal: 204, max: 250)
-        } detail: {
-            Group {
-                switch model.section {
-                case .dashboard: DashboardView()
-                case .summarize: SummarizeView()
-                case .activity: ActivityView()
-                case .graph: GraphView()
-                case .doctor: DoctorView()
-                case .cli: CLIView()
-                case .integrations: IntegrationView()
-                case .settings: SettingsView()
-                }
-            }
-            .background(Color(nsColor: .windowBackgroundColor))
-            .navigationTitle(model.section.title)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    if model.section == .dashboard {
-                        Button { model.reload() } label: {
-                            Label("刷新总览", systemImage: "arrow.clockwise")
-                        }
-                        .help("刷新总览（⌘R）")
+        ZStack {
+            NavigationSplitView {
+                sidebar
+                    .navigationSplitViewColumnWidth(min: 176, ideal: 204, max: 250)
+            } detail: {
+                Group {
+                    switch model.section {
+                    case .dashboard: DashboardView()
+                    case .summarize: SummarizeView()
+                    case .activity: ActivityView()
+                    case .graph: GraphView()
+                    case .doctor: DoctorView()
+                    case .cli: CLIView()
+                    case .integrations: IntegrationView()
+                    case .settings: SettingsView()
                     }
                 }
-                ToolbarItem(placement: .status) {
-                    HStack(spacing: DS.Space.sm) {
-                        if model.isRunning {
-                            Button {
-                                model.section = .activity
-                                model.cancel()
-                            } label: {
-                                Label(model.isCancelling ? "中断中…" : "中断", systemImage: "stop.fill")
+                .background(Color(nsColor: .windowBackgroundColor))
+                .navigationTitle(model.section.title)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        if model.section == .dashboard {
+                            Button { model.reload() } label: {
+                                Label("刷新总览", systemImage: "arrow.clockwise")
                             }
-                            .buttonStyle(.pressable)
-                            .disabled(model.isCancelling)
-                            .help("中断当前任务（⌘.）")
+                            .help("刷新总览（⌘R）")
                         }
-                        ActivityBadge()
+                    }
+                    ToolbarItem(placement: .status) {
+                        HStack(spacing: DS.Space.sm) {
+                            if model.isRunning {
+                                Button {
+                                    model.section = .activity
+                                    model.cancel()
+                                } label: {
+                                    Label(model.isCancelling ? "中断中…" : "中断", systemImage: "stop.fill")
+                                }
+                                .buttonStyle(.pressable)
+                                .disabled(model.isCancelling)
+                                .help("中断当前任务（⌘.）")
+                            }
+                            ActivityBadge()
+                        }
                     }
                 }
             }
-        }
-        .task { model.presentGuideIfNeeded() }
-        .sheet(isPresented: $model.showsGuide) {
-            GuideView()
-                .environmentObject(model)
+            .task { model.presentGuideIfNeeded() }
+
+            if model.showsGuide { GuideOverlay().transition(.opacity) }
         }
     }
 

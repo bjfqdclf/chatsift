@@ -1,5 +1,34 @@
 import SwiftUI
 
+/// 窗口内的指引浮层：半透明遮罩 + 居中卡片。
+///
+/// 用浮层而不是 `.sheet`：sheet 的高度只在第一次布局时量一次，换到内容更高的
+/// 步骤（模型表单）不会重新撑开，内容就会压到底栏按钮上。
+struct GuideOverlay: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+            GuideView()
+                .environmentObject(model)
+                .fixedSize(horizontal: false, vertical: true)
+                .clipShape(RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous))
+                .shadow(color: .black.opacity(0.28), radius: 30, y: 12)
+        }
+        .onExitCommand { model.dismissGuide() }
+        .background {
+            // 焦点在表单里时 Esc 也要能关掉：走 cancelAction，不依赖 onExitCommand 的响应链。
+            Button("", action: { model.dismissGuide() })
+                .keyboardShortcut(.cancelAction)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 /// 首次启动时的分步指引：CLI → 大模型 → Agent → 知识库 → 第一次总结。
 ///
 /// 指引只做导航和解释，不替用户做决定：每一步都能跳到对应页面自己处理，
@@ -17,9 +46,7 @@ struct GuideView: View {
         VStack(alignment: .leading, spacing: DS.Space.lg) {
             header
             stepBar
-            content
-                .id(step)
-                .transition(.opacity)
+            contentArea
             if let activity { activityStrip(activity) }
             footer
         }
@@ -141,6 +168,14 @@ struct GuideView: View {
     }
 
     // MARK: - 内容
+
+    /// 内容区高度随步骤变化：指引是窗口内的浮层，不像 sheet 那样只在第一次布局时定尺寸，
+    /// 所以模型那步的表单变高也不会压到底栏上。
+    private var contentArea: some View {
+        content
+            .id(step)
+            .transition(.opacity)
+    }
 
     @ViewBuilder
     private var content: some View {
@@ -317,7 +352,7 @@ struct GuideView: View {
     private var modelUnavailable: Bool { model.isRunning || model.binaryURL == nil }
 
     private var modelForm: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
+        VStack(alignment: .leading, spacing: 6) {
             fieldRow("接口地址") {
                 TextField("https://api.example.com/v1", text: $model.modelBaseURL)
                     .textFieldStyle(.roundedBorder)
@@ -381,7 +416,8 @@ struct GuideView: View {
                 .help("先写入 .env（0600），再真调一次对话接口")
             }
         }
-        .padding(DS.Space.md)
+        .controlSize(.small)
+        .padding(DS.Space.sm)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.card))
     }
 
