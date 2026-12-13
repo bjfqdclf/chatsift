@@ -183,6 +183,8 @@ GRAPH_HTML = r"""<!doctype html>
     panning: null,
     moved: false,
     scale: 1, tx: 0, ty: 0,
+    dpr: 1,
+    interacted: false,
     fitted: false,
     frames: 0,
     tagCounts: []
@@ -357,12 +359,26 @@ GRAPH_HTML = r"""<!doctype html>
 
   // ---------------------------------------------------------------- 绘制
 
+  // 画布位图尺寸只跟着 CSS 盒子走：header 里搜索框 / 统计行换行时盒子会变，
+  // 若不在此时同步位图，多余的旧像素会被缩放压进可视区，表现为底部一条拖影。
   function resize() {
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = state.dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
-    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    const width = Math.max(1, Math.round(rect.width * dpr));
+    const height = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  // 画布盒子变化时：同步位图 → 用户还没手动缩放/平移过就重新适配 → 重绘。
+  // 只重绘不重适配的话，加载后 header 换行会让图谱偏到一边、甚至贴边被切。
+  function onCanvasResize() {
+    resize();
+    if (!state.interacted) fitView();
+    draw();
   }
 
   function nodeRadius(node) {
@@ -371,9 +387,12 @@ GRAPH_HTML = r"""<!doctype html>
   }
 
   function draw() {
-    const w = canvas.clientWidth, h = canvas.clientHeight;
+    // 先在单位变换下清整块位图（而不是 clientWidth × clientHeight），
+    // 这样任何遗留变换 / 尺寸不一致都不会留下未清区域。
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
     ctx.save();
-    ctx.clearRect(0, 0, w, h);
     ctx.translate(state.tx, state.ty);
     ctx.scale(state.scale, state.scale);
 
@@ -446,6 +465,7 @@ GRAPH_HTML = r"""<!doctype html>
 
   function loop() {
     state.frames += 1;
+    if ((window.devicePixelRatio || 1) !== state.dpr) resize();  // 拖到别的屏幕 / 缩放变化
     simulate();
     if (!state.fitted && state.frames > 60) { fitView(); state.fitted = true; }
     draw();
@@ -496,6 +516,7 @@ GRAPH_HTML = r"""<!doctype html>
   canvas.addEventListener("pointerdown", (event) => {
     canvas.setPointerCapture(event.pointerId);
     state.moved = false;
+    state.interacted = true;
     const node = hitTest(event.clientX, event.clientY);
     if (node) {
       state.drag = node;
@@ -544,6 +565,7 @@ GRAPH_HTML = r"""<!doctype html>
 
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
+    state.interacted = true;
     const rect = canvas.getBoundingClientRect();
     const mx = event.clientX - rect.left, my = event.clientY - rect.top;
     const factor = Math.exp(-event.deltaY * 0.0015);
@@ -563,9 +585,16 @@ GRAPH_HTML = r"""<!doctype html>
   });
   document.getElementById("fit").addEventListener("click", fitView);
   document.getElementById("pClose").addEventListener("click", closePanel);
-  window.addEventListener("resize", () => { resize(); draw(); });
+  window.addEventListener("resize", onCanvasResize);
+  // 页面内部重排（header 换行、统计文字变长、面板内容变化）不会触发 window.resize，
+  // 用 ResizeObserver 盯住画布盒子本身，盒子一变就同步位图并重绘。
+  if (window.ResizeObserver) {
+    new ResizeObserver(onCanvasResize).observe(canvas);
+  }
 
   function focusNode(node) {
+    if (!node) return;
+    state.interacted = true;
     state.scale = Math.max(state.scale, 1);
     const aside = Math.min(400, canvas.clientWidth * 0.46);
     const cx = (canvas.clientWidth - (panel.classList.contains("open") ? aside : 0)) / 2;

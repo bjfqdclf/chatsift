@@ -8,6 +8,7 @@ import urllib.request
 import pytest
 
 from chatsift import wiki_view
+from chatsift.wiki_assets import GRAPH_HTML
 from chatsift.wiki_index import WikiIndex
 
 PAGE = """\
@@ -153,6 +154,20 @@ def test_http_root_serves_embedded_page(server):
     assert status == 200
     assert "<canvas" in html and "/api/graph" in html
     assert "cdn." not in html and "unpkg" not in html
+
+
+def test_embedded_page_clears_whole_bitmap_and_follows_canvas_size():
+    """清屏要覆盖整块位图，且画布盒子一变就同步位图。
+
+    header 里的搜索框 / 统计行换行时画布会变矮，但 window 尺寸没变：
+    若此时不清整块位图、也不同步位图尺寸，多出来的旧像素会被缩放压进可视区，
+    表现就是拖动后底部出现一条拖影。
+    """
+    html = GRAPH_HTML
+
+    assert "ctx.clearRect(0, 0, canvas.width, canvas.height)" in html
+    assert "ResizeObserver" in html
+    assert "ctx.clearRect(0, 0, w, h)" not in html
 
 
 def test_create_server_falls_back_when_port_busy(tmp_path):
