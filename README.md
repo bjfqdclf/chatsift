@@ -11,19 +11,25 @@
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 
-[安装](#安装) · [首次配置](#首次配置) · [日常使用](#日常使用) · [更多文档](#更多文档)
+[官网](https://sift.bjfqdclf.cn) · [下载 macOS 客户端](#macos-客户端推荐) · [安装 CLI](#安装-cli) · [首次配置](#首次配置) · [日常使用](#日常使用) · [更多文档](#更多文档)
 
 </div>
 
-ChatSift 是一款终端工具，支持 **Claude Code、Codex、OpenCode 和 Gemini CLI**。比如你上午用 Codex 排查了部署故障，下午用 Claude Code 验证了修复方案，晚上就可以把两边的结论和待办整理到一起。下次再遇到同类问题，可以直接从 Wiki 里的主题页回看处理步骤。
+ChatSift 由**一个终端工具**和一个 **macOS 原生客户端**组成，两者共用同一套 `sift` 命令，支持 **Claude Code、Codex、OpenCode 和 Gemini CLI**。比如你上午用 Codex 排查了部署故障，下午用 Claude Code 验证了修复方案，晚上就可以把两边的结论和待办整理到一起。下次再遇到同类问题，可以直接从 Wiki 里的主题页回看处理步骤。
 
-**推荐用 CLI 交互界面。** 首次配置和日常使用都只需在终端输入 `sift`。用 ↑ ↓ 选择，按 Enter 确认，按 `q` 退出。
+## macOS 客户端（推荐）
 
-| 交互界面（`sift`） | Wiki 图谱（`sift wiki serve`） |
-| --- | --- |
-| [![交互界面](images/tui.png)](images/tui.png) | [![Wiki 图谱](images/graph.png)](images/graph.png) |
+**用 macOS 就直接装客户端**，不用先开终端：下载 `.dmg` → 拖进「应用程序」 → 打开后跟着首次启动的「新手指引」点几下，CLI、Agent 接入、大模型和知识库都在弹窗里装好，之后每天点一下「运行全部」即可。
 
-## 安装
+- 下载：[sift.bjfqdclf.cn/dmg](https://sift.bjfqdclf.cn/dmg)（约 2.3 MB，需 macOS 14+）
+- 官网与文档：[sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · [客户端文档](https://sift.bjfqdclf.cn/docs/macos.html)
+- ad-hoc 签名，首次打开若被 Gatekeeper 拦下：右键 →「打开」，或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`
+
+客户端只负责界面与编排：原生窗口 + 菜单栏常驻，业务始终交给本机 `sift` 子进程，所以笔记格式、命令行为和终端完全一致。2.0 新增了 **CLI 管理页**（装 / 更新 / 卸载，并判断是不是最新）、**集成页**（Hook / Skill / MCP 按 agent 可视化安装与移除）、**新手指引**（首启六步，能当场装好），再加上原有的总览、总结、活动、图谱、体检、设置。
+
+Linux 或者更喜欢终端的话，往下走 CLI 路线，功能完全一样。
+
+## 安装 CLI
 
 准备好 Python 3.12+、[uv](https://docs.astral.sh/uv/) 和至少一个已登录、可正常对话的 AI 命令行工具。在 macOS 或 Linux 终端运行：
 
@@ -34,7 +40,15 @@ sift
 
 如果安装后找不到 `sift`，运行 `uv tool update-shell`，重新打开终端再试。
 
+装好之后 `sift` 就是全部功能的入口：↑ ↓ 选择，Enter 确认，`q` 退出。
+
+| 交互界面（`sift`） | Wiki 图谱（`sift wiki serve`） |
+| --- | --- |
+| [![交互界面](images/tui.png)](images/tui.png) | [![Wiki 图谱](images/graph.png)](images/graph.png) |
+
 ## 首次配置
+
+客户端首次打开会自动弹出「新手指引」，六步里能当场装 CLI、接 Agent、填大模型、选知识库，跟着点完就等价于下面三步。纯终端用户按顺序操作即可。
 
 1. **选择「一键配置」**。按提示填写项目地址。直接回车会在 `~/chatsift/chatsift-knowledge/` 建库。已有配置时会显示当前知识库路径。
 2. **选择要接入的工具**。通常选「自动检测」即可。想让 AI 工具只读检索 Wiki，可以同时注册 `chatsift-wiki` MCP。核对计划后确认，ChatSift 会安装总结提示词（skill）和保存总结的钩子（hook），并自动体检。
@@ -44,7 +58,7 @@ sift
 
 ## 日常使用
 
-每天结束工作时，运行 `sift` 打开主菜单。
+每天结束工作时，运行 `sift` 打开主菜单；装了客户端的话，直接点「运行全部」（⌘↩）即可，下面这些步骤会在客户端里依次排队执行。
 
 ### 生成每日笔记和 Wiki（推荐）
 
@@ -73,7 +87,9 @@ sift
 
 ## 更多文档
 
-- [macOS 客户端](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令，内置 CLI 安装 / 更新、Hook / Skill / MCP 集成与首次启动的新手指引（需 macOS 14+）
-- [下载 macOS 客户端](https://github.com/bjfqdclf/chatsift/releases/latest) · `ChatSift-1.1.1.dmg`，拖进「应用程序」即可
+- [官网 sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · 特性总览、双端协同说明与完整文档中心
+- [文档中心](https://sift.bjfqdclf.cn/docs/) · [安装与配置](https://sift.bjfqdclf.cn/docs/setup.html) · [知识库与 Wiki](https://sift.bjfqdclf.cn/docs/wiki.html) · [命令参考](https://sift.bjfqdclf.cn/docs/cli.html) · [macOS 客户端](https://sift.bjfqdclf.cn/docs/macos.html)
+- [macOS 客户端源码说明](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令，内置 CLI 安装 / 更新、Hook / Skill / MCP 集成与首次启动的新手指引（需 macOS 14+）
+- [下载 macOS 客户端](https://sift.bjfqdclf.cn/dmg) · 当前版本 `ChatSift-2.0.0.dmg`，拖进「应用程序」即可；历史版本在 [Releases](https://github.com/bjfqdclf/chatsift/releases)
 
 [MIT](LICENSE) © 2026 Leianhua
