@@ -63,6 +63,8 @@ final class AppModel: ObservableObject {
 
     // 运行状态
     @Published private(set) var binaryURL: URL?
+    /// `sift --version` 报的 CLI 版本；探测不到时为 nil。
+    @Published private(set) var cliVersion: String?
     @Published private(set) var snapshot = VaultSnapshot(knowledgeRoot: nil, dailyRoot: nil, today: SiftDate.today)
     @Published private(set) var logs: [LogEntry] = []
     @Published private(set) var runningTask: String?
@@ -190,10 +192,29 @@ final class AppModel: ObservableObject {
     // MARK: - 刷新
 
     func reload() {
-        binaryURL = SiftLocator.detect(manual: binaryPathSetting)
+        let discovered = SiftLocator.detect(manual: binaryPathSetting)
+        let changed = discovered != binaryURL
+        binaryURL = discovered
+        // 只在可执行文件变了或还没读到过版本时重新跑，避免每次刷新都多起一个进程。
+        if changed || cliVersion == nil { refreshCliVersion() }
         let env = envForChild
         let snapshot = VaultScanner.scan(env: env)
         withAnimation(.easeOut(duration: 0.15)) { self.snapshot = snapshot }
+    }
+
+    /// 后台跑一次 `sift --version`，回来只在入口没被换掉时写回。
+    private func refreshCliVersion() {
+        guard let binary = binaryURL else {
+            cliVersion = nil
+            return
+        }
+        Task.detached(priority: .utility) {
+            let version = BuildInfo.siftVersion(at: binary)
+            await MainActor.run { [weak self] in
+                guard let self, self.binaryURL == binary else { return }
+                self.cliVersion = version
+            }
+        }
     }
 
     // MARK: - 日志

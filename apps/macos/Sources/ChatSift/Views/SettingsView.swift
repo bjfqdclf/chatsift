@@ -37,6 +37,7 @@ struct SettingsView: View {
                     .onTapGesture { advanced.toggle() }
                 }
                 .cardSurface()
+                about
             }
             .padding(DS.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -280,6 +281,33 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private var about: some View {
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            CardHeader("关于", symbol: "info.circle")
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                row("客户端") {
+                    Text(BuildInfo.display)
+                        .font(DS.Typo.mono).textSelection(.enabled)
+                    Spacer()
+                    Text("ChatSift").font(DS.Typo.caption).foregroundStyle(.secondary)
+                }
+                row("sift CLI") {
+                    if let cli = model.cliVersion {
+                        Text(cli).font(DS.Typo.mono).textSelection(.enabled)
+                    } else {
+                        Text(model.binaryURL == nil ? "未找到 sift" : "读取中…")
+                            .font(DS.Typo.mono).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if model.binaryURL == nil {
+                        Button("选择 sift…", action: pickBinary).buttonStyle(.pressable)
+                    }
+                }
+            }
+        }
+        .cardSurface()
     }
 
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

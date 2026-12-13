@@ -77,8 +77,22 @@ struct RootView: View {
 
             SidebarStatus()
                 .padding(DS.Space.md)
+
+            Text("ChatSift \(BuildInfo.display)")
+                .font(.system(size: 10, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+                .textSelection(.enabled)
+                .help(cliVersionHint)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.bottom, DS.Space.sm)
         }
         .background(.ultraThinMaterial)
+    }
+
+    private var cliVersionHint: String {
+        guard let cli = model.cliVersion else { return "客户端 \(BuildInfo.display) · 未检测到 sift 版本" }
+        return "客户端 \(BuildInfo.display) · sift \(cli)"
     }
 
     private func row(for section: AppSection) -> some View {

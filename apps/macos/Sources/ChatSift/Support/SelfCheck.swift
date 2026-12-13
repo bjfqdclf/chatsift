@@ -31,6 +31,16 @@ enum SelfCheck {
         return true
     }
 
+    /// 版本自检：客户端版本来自 Info.plist，CLI 版本真的跑一次 `sift --version`。
+    static func runVersionIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_VERSION"] == "1" else { return false }
+        let binary = SiftLocator.detect(manual: UserDefaults.standard.string(forKey: "siftBinaryPath"))
+        print("客户端  : ChatSift \(BuildInfo.display)")
+        print("sift    : \(binary?.path ?? "未找到")")
+        print("CLI 版本: \(BuildInfo.siftVersion(at: binary) ?? "未读到")")
+        return true
+    }
+
     /// 模型配置自检：在隔离的 XDG 目录里走一遍 `model set` / `model clear`，
     /// 验证「环境变量传 Key → CLI 写 .env（0600、带备份）→ 清除」整条链路，
     /// 不碰用户真实的 ~/.config/chatsift/.env。

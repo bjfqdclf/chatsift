@@ -52,8 +52,22 @@ struct MenuBarContent: View {
 
         Button("活动") { showMainWindow(.activity) }
         Button("打开主窗口") { showMainWindow(model.section) }
+
+        Divider()
+
+        Text(versionLine)
+            .font(.system(size: 11))
+
         Button("退出 ChatSift") { model.quit() }
             .keyboardShortcut("q")
+    }
+
+    /// 菜单里的一行版本号：客户端 + CLI，方便一眼确认和装的是不是同一版。
+    private var versionLine: String {
+        guard let cli = model.cliVersion else {
+            return "ChatSift \(BuildInfo.display)"
+        }
+        return "ChatSift \(BuildInfo.display) · sift \(cli)"
     }
 
     private func showMainWindow(_ section: AppSection? = nil) {
