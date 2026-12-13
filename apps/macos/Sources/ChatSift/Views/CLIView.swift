@@ -26,7 +26,13 @@ struct CLIView: View {
             .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
         }
-        .onAppear { model.refreshCLI() }
+        .onAppear {
+            model.refreshCLI()
+            if model.updateCheck == .idle { model.checkCLIUpdate() }
+        }
+        .onChange(of: model.cliVersion) { _, _ in
+            if model.updateCheck == .idle { model.checkCLIUpdate() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !model.isCLIRunning { model.refreshCLI() }
         }
@@ -158,11 +164,7 @@ struct CLIView: View {
                         .font(DS.Typo.mono)
                         .foregroundStyle(model.cliVersion == nil ? .secondary : .primary)
                         .textSelection(.enabled)
-                    if model.cliVersion != nil, model.cliVersion != BuildInfo.shortVersion {
-                        Text("与客户端 \(BuildInfo.shortVersion) 不一致")
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(DS.StatusColor.warn)
-                    }
+                    updateBadge
                     Spacer(minLength: 0)
                 }
                 row("uv") {
@@ -192,8 +194,46 @@ struct CLIView: View {
         .cardSurface()
     }
 
-    // MARK: - 动作
+    /// 「是不是最新版」只看 GitHub 最新 Release，不跟客户端版本比：
+    /// 客户端和 CLI 可以各自发版，客户端 2.0.0 配 CLI 1.1.1 也可能正好是最新。
+    @ViewBuilder
+    private var updateBadge: some View {
+        if model.cliVersion == nil {
+            EmptyView()
+        } else {
+            switch model.updateCheck {
+            case .idle:
+                Button("检查更新") { model.checkCLIUpdate() }
+                    .buttonStyle(.pressable)
+                    .help("向 GitHub 查最新 Release，需要联网")
+            case .checking:
+                ProgressView().controlSize(.small)
+                Text("检查中…").font(DS.Typo.caption).foregroundStyle(.secondary)
+            case let .upToDate(latest):
+                StatusDot(color: DS.StatusColor.ok)
+                Text("已是最新（\(latest)）")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            case let .outdated(latest):
+                StatusDot(color: DS.StatusColor.warn)
+                Text("可更新到 \(latest)")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(DS.StatusColor.warn)
+                Button("更新") { model.updateCLI() }
+                    .buttonStyle(.pressable)
+                    .disabled(!canInstall)
+            case let .failed(reason):
+                Text("未能检查更新")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.tertiary)
+                    .help(reason)
+                Button("重试") { model.checkCLIUpdate() }
+                    .buttonStyle(.pressable)
+            }
+        }
+    }
 
+    // MARK: - 动作
     private var actions: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             HStack(spacing: DS.Space.sm) {
@@ -356,6 +396,10 @@ struct CLIView: View {
                     }
                 }
                 Text("装好后 `sift` 会出现在 ~/.local/bin。终端里提示找不到命令时，运行一次 uv tool update-shell 再重开终端。")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("「检查更新」只比 GitHub 上的最新 Release，不会看客户端版本；从本地目录安装时以你本地代码为准，可以忽略这条提示。")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)

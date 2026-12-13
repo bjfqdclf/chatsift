@@ -80,6 +80,8 @@ final class AppModel: ObservableObject {
     /// 正在跑的 CLI 动作；非空表示 uv 子进程还活着。
     @Published private(set) var cliAction: CLIAction?
     @Published private(set) var cliNote: CLINote?
+    /// 是否有新版 CLI；只比 GitHub 最新 Release，不看客户端版本。
+    @Published private(set) var updateCheck: CLIUpdateCheck = .idle
     /// 非空时从本地目录安装（自己 clone 的仓库），否则走 GitHub。
     @Published var cliLocalPath: String = "" {
         didSet { if cliLocalPath != oldValue { cliNote = nil } }
@@ -237,6 +239,8 @@ final class AppModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, self.binaryURL == binary else { return }
                 self.cliVersion = version
+                // 版本变了（装 / 卸 / 更新之后）就重新判断是不是最新。
+                self.updateCheck = .idle
             }
         }
     }
@@ -680,6 +684,24 @@ final class AppModel: ObservableObject {
 
     func openUVDocs() { NSWorkspace.shared.open(CLIManager.uvInstallURL) }
 
+    /// 查一次 GitHub 最新 Release，跟已安装的 CLI 比；只改状态，不自动安装。
+    func checkCLIUpdate() {
+        guard updateCheck != .checking, cliVersion != nil else { return }
+        updateCheck = .checking
+        Task { [weak self] in
+            let result = await CLIManager.fetchLatestVersion()
+            await MainActor.run {
+                guard let self else { return }
+                switch result {
+                case .failure(let reason):
+                    self.updateCheck = .failed(reason)
+                case .success(let latest):
+                    self.updateCheck = CLIManager.updateState(installed: self.cliVersion, latest: latest)
+                }
+            }
+        }
+    }
+
     func copyToPasteboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -705,8 +727,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func appendCLI(_ text: String, kind: LogEntry.Kind = .output) {
-        cliLogs.append(LogEntry(text: text, kind: kind))
+    private func appendCLI(_ text: String, kind: LogEntry.Kind = .output) {        cliLogs.append(LogEntry(text: text, kind: kind))
         if cliLogs.count > 400 { cliLogs.removeFirst(cliLogs.count - 400) }
     }
 
@@ -769,7 +790,8 @@ final class AppModel: ObservableObject {
             appendCLI("\(action.title)失败（exit \(code)）", kind: .failure)
             cliNote = CLINote(level: .fail, text: "\(action.title)失败（exit \(code)），看一眼下面的日志。")
         }
-        // 装 / 卸之后可执行文件和版本都会变，重新探测一遍。
+        // 装 / 卸 / 更新之后版本会变，这里再查一次是不是最新。
+        updateCheck = .idle
         reload()
         refreshCLI()
     }

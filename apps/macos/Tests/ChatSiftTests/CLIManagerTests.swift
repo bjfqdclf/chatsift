@@ -32,4 +32,30 @@ struct CLIManagerTests {
         #expect(CLIManager.commandPreview(["tool", "upgrade", "chatsift"]) == "uv tool upgrade chatsift")
         #expect(CLIManager.commandPreview(["tool"], uv: "/opt/homebrew/bin/uv") == "/opt/homebrew/bin/uv tool")
     }
+
+    @Test func comparesVersionsNumerically() {
+        #expect(CLIManager.compareVersions("1.1.1", "2.0.0") == -1)
+        #expect(CLIManager.compareVersions("2.0.0", "2.0.0") == 0)
+        #expect(CLIManager.compareVersions("v2.0.1", "2.0.0") == 1)
+        // 逐段比数字，1.10 比 1.9 新
+        #expect(CLIManager.compareVersions("1.10.0", "1.9.0") == 1)
+        #expect(CLIManager.compareVersions("1.1", "1.1.0") == 0)
+        #expect(CLIManager.compareVersions("2.0.0-rc1", "2.0.0") == 0)
+        #expect(CLIManager.compareVersions("abc", "1.0.0") == nil)
+    }
+
+    @Test func parsesLatestReleaseTag() {
+        let json = Data(#"{"tag_name":"v2.0.0","name":"ChatSift 2.0.0"}"#.utf8)
+        #expect(CLIManager.parseLatestTag(json) == "2.0.0")
+        #expect(CLIManager.parseLatestTag(Data(#"{"tag_name":"2.0.0"}"#.utf8)) == "2.0.0")
+        #expect(CLIManager.parseLatestTag(Data(#"{"message":"Not Found"}"#.utf8)) == nil)
+        #expect(CLIManager.parseLatestTag(Data("not json".utf8)) == nil)
+    }
+
+    @Test func decidesWhetherCLIIsLatest() {
+        // 客户端 2.0.0 + CLI 1.1.1 是最新的情况：只看 CLI 是否落后于 Release
+        #expect(CLIManager.updateState(installed: "1.1.1", latest: "1.1.1") == .upToDate("1.1.1"))
+        #expect(CLIManager.updateState(installed: "1.1.1", latest: "2.0.0") == .outdated("2.0.0"))
+        #expect(CLIManager.updateState(installed: nil, latest: "2.0.0") == .failed("没读到已安装的版本"))
+    }
 }

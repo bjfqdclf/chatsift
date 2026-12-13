@@ -202,7 +202,38 @@ enum SelfCheck {
         for action in CLIAction.allCases {
             print("\(action.title)     : \(CLIManager.commandPreview(CLIManager.arguments(for: action, source: .github)))")
         }
+
+        // 顺便查一次最新 Release（失败就打印原因），验证「版本比对」这条链路。
+        let installed = BuildInfo.siftVersion(
+            at: SiftLocator.detect(manual: UserDefaults.standard.string(forKey: "siftBinaryPath"))
+        )
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = ResultBox()
+        Task {
+            box.value = await CLIManager.fetchLatestVersion()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 12)
+        switch box.value {
+        case let .success(latest):
+            print("最新版本 : \(latest)")
+            switch CLIManager.updateState(installed: installed, latest: latest) {
+            case let .upToDate(version): print("检查结果 : 已是最新（\(version)）")
+            case let .outdated(version): print("检查结果 : 可更新到 \(version)")
+            case let .failed(reason): print("检查结果 : 无法判断（\(reason)）")
+            case .idle, .checking: print("检查结果 : 未完成")
+            }
+        case let .failure(reason):
+            print("最新版本 : 查询失败（\(reason)）")
+        case nil:
+            print("最新版本 : 查询超时")
+        }
         return true
+    }
+
+    /// 跨线程收一次结果用的小盒子。
+    private final class ResultBox: @unchecked Sendable {
+        var value: LatestVersionResult?
     }
 
     private static let stamp: DateFormatter = {

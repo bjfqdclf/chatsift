@@ -56,6 +56,24 @@ struct CLINote: Equatable {
     var text: String
 }
 
+/// 查最新版本的结果：`Result` 的失败分支要求 Error，这里只需要一句人话原因。
+enum LatestVersionResult: Equatable {
+    case success(String)
+    case failure(String)
+}
+
+/// CLI 是否最新：以 GitHub 最新 Release 为基准，跟 `sift --version` 比。
+///
+/// 不用「与客户端版本是否一致」来判断：客户端和 CLI 可以各自发版，
+/// 只要 CLI 是最新的就没事，反过来客户端 2.0.0 + CLI 1.1.1 才是真落后。
+enum CLIUpdateCheck: Equatable {
+    case idle
+    case checking
+    case upToDate(String)
+    case outdated(String)
+    case failed(String)
+}
+
 /// `uv tool` 的薄封装：定位 uv、拼命令、解析版本。
 ///
 /// 安装 / 更新 / 卸载都交给 uv 自己做，app 不直接搬文件：
@@ -166,5 +184,66 @@ enum CLIManager {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    // MARK: - 最新版本
+
+    /// 只认正式 Release；latest 会自动跳过 draft 和 pre-release。
+    static let latestReleaseURL = URL(string: "https://api.github.com/repos/bjfqdclf/chatsift/releases/latest")!
+
+    /// 从 GitHub Release 的 JSON 里取 tag：`{"tag_name":"v1.1.1"}` → `1.1.1`。
+    static func parseLatestTag(_ json: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let tag = object["tag_name"] as? String, !tag.isEmpty else { return nil }
+        return tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+    }
+
+    /// 拉一次最新 Release 的版本号；失败时带一句人话原因。
+    static func fetchLatestVersion(timeout: TimeInterval = 8, session: URLSession = .shared) async -> LatestVersionResult {
+        var request = URLRequest(url: latestReleaseURL)
+        request.timeoutInterval = timeout
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("ChatSift-macOS", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return .failure("GitHub 返回 \(http.statusCode)")
+            }
+            guard let version = parseLatestTag(data) else {
+                return .failure("没解析出版本号")
+            }
+            return .success(version)
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+    }
+
+    /// 逐段比数字：`1.10.0` > `1.9.0`，缺的段补 0；带 `-rc1` 这类后缀时只比前面的数字。
+    /// 解析不出数字返回 nil，交给调用方当成「没法判断」而不是「已是最新」。
+    static func compareVersions(_ lhs: String, _ rhs: String) -> Int? {
+        func numbers(_ text: String) -> [Int]? {
+            var value = text.trimmingCharacters(in: .whitespaces)
+            if value.hasPrefix("v") || value.hasPrefix("V") { value.removeFirst() }
+            let core = value.split(separator: "-").first.map(String.init) ?? value
+            let parts = core.split(separator: ".").map { Int($0) }
+            guard !parts.isEmpty, !parts.contains(where: { $0 == nil }) else { return nil }
+            return parts.compactMap { $0 }
+        }
+        guard let left = numbers(lhs), let right = numbers(rhs) else { return nil }
+        for index in 0..<max(left.count, right.count) {
+            let a = index < left.count ? left[index] : 0
+            let b = index < right.count ? right[index] : 0
+            if a != b { return a < b ? -1 : 1 }
+        }
+        return 0
+    }
+
+    /// 拿「已安装版本」和「最新版本」算一次检查结果。
+    static func updateState(installed: String?, latest: String) -> CLIUpdateCheck {
+        guard let installed else { return .failed("没读到已安装的版本") }
+        guard let order = compareVersions(installed, latest) else {
+            return .failed("版本号无法比较（\(installed) vs \(latest)）")
+        }
+        return order < 0 ? .outdated(latest) : .upToDate(latest)
     }
 }
