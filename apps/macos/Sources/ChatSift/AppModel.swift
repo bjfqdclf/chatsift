@@ -843,8 +843,9 @@ final class AppModel: ObservableObject {
     func presentGuide() {
         guideStep = .welcome
         showsGuide = true
-        // 指引里要显示 CLI / 集成 / 知识库的真实状态，打开时顺手刷一遍。
+        // 指引里要显示 CLI / 集成 / 知识库 / 模型的真实状态，打开时顺手刷一遍。
         reload()
+        reloadModelConfig()
         if integrations.isEmpty { refreshIntegrations() }
     }
 

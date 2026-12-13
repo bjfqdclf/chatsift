@@ -73,7 +73,7 @@ sift
 
 ## 更多文档
 
-- [macOS 客户端](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令，内置 CLI 安装 / 更新与 Hook / Skill / MCP 集成（需 macOS 14+）
+- [macOS 客户端](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令，内置 CLI 安装 / 更新、Hook / Skill / MCP 集成与首次启动的新手指引（需 macOS 14+）
 - [下载 macOS 客户端](https://github.com/bjfqdclf/chatsift/releases/latest) · `ChatSift-1.1.1.dmg`，拖进「应用程序」即可
 
 [MIT](LICENSE) © 2026 Leianhua

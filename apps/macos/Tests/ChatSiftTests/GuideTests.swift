@@ -4,9 +4,10 @@ import Testing
 
 struct GuideStepTests {
     @Test func ordersSteps() {
-        #expect(GuideStep.allCases == [.welcome, .cli, .agents, .vault, .firstRun])
-        #expect(GuideStep.count == 5)
+        #expect(GuideStep.allCases == [.welcome, .cli, .model, .agents, .vault, .firstRun])
+        #expect(GuideStep.count == 6)
         #expect(GuideStep.welcome.next == .cli)
+        #expect(GuideStep.cli.next == .model)
         #expect(GuideStep.cli.previous == .welcome)
         #expect(GuideStep.welcome.previous == nil)
         #expect(GuideStep.firstRun.next == nil)
@@ -17,6 +18,7 @@ struct GuideStepTests {
     @Test func mapsStepsToPages() {
         #expect(GuideStep.welcome.section == nil)
         #expect(GuideStep.cli.section == .cli)
+        #expect(GuideStep.model.section == .settings)
         #expect(GuideStep.agents.section == .integrations)
         #expect(GuideStep.vault.section == .settings)
         #expect(GuideStep.firstRun.section == .summarize)

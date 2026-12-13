@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 首次启动时的分步指引：CLI → Agent → 知识库 → 第一次总结。
+/// 首次启动时的分步指引：CLI → 大模型 → Agent → 知识库 → 第一次总结。
 ///
 /// 指引只做导航和解释，不替用户做决定：每一步都能跳到对应页面自己处理，
 /// 跳过去时不算「看过了」，下次启动还会提醒。
@@ -9,6 +9,7 @@ struct GuideView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 串联安装会连续切换 isRunning，延迟一下只扫最后一次。
     @State private var refreshTask: Task<Void, Never>?
+    @State private var revealKey = false
 
     private var step: GuideStep { model.guideStep }
 
@@ -39,6 +40,10 @@ struct GuideView: View {
         }
         .onChange(of: model.isCLIRunning) { _, running in
             if !running { model.reload() }
+        }
+        .onChange(of: step) { _, _ in
+            // 离开模型步骤就把 Key 重新盖起来，别让它挂在下一次打开的表单里。
+            revealKey = false
         }
         .onDisappear { refreshTask?.cancel() }
     }
@@ -82,7 +87,7 @@ struct GuideView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text("新手指引").font(DS.Typo.sectionTitle)
-                Text("四步把 ChatSift 跑起来").font(DS.Typo.caption).foregroundStyle(.secondary)
+                Text("几步把 ChatSift 跑起来").font(DS.Typo.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: DS.Space.sm)
             Text("\(step.rawValue + 1) / \(GuideStep.count)")
@@ -173,6 +178,8 @@ struct GuideView: View {
             "左侧栏切换页面，⌘1–⌘7 是快捷键；这份指引随时能在「帮助 → 新手指引」重新打开。"
         case .cli:
             "装好之后 CLI 页还能检查是不是最新版，也能一键更新或卸载。"
+        case .model:
+            "Key 只通过子进程环境变量传给 sift，不写在命令行里；保存后写入 .env（0600），想换模型随时回来改。"
         case .agents:
             "四个 agent 可以分开装；Codex 的 hook 要重启 codex 后在 /hooks 里信任，否则不会执行。"
         case .vault:
@@ -188,6 +195,8 @@ struct GuideView: View {
             "ChatSift 把 Claude Code、Codex、OpenCode、Gemini CLI 里的对话整理成 Obsidian 笔记。"
         case .cli:
             "客户端只是外壳，总结、体检、图谱都交给 sift 子进程跑。装好之后总览里的来源状态才会动起来。"
+        case .model:
+            "合并汇总与编译 Wiki 走 OpenAI 兼容接口：填地址、Key 和模型名，保存前会真调一次对话接口。"
         case .agents:
             "让各个 agent 主动配合：每轮结束自动交回总结，也能用触发词手动召唤。"
         case .vault:
@@ -202,6 +211,7 @@ struct GuideView: View {
         switch step {
         case .welcome: workflow
         case .cli: cliStatus
+        case .model: modelForm
         case .agents: agentStatus
         case .vault: vaultStatus
         case .firstRun: runbook
@@ -299,6 +309,114 @@ struct GuideView: View {
         }
         .padding(DS.Space.sm)
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: DS.Radius.control))
+    }
+
+    // MARK: - 大模型
+
+    /// 保存、测试都要跑 `sift model …`，CLI 不在或正在跑别的命令时先别动。
+    private var modelUnavailable: Bool { model.isRunning || model.binaryURL == nil }
+
+    private var modelForm: some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            fieldRow("接口地址") {
+                TextField("https://api.example.com/v1", text: $model.modelBaseURL)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("接口地址")
+            }
+            fieldRow("API Key") {
+                Group {
+                    if revealKey {
+                        TextField("sk-…", text: $model.modelAPIKey)
+                    } else {
+                        SecureField("sk-…", text: $model.modelAPIKey)
+                    }
+                }
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("API Key")
+                Button {
+                    revealKey.toggle()
+                } label: {
+                    Image(systemName: revealKey ? "eye.slash" : "eye")
+                        .frame(width: 18)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(revealKey ? "隐藏密钥" : "显示密钥")
+            }
+            fieldRow("模型") {
+                TextField("模型名，如 gpt-4o-mini", text: $model.modelName)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("模型名称")
+                if model.modelList.isEmpty {
+                    Button("获取列表") { model.listModels() }
+                        .buttonStyle(.pressable)
+                        .disabled(modelUnavailable
+                                  || model.modelBaseURL.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || model.modelAPIKey.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .help("用当前地址与 Key 拉一次模型列表")
+                } else {
+                    Menu("选择") {
+                        ForEach(model.modelList.prefix(60), id: \.self) { name in
+                            Button(name) { model.modelName = name }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("从拉到的 \(model.modelList.count) 个模型里选")
+                }
+            }
+            Divider().opacity(0.5)
+            HStack(spacing: DS.Space.sm) {
+                modelStateLine
+                Spacer(minLength: DS.Space.sm)
+                Button("测试连接") { model.testModelConfig() }
+                    .buttonStyle(.pressable)
+                    .disabled(modelUnavailable || !model.modelConfigFilled)
+                Button("保存并测试") {
+                    revealKey = false
+                    model.saveModelConfig()
+                }
+                .buttonStyle(.pressableProminent)
+                .disabled(modelUnavailable || !model.modelConfigFilled)
+                .help("先写入 .env（0600），再真调一次对话接口")
+            }
+        }
+        .padding(DS.Space.md)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.card))
+    }
+
+    private func fieldRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: DS.Space.sm) {
+            Text(title)
+                .font(DS.Typo.rowTitle)
+                .foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .leading)
+            content()
+        }
+    }
+
+    @ViewBuilder
+    private var modelStateLine: some View {
+        if let note = model.modelStatus {
+            StatusDot(color: note.level == .ok ? DS.StatusColor.ok
+                     : note.level == .fail ? DS.StatusColor.fail : DS.StatusColor.warn)
+            Text(note.text)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if model.savedModel.isComplete {
+            StatusDot(color: DS.StatusColor.ok)
+            Text("已保存：\(model.savedModel.model) · \(model.savedModel.maskedKey)")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        } else {
+            Text("还没保存；合并汇总与编译 Wiki 会用到它")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var agentStatus: some View {

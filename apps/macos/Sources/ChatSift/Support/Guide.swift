@@ -4,6 +4,7 @@ import Foundation
 enum GuideStep: Int, CaseIterable, Identifiable {
     case welcome
     case cli
+    case model
     case agents
     case vault
     case firstRun
@@ -14,6 +15,7 @@ enum GuideStep: Int, CaseIterable, Identifiable {
         switch self {
         case .welcome: "欢迎使用 ChatSift"
         case .cli: "装好 sift CLI"
+        case .model: "接入大模型"
         case .agents: "接入 Agent"
         case .vault: "指定知识库"
         case .firstRun: "开始第一次总结"
@@ -24,6 +26,7 @@ enum GuideStep: Int, CaseIterable, Identifiable {
         switch self {
         case .welcome: "sparkles"
         case .cli: "terminal"
+        case .model: "cpu"
         case .agents: "puzzlepiece.extension"
         case .vault: "folder"
         case .firstRun: "play.circle"
@@ -35,6 +38,7 @@ enum GuideStep: Int, CaseIterable, Identifiable {
         switch self {
         case .welcome: nil
         case .cli: .cli
+        case .model: .settings
         case .agents: .integrations
         case .vault: .settings
         case .firstRun: .summarize
@@ -47,7 +51,7 @@ enum GuideStep: Int, CaseIterable, Identifiable {
 
     var isLast: Bool { next == nil }
 
-    /// 「1 / 5」里的分母。
+    /// 「1 / 6」里的分母。
     static var count: Int { allCases.count }
 
     /// 顶部步骤条上的短名，太长会挤。
@@ -55,6 +59,7 @@ enum GuideStep: Int, CaseIterable, Identifiable {
         switch self {
         case .welcome: "欢迎"
         case .cli: "CLI"
+        case .model: "模型"
         case .agents: "Agent"
         case .vault: "知识库"
         case .firstRun: "开始"
