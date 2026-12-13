@@ -21,16 +21,19 @@
 
 菜单栏：实时状态（正在跑 / 图谱运行中 / 今日日期）、总结今天、中断、体检、打开今日目录 / 今日笔记 / 知识库、启停图谱、退出。
 
+首次启动会弹一次「新手指引」：欢迎 → 装 CLI → 接入 Agent → 指定知识库 → 第一次总结，共五步。每一步显示当前真实状态（CLI 版本、Hook / Skill / MCP 就绪数、知识库路径），可以直接跳到对应页面处理；跳过去不算「看过了」，下次启动还会提醒。之后随时可以从「帮助 → 新手指引」（⌘?）或设置页「关于」重新打开。
+
 ## 进度与中断
 
 - 长任务的阶段是显式渲染的：`summarize` 为 读素材 → 拼提示词 → 跑 agent → 写笔记，`digest` / `compile` / `ingest` / `setup` 各有自己的阶段；匹配不到阶段时退化为转圈 + 已用时间 + 最后一行输出，不做假百分比。
 - 中断作用于**整棵进程树**：`sift` 会再拉起 agent 子进程，所以先对父进程和所有子孙发 SIGINT，2.5 秒未退出升级 SIGTERM，再 5 秒 SIGKILL；中断后该次运行在历史里标记为「已中断」。
 - 流水线（总结页）：步骤摊平成命令后**串行入队**，总结一步按「每个来源一条」展开；某一步退出码非 0 或被中断，剩余步骤直接跳过并在日志里说明原因，不会静默继续。多选来源的顺序按 `AgentSource.allCases`，不随 Set 哈希漂移。
 - 接入模型（设置页）：地址 / Key / 模型名三项直接编辑，保存交给 `sift model set`（先备份 `.env`、写 0600、再真调一次对话接口）；Key 通过**子进程环境变量**传入，不出现在命令行参数里，界面上默认打码。
-- 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘7` 切换页面。
+- 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘7` 切换页面，`⌘?` 打开新手指引，`Esc` 关闭指引。
 - CLI 管理（CLI 页）：安装 / 更新 / 卸载都交给 `uv tool`（`uv tool install --force` / `upgrade` / `uninstall`），app 不搬文件、不改 PATH；装完自动重新探测 `sift` 路径与版本。`uv` 找不到时页面给出 `brew install uv` 与官方脚本，可复制。
 - 「是不是最新」只看 GitHub 最新 Release 的 tag 与 `sift --version` 的比较结果（`1.10.0` > `1.9.0` 这类逐段数字比较），**不要求客户端与 CLI 同号**：两边可以各自发版，客户端 2.0.0 配 CLI 1.1.1 也可能是最新。查不到时显示「未能检查更新」并把原因挂在 tooltip 上，不冒充「已是最新」。
 - 集成页（Hook / Skill / MCP）：写盘全部交给 `sift setup-hooks` / `setup-skills` / `mcp install`，app 只读配置文件判断状态（hook 看 JSON 里有没有 `sift … hook`，Codex 另看 `config.toml` 的 `[hooks.state.` 是否信任，skill 比对 `SKILL.md` frontmatter 的 `version:` 与 `sift skills list`，MCP 看有没有 `chatsift-wiki`）。「全部安装 / 全部移除」按 Hook → Skill → MCP 串行执行，前一条失败或中断就停在那里，不会继续写。
+- 新手指引不拦路：任何一步都能跳过或按 Esc 关闭；从指引跳到某页处理时只关弹窗、不写「已看过」，下次启动继续提醒，直到走完或主动跳过。
 
 ## 构建与运行
 
@@ -77,7 +80,10 @@ CHATSIFT_MODEL=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 在隔离目�
 CHATSIFT_VERSION=1 dist/ChatSift.app/Contents/MacOS/ChatSift     # 打印客户端版本 + sift --version
 CHATSIFT_CLI=1 dist/ChatSift.app/Contents/MacOS/ChatSift         # 打印 uv / uv tool 状态与三条命令
 CHATSIFT_INTEGRATIONS=1 dist/ChatSift.app/Contents/MacOS/ChatSift # 打印 4 个 agent 的 Hook / Skill / MCP 状态
+CHATSIFT_GUIDE=1 .build/debug/ChatSift                            # 把新手指引 5 步渲染成 PNG，便于核对排版
 ```
+
+`GUIDE` 走 `ImageRenderer`，需要 AppKit 的渲染服务：正常桌面会话下用打包版也行，但在没有窗口服务的环境（CI、纯 SSH）会让 bundle 版直接 abort，改用 `swift build` 出来的 `.build/debug/ChatSift` 即可。
 
 `SELFCHECK` 打印探测到的 `sift` 路径、`SIFT_HOME` / `SIFT_VAULT`、知识库与笔记计数；`SMOKE` 会真的启动子进程跑 `sift doctor`，打印退出码和解析出的检查项，用来验证「子进程 + 流式输出 + 结果解析」整条链路。`INTEGRATIONS` 只读扫描 Claude / Codex / OpenCode / Gemini 的配置文件，与集成页显示的状态同源。以上都不启动 GUI。
 
@@ -105,8 +111,9 @@ apps/macos/
     │   ├── SiftRunner.swift       # Process + Pipe，输出流式回调
     │   ├── CLIManager.swift       # uv 定位、tool 命令与版本解析
     │   ├── Integration.swift      # Hook / Skill / MCP 的落点与只读状态扫描
+    │   ├── Guide.swift            # 新手指引的步骤顺序与对应页面
     │   └── SelfCheck.swift        # 无 GUI 自检
-    └── Views/                     # 总览 / 总结 / 图谱 / 体检 / CLI / 集成 / 设置 / 菜单栏 / 日志
+    └── Views/                     # 总览 / 总结 / 图谱 / 体检 / CLI / 集成 / 设置 / 指引 / 菜单栏 / 日志
 ```
 
 ## 设计约定

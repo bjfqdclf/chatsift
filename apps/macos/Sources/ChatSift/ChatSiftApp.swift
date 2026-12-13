@@ -12,6 +12,7 @@ struct ChatSiftApp: App {
         if SelfCheck.runVersionIfRequested() { exit(0) }
         if SelfCheck.runCLIIfRequested() { exit(0) }
         if SelfCheck.runIntegrationsIfRequested() { exit(0) }
+        if SelfCheck.runGuideIfRequested() { exit(0) }
     }
 
     var body: some Scene {
@@ -26,6 +27,10 @@ struct ChatSiftApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") { model.section = .settings }
                     .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandGroup(replacing: .help) {
+                Button("新手指引") { model.presentGuide() }
+                    .keyboardShortcut("?", modifiers: .command)
             }
             CommandMenu("视图") {
                 Button("总览") { model.section = .dashboard }

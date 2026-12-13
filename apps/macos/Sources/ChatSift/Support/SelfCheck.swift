@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 
 /// 无 GUI 的自检：验证可执行文件定位、配置解析、知识库扫描是否正常。
 /// 用法：`CHATSIFT_SELFCHECK=1 ChatSift.app/Contents/MacOS/ChatSift`
@@ -245,6 +247,45 @@ enum SelfCheck {
             print("\(item.source.title): Hook \(stateText(item.hook.state)) | Skill \(item.skills.text) | MCP \(stateText(item.mcp.state))")
             if item.hook.state == .needsTrust {
                 print("  信任: \(item.hook.detail)")
+            }
+        }
+        return true
+    }
+
+    /// 新手指引自检：把 5 个步骤离屏渲染成 PNG，方便在没有显示服务的环境里核对排版。
+    /// 用法：`CHATSIFT_GUIDE=1 ChatSift.app/Contents/MacOS/ChatSift`
+    @MainActor
+    static func runGuideIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_GUIDE"] == "1" else { return false }
+        // 用 stderr 打点：渲染一旦失败，至少能看出卡在哪一步（stdout 是块缓冲的）。
+        func trace(_ text: String) {
+            FileHandle.standardError.write(Data((text + "\n").utf8))
+        }
+        trace("指引自检：创建模型")
+        let model = AppModel()
+        model.presentGuide()
+        // 版本、集成状态是后台任务填的，转一圈主线程把它们收回来再截图。
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        trace("指引自检：开始渲染 \(GuideStep.count) 步")
+        for step in GuideStep.allCases {
+            model.jumpToGuideStep(step)
+            trace("指引自检：渲染 \(step.title)")
+            let renderer = ImageRenderer(content: GuideView().environmentObject(model))
+            renderer.scale = 2
+            guard let image = renderer.nsImage,
+                  let tiff = image.tiffRepresentation,
+                  let bitmap = NSBitmapImageRep(data: tiff),
+                  let png = bitmap.representation(using: .png, properties: [:]) else {
+                print("\(step.title)：渲染失败")
+                continue
+            }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chatsift-guide-\(step.rawValue + 1)-\(step.shortTitle).png")
+            do {
+                try png.write(to: url)
+                print("\(step.title)：\(url.path)（\(Int(image.size.width))×\(Int(image.size.height))）")
+            } catch {
+                print("\(step.title)：写入失败 \(error.localizedDescription)")
             }
         }
         return true

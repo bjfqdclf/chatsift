@@ -312,6 +312,14 @@ struct SettingsView: View {
                         Button("选择 sift…", action: pickBinary).buttonStyle(.pressable)
                     }
                 }
+                row("新手指引") {
+                    Text("CLI、Agent、知识库和第一次总结的分步说明")
+                        .font(DS.Typo.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("重新打开") { model.presentGuide() }
+                        .buttonStyle(.pressable)
+                        .help("再看一遍新手指引（⌘?）")
+                }
             }
         }
         .cardSurface()

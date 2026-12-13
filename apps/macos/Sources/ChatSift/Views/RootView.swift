@@ -49,6 +49,11 @@ struct RootView: View {
                 }
             }
         }
+        .task { model.presentGuideIfNeeded() }
+        .sheet(isPresented: $model.showsGuide) {
+            GuideView()
+                .environmentObject(model)
+        }
     }
 
     private var sidebar: some View {

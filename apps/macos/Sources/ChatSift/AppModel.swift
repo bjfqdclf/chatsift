@@ -33,6 +33,9 @@ enum WikiState: Equatable {
 final class AppModel: ObservableObject {
     // 界面状态
     @Published var section: AppSection = .dashboard
+    /// 新手指引弹窗是否显示；首次启动自动打开一次。
+    @Published var showsGuide = false
+    @Published private(set) var guideStep: GuideStep = .welcome
 
     // 设置
     @Published var binaryPathSetting: String {
@@ -168,6 +171,7 @@ final class AppModel: ObservableObject {
         static let legacySource = "defaultSource"
         static let sources = "defaultSources"
         static let port = "wikiPort"
+        static let guideSeen = "hasSeenGuide"
     }
 
     /// 单个来源一轮总结的结局。
@@ -826,6 +830,51 @@ final class AppModel: ObservableObject {
         reload()
         refreshCLI()
         refreshIntegrations()
+    }
+
+    // MARK: - 新手指引
+
+    /// 只在第一次启动时自动打开；关掉后不再打扰，可从「帮助 → 新手指引」重新打开。
+    func presentGuideIfNeeded() {
+        guard !defaults.bool(forKey: Keys.guideSeen) else { return }
+        presentGuide()
+    }
+
+    func presentGuide() {
+        guideStep = .welcome
+        showsGuide = true
+        // 指引里要显示 CLI / 集成 / 知识库的真实状态，打开时顺手刷一遍。
+        reload()
+        if integrations.isEmpty { refreshIntegrations() }
+    }
+
+    /// `markSeen` 为 false 时（跳去某页处理），下次启动还会再弹一次。
+    func dismissGuide(markSeen: Bool = true) {
+        showsGuide = false
+        if markSeen { defaults.set(true, forKey: Keys.guideSeen) }
+    }
+
+    func advanceGuide() {
+        guard let next = guideStep.next else {
+            dismissGuide()
+            return
+        }
+        guideStep = next
+    }
+
+    func rewindGuide() {
+        guard let previous = guideStep.previous else { return }
+        guideStep = previous
+    }
+
+    func jumpToGuideStep(_ step: GuideStep) {
+        guideStep = step
+    }
+
+    /// 从指引里跳到对应页面：先关弹窗，但不算「看过了」，下次还会提醒。
+    func openSectionFromGuide(_ section: AppSection) {
+        dismissGuide(markSeen: false)
+        self.section = section
     }
 
     // MARK: - Agent 集成
