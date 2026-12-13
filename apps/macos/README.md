@@ -49,15 +49,15 @@ open dist/ChatSift.app
 
 ## 发布
 
-1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 1.0.1）。
-2. 写一版说明：`docs/release/v<版本>.md`。
+1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 1.1.1），并与根目录 `pyproject.toml` 的 `version` 同号。
+2. 写一版说明：`docs/release/v<版本>.md`。`docs/` 只留本地、不入库，发版时用本地这份文件即可。
 3. 打包并上传：
 
 ```bash
 ./scripts/build-dmg.sh release
-gh release create v1.0.1 "dist/ChatSift-1.0.1.dmg" \
-  --title "ChatSift 1.0.1" \
-  --notes-file ../../docs/release/v1.0.1.md
+gh release create v<版本> "dist/ChatSift-<版本>.dmg" \
+  --title "ChatSift <版本>" \
+  --notes-file ../../docs/release/v<版本>.md
 ```
 
 `dist/` 在 `.gitignore` 里，DMG 不进仓库，只挂在 release 附件上。

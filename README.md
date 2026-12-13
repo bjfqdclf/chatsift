@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/logo.svg" alt="ChatSift Logo" width="112" height="112">
+<img src="images/logo.svg" alt="ChatSift Logo" width="112" height="112">
 
 # ChatSift · 筛知
 
@@ -21,7 +21,7 @@ ChatSift 是一款终端工具，支持 **Claude Code、Codex、OpenCode 和 Gem
 
 | 交互界面（`sift`） | Wiki 图谱（`sift wiki serve`） |
 | --- | --- |
-| [![交互界面](docs/images/tui.png)](docs/images/tui.png) | [![Wiki 图谱](docs/images/graph.png)](docs/images/graph.png) |
+| [![交互界面](images/tui.png)](images/tui.png) | [![Wiki 图谱](images/graph.png)](images/graph.png) |
 
 ## 安装
 
@@ -73,10 +73,6 @@ sift
 
 ## 更多文档
 
-- [安装与配置](docs/setup.md) · 源码安装、更新、手动接入、故障排查与卸载
-- [知识库与 Wiki](docs/wiki.md) · 目录结构、旧库迁移、导入 Markdown、图谱与 MCP
-- [命令参考](docs/cli.md) · 脚本调用、总结格式、解析和自定义提示词
-- [开发指南](docs/development.md) · 本地运行、测试和项目结构
 - [macOS 客户端](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令（需 macOS 14+）
 - [下载 macOS 客户端](https://github.com/bjfqdclf/chatsift/releases/latest) · `ChatSift-1.1.1.dmg`，拖进「应用程序」即可
 

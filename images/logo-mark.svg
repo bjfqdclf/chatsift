@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <filter id="m-shadow-1" x="10%" y="8%" width="80%" height="55%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#05246B" flood-opacity="0.16"/>
+    </filter>
+    <filter id="m-shadow-2" x="15%" y="20%" width="70%" height="55%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#05246B" flood-opacity="0.20"/>
+    </filter>
+    <filter id="m-node-shadow" x="-30%" y="-25%" width="160%" height="165%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#042466" flood-opacity="0.20"/>
+    </filter>
+
+    <linearGradient id="m-tier1-fill" x1="360" y1="210" x2="664" y2="454" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38C2FF" stop-opacity="0.60"/>
+      <stop offset="100%" stop-color="#1480F5" stop-opacity="0.44"/>
+    </linearGradient>
+    <linearGradient id="m-tier1-stroke" x1="360" y1="210" x2="664" y2="454" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#52D1FF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#147BF2" stop-opacity="0.68"/>
+    </linearGradient>
+
+    <linearGradient id="m-tier2-fill" x1="395" y1="378" x2="629" y2="566" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#24A8FC" stop-opacity="0.84"/>
+      <stop offset="100%" stop-color="#0F6BEB" stop-opacity="0.70"/>
+    </linearGradient>
+    <linearGradient id="m-tier2-stroke" x1="395" y1="378" x2="629" y2="566" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#70E2FF" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#1476F0" stop-opacity="0.78"/>
+    </linearGradient>
+
+    <linearGradient id="m-node-fill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#29ADFD"/>
+      <stop offset="100%" stop-color="#0F6BE6"/>
+    </linearGradient>
+    <linearGradient id="m-node-stroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8CEBFF"/>
+      <stop offset="100%" stop-color="#1F85F2"/>
+    </linearGradient>
+    <linearGradient id="m-core-gem" x1="492" y1="724" x2="532" y2="764" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#A6FAE6"/>
+    </linearGradient>
+
+    <mask id="m-outside-tier2">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <path d="M 614.53 529.93 L 583.34 547.55 C 562.80 559.16 552.53 564.96 537.98 569.23 C 521.51 573.57 502.49 573.57 486.02 569.23 C 471.47 564.96 461.20 559.16 440.66 547.55 L 378.28 512.31 C 357.74 500.70 347.47 494.90 339.91 486.68 C 332.23 477.37 332.23 466.63 339.91 457.32 C 347.47 449.10 357.74 443.30 378.28 431.69 L 440.66 396.45 C 461.20 384.84 471.47 379.04 486.02 374.77 C 502.49 370.43 521.51 370.43 537.98 374.77 C 552.53 379.04 562.80 384.84 583.34 396.45 L 645.72 431.69 C 666.26 443.30 676.53 449.10 684.09 457.32 C 691.77 466.63 691.77 477.37 684.09 486.68 C 676.53 494.90 666.26 500.70 645.72 512.31 Z" fill="black"/>
+    </mask>
+  </defs>
+
+  <g transform="translate(512 512) scale(1.22) translate(-512 -512)">
+    <g mask="url(#m-outside-tier2)">
+      <line x1="380.00" y1="646.00" x2="644.00" y2="646.00" stroke="#1785F5" stroke-opacity="0.42" stroke-width="14" stroke-linecap="round"/>
+      <line x1="512.00" y1="548.00" x2="373.42" y2="624.30" stroke="#1785F5" stroke-opacity="0.62" stroke-width="15" stroke-linecap="butt"/>
+      <line x1="512.00" y1="548.00" x2="650.58" y2="624.30" stroke="#1785F5" stroke-opacity="0.62" stroke-width="15" stroke-linecap="butt"/>
+      <line x1="512.00" y1="548.00" x2="512.00" y2="681.00" stroke="#1785F5" stroke-opacity="0.78" stroke-width="18" stroke-linecap="butt"/>
+      <line x1="374.30" y1="668.19" x2="455.94" y2="713.13" stroke="#1785F5" stroke-opacity="0.94" stroke-width="21" stroke-linecap="round"/>
+      <line x1="649.70" y1="668.19" x2="568.06" y2="713.13" stroke="#1785F5" stroke-opacity="0.94" stroke-width="21" stroke-linecap="round"/>
+    </g>
+
+    <g filter="url(#m-shadow-1)">
+      <path d="M 648.47 409.11 L 602.80 434.91 C 576.65 449.68 563.58 457.07 545.06 462.51 C 524.10 468.03 499.90 468.03 478.94 462.51 C 460.42 457.07 447.35 449.68 421.20 434.91 L 329.85 383.30 C 303.71 368.53 290.64 361.14 281.02 350.68 C 271.24 338.84 271.24 325.16 281.02 313.32 C 290.64 302.86 303.71 295.47 329.85 280.70 L 421.20 229.09 C 447.35 214.32 460.42 206.93 478.94 201.49 C 499.90 195.97 524.10 195.97 545.06 201.49 C 563.58 206.93 576.65 214.32 602.80 229.09 L 694.15 280.70 C 720.29 295.47 733.36 302.86 742.98 313.32 C 752.76 325.16 752.76 338.84 742.98 350.68 C 733.36 361.14 720.29 368.53 694.15 383.30 Z" fill="url(#m-tier1-fill)"/>
+      <path d="M 647.06 408.31 L 600.64 434.54 C 575.11 448.96 562.35 456.17 544.27 461.47 C 523.81 466.86 500.19 466.86 479.73 461.47 C 461.65 456.17 448.89 448.96 423.36 434.54 L 330.52 382.08 C 305.00 367.66 292.24 360.45 282.84 350.23 C 273.31 338.68 273.31 325.32 282.84 313.77 C 292.24 303.55 305.00 296.34 330.52 281.92 L 423.36 229.46 C 448.89 215.04 461.65 207.83 479.73 202.53 C 500.19 197.14 523.81 197.14 544.27 202.53 C 562.35 207.83 575.11 215.04 600.64 229.46 L 693.48 281.92 C 719.00 296.34 731.76 303.55 741.16 313.77 C 750.69 325.32 750.69 338.68 741.16 350.23 C 731.76 360.45 719.00 367.66 693.48 382.08 Z" stroke="url(#m-tier1-stroke)" stroke-width="3.2"/>
+    </g>
+    <g filter="url(#m-shadow-2)">
+      <path d="M 614.53 529.93 L 583.34 547.55 C 562.80 559.16 552.53 564.96 537.98 569.23 C 521.51 573.57 502.49 573.57 486.02 569.23 C 471.47 564.96 461.20 559.16 440.66 547.55 L 378.28 512.31 C 357.74 500.70 347.47 494.90 339.91 486.68 C 332.23 477.37 332.23 466.63 339.91 457.32 C 347.47 449.10 357.74 443.30 378.28 431.69 L 440.66 396.45 C 461.20 384.84 471.47 379.04 486.02 374.77 C 502.49 370.43 521.51 370.43 537.98 374.77 C 552.53 379.04 562.80 384.84 583.34 396.45 L 645.72 431.69 C 666.26 443.30 676.53 449.10 684.09 457.32 C 691.77 466.63 691.77 477.37 684.09 486.68 C 676.53 494.90 666.26 500.70 645.72 512.31 Z" fill="url(#m-tier2-fill)"/>
+      <path d="M 613.12 529.13 L 581.18 547.17 C 561.26 558.43 551.30 564.06 537.19 568.20 C 521.22 572.41 502.78 572.41 486.81 568.20 C 472.70 564.06 462.74 558.43 442.82 547.17 L 378.95 511.09 C 359.03 499.83 349.07 494.20 341.74 486.23 C 334.29 477.21 334.29 466.79 341.74 457.77 C 349.07 449.80 359.03 444.17 378.95 432.91 L 442.82 396.83 C 462.74 385.57 472.70 379.94 486.81 375.80 C 502.78 371.59 521.22 371.59 537.19 375.80 C 551.30 379.94 561.26 385.57 581.18 396.83 L 645.05 432.91 C 664.97 444.17 674.93 449.80 682.26 457.77 C 689.71 466.79 689.71 477.21 682.26 486.23 C 674.93 494.20 664.97 499.83 645.05 511.09 Z" stroke="url(#m-tier2-stroke)" stroke-width="3.2"/>
+    </g>
+
+    <g filter="url(#m-node-shadow)">
+      <circle cx="334" cy="646" r="46" fill="url(#m-node-fill)"/>
+      <circle cx="334" cy="646" r="44.25" stroke="url(#m-node-stroke)" stroke-width="3.5"/>
+    </g>
+    <g filter="url(#m-node-shadow)">
+      <circle cx="690" cy="646" r="46" fill="url(#m-node-fill)"/>
+      <circle cx="690" cy="646" r="44.25" stroke="url(#m-node-stroke)" stroke-width="3.5"/>
+    </g>
+    <g filter="url(#m-node-shadow)">
+      <circle cx="512" cy="744" r="64" fill="url(#m-node-fill)"/>
+      <circle cx="512" cy="744" r="62.25" stroke="url(#m-node-stroke)" stroke-width="3.5"/>
+      <path d="M 526.03 758.03 L 524.45 759.61 C 520.87 763.19 519.07 764.98 516.53 766.30 C 513.66 767.64 510.34 767.64 507.47 766.30 C 504.93 764.98 503.13 763.19 499.55 759.61 L 496.39 756.45 C 492.81 752.87 491.02 751.07 489.70 748.53 C 488.36 745.66 488.36 742.34 489.70 739.47 C 491.02 736.93 492.81 735.13 496.39 731.55 L 499.55 728.39 C 503.13 724.81 504.93 723.02 507.47 721.70 C 510.34 720.36 513.66 720.36 516.53 721.70 C 519.07 723.02 520.87 724.81 524.45 728.39 L 527.61 731.55 C 531.19 735.13 532.98 736.93 534.30 739.47 C 535.64 742.34 535.64 745.66 534.30 748.53 C 532.98 751.07 531.19 752.87 527.61 756.45 Z" fill="url(#m-core-gem)"/>
+    </g>
+  </g>
+</svg>
