@@ -1,0 +1,509 @@
+import AppKit
+import SwiftUI
+
+/// Agent 集成页：把 sift 的 Hook、Skill 与 MCP 配置装进各个 agent。
+///
+/// 页面只做两件事：只读地展示「现在装了什么」，以及把安装 / 更新 / 移除交给
+/// `sift setup-hooks` / `setup-skills` / `mcp install`。写盘、备份、合并第三方条目
+/// 全部由 CLI 负责，app 不直接改 agent 的配置文件。
+struct IntegrationView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var removal: RemovalTarget?
+    @State private var showSkills = false
+    @State private var showCommands = false
+
+    private var busy: Bool { model.isRunning || model.binaryURL == nil }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.lg) {
+                header
+                if model.binaryURL == nil { missingCLI }
+                if model.integrations.isEmpty { placeholder } else {
+                    summary
+                    ForEach(model.integrations) { item in
+                        card(item)
+                    }
+                }
+                skills
+                console
+                notes
+            }
+            .padding(DS.Space.xl)
+            .frame(maxWidth: 960)
+            .frame(maxWidth: .infinity)
+        }
+        .onAppear { model.refreshIntegrations() }
+        .onChange(of: model.isRunning) { _, running in
+            if !running { model.refreshIntegrations() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !model.isRunning { model.refreshIntegrations() }
+        }
+        .alert(removal?.title ?? "", isPresented: Binding(
+            get: { removal != nil },
+            set: { if !$0 { removal = nil } }
+        )) {
+            Button("取消", role: .cancel) { removal = nil }
+            Button("移除", role: .destructive) {
+                if let removal { perform(removal) }
+                removal = nil
+            }
+        } message: {
+            Text(removal?.message ?? "")
+        }
+    }
+
+    // MARK: - 头部
+
+    private var header: some View {
+        HStack(spacing: DS.Space.lg) {
+            Image(systemName: "puzzlepiece.extension")
+                .font(.system(size: 23, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 48, height: 48)
+                .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: DS.Radius.well))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                Text("Agent 集成").font(DS.Typo.display(22))
+                Text("把 sift 的 Hook、Skill 与 MCP 装进 Claude Code / Codex / OpenCode / Gemini CLI。")
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            if model.isRunning {
+                ProgressView().controlSize(.small)
+                Text(model.runningTask ?? "")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Button { model.refreshIntegrations() } label: {
+                Label("刷新状态", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.pressable)
+            .disabled(model.integrationsRefreshing)
+
+            Button { model.installAllIntegrations() } label: {
+                Label("全部安装", systemImage: "arrow.down.circle")
+            }
+            .buttonStyle(.pressableProminent)
+            .disabled(busy)
+            .help("依次写入全部 Hook、安装全部内置 Skill、注册 MCP")
+
+            Menu {
+                Button(role: .destructive) {
+                    removal = .all
+                } label: {
+                    Label("移除全部…", systemImage: "trash")
+                }
+                .disabled(busy)
+            } label: {
+                Label("更多", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        .cardSurface()
+    }
+
+    private var missingCLI: some View {
+        HStack(alignment: .top, spacing: DS.Space.md) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(DS.StatusColor.warn)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                Text("先安装 sift CLI").font(DS.Typo.rowTitle)
+                Text("Hook、Skill 和 MCP 都靠 sift 写入；装好 CLI 后回到这里点「刷新状态」。")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: DS.Space.sm)
+            Button { model.section = .cli } label: {
+                Label("去 CLI 页", systemImage: "terminal")
+            }
+            .buttonStyle(.pressableProminent)
+        }
+        .padding(DS.Space.md)
+        .background(DS.StatusColor.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: DS.Radius.card))
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.card)
+                .strokeBorder(DS.StatusColor.warn.opacity(0.28))
+        }
+    }
+
+    // MARK: - 汇总
+
+    private var summary: some View {
+        let hooks = model.integrations.filter { $0.hook.state == .installed }.count
+        let skills = model.integrations.filter { $0.skills.state == .installed }.count
+        let mcp = model.integrations.filter { $0.mcp.state == .installed }.count
+        let total = model.integrations.count
+        return HStack(spacing: DS.Space.md) {
+            tile("Hook", symbol: "arrow.turn.down.right", done: hooks, total: total)
+            tile("Skill", symbol: "books.vertical", done: skills, total: total)
+            tile("MCP", symbol: "antenna.radiowaves.left.and.right", done: mcp, total: total)
+        }
+    }
+
+    private func tile(_ title: String, symbol: String, done: Int, total: Int) -> some View {
+        HStack(spacing: DS.Space.md) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(done == total ? DS.StatusColor.ok : DS.StatusColor.warn)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(done)/\(total)").font(DS.Typo.display(18)).monospacedDigit()
+                Text(title).font(DS.Typo.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(DS.Space.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.card))
+    }
+
+    // MARK: - 每个 agent
+
+    private func card(_ item: AgentIntegration) -> some View {
+        let source = item.source
+        return VStack(alignment: .leading, spacing: DS.Space.md) {
+            HStack(spacing: DS.Space.sm) {
+                Image(systemName: source.symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(tint(source))
+                    .frame(width: 30, height: 30)
+                    .background(tint(source).opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                Text(source.title).font(DS.Typo.sectionTitle)
+                StatusDot(color: color(item.state))
+                Text(item.summary)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: DS.Space.sm)
+                pathMenu(source)
+            }
+            Divider().opacity(0.5)
+            hookRow(item)
+            skillRow(item)
+            mcpRow(item)
+        }
+        .cardSurface()
+    }
+
+    private func hookRow(_ item: AgentIntegration) -> some View {
+        let source = item.source
+        return row(
+            "Hook",
+            state: item.hook.state,
+            text: hookText(item.hook.state),
+            detail: item.hook.detail,
+            help: item.hook.detail
+        ) {
+            if item.hook.isConfigured {
+                Button("重新写入") { model.installHook(source) }
+                    .buttonStyle(.pressable)
+                    .help("按当前 sift 路径重写 hook 命令")
+                Button("移除") { removal = .hook(source) }
+                    .buttonStyle(.pressable)
+            } else {
+                Button { model.installHook(source) } label: {
+                    Label("写入", systemImage: "plus")
+                }
+                .buttonStyle(.pressableProminent)
+            }
+        }
+    }
+
+    private func skillRow(_ item: AgentIntegration) -> some View {
+        let source = item.source
+        return row(
+            "Skill",
+            state: item.skills.state,
+            text: item.skills.text,
+            detail: source.skillsRoot.path,
+            help: item.skills.note
+        ) {
+            if item.skills.state == .installed {
+                Button("重新安装") { model.installSkills(source) }
+                    .buttonStyle(.pressable)
+                    .help("把内置 skill 重新写一遍，可修复被改坏的版本")
+                Button("移除") { removal = .skills(source) }
+                    .buttonStyle(.pressable)
+            } else {
+                Button { model.installSkills(source) } label: {
+                    Label(item.skills.hasAny ? "更新" : "安装",
+                          systemImage: item.skills.hasAny ? "arrow.triangle.2.circlepath" : "plus")
+                }
+                .buttonStyle(.pressableProminent)
+                if item.skills.hasAny {
+                    Button("移除") { removal = .skills(source) }
+                        .buttonStyle(.pressable)
+                }
+            }
+        }
+    }
+
+    private func mcpRow(_ item: AgentIntegration) -> some View {
+        let source = item.source
+        return row(
+            "MCP",
+            state: item.mcp.state,
+            text: mcpText(item.mcp.state),
+            detail: item.mcp.detail,
+            help: item.mcp.detail
+        ) {
+            if item.mcp.state == .installed {
+                Button("重新注册") { model.installMCP(source) }
+                    .buttonStyle(.pressable)
+                    .help("库路径换过之后重跑一次，让 agent 读到新的知识库")
+                Button("移除") { removal = .mcp(source) }
+                    .buttonStyle(.pressable)
+            } else {
+                Button { model.installMCP(source) } label: {
+                    Label("注册", systemImage: "plus")
+                }
+                .buttonStyle(.pressableProminent)
+            }
+        }
+    }
+
+    private func row<Actions: View>(
+        _ title: String,
+        state: IntegrationState,
+        text: String,
+        detail: String,
+        help: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        HStack(spacing: DS.Space.md) {
+            Text(title)
+                .font(DS.Typo.rowTitle)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .leading)
+            StatusDot(color: color(state))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(text).font(DS.Typo.body)
+                Text(detail)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(help.isEmpty ? detail : help)
+            }
+            Spacer(minLength: DS.Space.sm)
+            HStack(spacing: DS.Space.sm) {
+                actions()
+            }
+            .disabled(busy)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func pathMenu(_ source: AgentSource) -> some View {
+        Menu {
+            Button("打开 Hook 配置") { model.openPath(source.hookConfigPath) }
+            Button("打开 Skill 目录") { model.openPath(source.skillsRoot) }
+            Button("打开 MCP 配置") { model.openPath(source.mcpConfigPath) }
+            Divider()
+            Button("复制 Hook 路径") { model.copyToPasteboard(source.hookConfigPath.path) }
+        } label: {
+            Label("配置位置", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("查看或打开这个 agent 的配置文件")
+    }
+
+    // MARK: - 内置 Skill
+
+    private var skills: some View {
+        DisclosureGroup(isExpanded: $showSkills) {
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                if model.builtinSkills.isEmpty {
+                    Text("读不到内置 Skill：确认 sift CLI 可用后点「刷新状态」。")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.builtinSkills) { spec in
+                        HStack(alignment: .top, spacing: DS.Space.sm) {
+                            Text(spec.name)
+                                .font(DS.Typo.mono)
+                                .frame(width: 150, alignment: .leading)
+                            Text("v\(spec.version)")
+                                .font(DS.Typo.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(width: 52, alignment: .leading)
+                            Text(spec.summary)
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    Text("安装时会把上面这些 skill 一起写进所选 agent 的 skills 目录；移除时也只删这些内置 skill。")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.top, DS.Space.md)
+        } label: {
+            Label("内置 Skill（\(model.builtinSkills.count)）", systemImage: "books.vertical")
+                .font(DS.Typo.sectionTitle)
+        }
+        .cardSurface()
+    }
+
+    // MARK: - 日志与命令
+
+    private var console: some View {
+        LogConsole(minHeight: 180, title: "配置日志", showsProgress: false)
+            .frame(height: 200)
+    }
+
+    private var notes: some View {
+        DisclosureGroup(isExpanded: $showCommands) {
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                command("sift setup-hooks --claude", "写入 Claude Code 的 Stop hook")
+                command("sift setup-skills --claude", "安装 5 个内置 skill")
+                command("sift mcp install --agent claude", "注册 chatsift-wiki MCP")
+                command("sift setup-hooks --remove", "移除全部 agent 的 hook")
+                Text("写配置前 sift 会把原文件备份到同目录 .codex-backups/，只保留最近 20 份。Codex 的 hook 需要重启 codex 后在 /hooks 里手动信任，否则不会执行。")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, DS.Space.md)
+        } label: {
+            Label("实际执行的命令", systemImage: "chevron.left.forwardslash.chevron.right")
+                .font(DS.Typo.sectionTitle)
+        }
+        .cardSurface()
+    }
+
+    private func command(_ text: String, _ note: String) -> some View {
+        HStack(spacing: DS.Space.sm) {
+            Text(verbatim: "$ " + text)
+                .font(DS.Typo.mono)
+                .textSelection(.enabled)
+            Spacer(minLength: DS.Space.sm)
+            Text(note)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    // MARK: - 占位与工具
+
+    private var placeholder: some View {
+        HStack(spacing: DS.Space.md) {
+            if model.integrationsRefreshing {
+                ProgressView().controlSize(.small)
+                Text("正在读取各 agent 的配置…")
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+            } else {
+                EmptyState(title: "还没有读到配置", detail: "确认 sift CLI 可用后重新读取。")
+                Button("重新读取") { model.refreshIntegrations() }
+                    .buttonStyle(.pressable)
+            }
+            Spacer(minLength: 0)
+        }
+        .cardSurface()
+    }
+
+    private func hookText(_ state: IntegrationState) -> String {
+        switch state {
+        case .installed: "已配置"
+        case .needsTrust: "已写入，尚未信任"
+        case .outdated: "待更新"
+        case .missing: "未配置"
+        case .broken: "配置无法读取"
+        }
+    }
+
+    private func mcpText(_ state: IntegrationState) -> String {
+        switch state {
+        case .installed: "已注册"
+        case .outdated: "待更新"
+        case .needsTrust: "已注册"
+        case .missing: "未注册"
+        case .broken: "配置无法读取"
+        }
+    }
+
+    private func color(_ state: IntegrationState) -> Color {
+        switch state {
+        case .installed: DS.StatusColor.ok
+        case .outdated, .needsTrust: DS.StatusColor.warn
+        case .missing: DS.StatusColor.idle
+        case .broken: DS.StatusColor.fail
+        }
+    }
+
+    private func tint(_ source: AgentSource) -> Color {
+        switch source {
+        case .claude: .orange
+        case .codex: .blue
+        case .opencode: .teal
+        case .gemini: .purple
+        }
+    }
+
+    private func perform(_ target: RemovalTarget) {
+        switch target {
+        case let .hook(source): model.removeHook(source)
+        case let .skills(source): model.removeSkills(source)
+        case let .mcp(source): model.removeMCP(source)
+        case .all: model.removeAllIntegrations()
+        }
+    }
+}
+
+/// 移除前先确认：这一下会让对应 agent 不再自动捕获总结，或读不到 wiki。
+private enum RemovalTarget: Identifiable {
+    case hook(AgentSource)
+    case skills(AgentSource)
+    case mcp(AgentSource)
+    case all
+
+    var id: String {
+        switch self {
+        case let .hook(source): "hook-\(source.rawValue)"
+        case let .skills(source): "skills-\(source.rawValue)"
+        case let .mcp(source): "mcp-\(source.rawValue)"
+        case .all: "all"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case let .hook(source): "移除 \(source.title) 的 sift Hook？"
+        case let .skills(source): "移除 \(source.title) 的内置 Skill？"
+        case let .mcp(source): "移除 \(source.title) 的 chatsift-wiki MCP？"
+        case .all: "移除全部 agent 的 sift 配置？"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case let .hook(source):
+            "会从 \(source.hookConfigPath.path) 里删掉 sift 的 hook，其他 hook 保留；写前会备份原文件。"
+        case let .skills(source):
+            "会删掉 \(source.skillsRoot.path) 下的内置 sift skill，其他 skill 不受影响。"
+        case let .mcp(source):
+            "会从 \(source.mcpConfigPath.path) 里删掉 chatsift-wiki 这一项，其他 MCP 服务保留；写前会备份原文件。"
+        case .all:
+            "会删掉 Claude Code / Codex / OpenCode / Gemini 里 sift 的 hook、内置 skill 和 MCP 注册项；其他 hook、skill 和 MCP 服务不受影响，写前仍会备份。"
+        }
+    }
+}

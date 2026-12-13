@@ -82,6 +82,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var cliNote: CLINote?
     /// 是否有新版 CLI；只比 GitHub 最新 Release，不看客户端版本。
     @Published private(set) var updateCheck: CLIUpdateCheck = .idle
+
+    // Agent 集成（Hook / Skill / MCP）
+    @Published private(set) var integrations: [AgentIntegration] = []
+    @Published private(set) var builtinSkills: [SkillSpec] = []
+    @Published private(set) var integrationsRefreshing = false
+    private var integrationSession = UUID()
+
     /// 非空时从本地目录安装（自己 clone 的仓库），否则走 GitHub。
     @Published var cliLocalPath: String = "" {
         didSet { if cliLocalPath != oldValue { cliNote = nil } }
@@ -130,6 +137,8 @@ final class AppModel: ObservableObject {
     private var runTitle = ""
     private var cancelledRun = false
     private var queue: [PlannedCommand] = []
+    /// 「全部安装 / 全部移除」这类串联动作：当前命令成功后接着跑下一条。
+    private var pendingRuns: [(title: String, arguments: [String])] = []
     private var queueDone = 0
     private var queueTotal = 0
     /// 正在跑（或等待重试）的命令；重试与「空结果」判定都靠它。
@@ -200,10 +209,17 @@ final class AppModel: ObservableObject {
         var overrides: [String: String] = [:]
         if !homeOverride.isEmpty { overrides["SIFT_HOME"] = homeOverride }
         var env = SiftEnvironment.resolved(overrides: overrides)
-        let path = env["PATH"] ?? "/usr/bin:/bin"
-        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] where !path.split(separator: ":").map(String.init).contains(extra) {
-            env["PATH"] = (env["PATH"].map { "\(extra):\($0)" }) ?? extra
+        var dirs = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+        // 把 sift 所在目录放进 PATH：`sift setup-hooks` 会用 shutil.which("sift") 解析 hook 命令，
+        // Finder 启动的 app 默认 PATH 里没有 ~/.local/bin，不加就会退化成 uv run。
+        if let binary = binaryURL {
+            let dir = binary.deletingLastPathComponent().path
+            if !dirs.contains(dir) { dirs.insert(dir, at: 0) }
         }
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] where !dirs.contains(extra) {
+            dirs.append(extra)
+        }
+        env["PATH"] = dirs.joined(separator: ":")
         env["TERM"] = "dumb"
         env["NO_COLOR"] = "1"
         return env
@@ -369,6 +385,19 @@ final class AppModel: ObservableObject {
             return
         }
 
+        // 串联动作（全部安装 / 全部移除）：成功才继续，失败或中断就停在原地。
+        if !pendingRuns.isEmpty {
+            if code != 0 {
+                append("后续步骤不再执行（exit \(code)）。", kind: .notice)
+                pendingRuns.removeAll()
+            } else {
+                let next = pendingRuns.removeFirst()
+                append("继续：\(next.title)", kind: .notice)
+                run(next.title, arguments: next.arguments)
+                return
+            }
+        }
+
         if let source = command?.source {
             // 总结来源这一步：空 = 跳过继续；普通异常 = 重试，仍失败才标记错误并继续。
             if code == 0 {
@@ -412,6 +441,7 @@ final class AppModel: ObservableObject {
         guard isRunning, !isCancelling else { return }
         isCancelling = true
         cancelledRun = true
+        pendingRuns.removeAll()
         append("正在中断：整棵进程树 SIGINT，2.5 秒不退出就升级 SIGTERM / SIGKILL…", kind: .notice)
         runner.interrupt()
     }
@@ -727,7 +757,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func appendCLI(_ text: String, kind: LogEntry.Kind = .output) {        cliLogs.append(LogEntry(text: text, kind: kind))
+    private func appendCLI(_ text: String, kind: LogEntry.Kind = .output) {
+        cliLogs.append(LogEntry(text: text, kind: kind))
         if cliLogs.count > 400 { cliLogs.removeFirst(cliLogs.count - 400) }
     }
 
@@ -794,6 +825,101 @@ final class AppModel: ObservableObject {
         updateCheck = .idle
         reload()
         refreshCLI()
+        refreshIntegrations()
+    }
+
+    // MARK: - Agent 集成
+
+    /// 读一遍各 agent 的 hook / skill / mcp 状态；内置 skill 列表由 `sift skills list` 提供。
+    func refreshIntegrations() {
+        let session = UUID()
+        integrationSession = session
+        integrationsRefreshing = true
+        let binary = binaryURL
+        let env = envForChild
+        Task.detached(priority: .utility) {
+            let specs = binary.map {
+                IntegrationScanner.fetchSkillSpecs(binary: $0, environment: env)
+            } ?? []
+            let scanned = IntegrationScanner.scan(expectedSkills: specs)
+            await MainActor.run { [weak self] in
+                guard let self, self.integrationSession == session else { return }
+                self.builtinSkills = specs
+                self.integrations = scanned
+                self.integrationsRefreshing = false
+            }
+        }
+    }
+
+    /// hook 命令锁定 app 正在用的 sift，避免 PATH 里找不到时写成 `uv run`。
+    private func hookArguments(_ source: AgentSource?, remove: Bool) -> [String] {
+        var arguments = ["setup-hooks"]
+        if let source { arguments.append(source.cliFlag) }
+        if !remove, let binary = binaryURL {
+            arguments += ["--command", IntegrationScanner.hookCommand(for: binary)]
+        }
+        if remove { arguments.append("--remove") }
+        return arguments
+    }
+
+    func installHook(_ source: AgentSource) {
+        run("写入 \(source.title) Hook", arguments: hookArguments(source, remove: false))
+    }
+
+    func removeHook(_ source: AgentSource) {
+        run("移除 \(source.title) Hook", arguments: hookArguments(source, remove: true))
+    }
+
+    func installSkills(_ source: AgentSource) {
+        run("安装 \(source.title) Skill", arguments: ["setup-skills", source.cliFlag])
+    }
+
+    func removeSkills(_ source: AgentSource) {
+        run("移除 \(source.title) Skill", arguments: ["setup-skills", source.cliFlag, "--remove"])
+    }
+
+    func installMCP(_ source: AgentSource) {
+        run("注册 \(source.title) MCP", arguments: ["mcp", "install", "--agent", source.rawValue])
+    }
+
+    func removeMCP(_ source: AgentSource) {
+        run("移除 \(source.title) MCP", arguments: ["mcp", "install", "--agent", source.rawValue, "--remove"])
+    }
+
+    /// 一键装到全部 agent：Hook → Skill → MCP，前一条成功才继续。
+    func installAllIntegrations() {
+        runSequence([
+            ("写入全部 Hook", hookArguments(nil, remove: false)),
+            ("安装全部 Skill", ["setup-skills"]),
+            ("注册 MCP", ["mcp", "install"]),
+        ])
+    }
+
+    func removeAllIntegrations() {
+        runSequence([
+            ("移除全部 Hook", hookArguments(nil, remove: true)),
+            ("移除全部 Skill", ["setup-skills", "--remove"]),
+            ("移除 MCP", ["mcp", "install", "--remove"]),
+        ])
+    }
+
+    private func runSequence(_ items: [(title: String, arguments: [String])]) {
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        guard let first = items.first else { return }
+        pendingRuns = items.dropFirst().map { (title: $0.title, arguments: $0.arguments) }
+        run(first.title, arguments: first.arguments)
+    }
+
+    /// 打开配置文件；文件不存在时退到所在目录。
+    func openPath(_ url: URL) {
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url)
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
     }
 
     // MARK: - 常用动作

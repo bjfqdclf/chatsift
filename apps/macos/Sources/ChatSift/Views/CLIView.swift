@@ -58,6 +58,13 @@ struct CLIView: View {
             if model.isCLIRunning {
                 ProgressView().controlSize(.small)
             }
+            if model.cliInstalled {
+                Button { model.section = .integrations } label: {
+                    Label("Agent 集成", systemImage: "puzzlepiece.extension")
+                }
+                .buttonStyle(.pressable)
+                .help("配置 Hook、Skill 与 MCP")
+            }
             Button { model.refreshCLI() } label: {
                 Label("重新检测", systemImage: "arrow.clockwise")
             }

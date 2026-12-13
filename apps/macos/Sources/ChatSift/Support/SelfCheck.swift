@@ -231,6 +231,35 @@ enum SelfCheck {
         return true
     }
 
+    /// Agent 集成自检：只读地检查 4 个 agent 的 hook / skill / mcp 状态。
+    /// 用法：`CHATSIFT_INTEGRATIONS=1 ChatSift.app/Contents/MacOS/ChatSift`
+    static func runIntegrationsIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_INTEGRATIONS"] == "1" else { return false }
+        let binary = SiftLocator.detect(manual: UserDefaults.standard.string(forKey: "siftBinaryPath"))
+        let specs = binary.map {
+            IntegrationScanner.fetchSkillSpecs(binary: $0, environment: ProcessInfo.processInfo.environment)
+        } ?? []
+        let skills = specs.map { "\($0.name) v\($0.version)" }.joined(separator: " · ")
+        print("内置 Skill: \(skills.isEmpty ? "未读到" : skills)")
+        for item in IntegrationScanner.scan(expectedSkills: specs) {
+            print("\(item.source.title): Hook \(stateText(item.hook.state)) | Skill \(item.skills.text) | MCP \(stateText(item.mcp.state))")
+            if item.hook.state == .needsTrust {
+                print("  信任: \(item.hook.detail)")
+            }
+        }
+        return true
+    }
+
+    private static func stateText(_ state: IntegrationState) -> String {
+        switch state {
+        case .installed: "已配置"
+        case .outdated: "待更新"
+        case .needsTrust: "待信任"
+        case .missing: "未配置"
+        case .broken: "读取失败"
+        }
+    }
+
     /// 跨线程收一次结果用的小盒子。
     private final class ResultBox: @unchecked Sendable {
         var value: LatestVersionResult?

@@ -82,9 +82,7 @@ struct DoctorView: View {
                 model.wikiLint()
             }
             Divider()
-            Button("一键配置") { runRepair("一键配置", command: "setup") }
-            Button("修复 Hook") { runRepair("修复 hook", command: "setup-hooks") }
-            Button("修复 Skill") { runRepair("修复 skill", command: "setup-skills") }
+            Button("Agent 集成…") { model.section = .integrations }
         } label: {
             Label("更多体检操作", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)
@@ -93,12 +91,7 @@ struct DoctorView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(model.isRunning || model.binaryURL == nil)
-        .help("Wiki 体检和环境修复")
-    }
-
-    private func runRepair(_ title: String, command: String) {
-        showLogs = true
-        model.run(title, arguments: [command])
+        .help("Wiki 体检与 Agent 集成")
     }
 
     private var emptyResults: some View {

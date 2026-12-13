@@ -16,6 +16,7 @@ struct RootView: View {
                 case .graph: GraphView()
                 case .doctor: DoctorView()
                 case .cli: CLIView()
+                case .integrations: IntegrationView()
                 case .settings: SettingsView()
                 }
             }
