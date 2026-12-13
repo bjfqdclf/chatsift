@@ -11,6 +11,9 @@ struct GuideOverlay: View {
         ZStack {
             Color.black.opacity(0.28)
                 .ignoresSafeArea()
+                .contentShape(Rectangle())
+                // 吞掉点击：遮罩要挡住背后整页，不能把点击漏给下面的按钮。
+                .onTapGesture {}
             GuideView()
                 .environmentObject(model)
                 .fixedSize(horizontal: false, vertical: true)

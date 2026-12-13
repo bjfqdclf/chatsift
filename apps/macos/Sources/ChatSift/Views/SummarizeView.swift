@@ -21,6 +21,10 @@ struct SummarizeView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
         }
+        .onChange(of: model.showsGuide) { _, shown in
+            // 指引浮层打开时收掉月历，别让它浮在指引上面。
+            if shown { showingCalendar = false }
+        }
     }
 
     // MARK: - 日期与来源

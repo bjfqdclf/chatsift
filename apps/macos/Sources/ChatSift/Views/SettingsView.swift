@@ -6,6 +6,8 @@ struct SettingsView: View {
     @State private var revealKey = false
     @State private var confirmClear = false
     @State private var showModels = false
+    /// 点「获取模型」后等列表回来再开弹窗；只有这一条路径会自动弹。
+    @State private var fetchThenShowPicker = false
     @State private var filter = ""
     @State private var advanced = false
     @FocusState private var editingPath: String?
@@ -54,6 +56,14 @@ struct SettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             revealKey = false
+        }
+        .onChange(of: model.showsGuide) { _, shown in
+            // 指引盖住整页时把弹层都收掉：不然它们会浮在指引上面，看着像自己弹出来的。
+            guard shown else { return }
+            showModels = false
+            fetchThenShowPicker = false
+            revealKey = false
+            editingPath = nil
         }
     }
 
@@ -109,7 +119,12 @@ struct SettingsView: View {
                     TextField("输入模型名，或从列表中选择", text: $model.modelName)
                         .accessibilityLabel("模型名称")
                     Button {
-                        if model.modelList.isEmpty { model.listModels() } else { showModels = true }
+                        if model.modelList.isEmpty {
+                            fetchThenShowPicker = true
+                            model.listModels()
+                        } else {
+                            showModels = true
+                        }
                     } label: {
                         Label(model.modelList.isEmpty ? "获取模型" : "选择模型", systemImage: "list.bullet")
                             .fixedSize()
@@ -118,7 +133,18 @@ struct SettingsView: View {
                     .disabled(unavailable || model.modelBaseURL.trimmingCharacters(in: .whitespaces).isEmpty ||
                               model.modelAPIKey.trimmingCharacters(in: .whitespaces).isEmpty)
                     .popover(isPresented: $showModels) { modelPicker }
-                    .onChange(of: model.modelList) { _, names in showModels = !names.isEmpty }
+                    .onChange(of: model.modelList) { _, names in
+                        // 只认「在本页点的获取模型」这一次：指引里拉到的列表也会改 modelList，
+                        // 不能跟着替背后这个页面把弹窗弹出来。
+                        guard fetchThenShowPicker else { return }
+                        fetchThenShowPicker = false
+                        guard !names.isEmpty, !model.showsGuide else { return }
+                        showModels = true
+                    }
+                    .onChange(of: model.runningTask) { _, task in
+                        // 拉取失败时列表不会变，标记别一直挂着。
+                        if task == nil { fetchThenShowPicker = false }
+                    }
                 }
             }
             .controlSize(.large)
