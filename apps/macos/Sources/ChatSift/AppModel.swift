@@ -884,8 +884,8 @@ final class AppModel: ObservableObject {
 
     /// 弹窗里的第二、三行。前面用换行而不是分号：一句话里塞两条信息，读起来像报错串。
     private func installedCLIVersionText() -> String {
-        guard let cli = cliVersion else { return "\n未检测到 sift 版本。" }
-        return "\n本机 sift 是 \(cli)。"
+        guard let cli = cliVersion else { return "\n未检测到 sift 版本" }
+        return "\n本机 sift 是 \(cli)"
     }
 
     /// 启动后 8 秒查一次（避开新手指引），之后每 30 分钟醒一次、间隔够了才真查。
@@ -1025,14 +1025,9 @@ final class AppModel: ObservableObject {
         if alert.runModal() == .alertFirstButtonReturn { openDownloadPage() }
     }
 
-    /// 手动检查的「已是最新 / 查询失败」用系统弹窗：一句话的事，不值得开一扇窗。
+    /// 手动检查的「已是最新 / 查询失败」用一张居中的简单提示：一句话的事，不值得开一扇复杂的窗。
     private func presentUpdateNotice(_ title: String, informative: String? = nil) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = title
-        if let informative { alert.informativeText = informative }
-        alert.addButton(withTitle: "好")
-        alert.runModal()
+        UpdateNotice.present(title: title, informative: informative)
     }
 
     /// 自检用：塞一份假的更新提示，不联网也能把卡片排版渲染出来核对。
