@@ -186,19 +186,18 @@ struct RootView: View {
             .padding(.vertical, DS.Space.md)
 
             List(selection: $model.section) {
-                Section {
-                    ForEach(AppSection.workspace, id: \.self) { section in
-                        row(for: section)
-                    }
-                } header: {
-                    groupHeader("工作区")
+                // 分组头不用 Section header：macOS 27 的侧边栏样式会给它挂一个
+                // 折叠箭头，把整组变成可折叠的功能栏。这里改成 List 里的普通行，
+                // 不参与选中，自然没有箭头也折叠不了。
+                groupHeader("工作区")
+                    .selectionDisabled(true)
+                ForEach(AppSection.workspace, id: \.self) { section in
+                    row(for: section)
                 }
-                Section {
-                    ForEach(AppSection.maintenance, id: \.self) { section in
-                        row(for: section)
-                    }
-                } header: {
-                    groupHeader("维护")
+                groupHeader("维护")
+                    .selectionDisabled(true)
+                ForEach(AppSection.maintenance, id: \.self) { section in
+                    row(for: section)
                 }
             }
             .listStyle(.sidebar)
@@ -229,10 +228,29 @@ struct RootView: View {
         .animation(Self.sidebarAnimation, value: isSidebarCompact)
     }
 
-    /// 收起时分组标题一并淡出，只留图标。
+    /// 分组标题；收起时「工作区」淡出，「维护」换成一条横线分隔两组图标。
+    @ViewBuilder
     private func groupHeader(_ title: String) -> some View {
-        Text(title)
-            .opacity(isSidebarCompact ? 0 : 1)
+        if isSidebarCompact && title == "维护" {
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(height: 1)
+                .frame(maxWidth: .infinity)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .accessibilityHidden(true)
+        } else {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .opacity(isSidebarCompact ? 0 : 1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+                .padding(.bottom, 2)
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+        }
     }
 
     private var cliVersionHint: String {
