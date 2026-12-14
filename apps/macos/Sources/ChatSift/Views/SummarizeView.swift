@@ -11,7 +11,6 @@ struct SummarizeView: View {
                 setupCard
                 pipelineCard
                 plannedCommands
-                LogConsole(minHeight: 220)
             }
             .padding(DS.Space.xl)
             // 和总览 / CLI / 集成页一致：限宽但居中，再撑满让 ScrollView 铺满窗口。
