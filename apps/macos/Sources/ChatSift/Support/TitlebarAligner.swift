@@ -106,8 +106,9 @@ enum TitlebarAligner {
               let superview = detail.superview else { return }
         // 统一换算到详情背景所在父视图（NSTitlebarView）的坐标系再比。
         let sidebarRect = superview.convert(sidebar.bounds, from: sidebar)
-        // 侧边栏折叠后宽度为 0，详情标题栏从窗口最左（0）开始即可。
-        let targetX = sidebarRect.width > 0.5 ? sidebarRect.maxX : max(0, sidebarRect.minX)
+        // 侧边栏收起后系统会在左边留一块 0~2pt 的隐藏条，这时详情标题栏
+        // 从窗口最左（0）铺满到右缘，跟图标列的左边缘一致。
+        let targetX: CGFloat = sidebarRect.width <= 4 ? 0 : sidebarRect.maxX
         var detailFrame = detail.frame
         let delta = targetX - detailFrame.minX
 

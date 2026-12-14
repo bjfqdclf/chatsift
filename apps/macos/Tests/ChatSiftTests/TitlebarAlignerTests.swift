@@ -85,6 +85,32 @@ struct TitlebarAlignerTests {
         #expect(separator.frame.width == 196)
     }
 
+    @Test func expandsDetailTitlebarToWindowEdgeWhenSidebarCollapsed() {
+        let window = makeWindow()
+        defer {
+            TitlebarAligner.detach()
+            window.close()
+        }
+        guard let root = window.contentView?.superview else {
+            Issue.record("窗口没有 theme frame")
+            return
+        }
+        let sidebar = TestTitlebarBackgroundView(frame: NSRect(x: 0, y: 200, width: 2, height: 52))
+        let detail = TestTitlebarBackgroundView(frame: NSRect(x: 2, y: 200, width: 398, height: 52))
+        root.addSubview(sidebar)
+        root.addSubview(detail)
+        defer {
+            sidebar.removeFromSuperview()
+            detail.removeFromSuperview()
+        }
+
+        TitlebarAligner.attach(to: window)
+
+        // 收起后不再留 2pt 缝，详情标题栏铺满整个窗口。
+        #expect(detail.frame.minX == 0)
+        #expect(detail.frame.width == 400)
+    }
+
     @Test func leavesAlignedViewsAlone() {
         let window = makeWindow()
         defer {

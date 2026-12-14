@@ -3,10 +3,15 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    private var isSidebarCollapsed: Bool {
+        columnVisibility == .detailOnly
+    }
 
     var body: some View {
         ZStack {
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: $columnVisibility) {
                 sidebar
                     .navigationSplitViewColumnWidth(min: 176, ideal: 204, max: 250)
             } detail: {
@@ -20,6 +25,11 @@ struct RootView: View {
                     case .cli: CLIView()
                     case .integrations: IntegrationView()
                     case .settings: SettingsView()
+                    }
+                }
+                .safeAreaInset(edge: .leading, spacing: 0) {
+                    if isSidebarCollapsed {
+                        SidebarRail()
                     }
                 }
                 .background(Color(nsColor: .windowBackgroundColor))
