@@ -1,5 +1,11 @@
 import AppKit
 
+/// 分隔条能拖到的宽度范围（`RootView` 和拖动把手共用）。
+enum SidebarLimits {
+    static let minWidth: CGFloat = 80
+    static let maxWidth: CGFloat = 260
+}
+
 /// 直接操作 `NavigationSplitView` 内部那层 `NSSplitView`，把侧边栏宽度
 /// 一步步推到目标值。
 ///
@@ -11,6 +17,7 @@ import AppKit
 @MainActor
 enum SidebarSplit {
     private static var token = 0
+    private static weak var cachedSplit: NSSplitView?
 
     static func animate(
         to target: CGFloat,
@@ -66,8 +73,10 @@ enum SidebarSplit {
     }
 
     static func splitView() -> NSSplitView? {
+        if let cachedSplit, cachedSplit.window != nil { return cachedSplit }
         guard let window = WindowReopener.mainWindow, let root = window.contentView else { return nil }
-        return find(in: root)
+        cachedSplit = find(in: root)
+        return cachedSplit
     }
 
     private static func find(in view: NSView) -> NSSplitView? {

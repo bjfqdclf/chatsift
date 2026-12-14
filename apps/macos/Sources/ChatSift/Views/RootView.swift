@@ -14,20 +14,17 @@ struct RootView: View {
 
     /// 按钮联动动画进行中：期间只跟踪宽度，不让回传的宽度再改一次状态。
     @State private var isTogglingSidebar = false
-    /// 松手后收拢到图标列宽度的延时任务（拖动结束后才跑）。
-    @State private var snapWorkItem: DispatchWorkItem?
 
     /// 展开宽度、图标列宽度、图标 + 标题的最小宽度。
     /// 图标列宽度要能装下左上角那三个系统窗口按钮（最右到 x≈72），否则
     /// 红绿灯会跨在侧边栏 / 详情的分界线上，看着像被切开。
     private static let defaultSidebarWidth: CGFloat = 204
-    private static let compactSidebarWidth: CGFloat = 80
+    private static let compactSidebarWidth: CGFloat = SidebarLimits.minWidth
     /// 窄于这个宽度就只能放图标：文字不再挤进去，而是淡出收回。
     /// 也就是「图标 + 标题」这一态的最小宽度。
     private static let expandedMinSidebarWidth: CGFloat = 176
     /// 拉宽过这条线才把文字放回来，和收起的阈值留一点回差，免得在边界上来回抖。
     private static let expandSidebarBackWidth: CGFloat = 184
-    private static let sidebarMaxWidth: CGFloat = 260
     /// 两态互切时的弹性动画：文字淡出 / 淡入、图标位置微调都跟着它走。
     private static let sidebarAnimation = Animation.spring(response: 0.32, dampingFraction: 0.76)
 
@@ -41,19 +38,17 @@ struct RootView: View {
     /// 动画落到 80，才不会留一条比图标列宽的「半拉子」图标栏。
     /// 用延时任务而不是监听 mouseUp：分隔条拖动是系统自己的循环，本地事件
     /// 监听看不到那次松手，但主队列上的任务会等循环退出后才执行。
-    private func scheduleSnapAfterDrag() {
-        snapWorkItem?.cancel()
-        let item = DispatchWorkItem {
-            guard !isTogglingSidebar else { return }
-            guard isSidebarCompact, sidebarWidth > Self.compactSidebarWidth + 2 else { return }
-            isTogglingSidebar = true
-            SidebarSplit.animate(to: Self.compactSidebarWidth) { _ in
-            } completion: { _ in
-                isTogglingSidebar = false
-            }
+    /// 拖动结束后如果已经切到图标列，就把宽度收到图标列的最小宽度。
+    /// 拖动时分隔条可能停在内容的最小宽度上（比如 111），松手后补一段弹性
+    /// 动画落到 80，才不会留一条比图标列宽的「半拉子」图标栏。
+    private func snapSidebarAfterDrag() {
+        guard isSidebarCompact, !isTogglingSidebar else { return }
+        guard sidebarWidth > Self.compactSidebarWidth + 1 else { return }
+        isTogglingSidebar = true
+        SidebarSplit.animate(to: Self.compactSidebarWidth) { _ in
+        } completion: { _ in
+            isTogglingSidebar = false
         }
-        snapWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
     }
 
     /// 系统那枚「隐藏侧边栏」按钮 / 菜单项不接原动作：整列消失会丢掉图标列。
@@ -91,7 +86,7 @@ struct RootView: View {
                     .navigationSplitViewColumnWidth(
                         min: Self.compactSidebarWidth,
                         ideal: Self.defaultSidebarWidth,
-                        max: Self.sidebarMaxWidth
+                        max: SidebarLimits.maxWidth
                     )
             } detail: {
                 Group {
@@ -151,6 +146,9 @@ struct RootView: View {
                 WindowReopener.openMain = { openWindow(id: "main") }
                 model.presentGuideIfNeeded()
                 model.startUpdateWatcher()
+                // split view 是异步建出来的，等它建好再装分隔条把手。
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                SidebarDividerHandle.installIfNeeded { snapSidebarAfterDrag() }
             }
 
             if model.showsGuide { GuideOverlay().transition(.opacity) }
@@ -162,11 +160,11 @@ struct RootView: View {
             if abs(width - sidebarWidth) > 0.5 { sidebarWidth = width }
             guard !isTogglingSidebar else { return }
             // 拖窄到放不下标题就只剩图标；再拉宽过回差线才把标题放回来。
+            SidebarDividerHandle.installIfNeeded { snapSidebarAfterDrag() }
             if isSidebarCompact, width >= Self.expandSidebarBackWidth {
                 withAnimation(Self.sidebarAnimation) { isSidebarCompact = false }
             } else if !isSidebarCompact, width < Self.expandedMinSidebarWidth {
                 withAnimation(Self.sidebarAnimation) { isSidebarCompact = true }
-                scheduleSnapAfterDrag()
             }
         }
     }
