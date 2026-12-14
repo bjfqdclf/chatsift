@@ -62,16 +62,38 @@ enum LatestVersionResult: Equatable {
     case failure(String)
 }
 
-/// CLI 是否最新：以 GitHub 最新 Release 为基准，跟 `sift --version` 比。
+/// 最新版本查询的结果：`Result` 的失败分支要求 Error，这里只需要一句人话原因。
+enum LatestReleaseResult: Equatable, Sendable {
+    case success(LatestRelease)
+    case failure(String)
+}
+
+/// GitHub 上一条正式 Release 里跟更新有关的信息。
+struct LatestRelease: Equatable, Sendable {
+    /// `v2.0.2` → `2.0.2`。
+    var version: String
+    /// 安装包附件；Release 没挂 `.dmg` 时为 nil，只能退到下载页。
+    var dmgURL: URL?
+    /// Release 页面，给「查看更新说明」用。
+    var pageURL: URL?
+}
+
+/// 某个组件（客户端或 CLI）是否最新：以 GitHub 最新 Release 为基准比版本号。
 ///
-/// 不用「与客户端版本是否一致」来判断：客户端和 CLI 可以各自发版，
-/// 只要 CLI 是最新的就没事，反过来客户端 2.0.0 + CLI 1.1.1 才是真落后。
-enum CLIUpdateCheck: Equatable {
+/// 不用「客户端与 CLI 是否同号」来判断：两边可以各自发版，
+/// 只要比最新的 Release 新就不报警；同一份结果给两边共用，所以不叫 CLIUpdateCheck。
+enum VersionCheck: Equatable {
     case idle
     case checking
     case upToDate(String)
     case outdated(String)
     case failed(String)
+
+    /// 可更新到的版本；已是最新、未知或出错时为 nil。
+    var availableVersion: String? {
+        if case let .outdated(version) = self { return version }
+        return nil
+    }
 }
 
 /// `uv tool` 的薄封装：定位 uv、拼命令、解析版本。
@@ -191,6 +213,9 @@ enum CLIManager {
     /// 只认正式 Release；latest 会自动跳过 draft 和 pre-release。
     static let latestReleaseURL = URL(string: "https://api.github.com/repos/bjfqdclf/chatsift/releases/latest")!
 
+    /// Release 页面：更新说明与手动下载都落在这里。
+    static let latestReleasePageURL = URL(string: "https://github.com/bjfqdclf/chatsift/releases/latest")!
+
     /// 从 GitHub Release 的 JSON 里取 tag：`{"tag_name":"v1.1.1"}` → `1.1.1`。
     static func parseLatestTag(_ json: Data) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
@@ -198,8 +223,48 @@ enum CLIManager {
         return tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
     }
 
-    /// 拉一次最新 Release 的版本号；失败时带一句人话原因。
-    static func fetchLatestVersion(timeout: TimeInterval = 8, session: URLSession = .shared) async -> LatestVersionResult {
+    /// 解析整条 Release：版本号 + `.dmg` 附件 + 页面地址。
+    ///
+    /// 附件只认 `.dmg`，且排在前面的是 GitHub 上传顺序里的第一个；
+    /// 没有附件不算失败——老版本 Release 只挂了源码包，这时退到下载页。
+    static func parseLatestRelease(_ json: Data) -> LatestRelease? {
+        guard let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let tag = object["tag_name"] as? String, !tag.isEmpty else { return nil }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        let assets = object["assets"] as? [[String: Any]] ?? []
+        let dmg = assets
+            .first { ($0["name"] as? String)?.lowercased().hasSuffix(".dmg") == true }
+            .flatMap { ($0["browser_download_url"] as? String).flatMap(URL.init(string:)) }
+        let page = (object["html_url"] as? String).flatMap(URL.init(string:))
+        return LatestRelease(version: version, dmgURL: dmg, pageURL: page)
+    }
+
+    /// 拉一次最新 Release（版本号 + DMG 附件）；失败时带一句人话原因。
+    ///
+    /// 先走 API（能拿到真实附件地址），失败再走网页重定向：匿名 API 每个出口 IP
+    /// 只有 60 次/小时，共享出口很容易撞上 403，重试只会把配额用得更干净。
+    static func fetchLatestRelease(timeout: TimeInterval = 8, session: URLSession = .shared) async -> LatestReleaseResult {
+        switch await requestLatestRelease(timeout: timeout, session: session) {
+        case let .success(release):
+            return .success(release)
+        case let .failure(reason):
+            switch await fetchLatestReleaseFromRedirect(timeout: timeout, session: session) {
+            case let .success(release):
+                return .success(release)
+            case let .failure(webReason):
+                // 两条原因各占一行：弹窗里一段话塞两条信息，读起来像报错串。
+                return .failure("接口：\(tidy(reason))\n网页：\(tidy(webReason))")
+            }
+        }
+    }
+
+    /// 去掉末尾的句号再拼接：`localizedDescription` 自带「。」，连起来会变成「。；」。
+    private static func tidy(_ reason: String) -> String {
+        reason.trimmingCharacters(in: CharacterSet(charactersIn: "。."))
+    }
+
+    /// 走 API 的那条路。
+    private static func requestLatestRelease(timeout: TimeInterval, session: URLSession) async -> LatestReleaseResult {
         var request = URLRequest(url: latestReleaseURL)
         request.timeoutInterval = timeout
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -207,14 +272,72 @@ enum CLIManager {
         do {
             let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                return .failure("GitHub 返回 \(http.statusCode)")
+                return .failure(describe(http.statusCode))
             }
-            guard let version = parseLatestTag(data) else {
+            guard let release = parseLatestRelease(data) else {
                 return .failure("没解析出版本号")
             }
-            return .success(version)
+            return .success(release)
         } catch {
             return .failure(error.localizedDescription)
+        }
+    }
+
+    /// 接口被限流 / 被挡时的兜底：`/releases/latest` 会 302 到 `/releases/tag/v2.0.2`，
+    /// 从最终 URL 取 tag，再按发版约定拼出 DMG 地址（`…/releases/download/v2.0.2/ChatSift-2.0.2.dmg`）。
+    /// 网页没有接口配额，代价是附件名只能靠约定，拿不到时退回下载页。
+    static func fetchLatestReleaseFromRedirect(timeout: TimeInterval = 8, session: URLSession = .shared) async -> LatestReleaseResult {
+        var request = URLRequest(url: latestReleasePageURL)
+        request.timeoutInterval = timeout
+        request.setValue("ChatSift-macOS", forHTTPHeaderField: "User-Agent")
+        do {
+            let (_, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return .failure(describe(http.statusCode))
+            }
+            guard let url = response.url, let version = parseVersion(fromReleaseURL: url) else {
+                return .failure("网页地址里没读到 tag")
+            }
+            return .success(LatestRelease(
+                version: version,
+                dmgURL: downloadURL(version: version),
+                pageURL: url
+            ))
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+    }
+
+    /// `…/releases/tag/v2.0.2` → `2.0.2`；路径里没有 tag 时返回 nil。
+    static func parseVersion(fromReleaseURL url: URL) -> String? {
+        let parts = url.pathComponents
+        guard let index = parts.firstIndex(of: "tag"), index + 1 < parts.count else { return nil }
+        let tag = parts[index + 1]
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        return version.isEmpty ? nil : version
+    }
+
+    /// 发版约定：tag 固定 `v<版本>`、附件固定 `ChatSift-<版本>.dmg`。
+    /// 版本号先过白名单再拼 URL，避免怪字符进路径。
+    static func downloadURL(version: String) -> URL? {
+        guard AppUpdater.isValidVersion(version) else { return nil }
+        return URL(string: "https://github.com/bjfqdclf/chatsift/releases/download/v\(version)/ChatSift-\(version).dmg")
+    }
+
+    /// 状态码翻成人话：403/429 基本是匿名接口限流，值得说清楚。
+    private static func describe(_ status: Int) -> String {
+        switch status {
+        case 403, 429: "GitHub 返回 \(status)（匿名接口限流，稍后再试）"
+        case 404: "GitHub 返回 404（仓库或发布不存在）"
+        default: "GitHub 返回 \(status)"
+        }
+    }
+
+    /// 只要版本号的薄封装：CLI 页与自检只关心「是不是最新」。
+    static func fetchLatestVersion(timeout: TimeInterval = 8, session: URLSession = .shared) async -> LatestVersionResult {
+        switch await fetchLatestRelease(timeout: timeout, session: session) {
+        case let .success(release): .success(release.version)
+        case let .failure(reason): .failure(reason)
         }
     }
 
@@ -239,7 +362,7 @@ enum CLIManager {
     }
 
     /// 拿「已安装版本」和「最新版本」算一次检查结果。
-    static func updateState(installed: String?, latest: String) -> CLIUpdateCheck {
+    static func updateState(installed: String?, latest: String) -> VersionCheck {
         guard let installed else { return .failed("没读到已安装的版本") }
         guard let order = compareVersions(installed, latest) else {
             return .failed("版本号无法比较（\(installed) vs \(latest)）")

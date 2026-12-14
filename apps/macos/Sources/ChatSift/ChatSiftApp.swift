@@ -11,6 +11,8 @@ struct ChatSiftApp: App {
         if SelfCheck.runModelIfRequested() { exit(0) }
         if SelfCheck.runVersionIfRequested() { exit(0) }
         if SelfCheck.runCLIIfRequested() { exit(0) }
+        if SelfCheck.runUpdateIfRequested() { exit(0) }
+        if SelfCheck.runUpdateUIIfRequested() { exit(0) }
         if SelfCheck.runIntegrationsIfRequested() { exit(0) }
         if SelfCheck.runGuideIfRequested() { exit(0) }
     }
@@ -24,6 +26,9 @@ struct ChatSiftApp: App {
         .defaultSize(width: 1100, height: 740)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") { model.checkForUpdates(manual: true) }
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") { model.section = .settings }
                     .keyboardShortcut(",", modifiers: .command)

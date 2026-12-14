@@ -338,6 +338,27 @@ struct SettingsView: View {
                         Button("选择 sift…", action: pickBinary).buttonStyle(.pressable)
                     }
                 }
+                row("更新") {
+                    updateSummary
+                    Spacer(minLength: DS.Space.sm)
+                    if model.appUpdateCheck.availableVersion != nil {
+                        Button("一键更新客户端") { model.updateApp() }
+                            .buttonStyle(.pressableProminent)
+                            .disabled(model.appUpdatePhase.isBusy || model.isRunning || model.isCLIRunning)
+                            .help("下载安装包、替换自身并自动重启")
+                    }
+                    Button(model.appUpdateCheck == .checking ? "检查中…" : "检查更新") {
+                        model.checkForUpdates(manual: true)
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(model.appUpdateCheck == .checking)
+                    .help("向 GitHub 查最新 Release，同时检查客户端与 CLI")
+                    if model.updateCheckFailed {
+                        Button("下载页") { model.openDownloadPage() }
+                            .buttonStyle(.pressable)
+                            .help("接口被限流时，直接从官网下载最新版")
+                    }
+                }
                 row("新手指引") {
                     Text("CLI、Agent、知识库和第一次总结的分步说明")
                         .font(DS.Typo.caption).foregroundStyle(.secondary)
@@ -349,6 +370,53 @@ struct SettingsView: View {
             }
         }
         .cardSurface()
+    }
+
+    /// 「更新」一行：客户端与 CLI 各自一句状态，检查失败的原因放在 tooltip 里。
+    private var updateSummary: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xxs) {
+            updateLine(name: "客户端", state: model.appUpdateCheck)
+            updateLine(name: "sift CLI", state: model.updateCheck)
+        }
+        .help(updateHelp)
+    }
+
+    private func updateLine(name: String, state: VersionCheck) -> some View {
+        HStack(spacing: DS.Space.xs) {
+            StatusDot(color: updateColor(state))
+            Text(updateText(name: name, state: state))
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func updateColor(_ state: VersionCheck) -> Color {
+        switch state {
+        case .idle, .checking: DS.StatusColor.idle
+        case .upToDate: DS.StatusColor.ok
+        case .outdated: DS.StatusColor.warn
+        case .failed: DS.StatusColor.fail
+        }
+    }
+
+    private func updateText(name: String, state: VersionCheck) -> String {
+        switch state {
+        case .idle: "\(name)：还没检查"
+        case .checking: "\(name)：检查中…"
+        case let .upToDate(version): "\(name)：已是最新（\(version)）"
+        case let .outdated(version): "\(name)：可更新到 \(version)"
+        case .failed: "\(name)：检查失败"
+        }
+    }
+
+    /// 只有失败时给原因；平时点「检查更新」自己会说话，不堆说明。
+    private var updateHelp: String {
+        if case let .failed(reason) = model.appUpdateCheck { return "上次检查失败：\(reason)" }
+        if case let .failed(reason) = model.updateCheck { return "上次检查失败：\(reason)" }
+        if let at = model.lastUpdateCheckAt {
+            return "上次检查：\(at.formatted(date: .abbreviated, time: .shortened))"
+        }
+        return "自动每 6 小时检查一次；有新版会弹窗提示"
     }
 
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

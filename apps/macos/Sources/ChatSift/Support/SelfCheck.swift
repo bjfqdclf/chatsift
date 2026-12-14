@@ -233,6 +233,97 @@ enum SelfCheck {
         return true
     }
 
+    /// 更新自检：查一次最新 Release，打印客户端 / CLI 的比较结果与一键更新的前置条件。
+    /// 用法：`CHATSIFT_UPDATE=1 ChatSift.app/Contents/MacOS/ChatSift`
+    static func runUpdateIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_UPDATE"] == "1" else { return false }
+        let binary = SiftLocator.detect(manual: UserDefaults.standard.string(forKey: "siftBinaryPath"))
+        let cli = BuildInfo.siftVersion(at: binary)
+        print("客户端版本: \(BuildInfo.display)")
+        print("CLI 版本  : \(cli ?? "未读到")")
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = ReleaseBox()
+        Task {
+            box.value = await CLIManager.fetchLatestRelease()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 12)
+        switch box.value {
+        case let .success(release):
+            print("最新版本  : \(release.version)")
+            print("DMG 附件  : \(release.dmgURL?.lastPathComponent ?? "无（只能走下载页）")")
+            print("Release 页: \(release.pageURL?.absoluteString ?? "—")")
+            printState("客户端", CLIManager.updateState(installed: BuildInfo.shortVersion, latest: release.version))
+            printState("sift CLI", CLIManager.updateState(installed: cli, latest: release.version))
+        case let .failure(reason):
+            print("最新版本  : 查询失败（\(reason)）")
+        case nil:
+            print("最新版本  : 查询超时")
+        }
+
+        let target = AppUpdater.installTarget()
+        print("安装目标  : \(target.path)")
+        print("可原地替换: \(AppUpdater.canReplaceInPlace(target: target) ? "是" : "否（会退回下载页）")")
+        print("缓存目录  : \(AppUpdater.updatesDirectory().path)")
+        print("更新日志  : \(AppUpdater.logURL.path)")
+        let script = AppUpdater.scriptText
+        let markers = ["hdiutil attach", "CFBundleShortVersionString", "ditto", "mv \"$TARGET\""]
+        print("更新脚本  : \(script.split(separator: "\n").count) 行；关键步骤 \(markers.filter { script.contains($0) }.count)/\(markers.count)")
+        let defaults = UserDefaults.standard
+        print("跳过的版本: \(defaults.string(forKey: "skippedUpdateVersion") ?? "—")")
+        print("已提醒版本: \(defaults.string(forKey: "promptedUpdateVersion") ?? "—")")
+        return true
+    }
+
+    private static func printState(_ name: String, _ state: VersionCheck) {
+        switch state {
+        case let .upToDate(version): print("\(name)：已是最新（\(version)）")
+        case let .outdated(version): print("\(name)：可更新到 \(version)")
+        case let .failed(reason): print("\(name)：无法判断（\(reason)）")
+        case .idle, .checking: print("\(name)：未完成")
+        }
+    }
+
+    /// 更新卡片自检：离屏渲染「有更新 / 下载中 / 失败」三种状态，验证排版不打架。
+    /// 用法：`CHATSIFT_UPDATE_UI=1 ChatSift.app/Contents/MacOS/ChatSift`
+    @MainActor
+    static func runUpdateUIIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_UPDATE_UI"] == "1" else { return false }
+        // stdout 是块缓冲的，渲染崩了什么都看不到；打点走 stderr。
+        func trace(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
+        trace("更新卡片自检：创建模型")
+        let model = AppModel()
+        model.previewUpdatePrompt()
+        let states: [(name: String, phase: AppUpdatePhase)] = [
+            ("ready", .idle),
+            ("downloading", .downloading),
+            ("failed", .failed("下载安装包失败：请求超时")),
+        ]
+        for state in states {
+            trace("更新卡片自检：渲染 \(state.name)")
+            model.previewUpdatePrompt(phase: state.phase)
+            let renderer = ImageRenderer(content: UpdatePromptView().environmentObject(model))
+            renderer.scale = 2
+            guard let image = renderer.nsImage,
+                  let tiff = image.tiffRepresentation,
+                  let bitmap = NSBitmapImageRep(data: tiff),
+                  let png = bitmap.representation(using: .png, properties: [:]) else {
+                print("\(state.name)：渲染失败")
+                continue
+            }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chatsift-update-\(state.name).png")
+            do {
+                try png.write(to: url)
+                print("\(state.name)：\(url.path)（\(Int(image.size.width))×\(Int(image.size.height))）")
+            } catch {
+                print("\(state.name)：写入失败 \(error.localizedDescription)")
+            }
+        }
+        return true
+    }
+
     /// Agent 集成自检：只读地检查 4 个 agent 的 hook / skill / mcp 状态。
     /// 用法：`CHATSIFT_INTEGRATIONS=1 ChatSift.app/Contents/MacOS/ChatSift`
     static func runIntegrationsIfRequested() -> Bool {
@@ -324,6 +415,11 @@ enum SelfCheck {
     /// 跨线程收一次结果用的小盒子。
     private final class ResultBox: @unchecked Sendable {
         var value: LatestVersionResult?
+    }
+
+    /// 同上，给「更新自检」收 Release 结果。
+    private final class ReleaseBox: @unchecked Sendable {
+        var value: LatestReleaseResult?
     }
 
     private static let stamp: DateFormatter = {

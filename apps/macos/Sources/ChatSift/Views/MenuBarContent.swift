@@ -55,6 +55,8 @@ struct MenuBarContent: View {
 
         Divider()
 
+        Button(model.updateMenuTitle) { model.checkForUpdates(manual: true) }
+
         Text(versionLine)
             .font(.system(size: 11))
 

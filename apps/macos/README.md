@@ -2,7 +2,7 @@
 
 原生 SwiftUI 客户端：窗口 + 菜单栏常驻，业务全部交给 `sift` 命令行，不重复实现总结 / 编译 / 体检逻辑。
 
-下载安装包：[ChatSift-2.0.0.dmg](https://sift.bjfqdclf.cn/dmg)（约 2.3 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。官网与在线文档：[sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · [客户端文档](https://sift.bjfqdclf.cn/docs/macos.html)。
+下载安装包：[ChatSift-2.0.2.dmg](https://sift.bjfqdclf.cn/dmg)（约 2.3 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。官网与在线文档：[sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · [客户端文档](https://sift.bjfqdclf.cn/docs/macos.html)。
 
 ## 能做什么
 
@@ -15,7 +15,7 @@
 | 体检 | 运行只读环境检查，按失败、提醒、通过分组，点统计卡片单独筛选。展开运行日志查看输出，右上角「…」可执行 Wiki 体检或跳到集成页修配置。 |
 | CLI | 查看 sift 装在哪、CLI 与 uv 的版本，并判断 CLI 是否最新（比对 GitHub 最新 Release，不跟客户端版本比）。没装时顶部直接提示并给「一键安装」，装好后可更新、重新安装、卸载。安装来源可选 GitHub 仓库或本地目录，下方实时显示 `uv` 的输出。 |
 | 集成 | 把 sift 的 Hook、Skill 与 MCP 装进 Claude Code / Codex / OpenCode / Gemini CLI。每个 agent 一行一项，显示已装 / 待更新 / 未装 / 需信任，可单独安装、重新安装、移除，也能「全部安装」；顶部汇总三项在几个 agent 上就绪，下方列出内置 Skill 版本与实际执行的命令。状态由 app 只读扫描各 agent 的配置文件得出，写盘仍交给 CLI。 |
-| 设置 | 接入模型可获取并搜索模型、测试连接、修改后保存。右上角「…」可重新读取、打开 .env 或清除配置。常用设置可多选默认来源（至少一项）和切换知识库，高级设置可调整 sift 路径、SIFT_HOME、图谱端口及查看生效环境。 |
+| 设置 | 接入模型可获取并搜索模型、测试连接、修改后保存。「关于 → 更新」可查看客户端与 CLI 的检查结果、手动检查、一键更新客户端。右上角「…」可重新读取、打开 .env 或清除配置。常用设置可多选默认来源（至少一项）和切换知识库，高级设置可调整 sift 路径、SIFT_HOME、图谱端口及查看生效环境。 |
 
 总结页启动时勾选默认来源，临时选择不会写回设置。点「恢复默认」可重新套用。菜单栏「总结今天」按界面顺序逐个总结默认来源，失败或中断后停止，不执行汇总或编译。
 
@@ -32,6 +32,8 @@
 - 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘7` 切换页面，`⌘?` 打开新手指引，`Esc` 关闭指引。
 - CLI 管理（CLI 页）：安装 / 更新 / 卸载都交给 `uv tool`（`uv tool install --force` / `upgrade` / `uninstall`），app 不搬文件、不改 PATH；装完自动重新探测 `sift` 路径与版本。`uv` 找不到时页面给出 `brew install uv` 与官方脚本，可复制。
 - 「是不是最新」只看 GitHub 最新 Release 的 tag 与 `sift --version` 的比较结果（`1.10.0` > `1.9.0` 这类逐段数字比较），**不要求客户端与 CLI 同号**：两边可以各自发版，客户端 2.0.0 配 CLI 1.1.1 也可能是最新。查不到时显示「未能检查更新」并把原因挂在 tooltip 上，不冒充「已是最新」。
+- 更新（客户端 + CLI）：启动 8 秒后自动查一次最新 Release，之后每 30 分钟醒一次、距上次检查满 6 小时才真查；正在跑任务、正在装 CLI、新手指引开着时都顺延。同一版本自动提醒一次，点「跳过这个版本」后不再自动弹，菜单栏与「设置 → 关于 → 更新」里始终能看到状态。发现新版会弹一张独立窗口（主窗口关掉、只剩菜单栏也能弹出），客户端与 CLI 分两行各给一个按钮：客户端「一键更新」下载 Release 里的 `ChatSift-<版本>.dmg` → 等本进程退出 → 校验 `Info.plist` 版本 → 替换 bundle → 去隔离属性 → 自动重启；安装位置不可写或 Release 没挂 DMG 时退回官网下载页，绝不把旧版本删了再失败。CLI 走 `uv tool upgrade`，日志留在 CLI 页。
+- 查版本先走 GitHub API（能拿到真实附件地址），403/429 时自动改用网页 `/releases/latest` 的 302 跳转取 tag，再按发版约定拼 DMG 地址 —— 匿名接口每个出口 IP 只有 60 次/小时，共享出口（公司、移动网络）很容易撞上。两条都失败才报错，手动检查的失败弹窗直接给「打开下载页」，设置页也会多一个「下载页」按钮。CLI 页与设置页的失败原因都放在 tooltip 里，不冒充「已是最新」。
 - 集成页（Hook / Skill / MCP）：写盘全部交给 `sift setup-hooks` / `setup-skills` / `mcp install`，app 只读配置文件判断状态（hook 看 JSON 里有没有 `sift … hook`，Codex 另看 `config.toml` 的 `[hooks.state.` 是否信任，skill 比对 `SKILL.md` frontmatter 的 `version:` 与 `sift skills list`，MCP 看有没有 `chatsift-wiki`）。「全部安装 / 全部移除」按 Hook → Skill → MCP 串行执行，前一条失败或中断就停在那里，不会继续写。
 - 新手指引不拦路：任何一步都能跳过或按 Esc 关闭；装 CLI、填模型、接 Agent、选知识库都在弹窗里直接做，进度条和最后一行输出留在弹窗底部。从指引跳到某页处理时只关弹窗、不写「已看过」，下次启动继续提醒，直到走完或主动跳过。
 
@@ -57,7 +59,7 @@ open dist/ChatSift.app
 
 ## 发布
 
-1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 2.0.0），并与根目录 `pyproject.toml` 的 `version` 同号。
+1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 2.0.2），并与根目录 `pyproject.toml` 的 `version` 同号。
 2. 写一版说明：`docs/release/v<版本>.md`。`docs/` 只留本地、不入库，发版时用本地这份文件即可。
 3. 打包并上传：
 
@@ -70,6 +72,10 @@ gh release create v<版本> "dist/ChatSift-<版本>.dmg" \
 
 `dist/` 在 `.gitignore` 里，DMG 不进仓库，只挂在 release 附件上。
 
+附件名必须是 `ChatSift-<版本>.dmg`：app 的更新检查会取 Release 里第一个 `.dmg` 附件，
+再核对包内 `Info.plist` 的版本号与 tag 一致才替换自身（不一致就放弃、打开 DMG 手动装）。
+发版时 `Info.plist`、`pyproject.toml` 与 tag 三者同号，`v2.0.2` → `2.0.2`。
+
 ## 无界面自检
 
 ```bash
@@ -78,6 +84,8 @@ CHATSIFT_SMOKE=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 真跑一次 
 CHATSIFT_PLAN=1 dist/ChatSift.app/Contents/MacOS/ChatSift        # 打印流水线会执行的命令
 CHATSIFT_MODEL=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 在隔离目录验证 model set/clear
 CHATSIFT_VERSION=1 dist/ChatSift.app/Contents/MacOS/ChatSift     # 打印客户端版本 + sift --version
+CHATSIFT_UPDATE=1 dist/ChatSift.app/Contents/MacOS/ChatSift      # 查最新 Release，打印客户端 / CLI 的比较结果与一键更新前置条件
+CHATSIFT_UPDATE_UI=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 离屏渲染更新卡片（有更新 / 下载中 / 失败），输出 PNG 到临时目录
 CHATSIFT_CLI=1 dist/ChatSift.app/Contents/MacOS/ChatSift         # 打印 uv / uv tool 状态与三条命令
 CHATSIFT_INTEGRATIONS=1 dist/ChatSift.app/Contents/MacOS/ChatSift # 打印 4 个 agent 的 Hook / Skill / MCP 状态
 CHATSIFT_GUIDE=1 .build/debug/ChatSift                            # 把新手指引 5 步渲染成 PNG，便于核对排版

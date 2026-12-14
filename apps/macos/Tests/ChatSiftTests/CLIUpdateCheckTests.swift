@@ -50,7 +50,12 @@ struct CLIUpdateCheckTests {
             return (response, Data(#"{"message":"rate limited"}"#.utf8))
         }
         let result = await CLIManager.fetchLatestVersion(session: StubURLProtocol.makeSession())
-        #expect(result == .failure("GitHub 返回 403"))
+        // 403 不再只丢一个状态码：先说限流，再带上网页兜底也失败的原因。
+        guard case let .failure(reason) = result else {
+            Issue.record("403 不该被当成成功")
+            return
+        }
+        #expect(reason.contains("403"))
     }
 
     @Test func treatsClientNewerThanReleaseAsUpToDate() {

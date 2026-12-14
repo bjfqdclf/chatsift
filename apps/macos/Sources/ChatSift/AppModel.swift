@@ -29,6 +29,35 @@ enum WikiState: Equatable {
     }
 }
 
+/// 更新提示的内容：同一份 GitHub Release 拆成客户端与 CLI 两行。
+///
+/// 两边共用一个最新版本号（Release 是同一个），但各自比各自的已装版本：
+/// 客户端 2.0.0 配 CLI 2.0.2 时只有客户端那一行有「一键更新」。
+struct UpdatePrompt: Equatable {
+    var release: LatestRelease?
+    /// 客户端可更新到的版本；已是最新时为 nil。
+    var appVersion: String?
+    /// CLI 可更新到的版本；未安装或已是最新时为 nil。
+    var cliVersion: String?
+
+    var hasUpdate: Bool { appVersion != nil || cliVersion != nil }
+}
+
+/// 一键更新的现场状态：下载安装包 → 准备替换 → 退出重启。
+enum AppUpdatePhase: Equatable {
+    case idle
+    case downloading
+    case preparing
+    case failed(String)
+
+    var isBusy: Bool { self == .downloading || self == .preparing }
+
+    var failure: String? {
+        if case let .failed(reason) = self { return reason }
+        return nil
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     // 界面状态
@@ -83,8 +112,20 @@ final class AppModel: ObservableObject {
     /// 正在跑的 CLI 动作；非空表示 uv 子进程还活着。
     @Published private(set) var cliAction: CLIAction?
     @Published private(set) var cliNote: CLINote?
+    /// 动作开始前的 CLI 版本；用来判断「更新」到底有没有真的换版本。
+    private var cliVersionBeforeAction: String?
     /// 是否有新版 CLI；只比 GitHub 最新 Release，不看客户端版本。
-    @Published private(set) var updateCheck: CLIUpdateCheck = .idle
+    @Published private(set) var updateCheck: VersionCheck = .idle
+    /// 是否有新版客户端；比的是 `Resources/Info.plist` 的版本号。
+    @Published private(set) var appUpdateCheck: VersionCheck = .idle
+    /// 非空表示更新提示正在显示；由主窗口之外独立窗口承载。
+    @Published private(set) var updatePrompt: UpdatePrompt?
+    /// 一键更新客户端的现场状态（下载 / 准备替换 / 失败原因）。
+    @Published private(set) var appUpdatePhase: AppUpdatePhase = .idle
+    /// 上次查最新版本的时间；定时检查据此判断该不该再查。
+    @Published private(set) var lastUpdateCheckAt: Date?
+    /// 最近一次成功查到的最新 Release；一键更新和「更新说明」都靠它。
+    @Published private(set) var latestRelease: LatestRelease?
 
     // Agent 集成（Hook / Skill / MCP）
     @Published private(set) var integrations: [AgentIntegration] = []
@@ -163,6 +204,10 @@ final class AppModel: ObservableObject {
     private var wikiBuffer = ""
     private var wikiEndpoint: URL?
     private var wikiPollTask: Task<Void, Never>?
+    /// 正在跑的最新版本查询；避免定时检查与手动检查叠在一起。
+    private var updateCheckTask: Task<Void, Never>?
+    /// 定时检查的循环任务；启动后每 30 分钟醒一次，间隔够了才真查。
+    private var updateWatcher: Task<Void, Never>?
 
     private enum Keys {
         static let binary = "siftBinaryPath"
@@ -172,6 +217,9 @@ final class AppModel: ObservableObject {
         static let sources = "defaultSources"
         static let port = "wikiPort"
         static let guideSeen = "hasSeenGuide"
+        static let skippedVersion = "skippedUpdateVersion"
+        static let promptedVersion = "promptedUpdateVersion"
+        static let lastUpdateCheck = "lastUpdateCheckAt"
     }
 
     /// 单个来源一轮总结的结局。
@@ -199,6 +247,7 @@ final class AppModel: ObservableObject {
         modelBaseURL = loadedModel.baseURL
         modelAPIKey = loadedModel.apiKey
         modelName = loadedModel.model
+        lastUpdateCheckAt = defaults.object(forKey: Keys.lastUpdateCheck) as? Date
         reload()
         refreshCLI()
     }
@@ -249,9 +298,14 @@ final class AppModel: ObservableObject {
     }
 
     /// 后台跑一次 `sift --version`，回来只在入口没被换掉时写回。
-    private func refreshCliVersion() {
+    ///
+    /// 装 / 卸 / 更新之后必须显式调一次：`uv tool upgrade` 改的是同一路径下的内容，
+    /// `binaryURL` 不变，`reload()` 的「路径变了才重读」判断跳过了这里，
+    /// 结果「CLI 版本」停在旧值、`uv tool 记录` 却是新的，界面自相矛盾。
+    private func refreshCliVersion(done: ((String?) -> Void)? = nil) {
         guard let binary = binaryURL else {
             cliVersion = nil
+            done?(nil)
             return
         }
         Task.detached(priority: .utility) {
@@ -259,10 +313,23 @@ final class AppModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, self.binaryURL == binary else { return }
                 self.cliVersion = version
-                // 版本变了（装 / 卸 / 更新之后）就重新判断是不是最新。
-                self.updateCheck = .idle
+                // 已经知道最新 Release 就不用再问一次网络：按新版本本地重算，
+                // 否则「可更新到 2.0.1」会一直挂在一个已经更新完的 CLI 上。
+                if let release = self.latestRelease {
+                    self.updateCheck = CLIManager.updateState(installed: version, latest: release.version)
+                } else {
+                    self.updateCheck = .idle
+                }
+                done?(version)
             }
         }
+    }
+
+    /// `uv tool list` 说装的是这个版本，`sift --version` 报的是另一个：
+    /// 要么装了一半，要么界面上选中的 sift 不是 uv 装的那一个。
+    var cliVersionDiverged: Bool {
+        guard let tool = toolVersion, let cli = cliVersion else { return false }
+        return tool != cli
     }
 
     // MARK: - 日志
@@ -718,27 +785,265 @@ final class AppModel: ObservableObject {
 
     func openUVDocs() { NSWorkspace.shared.open(CLIManager.uvInstallURL) }
 
-    /// 查一次 GitHub 最新 Release，跟已安装的 CLI 比；只改状态，不自动安装。
-    func checkCLIUpdate() {
-        guard updateCheck != .checking, cliVersion != nil else { return }
-        updateCheck = .checking
-        Task { [weak self] in
-            let result = await CLIManager.fetchLatestVersion()
+    func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    // MARK: - 更新检查（客户端 + CLI）
+
+    /// 自动检查的间隔：6 小时。再勤会被 GitHub 限流，再疏就形同没有。
+    private static let autoCheckInterval: TimeInterval = 6 * 60 * 60
+    /// 定时循环每 30 分钟醒一次：正在跑任务时顺延，不必等满 6 小时。
+    private static let watcherTick: TimeInterval = 30 * 60
+
+    var hasAppUpdate: Bool { appUpdateCheck.availableVersion != nil }
+
+    /// 最近一次检查是不是失败了：设置页据此多给一个「下载页」出口。
+    var updateCheckFailed: Bool {
+        if case .failed(_) = appUpdateCheck { return true }
+        if case .failed(_) = updateCheck { return true }
+        return false
+    }
+
+    /// 菜单栏与设置页共用的入口标题：客户端或 CLI 任一新版都要提示。
+    var updateMenuTitle: String {
+        if let version = appUpdateCheck.availableVersion ?? updateCheck.availableVersion {
+            return "有新版 \(version) · 查看更新…"
+        }
+        return "检查更新…"
+    }
+
+    /// 查一次最新 Release，同时给客户端和 CLI 各算一次结果。
+    ///
+    /// 一次网络请求服务两边：同一个仓库、同一个 tag，没必要查两次（也少吃一次限流）。
+    /// `manual` 为 true 时，即使没更新 / 查询失败也要给一句反馈。
+    func checkForUpdates(manual: Bool = false) {
+        guard updateCheckTask == nil else { return }
+        appUpdateCheck = .checking
+        if cliVersion != nil { updateCheck = .checking }
+        let installedApp = BuildInfo.shortVersion
+        let installedCLI = cliVersion
+        updateCheckTask = Task { [weak self] in
+            let result = await CLIManager.fetchLatestRelease()
             await MainActor.run {
                 guard let self else { return }
+                self.updateCheckTask = nil
+                self.lastUpdateCheckAt = Date()
+                self.defaults.set(self.lastUpdateCheckAt, forKey: Keys.lastUpdateCheck)
                 switch result {
-                case .failure(let reason):
-                    self.updateCheck = .failed(reason)
-                case .success(let latest):
-                    self.updateCheck = CLIManager.updateState(installed: self.cliVersion, latest: latest)
+                case let .failure(reason):
+                    self.appUpdateCheck = .failed(reason)
+                    if installedCLI != nil { self.updateCheck = .failed(reason) }
+                    if manual {
+                        self.presentUpdateFailure(reason)
+                    }
+                case let .success(release):
+                    self.latestRelease = release
+                    self.appUpdateCheck = CLIManager.updateState(installed: installedApp, latest: release.version)
+                    if let installedCLI {
+                        self.updateCheck = CLIManager.updateState(installed: installedCLI, latest: release.version)
+                    }
+                    self.presentUpdatePromptIfNeeded(release: release, manual: manual)
                 }
             }
         }
     }
 
-    func copyToPasteboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+    /// 有更新才弹窗；自动检查对「同一版本」只提醒一次，点过「跳过」就彻底静默。
+    private func presentUpdatePromptIfNeeded(release: LatestRelease, manual: Bool) {
+        let appVersion = appUpdateCheck.availableVersion
+        let cliVersion = updateCheck.availableVersion
+        guard appVersion != nil || cliVersion != nil else {
+            if manual {
+                if case let .failed(reason) = appUpdateCheck {
+                    presentUpdateNotice("无法判断客户端版本", informative: reason)
+                } else if case let .failed(reason) = updateCheck {
+                    presentUpdateNotice("无法判断 CLI 版本", informative: reason)
+                } else {
+                    let cli = installedCLIVersionText()
+                    presentUpdateNotice("已是最新版本", informative: "最新 Release 是 \(release.version)\(cli)")
+                }
+            }
+            return
+        }
+        if !UpdatePolicy.shouldPrompt(
+            manual: manual,
+            release: release.version,
+            skippedVersion: defaults.string(forKey: Keys.skippedVersion),
+            promptedVersion: defaults.string(forKey: Keys.promptedVersion)
+        ) { return }
+        defaults.set(release.version, forKey: Keys.promptedVersion)
+        appUpdatePhase = .idle
+        updatePrompt = UpdatePrompt(release: release, appVersion: appVersion, cliVersion: cliVersion)
+        UpdatePromptWindowController.shared.show(model: self)
+    }
+
+    /// 弹窗里的第二、三行。前面用换行而不是分号：一句话里塞两条信息，读起来像报错串。
+    private func installedCLIVersionText() -> String {
+        guard let cli = cliVersion else { return "\n未检测到 sift 版本。" }
+        return "\n本机 sift 是 \(cli)。"
+    }
+
+    /// 启动后 8 秒查一次（避开新手指引），之后每 30 分钟醒一次、间隔够了才真查。
+    ///
+    /// 由主窗口的 `.task` 调用，而不是 init：单元测试构造 AppModel 时不该起网络请求。
+    /// 窗口关掉后任务仍留在 model 上，定时检查照旧。
+    func startUpdateWatcher() {
+        guard updateWatcher == nil else { return }
+        updateWatcher = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.shouldAutoCheck() { self.checkForUpdates() }
+                try? await Task.sleep(for: .seconds(Self.watcherTick))
+            }
+        }
+    }
+
+    /// 任务正在跑、uv 正在装东西、新手指引正开着时都不打扰；
+    /// 距离上次检查不足 6 小时也跳过。
+    private func shouldAutoCheck() -> Bool {
+        guard !isRunning, !isCLIRunning, !showsGuide else { return false }
+        guard let last = lastUpdateCheckAt else { return true }
+        return Date().timeIntervalSince(last) >= Self.autoCheckInterval
+    }
+
+    /// 一键更新客户端：下载 DMG → 写脱离脚本 → 退出，脚本替换后自动重开。
+    ///
+    /// 安装位置不可写（比如从只读镜像里跑）或 Release 没挂 DMG 时退回下载页，
+    /// 至少保证「有更新」这件事一定能把人领到安装包前面。
+    func updateApp() {
+        guard !appUpdatePhase.isBusy else { return }
+        guard !isRunning, !isCLIRunning else {
+            appUpdatePhase = .failed("还有任务在跑，等它结束再更新。")
+            return
+        }
+        // 从设置页 / 菜单栏直接点「一键更新」时没有弹窗，这里把进度窗口补上。
+        presentUpdateWindowForCurrentState()
+        guard let release = updatePrompt?.release ?? latestRelease else { return }
+        let incoming = updatePrompt?.appVersion ?? appUpdateCheck.availableVersion ?? release.version
+        guard let dmgURL = release.dmgURL else {
+            appUpdatePhase = .failed("这条 Release 没挂 DMG 安装包，已打开下载页手动安装。")
+            openDownloadPage()
+            return
+        }
+        let target = AppUpdater.installTarget()
+        guard AppUpdater.canReplaceInPlace(target: target) else {
+            appUpdatePhase = .failed("\(target.deletingLastPathComponent().path) 没有写权限，已打开下载页，请手动替换。")
+            openDownloadPage()
+            return
+        }
+        appUpdatePhase = .downloading
+        Task { [weak self] in
+            let downloaded: Result<URL, Error>
+            do {
+                downloaded = .success(try await AppUpdater.download(dmgURL))
+            } catch {
+                downloaded = .failure(error)
+            }
+            guard let self else { return }
+            switch downloaded {
+            case let .failure(error):
+                self.appUpdatePhase = .failed(error.localizedDescription)
+            case let .success(dmg):
+                self.appUpdatePhase = .preparing
+                do {
+                    try AppUpdater.install(dmg: dmg, version: incoming, target: target)
+                } catch {
+                    self.appUpdatePhase = .failed(error.localizedDescription)
+                    return
+                }
+                self.append("更新包已就绪，将退出并替换为 \(incoming)。", kind: .notice)
+                // 留一点时间把「正在准备替换」画出来，再走正常退出（顺带收掉子进程）。
+                try? await Task.sleep(for: .milliseconds(700))
+                self.quit()
+            }
+        }
+    }
+
+    /// 提示里点「更新 CLI」：交给 CLI 页跑 `uv tool upgrade`，日志留在那里。
+    func updateCLIFromPrompt() {
+        dismissUpdatePrompt()
+        section = .cli
+        updateCLI()
+    }
+
+    func openCLIPageFromPrompt() {
+        dismissUpdatePrompt()
+        section = .cli
+    }
+
+    func openDownloadPage() { NSWorkspace.shared.open(AppUpdater.downloadPage) }
+
+    func openReleaseNotes() {
+        let url = updatePrompt?.release?.pageURL
+            ?? latestRelease?.pageURL
+            ?? CLIManager.latestReleasePageURL
+        NSWorkspace.shared.open(url)
+    }
+
+    /// 从设置页 / 菜单栏直接更新时补一扇窗：进度、失败原因都要有地方显示。
+    private func presentUpdateWindowForCurrentState() {
+        guard updatePrompt == nil, let release = latestRelease else { return }
+        updatePrompt = UpdatePrompt(
+            release: release,
+            appVersion: appUpdateCheck.availableVersion,
+            cliVersion: updateCheck.availableVersion
+        )
+        UpdatePromptWindowController.shared.show(model: self)
+    }
+
+    func dismissUpdatePrompt() {
+        if !appUpdatePhase.isBusy { appUpdatePhase = .idle }
+        updatePrompt = nil
+        UpdatePromptWindowController.shared.close()
+    }
+
+    /// 「跳过这个版本」：写进偏好，自动检查不再为这个版本弹窗，手动检查照旧。
+    func skipUpdateVersion() {
+        if let version = updatePrompt?.release?.version
+            ?? latestRelease?.version
+            ?? appUpdateCheck.availableVersion
+            ?? updateCheck.availableVersion {
+            defaults.set(version, forKey: Keys.skippedVersion)
+        }
+        dismissUpdatePrompt()
+    }
+
+    /// 手动检查失败：不能只留一个「好」，得给出口 —— 官网下载页永远指向最新版。
+    private func presentUpdateFailure(_ reason: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "检查更新失败"
+        alert.informativeText = "\(reason)\n\n可以直接打开官网下载页，装最新版本。"
+        alert.addButton(withTitle: "打开下载页")
+        alert.addButton(withTitle: "好")
+        if alert.runModal() == .alertFirstButtonReturn { openDownloadPage() }
+    }
+
+    /// 手动检查的「已是最新 / 查询失败」用系统弹窗：一句话的事，不值得开一扇窗。
+    private func presentUpdateNotice(_ title: String, informative: String? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        if let informative { alert.informativeText = informative }
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
+    /// 自检用：塞一份假的更新提示，不联网也能把卡片排版渲染出来核对。
+    func previewUpdatePrompt(phase: AppUpdatePhase = .idle) {
+        let release = LatestRelease(
+            version: "2.0.2",
+            dmgURL: URL(string: "https://example.com/ChatSift-2.0.2.dmg"),
+            pageURL: CLIManager.latestReleasePageURL
+        )
+        appUpdateCheck = .outdated("2.0.2")
+        updateCheck = .outdated("2.0.2")
+        latestRelease = release
+        appUpdatePhase = phase
+        updatePrompt = UpdatePrompt(release: release, appVersion: "2.0.2", cliVersion: "2.0.2")
     }
 
     /// 重新找 uv、读 uv 版本与 `uv tool list`；安装 / 卸载之后也要再调一次。
@@ -786,6 +1091,7 @@ final class AppModel: ObservableObject {
         }
         let arguments = CLIManager.arguments(for: action, source: cliSource)
         cliBuffer.removeAll()
+        cliVersionBeforeAction = cliVersion
         cliAction = action
         cliNote = nil
         appendCLI("$ " + CLIManager.commandPreview(arguments, uv: uv.path), kind: .command)
@@ -812,11 +1118,13 @@ final class AppModel: ObservableObject {
         cliBuffer.removeAll()
         if !rest.isEmpty { appendCLI(rest) }
         cliAction = nil
+        let before = cliVersionBeforeAction
+        cliVersionBeforeAction = nil
         switch (action, code) {
         case (.install, 0):
             cliNote = CLINote(level: .ok, text: "已安装 sift CLI。")
         case (.update, 0):
-            cliNote = CLINote(level: .ok, text: "已更新到最新版本。")
+            cliNote = CLINote(level: .ok, text: "uv 更新完成，正在重新读取版本…")
         case (.uninstall, 0):
             cliNote = CLINote(level: .warn, text: "已卸载 sift CLI。")
         case (_, 0):
@@ -826,9 +1134,20 @@ final class AppModel: ObservableObject {
             cliNote = CLINote(level: .fail, text: "\(action.title)失败（exit \(code)），看一眼下面的日志。")
         }
         // 装 / 卸 / 更新之后版本会变，这里再查一次是不是最新。
+        // `reload()` 只在 sift 路径变化时才重读版本，升级是原地换内容，必须显式再读一次。
         updateCheck = .idle
         reload()
         refreshCLI()
+        refreshCliVersion { [weak self] version in
+            guard let self, action == .update, code == 0 else { return }
+            if version != before {
+                self.cliNote = CLINote(level: .ok, text: "已更新到 \(version ?? "新版本")。")
+            } else {
+                // uv 说 updated 但版本没动：多半是安装来源（git / 目录）里本来就没有更新的内容。
+                let current = version ?? before ?? "未知"
+                self.cliNote = CLINote(level: .warn, text: "没有可更新的内容，仍是 \(current)。uv 只认安装来源里的版本，来源本身没更新就不会变。")
+            }
+        }
         refreshIntegrations()
     }
 

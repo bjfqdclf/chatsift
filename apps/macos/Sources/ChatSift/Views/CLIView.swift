@@ -28,10 +28,10 @@ struct CLIView: View {
         }
         .onAppear {
             model.refreshCLI()
-            if model.updateCheck == .idle { model.checkCLIUpdate() }
+            if model.updateCheck == .idle { model.checkForUpdates() }
         }
         .onChange(of: model.cliVersion) { _, _ in
-            if model.updateCheck == .idle { model.checkCLIUpdate() }
+            if model.updateCheck == .idle { model.checkForUpdates() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !model.isCLIRunning { model.refreshCLI() }
@@ -192,6 +192,12 @@ struct CLIView: View {
                 if let tool = model.toolVersion {
                     row("uv tool 记录") {
                         Text(tool).font(DS.Typo.mono).textSelection(.enabled)
+                        if model.cliVersionDiverged {
+                            Text("与 CLI 版本不一致")
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(DS.StatusColor.warn)
+                                .help("uv 记的是包版本，CLI 版本是 sift --version 报的。两者不一致通常说明装了一半（点「重新安装」），或当前选中的 sift 不是 uv 装的那一个。")
+                        }
                         Spacer(minLength: 0)
                         Text("uv tool list 里的 chatsift").font(DS.Typo.caption).foregroundStyle(.tertiary)
                     }
@@ -210,7 +216,7 @@ struct CLIView: View {
         } else {
             switch model.updateCheck {
             case .idle:
-                Button("检查更新") { model.checkCLIUpdate() }
+                Button("检查更新") { model.checkForUpdates() }
                     .buttonStyle(.pressable)
                     .help("向 GitHub 查最新 Release，需要联网")
             case .checking:
@@ -234,7 +240,7 @@ struct CLIView: View {
                     .font(DS.Typo.caption)
                     .foregroundStyle(.tertiary)
                     .help(reason)
-                Button("重试") { model.checkCLIUpdate() }
+                Button("重试") { model.checkForUpdates() }
                     .buttonStyle(.pressable)
             }
         }

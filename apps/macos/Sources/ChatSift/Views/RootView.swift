@@ -50,7 +50,10 @@ struct RootView: View {
                     }
                 }
             }
-            .task { model.presentGuideIfNeeded() }
+            .task {
+                model.presentGuideIfNeeded()
+                model.startUpdateWatcher()
+            }
 
             if model.showsGuide { GuideOverlay().transition(.opacity) }
         }

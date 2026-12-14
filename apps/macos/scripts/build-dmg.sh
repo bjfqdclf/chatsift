@@ -44,7 +44,9 @@ ChatSift $VERSION
    uv tool install git+https://github.com/bjfqdclf/chatsift
 4. 在「设置 → 接入模型」里填接口地址、API Key、模型名。
 
-本项目为 ad-hoc 签名（无开发者证书），不会自动更新。
+本项目为 ad-hoc 签名（无开发者证书），不会自动做后台静默升级；
+app 内置更新检查：发现新版会弹窗，点「一键更新」下载本页同款 DMG、
+校验版本后替换自身并自动重启（日志在 ~/Library/Logs/ChatSift/update.log）。
 EOF
 
 rm -f "$DMG"
