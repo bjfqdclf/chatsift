@@ -27,6 +27,7 @@ struct ChatSiftApp: App {
                 .frame(minWidth: 940, minHeight: 620)
         }
         .defaultSize(width: 1100, height: 740)
+        .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {

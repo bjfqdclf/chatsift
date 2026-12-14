@@ -119,7 +119,7 @@ struct RootView: View {
                     }
                     ToolbarItem(placement: .principal) {
                         Text(model.section.title)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             // principal 是按详情列居中的；往左挪半个侧边栏宽度，
                             // 让标题落在窗口正中，展开 / 拖动 / 收起都不偏。
                             .offset(x: -sidebarWidth / 2)
