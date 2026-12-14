@@ -103,6 +103,7 @@ struct RootView: View {
                 }
                 .background(Color(nsColor: .windowBackgroundColor))
                 .navigationTitle(model.section.title)
+                .removingSystemToolbarTitle()
                 .toolbar {
                     // 系统那枚切换按钮住在侧边栏标题栏里（竖线左边），位置挪不动；
                     // 这里去掉它，自己在详情标题栏左边放一枚，落在竖线右边。
@@ -394,6 +395,20 @@ private struct ActivityBadge: View {
             Text("图谱启动中")
                 .font(DS.Typo.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+
+/// 系统 `navigationTitle` 在 macOS 15+ 会作为默认标题项画在工具栏左边，
+/// 和我们居中那枚 principal 标题重复；把系统标题项去掉，只留居中标题。
+private extension View {
+    @ViewBuilder
+    func removingSystemToolbarTitle() -> some View {
+        if #available(macOS 15.0, *) {
+            toolbar(removing: .title)
+        } else {
+            self
         }
     }
 }
