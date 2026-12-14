@@ -5,6 +5,10 @@ struct MenuBarContent: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        // 最常用的入口放最上面：菜单栏常驻时点一下就能回到主窗口。
+        Button("打开主窗口") { showMainWindow(model.section) }
+        Divider()
+
         if let task = model.runningTask {
             Text("正在跑：\(task)")
         } else if model.wikiState.url != nil {
@@ -47,11 +51,6 @@ struct MenuBarContent: View {
         if model.wikiState.url != nil {
             Button("停止图谱") { model.stopWiki() }
         }
-
-        Divider()
-
-        Button("活动") { showMainWindow(.activity) }
-        Button("打开主窗口") { showMainWindow(model.section) }
 
         Divider()
 
