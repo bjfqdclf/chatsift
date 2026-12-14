@@ -8,9 +8,12 @@ struct RootView: View {
     @State private var isSidebarCompact = false
 
     /// 展开宽度，以及收起后只留图标列的宽度。
-    /// 收起宽度取「品牌图标 32 + 左右各 16」，跟展开时图标左缘落在同一列。
+    /// 收起宽度要能装下左上角那三个系统窗口按钮（最右到 x≈72），否则
+    /// 红绿灯会跨在侧边栏 / 详情的分界线上，看着像被切开。
     private static let sidebarWidth: CGFloat = 204
-    private static let compactSidebarWidth: CGFloat = 64
+    private static let compactSidebarWidth: CGFloat = 80
+    /// 收起时行内图标右移的量：让 22pt 图标框（原本从 16.5 起）落在列中线。
+    private static let compactRowLeadingInset: CGFloat = 12.5
     private static let sidebarAnimation = Animation.easeInOut(duration: 0.24)
 
     /// 系统那枚「隐藏侧边栏」按钮不接原动作：只把侧边栏收窄成图标列，
@@ -98,7 +101,7 @@ struct RootView: View {
                         .transition(.opacity)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: isSidebarCompact ? .center : .leading)
             .padding(.horizontal, DS.Space.lg)
             .padding(.vertical, DS.Space.md)
 
@@ -173,6 +176,7 @@ struct RootView: View {
                     .transition(.opacity)
             }
         }
+        .padding(.leading, isSidebarCompact ? Self.compactRowLeadingInset : 0)
         .frame(minHeight: 34)
         .contentShape(Rectangle())
         .help("\(section.title)（\(section.shortcutHint)）")
