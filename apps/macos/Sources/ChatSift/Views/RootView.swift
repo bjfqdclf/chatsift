@@ -25,14 +25,6 @@ struct RootView: View {
                 .background(Color(nsColor: .windowBackgroundColor))
                 .navigationTitle(model.section.title)
                 .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        if model.section == .dashboard {
-                            Button { model.reload() } label: {
-                                Label("刷新总览", systemImage: "arrow.clockwise")
-                            }
-                            .help("刷新总览（⌘R）")
-                        }
-                    }
                     ToolbarItem(placement: .status) {
                         HStack(spacing: DS.Space.sm) {
                             if model.isRunning {

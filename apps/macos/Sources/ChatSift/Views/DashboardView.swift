@@ -38,7 +38,21 @@ struct DashboardView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.reload()
         }
+        .task {
+            // 进入页面时 onAppear 已经刷过一次；一直停在总览页就每 60 秒补刷。
+            // 窗口在后台时跳过，切回来 didBecomeActive 会刷新。
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.autoRefreshInterval))
+                guard !Task.isCancelled else { break }
+                if NSApplication.shared.isActive {
+                    model.reload()
+                }
+            }
+        }
     }
+
+    /// 停留在总览页时自动刷新内容库的间隔。
+    static let autoRefreshInterval = 60
 
     private var cliBanner: some View {
         HStack(alignment: .top, spacing: DS.Space.md) {
