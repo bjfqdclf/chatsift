@@ -7,16 +7,22 @@ import AppKit
 /// 就比内容区的分隔线偏左，深色下看得很明显。
 ///
 /// 这里保留系统标题栏材质，只用 AppKit 把详情背景的左边缘推到侧边栏右边缘，
-/// 和内容区竖线对齐；窗口缩放、侧边栏拖动 / 折叠后系统会把它改回 202，
-/// 所以监听 frame 变化再补一次。
+/// 和内容区竖线对齐；标题栏底部那条 1pt 横线是容器图层里的独立 CALayer，
+/// 系统同样按 202 画，会对齐出 2pt「线头」，也一并推过去。窗口缩放、外观切换、
+/// 侧边栏拖动 / 折叠后系统会把它改回去，所以监听相关变化再补一次。
 @MainActor
 enum TitlebarAligner {
     private static weak var window: NSWindow?
     private static var windowTokens: [NSObjectProtocol] = []
+    private static var observations: [NSKeyValueObservation] = []
     private static weak var sidebarBackground: NSView?
     private static weak var detailBackground: NSView?
     private static var viewTokens: [NSObjectProtocol] = []
+    private static weak var separatorLayer: CALayer?
+    private static var separatorObservations: [NSKeyValueObservation] = []
     private static var isAdjusting = false
+    private static var retryWorkItem: DispatchWorkItem?
+    private static var retryAttempts = 0
 
     /// `WindowAccessor` 登记主窗口时调用。
     static func attach(to window: NSWindow) {
@@ -27,6 +33,25 @@ enum TitlebarAligner {
         detach()
         self.window = window
         align(window)
+        // 切换深色 / 浅色外观时系统会重画标题栏，把横线改回 202。
+        let alignAfterAppearanceChange: () -> Void = { [weak window] in
+            MainActor.assumeIsolated {
+                guard let window else { return }
+                align(window)
+                // 系统可能在同一次外观更新里稍晚再重画一次，下一拍补查。
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        align(window)
+                    }
+                }
+            }
+        }
+        observations.append(window.observe(\.effectiveAppearance) { _, _ in
+            alignAfterAppearanceChange()
+        })
+        observations.append(window.observe(\.appearance) { _, _ in
+            alignAfterAppearanceChange()
+        })
         let center = NotificationCenter.default
         // 缩放 / 全屏切换后系统的布局会覆盖尺寸，重新对齐。
         let names: [Notification.Name] = [
@@ -55,8 +80,16 @@ enum TitlebarAligner {
         let center = NotificationCenter.default
         windowTokens.forEach(center.removeObserver)
         windowTokens.removeAll()
+        observations.forEach { $0.invalidate() }
+        observations.removeAll()
         viewTokens.forEach(center.removeObserver)
         viewTokens.removeAll()
+        separatorObservations.forEach { $0.invalidate() }
+        separatorObservations.removeAll()
+        separatorLayer = nil
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
+        retryAttempts = 0
         sidebarBackground = nil
         detailBackground = nil
         window = nil
@@ -75,15 +108,92 @@ enum TitlebarAligner {
         let sidebarRect = superview.convert(sidebar.bounds, from: sidebar)
         // 侧边栏折叠后宽度为 0，详情标题栏从窗口最左（0）开始即可。
         let targetX = sidebarRect.width > 0.5 ? sidebarRect.maxX : max(0, sidebarRect.minX)
-        var frame = detail.frame
-        let delta = targetX - frame.minX
-        guard abs(delta) > 0.01 else { return }
+        var detailFrame = detail.frame
+        let delta = targetX - detailFrame.minX
 
         isAdjusting = true
-        defer { isAdjusting = false }
-        frame.origin.x += delta
-        frame.size.width -= delta
-        detail.frame = frame
+        if abs(delta) > 0.01 {
+            detailFrame.origin.x += delta
+            detailFrame.size.width -= delta
+            detail.frame = detailFrame
+        }
+        let found = alignSeparator(in: detail, targetX: targetX)
+        isAdjusting = false
+
+        if found {
+            retryAttempts = 0
+        } else if retryAttempts < 20 {
+            // 首次登记时标题栏和它底部的横线可能还没建出来，稍后补查。
+            retryWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak window] in
+                MainActor.assumeIsolated {
+                    guard let window, self.window === window else { return }
+                    retryAttempts += 1
+                    align(window)
+                }
+            }
+            retryWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        }
+    }
+
+    /// 详情标题栏底部横线所在的 CALayer，对齐后返回 true（没找到 / 还没建好返回 false）。
+    private static func alignSeparator(in detail: NSView, targetX: CGFloat) -> Bool {
+        var ancestor = detail.superview
+        while let view = ancestor,
+              !String(describing: type(of: view)).contains("NSTitlebarContainerView") {
+            ancestor = view.superview
+        }
+        guard let containerLayer = ancestor?.layer else { return false }
+        for layer in containerLayer.sublayers ?? [] {
+            // 只认容器图层里那条 1pt 高、有内容、没隐藏的横向分隔线。
+            guard String(describing: type(of: layer)) == "CALayer",
+                  !layer.isHidden,
+                  layer.contents != nil,
+                  layer.bounds.height > 0, layer.bounds.height <= 2,
+                  layer.bounds.width > 0.5 else { continue }
+            if separatorLayer !== layer {
+                watchSeparator(layer)
+            }
+            let containerWidth = containerLayer.bounds.width
+            let newWidth = containerWidth - targetX
+            guard newWidth > 0.5 else { return false }
+            let frame = layer.frame
+            guard abs(frame.minX - targetX) > 0.01 || abs(frame.width - newWidth) > 0.01 else { return true }
+            // 系统是分两步改 position / bounds 的，中间态不重要，统一推到
+            // 「左边缘贴侧边栏、右边缘贴窗口右缘」，重复触发也会收敛到同一结果。
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            var newFrame = frame
+            newFrame.origin.x = targetX
+            newFrame.size.width = newWidth
+            layer.frame = newFrame
+            CATransaction.commit()
+            return true
+        }
+        return false
+    }
+
+    /// 系统重画（缩放、外观切换等）会把横线改回 202；盯住图层几何变化自动补回。
+    private static func watchSeparator(_ layer: CALayer) {
+        separatorObservations.forEach { $0.invalidate() }
+        separatorObservations.removeAll()
+        separatorLayer = layer
+        let recheck: () -> Void = { [weak window] in
+            // 等系统把这一轮 position / bounds 都写完，再统一对齐。
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let window else { return }
+                    align(window)
+                }
+            }
+        }
+        for observation in [
+            layer.observe(\.position) { _, _ in recheck() },
+            layer.observe(\.bounds) { _, _ in recheck() },
+        ] {
+            separatorObservations.append(observation)
+        }
     }
 
     /// 找到标题栏里的两块背景视图（侧边栏 / 详情），并盯住它们的 frame 变化。

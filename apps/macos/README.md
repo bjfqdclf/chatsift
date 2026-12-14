@@ -105,6 +105,7 @@ CHATSIFT_GUIDE=1 .build/debug/ChatSift                            # 把新手指
 - **读操作走原生**：知识库扫描（今日笔记、最近笔记、计数）用 FileManager 直接读，启动即渲染，不等待子进程。
 - **进程生命周期**：图谱服务随页面退出而停止；退出 app 时终止所有子进程（含 agent 孙进程）。
 - **ATS**：`Info.plist` 只放开 `NSAllowsLocalNetworking`，用于加载本机图谱服务。
+- **标题栏对齐**：macOS 27 上 SwiftUI `NavigationSplitView` 的详情标题栏背景与底部横线都比侧边栏列宽少 2pt；`Support/TitlebarAligner.swift` 在登记主窗口时用 AppKit 把两块 `NSTitlebarBackgroundView` 和容器图层里的 1pt 横线一起对到侧边栏右边缘，保留系统标题栏材质，并在窗口缩放、外观切换、侧边栏拖动后自动补正。
 
 ## 目录
 

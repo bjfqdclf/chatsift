@@ -5,6 +5,8 @@ import Testing
 
 /// 只是名字里带 `TitlebarBackgroundView`，让 `TitlebarAligner` 的类名匹配能认出来。
 private final class TestTitlebarBackgroundView: NSView {}
+/// 同上，对应系统放的标题栏容器。
+private final class NSTitlebarContainerView: NSView {}
 
 @Suite("标题栏对齐")
 @MainActor
@@ -45,6 +47,42 @@ struct TitlebarAlignerTests {
         #expect(detail.frame.width == 196)
         #expect(detail.frame.maxX == 400)
         #expect(sidebar.frame.width == 204)
+    }
+
+    @Test func movesTitlebarSeparatorLayerWithDetailEdge() {
+        let window = makeWindow()
+        defer {
+            TitlebarAligner.detach()
+            window.close()
+        }
+        guard let root = window.contentView?.superview else {
+            Issue.record("窗口没有 theme frame")
+            return
+        }
+        let container = NSTitlebarContainerView(frame: root.bounds)
+        let titlebar = NSView(frame: container.bounds)
+        container.addSubview(titlebar)
+        container.wantsLayer = true
+        root.addSubview(container)
+        let separator = CALayer()
+        separator.bounds = CGRect(x: 0, y: 0, width: 198, height: 1)
+        separator.position = CGPoint(x: 202 + 99, y: -0.5)
+        separator.contents = NSImage(size: NSSize(width: 1, height: 1))
+        container.layer?.addSublayer(separator)
+        let sidebar = TestTitlebarBackgroundView(frame: NSRect(x: 0, y: 200, width: 204, height: 52))
+        let detail = TestTitlebarBackgroundView(frame: NSRect(x: 202, y: 200, width: 198, height: 52))
+        titlebar.addSubview(sidebar)
+        titlebar.addSubview(detail)
+        defer {
+            container.removeFromSuperview()
+        }
+
+        TitlebarAligner.attach(to: window)
+
+        // 竖线在 204，底部横线也得从 204 起，不能多出 2pt 线头。
+        #expect(detail.frame.minX == 204)
+        #expect(separator.frame.minX == 204)
+        #expect(separator.frame.width == 196)
     }
 
     @Test func leavesAlignedViewsAlone() {
