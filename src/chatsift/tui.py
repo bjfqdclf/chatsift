@@ -854,7 +854,10 @@ def run_compile(day_iso: str) -> None:
     try:
         result = spin(
             lambda: wiki_compile.compile_wiki(
-                date.fromisoformat(day_iso), on_stage=spinner.stage, abort=abort
+                date.fromisoformat(day_iso),
+                on_stage=spinner.stage,
+                on_progress=spinner.update,
+                abort=abort,
             ),
             label="编译中",
             spinner=spinner,
@@ -887,7 +890,10 @@ def run_digest(day_iso: str) -> str:
     try:
         result = spin(
             lambda: digest.digest(
-                date.fromisoformat(day_iso), on_stage=spinner.stage, abort=abort
+                date.fromisoformat(day_iso),
+                on_stage=spinner.stage,
+                on_progress=spinner.update,
+                abort=abort,
             ),
             label="合并中",
             spinner=spinner,

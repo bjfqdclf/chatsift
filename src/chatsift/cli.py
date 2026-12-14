@@ -342,12 +342,15 @@ def cmd_summarize(args: argparse.Namespace) -> None:
 
 
 def _run_staged(run, *, label: str, quiet: bool):
-    """在转圈里跑 ``run(on_stage)``；``quiet`` 时直接跑，不产生任何额外输出。"""
+    """在转圈里跑 ``run(on_stage, on_progress)``；``quiet`` 时直接跑，不产生任何额外输出。
+
+    ``on_progress`` 喂的是流式已收字数，非终端（桌面端日志面板）也会按秒打进度行。
+    """
     if quiet:
-        return run(None)
+        return run(None, None)
     spinner = Spinner()
     try:
-        return spin(lambda: run(spinner.stage), label=label, spinner=spinner)
+        return spin(lambda: run(spinner.stage, spinner.update), label=label, spinner=spinner)
     finally:
         spinner.done()
 
@@ -357,13 +360,14 @@ def cmd_digest(args: argparse.Namespace) -> None:
     target = date.fromisoformat(args.date)
     try:
         result = _run_staged(
-            lambda stage: digest.digest(
+            lambda stage, progress: digest.digest(
                 target,
                 force=args.force,
                 dry_run=args.dry_run,
                 model=args.model,
                 timeout=args.timeout,
                 on_stage=stage,
+                on_progress=progress,
             ),
             label="合并中",
             quiet=args.json or args.dry_run,
@@ -408,13 +412,14 @@ def cmd_compile(args: argparse.Namespace) -> None:
     target = date.fromisoformat(args.date)
     try:
         result = _run_staged(
-            lambda stage: wiki_compile.compile_wiki(
+            lambda stage, progress: wiki_compile.compile_wiki(
                 target,
                 force=args.force,
                 dry_run=args.dry_run,
                 model=args.model,
                 timeout=args.timeout,
                 on_stage=stage,
+                on_progress=progress,
             ),
             label="编译中",
             quiet=args.json or args.dry_run,
@@ -520,12 +525,13 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
     if not args.skip_digest:
         try:
             summary = _run_staged(
-                lambda stage: digest.digest(
+                lambda stage, progress: digest.digest(
                     target,
                     force=args.force,
                     model=args.model,
                     timeout=args.timeout,
                     on_stage=stage,
+                    on_progress=progress,
                 ),
                 label="合并中",
                 quiet=args.json,
@@ -548,12 +554,13 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
     if not args.skip_compile:
         try:
             compiled = _run_staged(
-                lambda stage: wiki_compile.compile_wiki(
+                lambda stage, progress: wiki_compile.compile_wiki(
                     target,
                     force=args.force,
                     model=args.model,
                     timeout=args.timeout,
                     on_stage=stage,
+                    on_progress=progress,
                 ),
                 label="编译中",
                 quiet=args.json,
@@ -1000,7 +1007,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_digest.add_argument("--dry-run", action="store_true", help="只打印提示词，不调模型、不写盘")
     p_digest.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
     p_digest.add_argument(
-        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
     )
     p_digest.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_digest.set_defaults(func=cmd_digest)
@@ -1018,7 +1025,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("--dry-run", action="store_true", help="只打印提示词，不调模型、不写盘")
     p_compile.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
     p_compile.add_argument(
-        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
     )
     p_compile.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_compile.set_defaults(func=cmd_compile)
@@ -1033,7 +1040,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--dry-run", action="store_true", help="只列计划，不调模型、不写盘")
     p_ingest.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
     p_ingest.add_argument(
-        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
     )
     p_ingest.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_ingest.set_defaults(func=cmd_ingest)
@@ -1050,7 +1057,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipeline.add_argument("--skip-compile", action="store_true", help="只汇总，不编译")
     p_pipeline.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
     p_pipeline.add_argument(
-        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数，默认 300"
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
     )
     p_pipeline.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_pipeline.set_defaults(func=cmd_pipeline)

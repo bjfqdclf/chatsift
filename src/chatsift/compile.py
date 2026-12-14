@@ -415,13 +415,14 @@ def compile_wiki(
     model: str | None = None,
     timeout: float = api.DEFAULT_CHAT_TIMEOUT,
     on_stage: StageFn | None = None,
+    on_progress: api.ProgressFn | None = None,
     abort: Event | None = None,
 ) -> CompileResult:
     """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。
 
     ``on_stage(text)`` 报告阶段变化（读条目、调模型、写盘、完成），
-    交给交互界面打日志；``abort`` 被置位时说明用户在界面上中断了，
-    模型返回后直接放弃，不写盘。
+    交给交互界面打日志；``on_progress(正文, 思考)`` 把流式已收字数报给进度条；
+    ``abort`` 被置位时说明用户在界面上中断了，模型返回后直接放弃，不写盘。
     """
     markdown = _source_markdown(target)
     summary = parse_summary(markdown, raw_path=str(wiki_summary_path(target)))
@@ -464,6 +465,7 @@ def compile_wiki(
             model=model,
             timeout=timeout,
             json_mode=True,
+            on_progress=on_progress,
         )
     except api.ApiError as exc:
         raise CompileError(f"调用大模型失败：{exc}") from exc

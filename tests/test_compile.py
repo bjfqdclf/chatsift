@@ -442,3 +442,23 @@ def test_catalog_prefers_newer_pages_on_ties(monkeypatch):
 
     assert "concepts/p001.md" in text
     assert "concepts/p000.md" not in text
+
+
+def test_compile_forwards_progress_callback(vault, monkeypatch):
+    """编译要把流式进度回调透给 api.chat，界面才能显示思考 / 正文进度。"""
+    seen = {}
+
+    def fake_chat(*args, **kwargs):
+        seen.update(kwargs)
+        return _output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    from datetime import date
+
+    def progress(content: int, thinking: int) -> None:
+        pass
+
+    wiki_compile.compile_wiki(date(2026, 11, 30), on_progress=progress)
+
+    assert seen.get("on_progress") is progress

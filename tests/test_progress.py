@@ -120,3 +120,36 @@ def test_notify_skips_when_no_listener():
     from chatsift.progress import notify
 
     notify(None, "没人听")  # 不应抛错
+
+
+def test_tick_in_pipe_reprints_after_interval():
+    """管道 / 桌面端日志面板也要看得见进度，不能只打一行就不再动。"""
+    out = _Pipe()
+    spinner = Spinner(stream=out, print_every=0.0)
+    spinner.update(10, 5)
+    spinner.tick(1.0)
+    spinner.tick(2.0)
+
+    text = _plain(out.getvalue())
+    assert text.count("正文") == 2
+    assert "思考 5 字" in text
+    assert "正文 10 字" in text
+
+
+def test_tick_in_tty_shows_thinking_and_content():
+    out = _Tty()
+    spinner = Spinner(stream=out)
+    spinner.update(1200, 3400)
+    spinner.tick(42.0)
+
+    text = _plain(out.getvalue())
+    assert "思考 3.4k 字" in text
+    assert "正文 1.2k 字" in text
+    assert "42s" in text
+
+
+def test_update_does_not_print_by_itself():
+    out = _Tty()
+    spinner = Spinner(stream=out)
+    spinner.update(100, 200)
+    assert out.getvalue() == ""

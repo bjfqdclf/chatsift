@@ -356,3 +356,181 @@ def test_chat_rejects_empty_choices(monkeypatch):
 def test_chat_requires_messages():
     with pytest.raises(api.ApiError, match="messages"):
         api.chat([], base_url="https://x/v1", api_key="k", model="m")
+
+
+# ---------------------------------------------------------------------------
+# chat()：流式读取（避免推理模型「整段生成压在单次读等待」导致超时）
+# ---------------------------------------------------------------------------
+
+
+class _StreamResponse:
+    """按行吐 SSE 的假响应；真正的 urlopen 返回对象也是可迭代的。"""
+
+    def __init__(self, lines: list[bytes]):
+        self._lines = lines
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _sse(lines: list[dict | str]) -> _StreamResponse:
+    out: list[bytes] = []
+    for item in lines:
+        data = item if isinstance(item, str) else json.dumps(item)
+        out.append(f"data: {data}\n".encode())
+        out.append(b"\n")
+    return _StreamResponse(out)
+
+
+def _delta(content: str = "", reasoning: str | None = None) -> dict:
+    delta: dict = {"content": content}
+    if reasoning is not None:
+        delta["reasoning_content"] = reasoning
+    return {"choices": [{"delta": delta}]}
+
+
+def test_chat_streams_sse_deltas(monkeypatch):
+    seen = {}
+
+    def opener(request, timeout=None):
+        seen["body"] = json.loads(request.data)
+        seen["accept"] = request.get_header("Accept")
+        return _sse(
+            [
+                _delta(reasoning="先想一下"),
+                _delta("你"),
+                _delta("好"),
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"total_tokens": 12}},
+                "[DONE]",
+            ]
+        )
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    text = api.chat(
+        [{"role": "user", "content": "hi"}],
+        base_url="https://x/v1",
+        api_key="sk-test",
+        model="m",
+    )
+
+    assert text == "你好"
+    assert seen["body"]["stream"] is True
+    assert seen["accept"] == "text/event-stream"
+
+
+def test_chat_stream_joins_content_parts(monkeypatch):
+    payload = {"choices": [{"delta": {"content": [{"type": "text", "text": "a"}, {"text": "b"}]}}]}
+    monkeypatch.setattr(api.urllib.request, "urlopen", lambda request, timeout=None: _sse([payload]))
+
+    text = api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+    assert text == "ab"
+
+
+def test_chat_stream_reports_error_frame(monkeypatch):
+    frame = {"error": {"message": "rate limited", "code": "429"}}
+    monkeypatch.setattr(api.urllib.request, "urlopen", lambda request, timeout=None: _sse([frame]))
+
+    with pytest.raises(api.ApiError, match="rate limited"):
+        api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+
+def test_chat_stream_reasoning_only_raises(monkeypatch):
+    monkeypatch.setattr(
+        api.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _sse([_delta(reasoning="想了很久"), "[DONE]"]),
+    )
+
+    with pytest.raises(api.ApiError, match="reasoning_content"):
+        api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+
+def test_chat_stream_reports_empty_body(monkeypatch):
+    monkeypatch.setattr(api.urllib.request, "urlopen", lambda request, timeout=None: _sse(["[DONE]"]))
+
+    with pytest.raises(api.ApiError, match="空内容"):
+        api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+
+def test_chat_stream_skips_event_and_comment_lines(monkeypatch):
+    lines = [
+        b": keep-alive\n",
+        b"event: message\n",
+        b'data: {"choices": [{"delta": {"content": "ok"}}]}\n',
+        b"data: [DONE]\n",
+    ]
+    monkeypatch.setattr(
+        api.urllib.request, "urlopen", lambda request, timeout=None: _StreamResponse(lines)
+    )
+
+    text = api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+    assert text == "ok"
+
+
+def test_chat_falls_back_to_plain_json_when_stream_rejected(monkeypatch):
+    bodies = []
+
+    def opener(request, timeout=None):
+        body = json.loads(request.data)
+        bodies.append(body)
+        if body.get("stream"):
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":"Unsupported parameter: stream"}'),
+            )
+        return _Response(json.dumps({"choices": [{"message": {"content": "pong"}}]}).encode())
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    text = api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+    assert text == "pong"
+    assert [body["stream"] for body in bodies] == [True, False]
+
+
+def test_chat_stream_timeout_mentions_stall(monkeypatch):
+    def opener(request, timeout=None):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    with pytest.raises(api.ApiError, match="没收到新数据"):
+        api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+
+def test_chat_reports_stream_progress(monkeypatch):
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        api.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _sse(
+            [
+                _delta(reasoning="abc"),
+                _delta("你"),
+                _delta("好"),
+                "[DONE]",
+            ]
+        ),
+    )
+
+    api.chat(
+        [{"role": "user", "content": "hi"}],
+        base_url="https://x/v1",
+        api_key="k",
+        model="m",
+        on_progress=lambda content, thinking: seen.append((content, thinking)),
+    )
+
+    # 先来思考帧，再来正文；正文按字符累加，思考保持累计值
+    assert seen == [(0, 3), (1, 3), (2, 3)]

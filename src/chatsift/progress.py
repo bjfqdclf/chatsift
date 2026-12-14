@@ -24,6 +24,12 @@ T = TypeVar("T")
 StageFn = Callable[[str], None]
 
 
+def _short(count: int) -> str:
+    """字数缩写：1200 → 1.2k，免得进度行太长。"""
+    return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
+
+
+
 def notify(on_stage: StageFn | None, message: str) -> None:
     """把阶段变化报给界面；没人监听就静默。"""
     if on_stage:
@@ -35,16 +41,25 @@ class Spinner:
 
     ``stage()`` 打一条会被保留的日志；``tick()`` 原地刷新「生成中…」那一行。
     两个方法可能来自不同线程（见 ``spin``），所以写操作加锁。
+
+    ``update()`` 用来喂流式进度（已收多少正文 / 思考字符）：调用方在收数据的
+    线程里调，``tick()`` 在主线程里渲染。非终端（管道、桌面端日志面板）不能
+    原地刷新，改成每隔 ``print_every`` 秒打一行新的，至少让人看见在动。
     """
 
-    def __init__(self, stream=None, enabled: bool | None = None) -> None:
+    def __init__(self, stream=None, enabled: bool | None = None, print_every: float = 5.0) -> None:
         self.stream = stream or sys.stdout
         if enabled is None:
             enabled = getattr(self.stream, "isatty", lambda: False)()
         self.enabled = enabled
+        self.print_every = print_every
         self._frame = 0
         self._active = False
         self._lock = threading.Lock()
+        self._content = 0
+        self._thinking = 0
+        self._streaming = False
+        self._last_print = 0.0
         self.started = time.monotonic()
 
     def _write(self, text: str) -> None:
@@ -60,29 +75,53 @@ class Spinner:
         """打一条终态日志，并清掉正在转圈的行。"""
         with self._lock:
             self._clear()
+            self._last_print = time.monotonic()
             self._write(f"{style.info(message, stream=self.stream)}\n")
+
+    def update(self, content_chars: int, thinking_chars: int = 0) -> None:
+        """记下流式已收到的字数；渲染交给 ``tick()``。"""
+        with self._lock:
+            self._content = content_chars
+            self._thinking = thinking_chars
+            self._streaming = True
+
+    def _detail(self, chars: int | None, streaming: bool, content: int, thinking: int) -> str:
+        """进度细节：显式 chars 沿用旧文案，流式则分别报思考与正文。"""
+        if chars is not None:
+            return f" · 已收到 {chars:,} 字符"
+        if not streaming:
+            return ""
+        parts = []
+        if thinking:
+            parts.append(f"思考 {_short(thinking)} 字")
+        parts.append(f"正文 {_short(content)} 字")
+        return " · " + " · ".join(parts)
 
     def tick(self, elapsed: float, chars: int | None = None, label: str = "生成中") -> None:
         """刷新转圈行。
 
-        ``chars`` 为空时只显示耗时（用于没有流式输出的调用）。
-        非终端环境只打一次起始提示。
+        ``chars`` 为空时只显示耗时；``update()`` 喂过流式进度后会带上字数。
+        非终端环境只按 ``print_every`` 打几行，避免刷屏。
         """
         with self._lock:
+            content = self._content
+            thinking = self._thinking
+            detail = self._detail(chars, self._streaming, content, thinking)
+
             if not self.enabled:
-                if not self._active:
-                    line = style.dim(
-                        f"  {label}…（完成后一次性输出）", stream=self.stream
-                    )
-                    self._write(f"{line}\n")
-                    self._active = True
+                now = time.monotonic()
+                if self._active and now - self._last_print < self.print_every:
+                    return
+                suffix = detail or "（完成后一次性输出）"
+                line = style.dim(f"  {label}… {elapsed:.0f}s{suffix}", stream=self.stream)
+                self._write(f"{line}\n")
+                self._active = True
+                self._last_print = now
                 return
 
             frame = FRAMES[self._frame % len(FRAMES)]
             self._frame += 1
-            line = f"  {frame} {label}… {elapsed:.0f}s"
-            if chars is not None:
-                line += f" · 已收到 {chars:,} 字符"
+            line = f"  {frame} {label}… {elapsed:.0f}s{detail}"
             self._write(f"\r\033[K{style.info(line, stream=self.stream)}")
             self._active = True
 

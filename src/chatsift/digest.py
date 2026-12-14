@@ -284,13 +284,14 @@ def digest(
     model: str | None = None,
     timeout: float = api.DEFAULT_CHAT_TIMEOUT,
     on_stage: StageFn | None = None,
+    on_progress: api.ProgressFn | None = None,
     abort: Event | None = None,
 ) -> DigestResult:
     """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。
 
     ``on_stage(text)`` 报告阶段变化（读素材、调模型、写盘、完成），
-    交给交互界面打日志；``abort`` 被置位时说明用户在界面上中断了，
-    模型返回后直接放弃，不写盘。
+    交给交互界面打日志；``on_progress(正文, 思考)`` 把流式已收字数报给进度条；
+    ``abort`` 被置位时说明用户在界面上中断了，模型返回后直接放弃，不写盘。
     """
     notes = source_notes(target)
     if not notes:
@@ -330,6 +331,7 @@ def digest(
             [{"role": "user", "content": prompt}],
             model=model,
             timeout=timeout,
+            on_progress=on_progress,
         )
     except api.ApiError as exc:
         raise DigestError(f"调用大模型失败：{exc}") from exc

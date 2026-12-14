@@ -14,10 +14,14 @@ import os
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 from chatsift.config import API_BASE_URL_ENV, API_KEY_ENV, API_MODEL_ENV
 
 DEFAULT_TIMEOUT = 20.0
+
+#: 流式进度回调：``(已收正文字符数, 已收思考字符数)``。
+ProgressFn = Callable[[int, int], None]
 
 
 class ApiError(Exception):
@@ -249,6 +253,114 @@ def _extract_content(payload: object) -> str:
     raise ApiError("模型返回了空内容")
 
 
+def _iter_lines(response):
+    """逐行读响应体；只实现了 ``read()`` 的假响应（测试用）退化成一次读完。"""
+    if hasattr(response, "__iter__"):
+        yield from response
+        return
+    yield from response.read().splitlines()
+
+
+def _delta_text(delta: object, key: str) -> str:
+    """从流式 ``delta[key]`` 取正文；兼容 content 为 text 片段数组的情况。"""
+    if not isinstance(delta, dict):
+        return ""
+    value = delta.get(key)
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(
+            item.get("text", "")
+            for item in value
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        )
+    return ""
+
+
+def _sse_error(payload: object) -> ApiError | None:
+    """流里夹带的错误帧，例如 ``data: {"error": {...}}``。"""
+    if isinstance(payload, dict) and payload.get("error"):
+        return ApiError(f"接口返回错误：{payload['error']}")
+    return None
+
+
+def _read_completion(response, url: str, on_progress: ProgressFn | None = None) -> str:  # noqa: ARG001
+    """读一次对话响应，返回正文。
+
+    默认按 SSE 流式读：边收边拼，服务端一直有数据回来，就不会出现「整段生成
+    时间都压在单次读等待上」的超时。少数服务端不认 ``stream``、直接回一个完整
+    JSON，这种也照收（攒完整体再解析）。
+
+    ``on_progress(正文, 思考)`` 每收到一帧报一次已收字数，给界面显示进度用。
+    """
+    streamed = False
+    parts: list[str] = []
+    reasoning: list[str] = []
+    plain: list[str] = []
+    content_chars = 0
+    thinking_chars = 0
+
+    for raw in _iter_lines(response):
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        line = line.strip()
+        if not line:
+            continue
+
+        if not line.startswith(("data:", "event:", ":")):
+            if streamed:
+                continue  # 流里的 event 名 / 注释行，忽略
+            plain.append(line)  # 不是 SSE：先攒着，循环结束后整体按 JSON 解析
+            continue
+
+        if line.startswith(("event:", ":")):
+            continue
+
+        streamed = True
+        data = line[len("data:") :].strip()
+        if data == "[DONE]":
+            break
+        if not data:
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+
+        error = _sse_error(payload)
+        if error:
+            raise error
+
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        if not isinstance(choices, list) or not choices:
+            continue
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        delta = first.get("delta")
+        piece = _delta_text(delta, "content")
+        thought = _delta_text(delta, "reasoning_content")
+        if not delta:
+            # 少数服务端只在最后一帧给完整 message
+            piece = _delta_text(first.get("message"), "content")
+        if piece:
+            parts.append(piece)
+            content_chars += len(piece)
+        if thought:
+            reasoning.append(thought)
+            thinking_chars += len(thought)
+        if (piece or thought) and on_progress:
+            on_progress(content_chars, thinking_chars)
+        # finish_reason 之后可能还有带 usage 的一帧，不提前 break
+
+    if not streamed:
+        return _extract_content(_parse_json("\n".join(plain).encode("utf-8")))
+
+    content = "".join(parts).strip()
+    if content:
+        return content
+    if "".join(reasoning).strip():
+        raise ApiError("模型只返回了 reasoning_content，没有正文；换一个非推理模型或关闭思考模式")
+    raise ApiError("模型返回了空内容")
+
+
 def chat(
     messages: list[dict],
     *,
@@ -259,11 +371,18 @@ def chat(
     max_tokens: int | None = None,
     json_mode: bool = False,
     timeout: float = DEFAULT_CHAT_TIMEOUT,
+    on_progress: ProgressFn | None = None,
 ) -> str:
     """调用 OpenAI 兼容的对话接口，返回助手正文。
 
     配置项缺省从 ``current()`` 读取（即 ``sift model`` 保存的那三项）。
     出错统一抛 ``ApiError``，信息里不会带出 Key。
+    ``on_progress(正文, 思考)`` 可选，流式收帧时报已收字数，供界面显示进度。
+
+    请求默认走流式（``stream: true``）：``timeout`` 因此变成本意上的「多久没
+    收到新数据算卡死」，而不是整段生成的总额度。推理模型一次要想三五分钟时，
+    非流式会把整段时间压在单次读等待里，到点必超时。服务端不认 ``stream`` 时
+    自动退回非流式（旧的整段 JSON）重试一次。
     """
     info = current()
     base = _base_or_error(base_url or info["base_url"])
@@ -281,24 +400,43 @@ def chat(
         "model": chosen,
         "messages": messages,
         "temperature": temperature,
+        "stream": True,
     }
     if max_tokens:
         body["max_tokens"] = max_tokens
     if json_mode:
         body["response_format"] = {"type": "json_object"}
 
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    payload = _parse_json(_read(request, timeout=timeout, url=url))
-    return _extract_content(payload)
+    stream = True
+    while True:
+        body["stream"] = stream
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream" if stream else "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return _read_completion(response, url, on_progress)
+        except urllib.error.HTTPError as exc:
+            error = _http_error(url, exc)
+        except urllib.error.URLError as exc:
+            raise ApiError(f"连不上 {url}：{exc.reason}") from exc
+        except TimeoutError as exc:
+            raise ApiError(f"请求 {url} 超时（{timeout:.0f} 秒没收到新数据）") from exc
+        except ValueError as exc:
+            raise ApiError(f"接口地址无效：{url}") from exc
+
+        # 服务端不认 stream 参数：退回非流式再来一次
+        if stream and error.status in (400, 422) and "stream" in str(error).lower():
+            stream = False
+            continue
+        raise error
 
 
 def test_connection(
