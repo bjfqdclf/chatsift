@@ -2,7 +2,6 @@ import SwiftUI
 
 struct MenuBarContent: View {
     @EnvironmentObject private var model: AppModel
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         // 最常用的入口放最上面：菜单栏常驻时点一下就能回到主窗口。
@@ -72,8 +71,8 @@ struct MenuBarContent: View {
     }
 
     private func showMainWindow(_ section: AppSection? = nil) {
-        openWindow(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
         if let section { model.section = section }
+        // 走同一套：窗口被关掉时能重建，只是隐藏时能直接拿到前台。
+        WindowReopener.reopenMain()
     }
 }

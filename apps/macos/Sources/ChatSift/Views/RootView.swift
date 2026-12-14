@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         ZStack {
@@ -51,12 +52,16 @@ struct RootView: View {
                 }
             }
             .task {
+                // 把 openWindow 交给 WindowReopener：窗口关掉后点 Dock 图标要靠它重建。
+                WindowReopener.openMain = { openWindow(id: "main") }
                 model.presentGuideIfNeeded()
                 model.startUpdateWatcher()
             }
 
             if model.showsGuide { GuideOverlay().transition(.opacity) }
         }
+        // 登记当前窗口，关掉之后点 Dock 图标才知道该不该重建。
+        .background(WindowAccessor())
     }
 
     private var sidebar: some View {

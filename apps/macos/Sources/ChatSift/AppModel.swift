@@ -1367,6 +1367,12 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
+    /// 切页并确保窗口在眼前：窗口关掉时菜单命令（⌘1…⌘7、⌘,）也要能把它叫回来。
+    func openSection(_ section: AppSection) {
+        self.section = section
+        WindowReopener.reopenMain()
+    }
+
     // MARK: - 图谱服务
 
     func clearWikiLogs() { wikiLogs.removeAll() }

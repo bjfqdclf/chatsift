@@ -3,6 +3,8 @@ import SwiftUI
 @main
 struct ChatSiftApp: App {
     @StateObject private var model = AppModel()
+    /// 窗口关掉 / 隐藏后点 Dock 图标能回来，见 WindowReopener。
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     init() {
         if SelfCheck.runIfRequested() { exit(0) }
@@ -31,7 +33,7 @@ struct ChatSiftApp: App {
                 Button("检查更新…") { model.checkForUpdates(manual: true) }
             }
             CommandGroup(replacing: .appSettings) {
-                Button("设置…") { model.section = .settings }
+                Button("设置…") { model.openSection(.settings) }
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .help) {
@@ -39,19 +41,19 @@ struct ChatSiftApp: App {
                     .keyboardShortcut("?", modifiers: .command)
             }
             CommandMenu("视图") {
-                Button("总览") { model.section = .dashboard }
+                Button("总览") { model.openSection(.dashboard) }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("总结") { model.section = .summarize }
+                Button("总结") { model.openSection(.summarize) }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("活动") { model.section = .activity }
+                Button("活动") { model.openSection(.activity) }
                     .keyboardShortcut("3", modifiers: .command)
-                Button("图谱") { model.section = .graph }
+                Button("图谱") { model.openSection(.graph) }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("体检") { model.section = .doctor }
+                Button("体检") { model.openSection(.doctor) }
                     .keyboardShortcut("5", modifiers: .command)
-                Button("CLI") { model.section = .cli }
+                Button("CLI") { model.openSection(.cli) }
                     .keyboardShortcut("6", modifiers: .command)
-                Button("集成") { model.section = .integrations }
+                Button("集成") { model.openSection(.integrations) }
                     .keyboardShortcut("7", modifiers: .command)
                 Divider()
                 Button("刷新总览") { model.reload() }
