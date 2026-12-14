@@ -4,22 +4,57 @@ struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.openWindow) private var openWindow
 
-    /// 侧边栏收起后不整块消失：宽度收到图标列，图标留在原位，只有文字淡出。
-    /// 这个状态只由标题栏那枚按钮控制；拖动分隔条只调宽度，不会把布局切成
-    /// 图标列，避免「拖窄了却回不到文字布局」。
+    /// 侧边栏两态：图标 + 标题，或只剩图标。
+    /// 标题栏那枚按钮和拖动分隔条都能切换——拖动时宽度跨过
+    /// `expandedMinSidebarWidth` 就收文字，拉回来再把文字放出来。
     @State private var isSidebarCompact = false
 
     /// 侧边栏当前实际宽度（用户可以把分隔条拖宽 / 拖窄），标题靠它补偿到窗口正中。
     @State private var sidebarWidth: CGFloat = Self.defaultSidebarWidth
 
-    /// 展开宽度，以及收起后只留图标列的宽度。
-    /// 收起宽度要能装下左上角那三个系统窗口按钮（最右到 x≈72），否则
+    /// 按钮联动动画进行中：期间只跟踪宽度，不让回传的宽度再改一次状态。
+    @State private var isTogglingSidebar = false
+    /// 松手后收拢到图标列宽度的延时任务（拖动结束后才跑）。
+    @State private var snapWorkItem: DispatchWorkItem?
+
+    /// 展开宽度、图标列宽度、图标 + 标题的最小宽度。
+    /// 图标列宽度要能装下左上角那三个系统窗口按钮（最右到 x≈72），否则
     /// 红绿灯会跨在侧边栏 / 详情的分界线上，看着像被切开。
     private static let defaultSidebarWidth: CGFloat = 204
     private static let compactSidebarWidth: CGFloat = 80
-    /// 收起时行内图标右移的量：让 22pt 图标框（原本从 16.5 起）落在列中线。
-    private static let compactRowLeadingInset: CGFloat = 12.5
-    private static let sidebarAnimation = Animation.easeInOut(duration: 0.24)
+    /// 窄于这个宽度就只能放图标：文字不再挤进去，而是淡出收回。
+    /// 也就是「图标 + 标题」这一态的最小宽度。
+    private static let expandedMinSidebarWidth: CGFloat = 176
+    /// 拉宽过这条线才把文字放回来，和收起的阈值留一点回差，免得在边界上来回抖。
+    private static let expandSidebarBackWidth: CGFloat = 184
+    private static let sidebarMaxWidth: CGFloat = 260
+    /// 两态互切时的弹性动画：文字淡出 / 淡入、图标位置微调都跟着它走。
+    private static let sidebarAnimation = Animation.spring(response: 0.32, dampingFraction: 0.76)
+
+    /// 收起时行内图标要落在列中线，随实际宽度算（80 宽时是 12.5）。
+    private var compactRowLeadingInset: CGFloat {
+        max(0, sidebarWidth / 2 - 27.5)
+    }
+
+    /// 拖动结束后如果已经切到图标列，就把宽度收到图标列的最小宽度。
+    /// 拖动时分隔条可能停在内容的最小宽度上（比如 111），松手后补一段弹性
+    /// 动画落到 80，才不会留一条比图标列宽的「半拉子」图标栏。
+    /// 用延时任务而不是监听 mouseUp：分隔条拖动是系统自己的循环，本地事件
+    /// 监听看不到那次松手，但主队列上的任务会等循环退出后才执行。
+    private func scheduleSnapAfterDrag() {
+        snapWorkItem?.cancel()
+        let item = DispatchWorkItem {
+            guard !isTogglingSidebar else { return }
+            guard isSidebarCompact, sidebarWidth > Self.compactSidebarWidth + 2 else { return }
+            isTogglingSidebar = true
+            SidebarSplit.animate(to: Self.compactSidebarWidth) { _ in
+            } completion: { _ in
+                isTogglingSidebar = false
+            }
+        }
+        snapWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+    }
 
     /// 系统那枚「隐藏侧边栏」按钮 / 菜单项不接原动作：整列消失会丢掉图标列。
     /// 这里恒读全宽、写入一律忽略——拖动分隔条到底时系统也会试着写
@@ -32,7 +67,17 @@ struct RootView: View {
     }
 
     private func toggleSidebar() {
-        withAnimation(Self.sidebarAnimation) { isSidebarCompact.toggle() }
+        let targetWidth = isSidebarCompact ? Self.defaultSidebarWidth : Self.compactSidebarWidth
+        isTogglingSidebar = true
+        // 宽度是一步步推的：每推一步都让状态跟着当前宽度走，
+        // 这样「文字什么时候出现 / 消失」和分隔条位置始终对得上。
+        SidebarSplit.animate(to: targetWidth) { width in
+            let shouldCompact = width < Self.expandedMinSidebarWidth
+            guard shouldCompact != isSidebarCompact else { return }
+            withAnimation(Self.sidebarAnimation) { isSidebarCompact = shouldCompact }
+        } completion: { _ in
+            isTogglingSidebar = false
+        }
     }
 
     var body: some View {
@@ -40,10 +85,13 @@ struct RootView: View {
             NavigationSplitView(columnVisibility: sidebarVisibility) {
                 sidebar
                     .toolbar(removing: .sidebarToggle)
+                    // 三档都给足：min 是图标列宽度，max 允许往宽了拖；
+                    // ideal 固定 204，不让状态切换顺手把列宽改掉——宽度只由
+                    // 拖动和按钮的动画去推，否则会跟动画抢位置。
                     .navigationSplitViewColumnWidth(
-                        min: isSidebarCompact ? Self.compactSidebarWidth : Self.defaultSidebarWidth,
-                        ideal: isSidebarCompact ? Self.compactSidebarWidth : Self.defaultSidebarWidth,
-                        max: isSidebarCompact ? Self.compactSidebarWidth : 250
+                        min: Self.compactSidebarWidth,
+                        ideal: Self.defaultSidebarWidth,
+                        max: Self.sidebarMaxWidth
                     )
             } detail: {
                 Group {
@@ -76,9 +124,9 @@ struct RootView: View {
                     ToolbarItem(placement: .principal) {
                         Text(model.section.title)
                             .font(.system(size: 13, weight: .semibold))
-                            // principal 是按详情列居中的；补一个侧边栏宽度的尾padding，
+                            // principal 是按详情列居中的；往左挪半个侧边栏宽度，
                             // 让标题落在窗口正中，展开 / 拖动 / 收起都不偏。
-                            .padding(.trailing, sidebarWidth)
+                            .offset(x: -sidebarWidth / 2)
                     }
                     ToolbarItem(placement: .status) {
                         HStack(spacing: DS.Space.sm) {
@@ -110,8 +158,16 @@ struct RootView: View {
         // 登记当前窗口，关掉之后点 Dock 图标才知道该不该重建。
         .background(WindowAccessor())
         .onPreferenceChange(SidebarWidthKey.self) { width in
-            guard width > 1, abs(width - sidebarWidth) > 0.5 else { return }
-            sidebarWidth = width
+            guard width > 1 else { return }
+            if abs(width - sidebarWidth) > 0.5 { sidebarWidth = width }
+            guard !isTogglingSidebar else { return }
+            // 拖窄到放不下标题就只剩图标；再拉宽过回差线才把标题放回来。
+            if isSidebarCompact, width >= Self.expandSidebarBackWidth {
+                withAnimation(Self.sidebarAnimation) { isSidebarCompact = false }
+            } else if !isSidebarCompact, width < Self.expandedMinSidebarWidth {
+                withAnimation(Self.sidebarAnimation) { isSidebarCompact = true }
+                scheduleSnapAfterDrag()
+            }
         }
     }
 
@@ -206,7 +262,7 @@ struct RootView: View {
                     .transition(.opacity)
             }
         }
-        .padding(.leading, isSidebarCompact ? Self.compactRowLeadingInset : 0)
+        .padding(.leading, isSidebarCompact ? compactRowLeadingInset : 0)
         .frame(minHeight: 34)
         .contentShape(Rectangle())
         .help("\(section.title)（\(section.shortcutHint)）")
