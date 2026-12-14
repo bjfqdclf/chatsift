@@ -5,6 +5,8 @@ struct RootView: View {
     @Environment(\.openWindow) private var openWindow
 
     /// 侧边栏收起后不整块消失：宽度收到图标列，图标留在原位，只有文字淡出。
+    /// 这个状态只由标题栏那枚按钮控制；拖动分隔条只调宽度，不会把布局切成
+    /// 图标列，避免「拖窄了却回不到文字布局」。
     @State private var isSidebarCompact = false
 
     /// 侧边栏当前实际宽度（用户可以把分隔条拖宽 / 拖窄），标题靠它补偿到窗口正中。
@@ -19,15 +21,13 @@ struct RootView: View {
     private static let compactRowLeadingInset: CGFloat = 12.5
     private static let sidebarAnimation = Animation.easeInOut(duration: 0.24)
 
-    /// 系统那枚「隐藏侧边栏」按钮不接原动作：只把侧边栏收窄成图标列，
-    /// 不让整列消失（所以读回来的永远是全宽状态）。
+    /// 系统那枚「隐藏侧边栏」按钮 / 菜单项不接原动作：整列消失会丢掉图标列。
+    /// 这里恒读全宽、写入一律忽略——拖动分隔条到底时系统也会试着写
+    /// `.detailOnly`，忽略掉才能让拖动只改宽度，不会突然把布局切走。
     private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: { .all },
-            set: { newValue in
-                guard newValue != .all else { return }
-                toggleSidebar()
-            }
+            set: { _ in }
         )
     }
 
@@ -41,7 +41,7 @@ struct RootView: View {
                 sidebar
                     .toolbar(removing: .sidebarToggle)
                     .navigationSplitViewColumnWidth(
-                        min: isSidebarCompact ? Self.compactSidebarWidth : 176,
+                        min: isSidebarCompact ? Self.compactSidebarWidth : Self.defaultSidebarWidth,
                         ideal: isSidebarCompact ? Self.compactSidebarWidth : Self.defaultSidebarWidth,
                         max: isSidebarCompact ? Self.compactSidebarWidth : 250
                     )
@@ -124,7 +124,6 @@ struct RootView: View {
                     Text("ChatSift")
                         .font(.system(size: 18, weight: .semibold, design: .rounded))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
                         .transition(.opacity)
                 }
             }
@@ -153,7 +152,6 @@ struct RootView: View {
 
             if !isSidebarCompact {
                 SidebarStatus()
-                    .fixedSize(horizontal: true, vertical: false)
                     .padding(DS.Space.md)
                     .transition(.opacity)
 
@@ -174,6 +172,7 @@ struct RootView: View {
                 Color.clear.preference(key: SidebarWidthKey.self, value: proxy.size.width)
             }
         )
+        .animation(Self.sidebarAnimation, value: isSidebarCompact)
     }
 
     /// 收起时分组标题一并淡出，只留图标。
@@ -199,7 +198,6 @@ struct RootView: View {
                 Text(section.title)
                     .font(.system(size: 14, weight: selected ? .semibold : .regular))
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
                     .transition(.opacity)
             }
             Spacer(minLength: 0)
