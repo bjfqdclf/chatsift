@@ -137,6 +137,8 @@ final class AppModel: ObservableObject {
     @Published var cliLocalPath: String = "" {
         didSet { if cliLocalPath != oldValue { cliNote = nil } }
     }
+    /// 隐藏 Dock 图标：只留菜单栏常驻。偏好存在 UserDefaults，见 `DockIcon`。
+    @Published private(set) var hidesDockIcon = false
     @Published private(set) var snapshot = VaultSnapshot(knowledgeRoot: nil, dailyRoot: nil, today: SiftDate.today)
     @Published private(set) var logs: [LogEntry] = []
     @Published private(set) var runningTask: String?
@@ -248,6 +250,7 @@ final class AppModel: ObservableObject {
         modelAPIKey = loadedModel.apiKey
         modelName = loadedModel.model
         lastUpdateCheckAt = defaults.object(forKey: Keys.lastUpdateCheck) as? Date
+        hidesDockIcon = DockIcon.isHidden(in: defaults)
         reload()
         refreshCLI()
     }
@@ -1371,6 +1374,13 @@ final class AppModel: ObservableObject {
     func openSection(_ section: AppSection) {
         self.section = section
         WindowReopener.reopenMain()
+    }
+
+    /// 隐藏 / 恢复 Dock 图标。隐藏后 app 只在菜单栏常驻，退出走菜单栏的「退出 ChatSift」。
+    func setHidesDockIcon(_ hidden: Bool) {
+        hidesDockIcon = hidden
+        DockIcon.setHidden(hidden, in: defaults)
+        DockIcon.apply(hidden: hidden)
     }
 
     // MARK: - 图谱服务

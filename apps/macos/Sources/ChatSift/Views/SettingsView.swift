@@ -262,6 +262,18 @@ struct SettingsView: View {
                 Button("选择目录…", action: model.chooseHomeDirectory).buttonStyle(.pressable)
                     .help("选择包含 chatsift-knowledge 的目录，仅在本 App 中生效")
             }
+            Divider()
+            row("Dock 图标") {
+                Text(model.hidesDockIcon ? "已隐藏，只在菜单栏常驻" : "显示在 Dock 与 ⌘Tab")
+                    .font(DS.Typo.caption).foregroundStyle(.secondary)
+                Spacer()
+                // 开关本身不带文字，靠左边的说明和 tooltip 说清楚；对齐到行尾，和「知识库」的按钮同列。
+                Toggle("", isOn: showDockIcon)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .accessibilityLabel("显示 Dock 图标")
+                    .help("关掉后只在菜单栏常驻，Dock 与 ⌘Tab 里都不再出现；退出请用菜单栏的「退出 ChatSift」")
+            }
         }
         .cardSurface()
     }
@@ -370,6 +382,14 @@ struct SettingsView: View {
             }
         }
         .cardSurface()
+    }
+
+    /// 开关的正向语义：「显示 Dock 图标」。偏好里存的是反面（隐藏），这里翻一次。
+    private var showDockIcon: Binding<Bool> {
+        Binding(
+            get: { !model.hidesDockIcon },
+            set: { model.setHidesDockIcon(!$0) }
+        )
     }
 
     /// 「更新」一行：客户端与 CLI 各自一句状态，检查失败的原因放在 tooltip 里。

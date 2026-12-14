@@ -339,6 +339,7 @@ enum SelfCheck {
             ("总览", AnyView(DashboardView())),
             ("活动", AnyView(ActivityView())),
             ("CLI", AnyView(CLIView())),
+            ("设置", AnyView(SettingsView())),
         ]
         for (name, page) in pages {
             let host = NSHostingView(rootView: page.environmentObject(model))

@@ -35,6 +35,11 @@ enum WindowReopener {
 /// 只干一件事：点 Dock 图标 / 重新激活时，把主窗口捞回来。
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// 启动时就按偏好决定要不要 Dock 图标，别等窗口出来再跳一下。
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        DockIcon.apply(hidden: DockIcon.isHidden())
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !flag else { return true }
         WindowReopener.reopenMain()
