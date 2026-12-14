@@ -3,17 +3,41 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.openWindow) private var openWindow
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
-    private var isSidebarCollapsed: Bool {
-        columnVisibility == .detailOnly
+    /// 侧边栏收起后不整块消失：宽度收到图标列，图标留在原位，只有文字淡出。
+    @State private var isSidebarCompact = false
+
+    /// 展开宽度，以及收起后只留图标列的宽度。
+    /// 收起宽度取「品牌图标 32 + 左右各 16」，跟展开时图标左缘落在同一列。
+    private static let sidebarWidth: CGFloat = 204
+    private static let compactSidebarWidth: CGFloat = 64
+    private static let sidebarAnimation = Animation.easeInOut(duration: 0.24)
+
+    /// 系统那枚「隐藏侧边栏」按钮不接原动作：只把侧边栏收窄成图标列，
+    /// 不让整列消失（所以读回来的永远是全宽状态）。
+    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { .all },
+            set: { newValue in
+                guard newValue != .all else { return }
+                toggleSidebar()
+            }
+        )
+    }
+
+    private func toggleSidebar() {
+        withAnimation(Self.sidebarAnimation) { isSidebarCompact.toggle() }
     }
 
     var body: some View {
         ZStack {
-            NavigationSplitView(columnVisibility: $columnVisibility) {
+            NavigationSplitView(columnVisibility: sidebarVisibility) {
                 sidebar
-                    .navigationSplitViewColumnWidth(min: 176, ideal: 204, max: 250)
+                    .navigationSplitViewColumnWidth(
+                        min: isSidebarCompact ? Self.compactSidebarWidth : 176,
+                        ideal: isSidebarCompact ? Self.compactSidebarWidth : Self.sidebarWidth,
+                        max: isSidebarCompact ? Self.compactSidebarWidth : 250
+                    )
             } detail: {
                 Group {
                     switch model.section {
@@ -25,11 +49,6 @@ struct RootView: View {
                     case .cli: CLIView()
                     case .integrations: IntegrationView()
                     case .settings: SettingsView()
-                    }
-                }
-                .safeAreaInset(edge: .leading, spacing: 0) {
-                    if isSidebarCollapsed {
-                        SidebarRail()
                     }
                 }
                 .background(Color(nsColor: .windowBackgroundColor))
@@ -71,40 +90,61 @@ struct RootView: View {
             HStack(spacing: 10) {
                 BrandBadge(size: 32)
                     .accessibilityHidden(true)
-                Text("ChatSift")
-                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                if !isSidebarCompact {
+                    Text("ChatSift")
+                        .font(.system(size: 18, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .transition(.opacity)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DS.Space.lg)
             .padding(.vertical, DS.Space.md)
 
             List(selection: $model.section) {
-                Section("工作区") {
+                Section {
                     ForEach(AppSection.workspace, id: \.self) { section in
                         row(for: section)
                     }
+                } header: {
+                    groupHeader("工作区")
                 }
-                Section("维护") {
+                Section {
                     ForEach(AppSection.maintenance, id: \.self) { section in
                         row(for: section)
                     }
+                } header: {
+                    groupHeader("维护")
                 }
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
 
-            SidebarStatus()
-                .padding(DS.Space.md)
+            if !isSidebarCompact {
+                SidebarStatus()
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(DS.Space.md)
+                    .transition(.opacity)
 
-            Text("ChatSift \(BuildInfo.display)")
-                .font(.system(size: 10, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
-                .textSelection(.enabled)
-                .help(cliVersionHint)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.bottom, DS.Space.sm)
+                Text("ChatSift \(BuildInfo.display)")
+                    .font(.system(size: 10, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+                    .help(cliVersionHint)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.bottom, DS.Space.sm)
+                    .transition(.opacity)
+            }
         }
         .background(.ultraThinMaterial)
+    }
+
+    /// 收起时分组标题一并淡出，只留图标。
+    private func groupHeader(_ title: String) -> some View {
+        Text(title)
+            .opacity(isSidebarCompact ? 0 : 1)
     }
 
     private var cliVersionHint: String {
@@ -120,28 +160,41 @@ struct RootView: View {
                 .symbolVariant(selected ? .fill : .none)
                 .frame(width: 22)
                 .accessibilityHidden(true)
-            Text(section.title)
-                .font(.system(size: 14, weight: selected ? .semibold : .regular))
+            if !isSidebarCompact {
+                Text(section.title)
+                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .transition(.opacity)
+            }
             Spacer(minLength: 0)
-            if (section == .activity && model.isRunning) || (section == .graph && model.wikiState.isBusy) {
-                ProgressView().controlSize(.small)
-            } else if section == .cli && model.binaryURL == nil {
-                StatusDot(color: DS.StatusColor.warn)
-                    .accessibilityLabel("CLI 未安装")
-            } else {
-                Text(section.shortcutHint)
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .frame(width: 30, height: 19)
-                    .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
-                    .accessibilityHidden(true)
+            if !isSidebarCompact {
+                trailingStatus(for: section)
+                    .transition(.opacity)
             }
         }
         .frame(minHeight: 34)
         .contentShape(Rectangle())
         .help("\(section.title)（\(section.shortcutHint)）")
         .tag(section)
+    }
+
+    @ViewBuilder
+    private func trailingStatus(for section: AppSection) -> some View {
+        if (section == .activity && model.isRunning) || (section == .graph && model.wikiState.isBusy) {
+            ProgressView().controlSize(.small)
+        } else if section == .cli && model.binaryURL == nil {
+            StatusDot(color: DS.StatusColor.warn)
+                .accessibilityLabel("CLI 未安装")
+        } else {
+            Text(section.shortcutHint)
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 30, height: 19)
+                .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+                .accessibilityHidden(true)
+        }
     }
 }
 
