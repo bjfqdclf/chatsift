@@ -15,6 +15,13 @@ enum WindowReopener {
     /// 主窗口本身；窗口被 SwiftUI 销毁后自动变 nil。
     static weak var mainWindow: NSWindow?
 
+    /// 登记主窗口，并顺手把系统标题栏那 2pt 的错位对平（见 `TitlebarAligner`）。
+    static func attach(_ window: NSWindow?) {
+        guard let window else { return }
+        mainWindow = window
+        TitlebarAligner.attach(to: window)
+    }
+
     static func reopenMain() {
         // 用 `NSApplication.shared` 而不是 `NSApp`：单元测试里没有启动 AppKit，
         // `NSApp` 可能是 nil，这里要能在测试进程里跑通。
@@ -53,11 +60,11 @@ struct WindowAccessor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
         // `makeNSView` 时还没进窗口树，等一拍再取。
-        DispatchQueue.main.async { WindowReopener.mainWindow = view.window }
+        DispatchQueue.main.async { WindowReopener.attach(view.window) }
         return view
     }
 
     func updateNSView(_ view: NSView, context: Context) {
-        DispatchQueue.main.async { WindowReopener.mainWindow = view.window }
+        DispatchQueue.main.async { WindowReopener.attach(view.window) }
     }
 }

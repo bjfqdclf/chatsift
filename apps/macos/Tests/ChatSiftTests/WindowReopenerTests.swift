@@ -40,6 +40,21 @@ struct WindowReopenerTests {
         #expect(!rebuilt)
     }
 
+    @Test func attachRegistersWindowAndKeepsTitlebarMaterial() {
+        let window = makeWindow()
+        defer {
+            TitlebarAligner.detach()
+            WindowReopener.mainWindow = nil
+            window.close()
+        }
+        #expect(!window.titlebarAppearsTransparent)
+
+        WindowReopener.attach(window)
+        #expect(WindowReopener.mainWindow === window)
+        // 不再靠「标题栏透明」遮掉错位，材质保留。
+        #expect(!window.titlebarAppearsTransparent)
+    }
+
     @Test func asksSwiftUIToRebuildWhenWindowIsGone() {
         var rebuilt = false
         WindowReopener.mainWindow = nil
