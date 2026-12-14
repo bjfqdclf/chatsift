@@ -39,6 +39,7 @@ struct RootView: View {
         ZStack {
             NavigationSplitView(columnVisibility: sidebarVisibility) {
                 sidebar
+                    .toolbar(removing: .sidebarToggle)
                     .navigationSplitViewColumnWidth(
                         min: isSidebarCompact ? Self.compactSidebarWidth : 176,
                         ideal: isSidebarCompact ? Self.compactSidebarWidth : Self.defaultSidebarWidth,
@@ -60,6 +61,18 @@ struct RootView: View {
                 .background(Color(nsColor: .windowBackgroundColor))
                 .navigationTitle(model.section.title)
                 .toolbar {
+                    // 系统那枚切换按钮住在侧边栏标题栏里（竖线左边），位置挪不动；
+                    // 这里去掉它，自己在详情标题栏左边放一枚，落在竖线右边。
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            toggleSidebar()
+                        } label: {
+                            Image(systemName: "sidebar.leading")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                        .help(isSidebarCompact ? "展开侧边栏" : "收起侧边栏")
+                        .accessibilityLabel(isSidebarCompact ? "展开侧边栏" : "收起侧边栏")
+                    }
                     ToolbarItem(placement: .principal) {
                         Text(model.section.title)
                             .font(.system(size: 13, weight: .semibold))
