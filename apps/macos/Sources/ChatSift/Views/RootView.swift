@@ -7,10 +7,13 @@ struct RootView: View {
     /// 侧边栏收起后不整块消失：宽度收到图标列，图标留在原位，只有文字淡出。
     @State private var isSidebarCompact = false
 
+    /// 侧边栏当前实际宽度（用户可以把分隔条拖宽 / 拖窄），标题靠它补偿到窗口正中。
+    @State private var sidebarWidth: CGFloat = Self.defaultSidebarWidth
+
     /// 展开宽度，以及收起后只留图标列的宽度。
     /// 收起宽度要能装下左上角那三个系统窗口按钮（最右到 x≈72），否则
     /// 红绿灯会跨在侧边栏 / 详情的分界线上，看着像被切开。
-    private static let sidebarWidth: CGFloat = 204
+    private static let defaultSidebarWidth: CGFloat = 204
     private static let compactSidebarWidth: CGFloat = 80
     /// 收起时行内图标右移的量：让 22pt 图标框（原本从 16.5 起）落在列中线。
     private static let compactRowLeadingInset: CGFloat = 12.5
@@ -38,7 +41,7 @@ struct RootView: View {
                 sidebar
                     .navigationSplitViewColumnWidth(
                         min: isSidebarCompact ? Self.compactSidebarWidth : 176,
-                        ideal: isSidebarCompact ? Self.compactSidebarWidth : Self.sidebarWidth,
+                        ideal: isSidebarCompact ? Self.compactSidebarWidth : Self.defaultSidebarWidth,
                         max: isSidebarCompact ? Self.compactSidebarWidth : 250
                     )
             } detail: {
@@ -57,6 +60,13 @@ struct RootView: View {
                 .background(Color(nsColor: .windowBackgroundColor))
                 .navigationTitle(model.section.title)
                 .toolbar {
+                    ToolbarItem(placement: .principal) {
+                        Text(model.section.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            // principal 是按详情列居中的；补一个侧边栏宽度的尾padding，
+                            // 让标题落在窗口正中，展开 / 拖动 / 收起都不偏。
+                            .padding(.trailing, sidebarWidth)
+                    }
                     ToolbarItem(placement: .status) {
                         HStack(spacing: DS.Space.sm) {
                             if model.isRunning {
@@ -86,6 +96,10 @@ struct RootView: View {
         }
         // 登记当前窗口，关掉之后点 Dock 图标才知道该不该重建。
         .background(WindowAccessor())
+        .onPreferenceChange(SidebarWidthKey.self) { width in
+            guard width > 1, abs(width - sidebarWidth) > 0.5 else { return }
+            sidebarWidth = width
+        }
     }
 
     private var sidebar: some View {
@@ -142,6 +156,11 @@ struct RootView: View {
             }
         }
         .background(.ultraThinMaterial)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: SidebarWidthKey.self, value: proxy.size.width)
+            }
+        )
     }
 
     /// 收起时分组标题一并淡出，只留图标。
@@ -199,6 +218,14 @@ struct RootView: View {
                 .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityHidden(true)
         }
+    }
+}
+
+/// 侧边栏列宽，给标题栏的居中标题做补偿用。
+private struct SidebarWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 

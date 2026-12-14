@@ -19,6 +19,9 @@ enum WindowReopener {
     static func attach(_ window: NSWindow?) {
         guard let window else { return }
         mainWindow = window
+        // 标题栏里改用居中的标题（见 `RootView` 的 principal toolbar item），
+        // 系统那枚左对齐标题藏起来，免得同一个标题出现两次。
+        window.titleVisibility = .hidden
         TitlebarAligner.attach(to: window)
     }
 
