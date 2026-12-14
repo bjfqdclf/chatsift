@@ -86,6 +86,7 @@ CHATSIFT_MODEL=1 dist/ChatSift.app/Contents/MacOS/ChatSift       # 在隔离目�
 CHATSIFT_VERSION=1 dist/ChatSift.app/Contents/MacOS/ChatSift     # 打印客户端版本 + sift --version
 CHATSIFT_UPDATE=1 dist/ChatSift.app/Contents/MacOS/ChatSift      # 查最新 Release，打印客户端 / CLI 的比较结果与一键更新前置条件
 CHATSIFT_UPDATE_UI=1 dist/ChatSift.app/Contents/MacOS/ChatSift   # 离屏渲染更新卡片（有更新 / 下载中 / 失败），输出 PNG 到临时目录
+CHATSIFT_LAYOUT=1 CHATSIFT_LAYOUT_WIDTH=1200 dist/ChatSift.app/Contents/MacOS/ChatSift # 离屏量各页滚动视图宽度并截图，查「右侧空白」这类排版问题
 CHATSIFT_CLI=1 dist/ChatSift.app/Contents/MacOS/ChatSift         # 打印 uv / uv tool 状态与三条命令
 CHATSIFT_INTEGRATIONS=1 dist/ChatSift.app/Contents/MacOS/ChatSift # 打印 4 个 agent 的 Hook / Skill / MCP 状态
 CHATSIFT_GUIDE=1 .build/debug/ChatSift                            # 把新手指引 5 步渲染成 PNG，便于核对排版

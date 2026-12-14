@@ -13,6 +13,7 @@ struct ChatSiftApp: App {
         if SelfCheck.runCLIIfRequested() { exit(0) }
         if SelfCheck.runUpdateIfRequested() { exit(0) }
         if SelfCheck.runUpdateUIIfRequested() { exit(0) }
+        if SelfCheck.runLayoutIfRequested() { exit(0) }
         if SelfCheck.runIntegrationsIfRequested() { exit(0) }
         if SelfCheck.runGuideIfRequested() { exit(0) }
     }

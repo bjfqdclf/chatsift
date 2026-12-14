@@ -13,11 +13,13 @@ struct SummarizeView: View {
                 plannedCommands
                 LogConsole(minHeight: 220)
             }
-            .padding(.horizontal, DS.Space.xl)
-            .padding(.vertical, DS.Space.xl)
-            .frame(maxWidth: 820, alignment: .leading)
+            .padding(DS.Space.xl)
+            // 和总览 / CLI / 集成页一致：限宽但居中，再撑满让 ScrollView 铺满窗口。
+            // 只写 `maxWidth: 820, alignment: .leading` 会让 ScrollView 自己也缩到 820，
+            // 窗口宽时右边留一条空白、滚动条还悬在中间。
+            .frame(maxWidth: 860)
+            .frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
         }
@@ -187,8 +189,9 @@ struct SummarizeView: View {
             }
             .padding(.horizontal, DS.Space.xl)
             .padding(.vertical, DS.Space.md)
-            .frame(maxWidth: 820)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // 和上面的卡片列同宽同位置，否则底栏内容会跑得比卡片更靠右。
+            .frame(maxWidth: 860)
+            .frame(maxWidth: .infinity)
         }
         .background(.regularMaterial)
     }

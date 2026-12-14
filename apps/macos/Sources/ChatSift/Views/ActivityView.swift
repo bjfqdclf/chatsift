@@ -19,8 +19,9 @@ struct ActivityView: View {
         }
         .padding(.horizontal, DS.Space.xl)
         .padding(.vertical, DS.Space.xl)
-        .frame(maxWidth: 860, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        // 与总结 / 总览一致：限宽后居中，不要把余量全堆在右边。
+        .frame(maxWidth: 860)
+        .frame(maxWidth: .infinity)
     }
 
     private var idleHeader: some View {

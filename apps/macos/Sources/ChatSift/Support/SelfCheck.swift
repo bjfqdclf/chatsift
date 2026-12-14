@@ -324,6 +324,67 @@ enum SelfCheck {
         return true
     }
 
+    /// 布局自检：离屏开一扇窗，把每一页按固定宽度塞进去，打印滚动视图与内容的实际宽度。
+    /// 用法：`CHATSIFT_LAYOUT=1 ChatSift.app/Contents/MacOS/ChatSift 1200`
+    /// 用来查「页面右侧一大块空白」到底是内容被限宽，还是滚动视图本身没铺满。
+    @MainActor
+    static func runLayoutIfRequested() -> Bool {
+        guard ProcessInfo.processInfo.environment["CHATSIFT_LAYOUT"] == "1" else { return false }
+        func trace(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
+        let width = Double(ProcessInfo.processInfo.environment["CHATSIFT_LAYOUT_WIDTH"] ?? "") ?? 1200
+        let height = 800.0
+        let model = AppModel()
+        let pages: [(String, AnyView)] = [
+            ("总结", AnyView(SummarizeView())),
+            ("总览", AnyView(DashboardView())),
+            ("活动", AnyView(ActivityView())),
+            ("CLI", AnyView(CLIView())),
+        ]
+        for (name, page) in pages {
+            let host = NSHostingView(rootView: page.environmentObject(model))
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.contentView = host
+            window.layoutIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            let scrolls = scrollViews(in: host)
+            trace("\(name)：窗口 \(Int(width)) | hosting \(Int(host.frame.width)) | 滚动视图 \(scrolls.count) 个")
+            for (index, scroll) in scrolls.enumerated() {
+                let doc = scroll.documentView?.frame.width ?? -1
+                trace(String(
+                    format: "   [%d] scroll x=%.0f w=%.0f | document w=%.0f | insets l=%.0f r=%.0f",
+                    index, scroll.frame.minX, scroll.frame.width, doc,
+                    scroll.contentInsets.left, scroll.contentInsets.right
+                ))
+            }
+            if let tiff = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: tiff)
+                if let png = tiff.representation(using: .png, properties: [:]) {
+                    let url = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("chatsift-layout-\(name).png")
+                    try? png.write(to: url)
+                    trace("   截图：\(url.path)")
+                }
+            }
+            window.contentView = nil
+        }
+        return true
+    }
+
+    /// 从 NSView 树里捞出所有 NSScrollView（SwiftUI 的 ScrollView 底下就是它）。
+    @MainActor
+    private static func scrollViews(in root: NSView) -> [NSScrollView] {
+        var found: [NSScrollView] = []
+        func walk(_ view: NSView) {
+            if let scroll = view as? NSScrollView { found.append(scroll) }
+            for child in view.subviews { walk(child) }
+        }
+        walk(root)
+        return found
+    }
+
     /// Agent 集成自检：只读地检查 4 个 agent 的 hook / skill / mcp 状态。
     /// 用法：`CHATSIFT_INTEGRATIONS=1 ChatSift.app/Contents/MacOS/ChatSift`
     static func runIntegrationsIfRequested() -> Bool {
