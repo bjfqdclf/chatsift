@@ -171,7 +171,19 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelStatus: ModelStatusNote?
     @Published private(set) var modelList: [String] = []
     @Published private(set) var scheduleState = ScheduleState()
+    /// 定时任务编辑草稿放在 AppModel：切换页面再回来也不会被重建的视图重置。
+    @Published var scheduleTime = "23:30" {
+        didSet { if !syncingScheduleDraft && scheduleTime != oldValue { scheduleDraftEdited = true } }
+    }
+    @Published var scheduleTarget = ScheduleCLI.today {
+        didSet { if !syncingScheduleDraft && scheduleTarget != oldValue { scheduleDraftEdited = true } }
+    }
+    @Published var schedulePipeline = true {
+        didSet { if !syncingScheduleDraft && schedulePipeline != oldValue { scheduleDraftEdited = true } }
+    }
     private var scheduleSession = UUID()
+    private var scheduleDraftEdited = false
+    private var syncingScheduleDraft = false
 
     private let defaults: UserDefaults
     private let runner = SiftRunner()
@@ -450,7 +462,10 @@ final class AppModel: ObservableObject {
             append("完整报错：\(log.path)", kind: .notice)
         }
         if runCommand == "model" { finishModel(code: code) }
-        if runCommand == "schedule" { refreshSchedule() }
+        if runCommand == "schedule" {
+            if code == 0 { scheduleDraftEdited = false }
+            refreshSchedule()
+        }
         let command = currentCommand
         currentCommand = nil
         let wasCancelled = cancelledRun
@@ -651,13 +666,24 @@ final class AppModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, self.scheduleSession == session else { return }
                 self.scheduleState = state
+                self.applyScheduleState(state)
             }
         }
     }
 
+    /// 从 CLI 状态回填草稿；用户已经改过的草稿不覆盖（切页刷新不吞输入）。
+    private func applyScheduleState(_ state: ScheduleState) {
+        guard !scheduleDraftEdited, state.configured else { return }
+        syncingScheduleDraft = true
+        defer { syncingScheduleDraft = false }
+        if let time = ScheduleCLI.normalizeTime(state.time) { scheduleTime = time }
+        scheduleTarget = state.target == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today
+        schedulePipeline = state.pipeline
+    }
+
     /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron；来源固定沿用「常用设置」的默认来源。
-    func saveSchedule(time: String, target: String, pipeline: Bool) {
-        guard let normalized = ScheduleCLI.normalizeTime(time) else {
+    func saveSchedule() {
+        guard let normalized = ScheduleCLI.normalizeTime(scheduleTime) else {
             append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
             return
         }
@@ -670,9 +696,9 @@ final class AppModel: ObservableObject {
             "设置定时任务",
             arguments: ScheduleCLI.setArguments(
                 time: normalized,
-                target: target == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today,
+                target: scheduleTarget == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today,
                 sources: ordered,
-                pipeline: pipeline,
+                pipeline: schedulePipeline,
                 model: summarizeModel
             )
         )

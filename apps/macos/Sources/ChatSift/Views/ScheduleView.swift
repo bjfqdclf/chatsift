@@ -31,9 +31,6 @@ struct ScheduleView: View {
 /// 定时任务配置卡片：独立页和设置页共用同一份逻辑与文案，避免两处入口行为漂移。
 struct ScheduleCard: View {
     @EnvironmentObject private var model: AppModel
-    @State private var scheduleTime = "23:30"
-    @State private var scheduleTarget = ScheduleCLI.today
-    @State private var schedulePipeline = true
 
     private var unavailable: Bool { model.isRunning || model.binaryURL == nil }
 
@@ -51,7 +48,7 @@ struct ScheduleCard: View {
                     .textSelection(.enabled)
             }
             row("执行时间") {
-                TextField("23:30", text: $scheduleTime)
+                TextField("23:30", text: $model.scheduleTime)
                     .frame(width: 70).monospacedDigit()
                     .accessibilityLabel("定时任务执行时间")
                 Text("每天 HH:MM（Asia/Shanghai）")
@@ -61,7 +58,7 @@ struct ScheduleCard: View {
                 }
             }
             row("总结日期") {
-                Picker("", selection: $scheduleTarget) {
+                Picker("", selection: $model.scheduleTarget) {
                     Text("当天（总结今天）").tag(ScheduleCLI.today)
                     Text("当天执行时间总结前一天").tag(ScheduleCLI.yesterday)
                 }
@@ -77,7 +74,7 @@ struct ScheduleCard: View {
                 }
             }
             HStack(spacing: DS.Space.md) {
-                Toggle("总结后汇总并编译 Wiki", isOn: $schedulePipeline)
+                Toggle("总结后汇总并编译 Wiki", isOn: $model.schedulePipeline)
                     .font(DS.Typo.caption)
                     .toggleStyle(.checkbox)
                 Spacer()
@@ -92,11 +89,7 @@ struct ScheduleCard: View {
                         .help("删除系统调度和定时任务配置")
                 }
                 Button(model.scheduleState.configured ? "保存定时任务" : "启用定时任务") {
-                    model.saveSchedule(
-                        time: scheduleTime,
-                        target: scheduleTarget,
-                        pipeline: schedulePipeline
-                    )
+                    model.saveSchedule()
                 }
                 .buttonStyle(.pressableProminent)
                 .disabled(unavailable || !scheduleTimeValid)
@@ -114,13 +107,10 @@ struct ScheduleCard: View {
         }
         .cardSurface()
         .task { model.refreshSchedule() }
-        .onChange(of: model.scheduleState) { _, state in
-            syncSchedule(from: state)
-        }
     }
 
     private var scheduleTimeValid: Bool {
-        ScheduleCLI.normalizeTime(scheduleTime) != nil
+        ScheduleCLI.normalizeTime(model.scheduleTime) != nil
     }
 
     private var scheduleColor: Color {
@@ -152,10 +142,4 @@ struct ScheduleCard: View {
         String(iso.replacingOccurrences(of: "T", with: " ").prefix(16))
     }
 
-    private func syncSchedule(from state: ScheduleState) {
-        guard state.configured else { return }
-        if let time = ScheduleCLI.normalizeTime(state.time) { scheduleTime = time }
-        scheduleTarget = state.target == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today
-        schedulePipeline = state.pipeline
-    }
 }
