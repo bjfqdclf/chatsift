@@ -74,6 +74,6 @@ struct ChatSiftApp: App {
             Image(nsImage: BrandMenuBarIcon.image)
                 .accessibilityLabel("ChatSift")
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
     }
 }

@@ -1,68 +1,467 @@
 import SwiftUI
 
+/// 菜单栏控制中心（`.menuBarExtraStyle(.window)`）：
+/// 展示今日概览、一键总结、图谱与定时任务状态、今日笔记快捷入口以及维护操作。
 struct MenuBarContent: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
 
-    var body: some View {
-        // 最常用的入口放最上面：菜单栏常驻时点一下就能回到主窗口。
-        Button("打开主窗口") { showMainWindow(model.section) }
-        Divider()
-
-        if let task = model.runningTask {
-            Text("正在跑：\(task)")
-        } else if model.wikiState.url != nil {
-            Text("图谱运行中")
-        } else {
-            Text("今天 · \(model.snapshot.today)")
+    private var todayDoneSources: [(source: AgentSource, note: NoteInfo)] {
+        model.orderedDefaults.compactMap { source in
+            guard let note = model.snapshot.todayNote(source) else { return nil }
+            return (source, note)
         }
-        Divider()
-
-        Button("总结今天（\(model.orderedDefaults.map(\.title).joined(separator: "、"))）") { model.summarizeToday() }
-            .disabled(model.isRunning || model.binaryURL == nil)
-
-        if model.isRunning {
-            Button(model.isCancelling ? "中断中…" : "中断当前任务") { model.cancel() }
-                .disabled(model.isCancelling)
-        } else {
-            Button("体检") { model.doctor() }
-                .disabled(model.binaryURL == nil)
-        }
-
-        Divider()
-
-        Button("打开今日目录") { model.openTodayFolder() }
-            .disabled(model.snapshot.dailyRoot == nil)
-        ForEach(model.orderedDefaults) { source in
-            if let today = model.snapshot.todayNote(source) {
-                Button("打开今天的 \(source.title) 笔记") { model.openNote(today) }
-            }
-        }
-        Button("打开知识库目录") { model.openKnowledgeRoot() }
-            .disabled(model.snapshot.knowledgeRoot == nil)
-
-        Divider()
-
-        Button(model.wikiState.url == nil ? "启动图谱" : "查看图谱") {
-            showMainWindow(.graph)
-            if model.wikiState.url == nil { model.startWiki() }
-        }
-        .disabled(model.wikiState.isBusy)
-        if model.wikiState.url != nil {
-            Button("停止图谱") { model.stopWiki() }
-        }
-
-        Divider()
-
-        Button(model.updateMenuTitle) { model.checkForUpdates(manual: true) }
-
-        Text(versionLine)
-            .font(.system(size: 11))
-
-        Button("退出 ChatSift") { model.quit() }
-            .keyboardShortcut("q")
     }
 
-    /// 菜单里的一行版本号：客户端 + CLI，方便一眼确认和装的是不是同一版。
+    private var hasUpdateAvailable: Bool {
+        model.appUpdateCheck.availableVersion != nil || model.updateCheck.availableVersion != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            header
+            if model.isRunning {
+                runningBanner
+            }
+            if model.binaryURL == nil {
+                missingCLIBanner
+            } else {
+                primaryAction
+            }
+            quickGrid
+            todaySection
+            Divider().opacity(0.45)
+            utilityRows
+            Divider().opacity(0.45)
+            footer
+        }
+        .padding(DS.Space.md + 2)
+        .frame(width: 320)
+        .onAppear {
+            model.reload()
+            model.refreshSchedule()
+        }
+    }
+
+    // MARK: - 顶部品牌与主窗口入口
+
+    private var header: some View {
+        HStack(spacing: DS.Space.sm + 2) {
+            BrandBadge(size: 30)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text("ChatSift")
+                    .font(.system(size: 13.5, weight: .semibold))
+                HStack(spacing: 5) {
+                    StatusDot(color: model.binaryURL == nil ? DS.StatusColor.warn : DS.StatusColor.ok, size: 6)
+                    Text("今天 · \(model.snapshot.today)")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            Button {
+                openMain(model.section)
+            } label: {
+                Label("主窗口", systemImage: "macwindow")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.pressable)
+            .help("打开 ChatSift 主窗口")
+        }
+    }
+
+    // MARK: - 实时运行中提示条
+
+    private var runningBanner: some View {
+        HStack(spacing: DS.Space.sm) {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.85)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.runningTask ?? "正在运行…")
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                if let detail = model.progress?.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 0)
+            Button {
+                openMain(.activity)
+            } label: {
+                Image(systemName: "arrow.up.right.square")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.pressable)
+            .help("在主窗口「活动」页查看实时日志")
+
+            Button {
+                model.cancel()
+            } label: {
+                Text(model.isCancelling ? "中断中" : "中断")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.pressable)
+            .disabled(model.isCancelling)
+            .help("中断当前运行的任务")
+        }
+        .padding(.horizontal, DS.Space.sm + 2)
+        .padding(.vertical, DS.Space.sm)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(Color.accentColor.opacity(0.11))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.24))
+        }
+    }
+
+    // MARK: - 缺失 CLI 提示
+
+    private var missingCLIBanner: some View {
+        Button {
+            openMain(.cli)
+        } label: {
+            HStack(spacing: DS.Space.sm) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(DS.StatusColor.warn)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("未找到 sift CLI")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("点击前往 CLI 页一键安装")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, DS.Space.md)
+            .padding(.vertical, DS.Space.sm + 2)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .fill(DS.StatusColor.warn.opacity(0.12))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .strokeBorder(DS.StatusColor.warn.opacity(0.28))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 主动作：一键总结今天
+
+    private var primaryAction: some View {
+        let total = model.orderedDefaults.count
+        let done = todayDoneSources.count
+        let sourcesText = model.orderedDefaults.map(\.title).joined(separator: " · ")
+
+        return Button {
+            model.summarizeToday()
+        } label: {
+            HStack(spacing: DS.Space.sm + 2) {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: DS.Space.xs) {
+                        Text("总结今天")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                        if total > 0 {
+                            Text("\(done)/\(total)")
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(.white.opacity(0.18), in: Capsule())
+                        }
+                    }
+                    Text(sourcesText.isEmpty ? "尚未选择默认来源" : sourcesText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 0)
+
+                Image(systemName: "play.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+            .padding(.horizontal, DS.Space.md)
+            .padding(.vertical, DS.Space.sm + 2)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor, Color.accentColor.opacity(0.86)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+            .opacity(model.isRunning || model.orderedDefaults.isEmpty ? 0.5 : 1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isRunning || model.orderedDefaults.isEmpty)
+        .help("依次总结今天默认来源的对话记录")
+    }
+
+    // MARK: - 快捷双卡：图谱 + 定时任务
+
+    private var quickGrid: some View {
+        HStack(spacing: DS.Space.sm) {
+            graphTile
+            scheduleTile
+        }
+    }
+
+    private var graphTile: some View {
+        let running = model.wikiState.url != nil
+        return HStack(spacing: DS.Space.xs) {
+            Button {
+                openMain(.graph)
+                if !running { model.startWiki() }
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(running ? DS.StatusColor.ok : Color.accentColor)
+                        Spacer(minLength: 0)
+                        StatusDot(color: running ? DS.StatusColor.ok : DS.StatusColor.idle, size: 6)
+                    }
+                    Text(running ? "查看图谱" : "启动图谱")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(running ? "服务运行中" : "本地知识图谱")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.wikiState.isBusy)
+
+            if running {
+                Button {
+                    model.stopWiki()
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("停止本地图谱服务")
+            }
+        }
+        .padding(.horizontal, DS.Space.sm + 2)
+        .padding(.vertical, DS.Space.sm + 1)
+        .frame(maxWidth: .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(running ? DS.StatusColor.ok.opacity(0.28) : Color.primary.opacity(0.07))
+        }
+    }
+
+    private var scheduleTile: some View {
+        let state = model.scheduleState
+        let dotColor: Color = state.isActive
+            ? DS.StatusColor.ok
+            : (state.configured && state.enabled ? DS.StatusColor.warn : DS.StatusColor.idle)
+        let detail: String = if state.isActive {
+            "每天 \(state.time)"
+        } else if state.configured && !state.enabled {
+            "已停用"
+        } else if state.configured {
+            "调度未注册"
+        } else {
+            "未配置"
+        }
+
+        return Button {
+            openMain(.schedule)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(state.isActive ? Color.accentColor : .secondary)
+                    Spacer(minLength: 0)
+                    StatusDot(color: dotColor, size: 6)
+                }
+                Text("定时任务")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text(detail)
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, DS.Space.sm + 2)
+            .padding(.vertical, DS.Space.sm + 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .fill(Color.primary.opacity(0.045))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.07))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("前往主窗口管理定时任务")
+    }
+
+    // MARK: - 今日笔记与目录
+
+    private var todaySection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs + 2) {
+            HStack(spacing: DS.Space.xs) {
+                Text("今日笔记")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button {
+                    model.openTodayFolder()
+                    dismiss()
+                } label: {
+                    Label("今日目录", systemImage: "folder")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.pressable)
+                .disabled(model.snapshot.dailyRoot == nil)
+                .help("在访达中打开今日笔记目录")
+
+                Button {
+                    model.openKnowledgeRoot()
+                    dismiss()
+                } label: {
+                    Label("知识库", systemImage: "books.vertical")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.pressable)
+                .disabled(model.snapshot.knowledgeRoot == nil)
+                .help("在访达中打开知识库根目录")
+            }
+
+            if todayDoneSources.isEmpty {
+                Text("今天还没有生成总结笔记")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, DS.Space.sm + 2)
+                    .padding(.vertical, DS.Space.sm)
+                    .background {
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .fill(Color.primary.opacity(0.03))
+                    }
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(todayDoneSources, id: \.source.id) { item in
+                        MenuBarRow(
+                            symbol: "doc.text",
+                            title: item.source.title,
+                            trailingText: "打开笔记",
+                            trailingSymbol: "arrow.up.right"
+                        ) {
+                            model.openNote(item.note)
+                            dismiss()
+                        }
+                    }
+                }
+                .padding(4)
+                .background {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .fill(Color.primary.opacity(0.035))
+                }
+            }
+        }
+    }
+
+    // MARK: - 维护与设置
+
+    private var utilityRows: some View {
+        VStack(spacing: 2) {
+            MenuBarRow(
+                symbol: "stethoscope",
+                title: "环境体检",
+                trailingText: model.binaryURL == nil ? "需安装 CLI" : nil,
+                disabled: model.binaryURL == nil || model.isRunning
+            ) {
+                openMain(.doctor)
+                model.doctor()
+            }
+
+            MenuBarRow(
+                symbol: "arrow.triangle.2.circlepath",
+                title: model.updateMenuTitle,
+                badgeColor: hasUpdateAvailable ? DS.StatusColor.warn : nil
+            ) {
+                model.checkForUpdates(manual: true)
+            }
+
+            MenuBarRow(
+                symbol: "gearshape",
+                title: "设置…",
+                shortcut: "⌘,"
+            ) {
+                openMain(.settings)
+            }
+        }
+    }
+
+    // MARK: - 底栏版本与退出
+
+    private var footer: some View {
+        HStack(spacing: DS.Space.sm) {
+            Text(versionLine)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+            Button {
+                model.quit()
+            } label: {
+                HStack(spacing: 4) {
+                    Text("退出")
+                    Text("⌘Q")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+                .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.pressable)
+            .keyboardShortcut("q")
+            .help("退出 ChatSift（⌘Q）")
+        }
+    }
+
+    /// 版本行：客户端 + CLI，方便一眼确认和装的是不是同一版。
     private var versionLine: String {
         guard let cli = model.cliVersion else {
             return "ChatSift \(BuildInfo.display)"
@@ -70,9 +469,72 @@ struct MenuBarContent: View {
         return "ChatSift \(BuildInfo.display) · sift \(cli)"
     }
 
-    private func showMainWindow(_ section: AppSection? = nil) {
+    private func openMain(_ section: AppSection? = nil) {
         if let section { model.section = section }
-        // 走同一套：窗口被关掉时能重建，只是隐藏时能直接拿到前台。
+        dismiss()
         WindowReopener.reopenMain()
+    }
+}
+
+/// 菜单栏面板内的统一列表行：带悬浮高亮、图标、状态点或快捷键提示。
+private struct MenuBarRow: View {
+    let symbol: String
+    let title: String
+    var trailingText: String? = nil
+    var trailingSymbol: String? = nil
+    var shortcut: String? = nil
+    var badgeColor: Color? = nil
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: DS.Space.sm) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18)
+
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let badgeColor {
+                    StatusDot(color: badgeColor, size: 6)
+                }
+
+                Spacer(minLength: 0)
+
+                if let trailingText {
+                    Text(trailingText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                if let trailingSymbol {
+                    Image(systemName: trailingSymbol)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                if let shortcut {
+                    Text(shortcut)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, DS.Space.sm)
+            .padding(.vertical, 6)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .fill(Color.primary.opacity(hovering && !disabled ? 0.07 : 0))
+            }
+            .opacity(disabled ? 0.45 : 1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovering = $0 }
     }
 }
