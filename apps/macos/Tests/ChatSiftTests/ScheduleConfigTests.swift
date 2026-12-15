@@ -55,12 +55,57 @@ struct ScheduleConfigTests {
     @Test func normalizeTime() {
         #expect(ScheduleCLI.normalizeTime("7:05") == "07:05")
         #expect(ScheduleCLI.normalizeTime(" 23:59 ") == "23:59")
+        #expect(ScheduleCLI.normalizeTime("10：30") == "10:30")
         #expect(ScheduleCLI.normalizeTime("00:00") == "00:00")
         #expect(ScheduleCLI.normalizeTime("24:00") == nil)
         #expect(ScheduleCLI.normalizeTime("12:60") == nil)
         #expect(ScheduleCLI.normalizeTime("2300") == nil)
         #expect(ScheduleCLI.normalizeTime("ab:cd") == nil)
         #expect(ScheduleCLI.normalizeTime("") == nil)
+    }
+
+    @Test func pickerDateRoundTripsInShanghaiTimeZone() {
+        for sample in ["00:00", "09:05", "10:30", "23:59"] {
+            let date = ScheduleCLI.pickerDate(from: sample)
+            #expect(ScheduleCLI.timeString(from: date) == sample)
+        }
+    }
+
+    @Test func matchesDraftDetectsAllFieldChanges() {
+        var state = ScheduleState()
+        state.configured = true
+        state.time = "10:30"
+        state.target = ScheduleCLI.yesterday
+        state.pipeline = true
+        state.sources = [.claude, .codex]
+
+        #expect(state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
+        #expect(state.matchesDraft(time: "10：30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
+        #expect(!state.matchesDraft(time: "10:31", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.today, pipeline: true, sources: [.claude, .codex]))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: false, sources: [.claude, .codex]))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude]))
+
+        state.configured = false
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
+    }
+
+    @Test func readRecentLogTrimsAndHandlesMissingFiles() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("chatsift-schedule-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let missing = dir.appendingPathComponent("missing.log").path
+        #expect(ScheduleCLI.readRecentLog(path: missing) == nil)
+        #expect(ScheduleCLI.readRecentLog(path: "") == nil)
+
+        let logURL = dir.appendingPathComponent("schedule.log")
+        try "   \n ".write(to: logURL, atomically: true, encoding: .utf8)
+        #expect(ScheduleCLI.readRecentLog(path: logURL.path) == nil)
+
+        let lines = (1...10).map { "line \($0)" }.joined(separator: "\n")
+        try lines.write(to: logURL, atomically: true, encoding: .utf8)
+        #expect(ScheduleCLI.readRecentLog(path: logURL.path, maxLines: 3) == "line 8\nline 9\nline 10")
     }
 
     @Test func setArgumentsMatchesCLI() {

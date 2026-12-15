@@ -171,6 +171,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelStatus: ModelStatusNote?
     @Published private(set) var modelList: [String] = []
     @Published private(set) var scheduleState = ScheduleState()
+    @Published private(set) var scheduleLogPreview: String?
     /// 定时任务编辑草稿放在 AppModel：切换页面再回来也不会被重建的视图重置。
     @Published var scheduleTime = "23:30" {
         didSet { if !syncingScheduleDraft && scheduleTime != oldValue { scheduleDraftEdited = true } }
@@ -652,23 +653,68 @@ final class AppModel: ObservableObject {
 
     // MARK: - 定时任务
 
+    /// 当前是否有未保存到定时任务的修改（包括默认来源变更）。
+    var scheduleHasUnsavedChanges: Bool {
+        guard scheduleState.configured else { return false }
+        return !scheduleState.matchesDraft(
+            time: scheduleTime,
+            target: scheduleTarget,
+            pipeline: schedulePipeline,
+            sources: orderedDefaults
+        )
+    }
+
+    /// 常用设置里的默认来源是否已与已保存的定时任务配置不同步。
+    var scheduleSourcesDrifted: Bool {
+        scheduleState.configured && scheduleState.sources != orderedDefaults
+    }
+
+    /// 当前是否有定时任务命令正在执行。
+    var isRunningSchedule: Bool {
+        isRunning && runCommand == "schedule"
+    }
+
     /// 从 CLI 读一次定时任务状态（只读，不注册/修改系统调度）。
     func refreshSchedule() {
         let session = UUID()
         scheduleSession = session
         guard let binary = binaryURL else {
             scheduleState = ScheduleState(error: "找不到 sift 可执行文件")
+            scheduleLogPreview = nil
             return
         }
         let env = envForChild
         Task.detached(priority: .utility) {
             let state = ScheduleCLI.load(binary: binary, environment: env)
+            let logText = ScheduleCLI.readRecentLog(path: state.logPath)
             await MainActor.run { [weak self] in
                 guard let self, self.scheduleSession == session else { return }
                 self.scheduleState = state
+                self.scheduleLogPreview = logText
                 self.applyScheduleState(state)
             }
         }
+    }
+
+    /// 仅刷新定时任务日志预览。
+    func refreshScheduleLog() {
+        let path = scheduleState.logPath
+        guard !path.isEmpty else {
+            scheduleLogPreview = nil
+            return
+        }
+        Task.detached(priority: .utility) {
+            let logText = ScheduleCLI.readRecentLog(path: path)
+            await MainActor.run { [weak self] in
+                self?.scheduleLogPreview = logText
+            }
+        }
+    }
+
+    /// 撤销草稿修改，还原为当前已保存的定时任务配置。
+    func discardScheduleDraft() {
+        scheduleDraftEdited = false
+        applyScheduleState(scheduleState)
     }
 
     /// 从 CLI 状态回填草稿；用户已经改过的草稿不覆盖（切页刷新不吞输入）。
@@ -704,12 +750,44 @@ final class AppModel: ObservableObject {
         )
     }
 
+    /// 重新启用已保存的定时任务（注册系统调度）。
+    func enableSchedule() {
+        run("启用定时任务", arguments: ["schedule", "enable"])
+    }
+
     func disableSchedule() {
         run("停用定时任务", arguments: ["schedule", "disable"])
     }
 
     func removeSchedule() {
         run("移除定时任务", arguments: ["schedule", "remove"])
+    }
+
+    /// 按当前已保存的定时任务规则立即执行一次（不等待到点）。
+    func runScheduleNow() {
+        run("立即运行定时任务", arguments: ["schedule", "run"])
+    }
+
+    /// 用默认应用打开定时任务日志文件。
+    func openScheduleLog() {
+        guard !scheduleState.logPath.isEmpty else { return }
+        let url = URL(fileURLWithPath: scheduleState.logPath)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url)
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
+    }
+
+    /// 在访达中定位定时任务日志文件。
+    func revealScheduleLog() {
+        guard !scheduleState.logPath.isEmpty else { return }
+        let url = URL(fileURLWithPath: scheduleState.logPath)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
     }
 
     // MARK: - 流水线

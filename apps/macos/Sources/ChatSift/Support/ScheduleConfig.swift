@@ -21,6 +21,22 @@ struct ScheduleState: Equatable {
 
     /// 界面状态：已启用且系统调度就位才视为真正在运行。
     var isActive: Bool { configured && enabled && installed }
+
+    /// 对比草稿与已保存配置是否一致（时间按归一化结果比对）。
+    func matchesDraft(
+        time: String,
+        target: String,
+        pipeline: Bool,
+        sources: [AgentSource]
+    ) -> Bool {
+        guard configured else { return false }
+        let normalizedDraft = ScheduleCLI.normalizeTime(time)
+        let normalizedSaved = ScheduleCLI.normalizeTime(self.time) ?? self.time
+        return normalizedDraft == normalizedSaved
+            && target == self.target
+            && pipeline == self.pipeline
+            && sources == self.sources
+    }
 }
 
 enum ScheduleCLI {
@@ -65,16 +81,66 @@ enum ScheduleCLI {
         return state
     }
 
-    /// 归一化 `HH:MM`；格式/范围不对返回 nil。
-    static func normalizeTime(_ raw: String) -> String? {
-        let parts = raw.trimmingCharacters(in: .whitespaces).split(separator: ":", omittingEmptySubsequences: false)
+    /// 解析 `HH:MM`（兼容中文全角冒号）；格式/范围不对返回 nil。
+    static func parseTime(_ raw: String) -> (hour: Int, minute: Int)? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "：", with: ":")
+        let parts = normalized.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 2,
               !parts[0].isEmpty, !parts[1].isEmpty,
               parts[0].allSatisfy(\.isNumber), parts[1].allSatisfy(\.isNumber),
               let hour = Int(parts[0]), let minute = Int(parts[1]),
               (0...23).contains(hour), (0...59).contains(minute)
         else { return nil }
-        return String(format: "%02d:%02d", hour, minute)
+        return (hour, minute)
+    }
+
+    /// 归一化 `HH:MM`；格式/范围不对返回 nil。
+    static func normalizeTime(_ raw: String) -> String? {
+        guard let parsed = parseTime(raw) else { return nil }
+        return formatTime(hour: parsed.hour, minute: parsed.minute)
+    }
+
+    static func formatTime(hour: Int, minute: Int) -> String {
+        String(format: "%02d:%02d", max(0, min(23, hour)), max(0, min(59, minute)))
+    }
+
+    /// 供 `DatePicker` 使用的固定 `Asia/Shanghai` 日历，避免跟随系统时区导致墙钟时间漂移。
+    static var shanghaiCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return calendar
+    }
+
+    /// 把 `HH:MM` 转成上海时区的当天参考时间，供 `DatePicker` 绑定。
+    static func pickerDate(from time: String, fallback: String = "23:30") -> Date {
+        let parsed = parseTime(time) ?? parseTime(fallback) ?? (23, 30)
+        var components = shanghaiCalendar.dateComponents([.year, .month, .day], from: Date())
+        components.hour = parsed.hour
+        components.minute = parsed.minute
+        components.second = 0
+        return shanghaiCalendar.date(from: components) ?? Date()
+    }
+
+    /// 从 `DatePicker` 的值提取上海时区的 `HH:MM`。
+    static func timeString(from date: Date) -> String {
+        let components = shanghaiCalendar.dateComponents([.hour, .minute], from: date)
+        return formatTime(hour: components.hour ?? 0, minute: components.minute ?? 0)
+    }
+
+    /// 读取定时任务日志末尾若干行（只读），文件不存在或为空时返回 nil。
+    static func readRecentLog(path: String, maxLines: Int = 60) -> String? {
+        guard !path.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let content = try? String(contentsOf: url, encoding: .utf8)
+        else { return nil }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lines = trimmed.components(separatedBy: .newlines)
+        let tail = lines.count > maxLines ? Array(lines.suffix(maxLines)) : lines
+        return tail.joined(separator: "\n")
     }
 
     /// 拼出 `sift schedule set …` 的参数。

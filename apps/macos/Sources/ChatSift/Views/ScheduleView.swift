@@ -1,145 +1,961 @@
+import AppKit
 import SwiftUI
 
-/// 顶部独立页：配置每天定时跑总结流水线（当天 / 前一天），到点由 launchd / cron 调 `sift schedule run`。
+/// 独立定时任务页：状态与下次执行概览 + 调度规则配置 + 运行日志。
+///
+/// 所有配置写入、系统调度注册（launchd / cron）与立即执行均交由 `sift schedule` 完成，
+/// 客户端只负责收集输入、展示状态与日志预览。
 struct ScheduleView: View {
     @EnvironmentObject private var model: AppModel
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DS.Space.lg) {
-                Text("按设定时间自动运行总结、汇总与编译 Wiki；写入和系统调度都交给 `sift schedule`，到点执行 `sift schedule run`。")
-                    .font(DS.Typo.caption).foregroundStyle(.secondary)
-                ScheduleCard()
-                if model.binaryURL == nil {
-                    HStack {
-                        Label("未找到 sift，请先安装 CLI，或手动选择可执行文件。", systemImage: "exclamationmark.triangle")
-                        Spacer()
-                        Button { model.section = .cli } label: {
-                            Label("去安装", systemImage: "arrow.down.circle")
-                        }
-                        .buttonStyle(.pressableProminent)
-                    }
-                    .cardSurface()
-                }
-            }
-            .padding(DS.Space.xl)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-/// 定时任务配置卡片：独立页和设置页共用同一份逻辑与文案，避免两处入口行为漂移。
-struct ScheduleCard: View {
-    @EnvironmentObject private var model: AppModel
+    @State private var confirmRemove = false
 
     private var unavailable: Bool { model.isRunning || model.binaryURL == nil }
 
     var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.lg) {
+                heroCard
+                if model.binaryURL == nil { missingCLI }
+                ScheduleCard(compact: false)
+                logSection
+            }
+            .padding(DS.Space.xl)
+            .frame(maxWidth: 860)
+            .frame(maxWidth: .infinity)
+        }
+        .task { model.refreshSchedule() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !model.isRunning { model.refreshSchedule() }
+        }
+        .alert("移除定时任务？", isPresented: $confirmRemove) {
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) { model.removeSchedule() }
+        } message: {
+            Text("将同时移除系统定时调度和本地配置文件（schedule.json），后续需要重新配置。")
+        }
+    }
+
+    // MARK: - 顶部概览卡（融合状态与下次执行态势）
+
+    private var heroCard: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
-            HStack(spacing: DS.Space.sm) {
-                CardHeader("定时任务", symbol: "clock")
-                StatusDot(color: scheduleColor)
-                Text(scheduleStatusText)
-                    .font(DS.Typo.caption).foregroundStyle(.secondary).fixedSize()
-                Spacer()
-            }
-            if let error = model.scheduleState.error {
-                Text(error).font(DS.Typo.caption).foregroundStyle(DS.StatusColor.fail)
-                    .textSelection(.enabled)
-            }
-            row("执行时间") {
-                TextField("23:30", text: $model.scheduleTime)
-                    .frame(width: 70).monospacedDigit()
-                    .accessibilityLabel("定时任务执行时间")
-                Text("每天 HH:MM（Asia/Shanghai）")
-                    .font(DS.Typo.caption).foregroundStyle(.secondary)
-                if !scheduleTimeValid {
-                    Text("格式应为 00:00–23:59").font(DS.Typo.caption).foregroundStyle(DS.StatusColor.fail)
+            HStack(spacing: DS.Space.lg) {
+                Image(systemName: "clock.arrow.2.circlepath")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.tint)
+                    .frame(width: 48, height: 48)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(0.20), Color.accentColor.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.18))
+                    }
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    HStack(spacing: DS.Space.sm) {
+                        Text("定时任务").font(DS.Typo.display(22))
+                        statusBadge
+                    }
+                    Text(headerSummary)
+                        .font(DS.Typo.body)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-            }
-            row("总结日期") {
-                Picker("", selection: $model.scheduleTarget) {
-                    Text("当天（总结今天）").tag(ScheduleCLI.today)
-                    Text("当天执行时间总结前一天").tag(ScheduleCLI.yesterday)
+
+                Spacer(minLength: 0)
+
+                if model.isRunningSchedule {
+                    ProgressView().controlSize(.small)
+                    Text(model.runningTask ?? "")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .pickerStyle(.segmented).labelsHidden()
-                .accessibilityLabel("定时任务总结日期")
-            }
-            row("总结来源") {
-                VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                    Text(model.orderedDefaults.map(\.title).joined(separator: "、"))
-                        .font(DS.Typo.rowTitle)
-                    Text("沿用「常用设置」的默认来源，到点依次总结；空来源自动跳过")
-                        .font(DS.Typo.caption).foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: DS.Space.md) {
-                Toggle("总结后汇总并编译 Wiki", isOn: $model.schedulePipeline)
-                    .font(DS.Typo.caption)
-                    .toggleStyle(.checkbox)
-                Spacer()
+
                 if model.scheduleState.configured {
-                    Button("停用") { model.disableSchedule() }
-                        .buttonStyle(.pressable)
-                        .disabled(unavailable)
-                        .help("移除系统定时调度，保留当前配置")
-                    Button("移除", role: .destructive) { model.removeSchedule() }
-                        .buttonStyle(.pressable)
-                        .disabled(unavailable)
-                        .help("删除系统调度和定时任务配置")
+                    Button {
+                        model.runScheduleNow()
+                    } label: {
+                        Label("立即运行", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(unavailable)
+                    .help(model.scheduleHasUnsavedChanges
+                          ? "按当前已保存的规则立即执行一次（未保存的修改不会生效）"
+                          : "按当前规则立即执行一次定时任务")
                 }
-                Button(model.scheduleState.configured ? "保存定时任务" : "启用定时任务") {
-                    model.saveSchedule()
+
+                Button {
+                    model.refreshSchedule()
+                } label: {
+                    Label("刷新状态", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
                 }
-                .buttonStyle(.pressableProminent)
-                .disabled(unavailable || !scheduleTimeValid)
+                .buttonStyle(.pressable)
+                .disabled(model.isRunning)
+                .help("重新读取定时任务状态与日志")
+
+                Menu {
+                    Button("重新读取状态") { model.refreshSchedule() }
+                        .disabled(model.isRunning)
+                    if !model.scheduleState.logPath.isEmpty {
+                        Button("打开日志文件") { model.openScheduleLog() }
+                        Button("在访达中显示日志") { model.revealScheduleLog() }
+                    }
+                    if model.scheduleState.configured {
+                        Divider()
+                        Button("移除定时任务…", role: .destructive) { confirmRemove = true }
+                            .disabled(unavailable)
+                    }
+                } label: {
+                    Label("更多操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("日志与移除操作")
             }
-            if let next = model.scheduleState.nextRun, model.scheduleState.isActive {
-                Text("下次执行：\(nextDisplay(next)) → 总结 \(model.scheduleState.nextTarget ?? "—")")
-                    .font(DS.Typo.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if !model.scheduleState.logPath.isEmpty {
-                Text("日志：\(model.scheduleState.logPath)")
-                    .font(DS.Typo.mono).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                    .help(model.scheduleState.logPath)
+
+            if model.scheduleState.isActive, let next = model.scheduleState.nextRun {
+                nextRunStrip(next: next)
             }
         }
         .cardSurface()
+    }
+
+    private func nextRunStrip(next: String) -> some View {
+        HStack(spacing: DS.Space.lg) {
+            metricItem(
+                symbol: "calendar.badge.clock",
+                title: "下次执行",
+                value: formatNextRun(next),
+                detail: "Asia/Shanghai"
+            )
+            Divider().frame(height: 30).opacity(0.45)
+            metricItem(
+                symbol: "doc.text.magnifyingglass",
+                title: "目标日期",
+                value: model.scheduleState.nextTarget ?? "—",
+                detail: model.scheduleState.target == ScheduleCLI.yesterday ? "总结前一天" : "总结当天"
+            )
+            Divider().frame(height: 30).opacity(0.45)
+            metricItem(
+                symbol: "cpu",
+                title: "系统调度",
+                value: platformDisplay(model.scheduleState.platform),
+                detail: "到点后台自动触发"
+            )
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, DS.Space.md)
+        .padding(.vertical, DS.Space.sm + 2)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.055))
+        }
+    }
+
+    private func metricItem(symbol: String, title: String, value: String, detail: String) -> some View {
+        HStack(alignment: .center, spacing: DS.Space.sm) {
+            Image(systemName: symbol)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: DS.Space.xs) {
+                    Text(title)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    Text("·")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.quaternary)
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                Text(value)
+                    .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private var statusBadge: some View {
+        let info = scheduleBadgeInfo(state: model.scheduleState, dirty: model.scheduleHasUnsavedChanges)
+        return HStack(spacing: 5) {
+            StatusDot(color: info.color, size: 6.5)
+            Text(info.text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(info.tintText ? info.color : .secondary)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .background(info.color.opacity(info.tintText ? 0.13 : 0.08), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(info.color.opacity(info.tintText ? 0.25 : 0.12))
+        }
+    }
+
+    private var headerSummary: String {
+        let state = model.scheduleState
+        if state.error != nil {
+            return "无法读取定时任务状态，请检查下方错误详情或 sift CLI 配置。"
+        }
+        if !state.configured {
+            return "设定每天固定时间，自动完成对话总结、日报汇总与 Wiki 编译。"
+        }
+        if !state.enabled {
+            return "定时任务已暂停，当前配置已保留，可随时重新启用。"
+        }
+        if !state.installed {
+            return "配置已保存，但系统调度尚未注册，请点击下方按钮重新注册。"
+        }
+        let targetText = state.target == ScheduleCLI.yesterday ? "前一天" : "当天"
+        let stepsText = state.pipeline ? "，并汇总编译 Wiki" : "（仅生成总结）"
+        return "每天 \(state.time) 自动总结\(targetText)对话\(stepsText)。"
+    }
+
+    // MARK: - 缺失 CLI 提示
+
+    private var missingCLI: some View {
+        HStack(alignment: .top, spacing: DS.Space.md) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(DS.StatusColor.warn)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: DS.Space.xs) {
+                Text("先安装 sift CLI").font(DS.Typo.rowTitle)
+                Text("定时任务的写入、系统调度注册和到点执行都依赖 sift CLI；装好后回到这里刷新即可。")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: DS.Space.sm)
+            Button { model.section = .cli } label: {
+                Label("去安装", systemImage: "arrow.down.circle")
+            }
+            .buttonStyle(.pressableProminent)
+        }
+        .padding(DS.Space.md)
+        .background(DS.StatusColor.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: DS.Radius.card))
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.card)
+                .strokeBorder(DS.StatusColor.warn.opacity(0.28))
+        }
+    }
+
+    // MARK: - 运行日志区
+
+    private var logSection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            CardHeader(
+                "运行日志",
+                symbol: "doc.text",
+                trailing: AnyView(
+                    HStack(spacing: DS.Space.xs) {
+                        Button {
+                            model.refreshScheduleLog()
+                        } label: {
+                            Label("刷新日志", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.pressable)
+                        .help("重新读取 schedule.log")
+
+                        if !model.scheduleState.logPath.isEmpty {
+                            Button("打开日志") { model.openScheduleLog() }
+                                .buttonStyle(.pressable)
+                                .help(model.scheduleState.logPath)
+                            Button {
+                                model.revealScheduleLog()
+                            } label: {
+                                Label("在访达中显示", systemImage: "folder").labelStyle(.iconOnly)
+                            }
+                            .buttonStyle(.pressable)
+                            .help("在访达中定位日志文件")
+                        }
+                    }
+                )
+            )
+
+            if model.isRunningSchedule {
+                LogConsole(minHeight: 160, title: "本次执行输出")
+            }
+
+            if !model.scheduleState.logPath.isEmpty {
+                HStack(spacing: DS.Space.xs) {
+                    Image(systemName: "link")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                    Text(model.scheduleState.logPath)
+                        .font(DS.Typo.mono)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(model.scheduleState.logPath)
+                }
+            }
+
+            if let preview = model.scheduleLogPreview {
+                ScrollView {
+                    Text(preview)
+                        .font(DS.Typo.mono)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .lineSpacing(2)
+                        .padding(DS.Space.md)
+                }
+                .frame(maxHeight: 200)
+                .background {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.055))
+                }
+            } else {
+                EmptyState(
+                    title: "还没有定时运行记录",
+                    detail: "到点自动触发或点击右上角「立即运行」后，执行记录会保存在这里。"
+                )
+            }
+        }
+        .cardSurface()
+    }
+
+    private func formatNextRun(_ iso: String) -> String {
+        String(iso.replacingOccurrences(of: "T", with: " ").prefix(16))
+    }
+
+    private func platformDisplay(_ raw: String) -> String {
+        switch raw {
+        case "launchd": "macOS launchd"
+        case "cron": "Linux cron"
+        default: raw.isEmpty ? "系统调度" : raw
+        }
+    }
+}
+
+/// 定时任务规则配置卡片：独立页（`compact: false`）和设置页（`compact: true`）共用。
+struct ScheduleCard: View {
+    @EnvironmentObject private var model: AppModel
+    var compact: Bool = true
+    @State private var confirmRemove = false
+
+    private static let presetTimes = ["09:00", "10:30", "22:00", "23:30"]
+    private var unavailable: Bool { model.isRunning || model.binaryURL == nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.lg) {
+            cardHeader
+
+            if let error = model.scheduleState.error {
+                HStack(alignment: .top, spacing: DS.Space.sm) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(DS.StatusColor.fail)
+                    Text(error)
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(DS.StatusColor.fail)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(DS.Space.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DS.StatusColor.fail.opacity(0.09), in: RoundedRectangle(cornerRadius: DS.Radius.control))
+            }
+
+            VStack(alignment: .leading, spacing: DS.Space.lg) {
+                timeSection
+                targetSection
+                pipelineSection
+                sourcesSection
+            }
+
+            Divider().opacity(0.5)
+            footerActions
+        }
+        .cardSurface()
         .task { model.refreshSchedule() }
+        .alert("移除定时任务？", isPresented: $confirmRemove) {
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) { model.removeSchedule() }
+        } message: {
+            Text("将同时移除系统定时调度和本地配置文件（schedule.json），后续需要重新配置。")
+        }
+    }
+
+    // MARK: - 卡片头
+
+    @ViewBuilder
+    private var cardHeader: some View {
+        if compact {
+            let badge = scheduleBadgeInfo(state: model.scheduleState, dirty: model.scheduleHasUnsavedChanges)
+            HStack(spacing: DS.Space.sm) {
+                CardHeader("定时任务", symbol: "clock")
+                StatusDot(color: badge.color)
+                Text(badge.text)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                Button("管理") { model.section = .schedule }
+                    .buttonStyle(.pressable)
+                    .help("打开独立定时任务页，查看下次执行与运行日志")
+                if model.scheduleState.configured {
+                    Menu {
+                        Button("立即运行") { model.runScheduleNow() }
+                            .disabled(unavailable)
+                        if !model.scheduleState.logPath.isEmpty {
+                            Button("打开日志文件") { model.openScheduleLog() }
+                        }
+                        Divider()
+                        Button("移除定时任务…", role: .destructive) { confirmRemove = true }
+                            .disabled(unavailable)
+                    } label: {
+                        Label("更多定时任务操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }
+            }
+        } else {
+            HStack(spacing: DS.Space.sm) {
+                CardHeader("调度规则", symbol: "slider.horizontal.3")
+                if model.scheduleHasUnsavedChanges {
+                    HStack(spacing: 5) {
+                        StatusDot(color: DS.StatusColor.warn, size: 6.5)
+                        Text("有未保存的修改")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(DS.StatusColor.warn)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(DS.StatusColor.warn.opacity(0.12), in: Capsule())
+                }
+            }
+        }
+    }
+
+    // MARK: - 执行时间（大号时钟选择器 + 常用预设）
+
+    private var timeSection: some View {
+        section("执行时间", subtitle: "每天按 Asia/Shanghai 准点触发") {
+            HStack(alignment: .center, spacing: DS.Space.md) {
+                ScheduleTimePicker(time: $model.scheduleTime)
+
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text("常用时间")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    HStack(spacing: DS.Space.xs) {
+                        ForEach(Self.presetTimes, id: \.self) { preset in
+                            let selected = normalizedDraftTime == preset
+                            Button(preset) {
+                                model.scheduleTime = preset
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium).monospacedDigit())
+                            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background {
+                                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                    .fill(selected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05))
+                            }
+                            .overlay {
+                                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                    .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.06))
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    // MARK: - 总结日期
+
+    private var targetSection: some View {
+        section("总结日期", subtitle: "到点时决定要整理哪一天的对话记录") {
+            HStack(spacing: DS.Space.md) {
+                targetOption(
+                    tag: ScheduleCLI.today,
+                    symbol: "sun.max",
+                    title: "总结当天",
+                    subtitle: "到点总结今天截至目前的对话，适合晚间睡前执行"
+                )
+                targetOption(
+                    tag: ScheduleCLI.yesterday,
+                    symbol: "moon.stars",
+                    title: "总结前一天",
+                    subtitle: "到点总结昨天一整天的对话，适合次日上午执行"
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func targetOption(tag: String, symbol: String, title: String, subtitle: String) -> some View {
+        let selected = model.scheduleTarget == tag
+        return Button {
+            model.scheduleTarget = tag
+        } label: {
+            HStack(alignment: .top, spacing: DS.Space.md) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        (selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.055)),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: DS.Space.xs) {
+                        Text(title)
+                            .font(DS.Typo.rowTitle)
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 0)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 14))
+                            .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.45))
+                    }
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineSpacing(1.5)
+                }
+            }
+            .padding(DS.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.03))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: selected ? 1.2 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    // MARK: - 运行步骤
+
+    private var pipelineSection: some View {
+        HStack(alignment: .center, spacing: DS.Space.md) {
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                Text("运行步骤")
+                    .font(DS.Typo.rowTitle)
+                HStack(spacing: DS.Space.xs) {
+                    stepPill("总结对话", symbol: "text.bubble", active: true)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.quaternary)
+                    stepPill("汇总日报", symbol: "doc.plaintext", active: model.schedulePipeline)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.quaternary)
+                    stepPill("编译 Wiki", symbol: "books.vertical", active: model.schedulePipeline)
+                }
+                Text(model.schedulePipeline ? "总结完成后自动汇总日报并更新 Wiki 知识库" : "仅生成各来源总结，跳过汇总与 Wiki 编译")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: DS.Space.md)
+            Toggle("总结后汇总并编译 Wiki", isOn: $model.schedulePipeline)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .accessibilityLabel("总结后汇总并编译 Wiki")
+                .help("开启后在总结完成时自动汇总并编译 Wiki")
+        }
+        .padding(DS.Space.md)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(Color.primary.opacity(0.025))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06))
+        }
+    }
+
+    private func stepPill(_ title: String, symbol: String, active: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 11))
+                .foregroundStyle(active ? Color.accentColor : Color.secondary.opacity(0.45))
+            Text(title)
+                .font(.system(size: 12, weight: active ? .medium : .regular))
+                .foregroundStyle(active ? Color.primary : Color.secondary.opacity(0.5))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background {
+            Capsule().fill(active ? Color.primary.opacity(0.07) : Color.primary.opacity(0.025))
+        }
+        .overlay {
+            Capsule().strokeBorder(active ? Color.primary.opacity(0.08) : Color.clear)
+        }
+    }
+
+    // MARK: - 总结来源
+
+    private var sourcesSection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            HStack(spacing: DS.Space.sm) {
+                Text("总结来源")
+                    .font(DS.Typo.rowTitle)
+                Text("沿用「常用设置」的默认来源，空来源自动跳过")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if !compact {
+                    Button("调整来源") { model.section = .settings }
+                        .buttonStyle(.pressable)
+                        .help("前往「设置 → 常用设置」修改默认来源")
+                }
+            }
+
+            HStack(spacing: DS.Space.xs) {
+                ForEach(model.orderedDefaults) { source in
+                    Text(source.title)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background {
+                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                .fill(Color.primary.opacity(0.055))
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.07))
+                        }
+                }
+            }
+
+            if model.scheduleSourcesDrifted {
+                Label("默认来源已变更，保存后同步到定时任务。", systemImage: "exclamationmark.circle")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(DS.StatusColor.warn)
+            }
+        }
+    }
+
+    // MARK: - 底部动作栏
+
+    private var footerActions: some View {
+        HStack(spacing: DS.Space.sm) {
+            footerHint
+            Spacer(minLength: DS.Space.sm)
+
+            if model.scheduleHasUnsavedChanges {
+                Button("撤销修改") { model.discardScheduleDraft() }
+                    .buttonStyle(.pressable)
+                    .disabled(model.isRunning)
+            }
+
+            if model.scheduleState.isActive {
+                Button("停用") { model.disableSchedule() }
+                    .buttonStyle(.pressable)
+                    .disabled(unavailable)
+                    .help("暂停系统定时调度，保留当前配置")
+            }
+
+            Button(primaryButtonTitle) {
+                performPrimaryAction()
+            }
+            .buttonStyle(.pressableProminent)
+            .disabled(primaryButtonDisabled)
+            .help(primaryButtonHelp)
+        }
+    }
+
+    @ViewBuilder
+    private var footerHint: some View {
+        if model.isRunningSchedule {
+            HStack(spacing: DS.Space.xs) {
+                ProgressView().controlSize(.small)
+                Text(model.runningTask ?? "正在处理…")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if compact, model.scheduleState.isActive, let next = model.scheduleState.nextRun {
+            Text("下次执行：\(String(next.replacingOccurrences(of: "T", with: " ").prefix(16))) → \(model.scheduleState.nextTarget ?? "—")")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .textSelection(.enabled)
+        } else {
+            let targetDesc = model.scheduleTarget == ScheduleCLI.yesterday ? "前一天" : "当天"
+            Text("当前计划：每天 \(normalizedDraftTime) 总结\(targetDesc)对话")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+    }
+
+    private var primaryButtonTitle: String {
+        let state = model.scheduleState
+        if !state.configured { return "启用定时任务" }
+        if !state.enabled {
+            return model.scheduleHasUnsavedChanges ? "保存并启用" : "重新启用"
+        }
+        if !state.installed { return "重新注册调度" }
+        return model.scheduleHasUnsavedChanges ? "保存修改" : "已保存"
+    }
+
+    private var primaryButtonDisabled: Bool {
+        if unavailable || !scheduleTimeValid { return true }
+        let state = model.scheduleState
+        if state.isActive && !model.scheduleHasUnsavedChanges { return true }
+        return false
+    }
+
+    private var primaryButtonHelp: String {
+        let state = model.scheduleState
+        if !state.configured { return "写入定时任务配置并注册到系统调度" }
+        if !state.enabled && !model.scheduleHasUnsavedChanges { return "重新注册系统定时调度" }
+        if !state.installed { return "把当前配置重新注册到系统调度" }
+        if model.scheduleHasUnsavedChanges { return "保存修改并更新系统定时调度" }
+        return "当前配置已与系统调度同步"
+    }
+
+    private func performPrimaryAction() {
+        let state = model.scheduleState
+        if state.configured && !state.enabled && !model.scheduleHasUnsavedChanges {
+            model.enableSchedule()
+        } else {
+            model.saveSchedule()
+        }
+    }
+
+    // MARK: - 辅助
+
+    private var normalizedDraftTime: String {
+        ScheduleCLI.normalizeTime(model.scheduleTime) ?? model.scheduleTime
     }
 
     private var scheduleTimeValid: Bool {
         ScheduleCLI.normalizeTime(model.scheduleTime) != nil
     }
 
-    private var scheduleColor: Color {
-        let state = model.scheduleState
-        if state.error != nil { return DS.StatusColor.fail }
-        if state.isActive { return DS.StatusColor.ok }
-        if state.configured && state.enabled { return DS.StatusColor.warn }
-        return DS.StatusColor.idle
-    }
-
-    private var scheduleStatusText: String {
-        let state = model.scheduleState
-        if state.error != nil { return "读取失败" }
-        if !state.configured { return "未配置" }
-        if state.isActive { return "已启用" }
-        if state.enabled { return "已配置，但系统调度未安装" }
-        return "已停用"
-    }
-
-    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: DS.Space.md) {
-            Text(title).font(DS.Typo.rowTitle).frame(width: 82, alignment: .leading)
+    private func section<Content: View>(
+        _ title: String,
+        subtitle: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: DS.Space.sm) {
+                Text(title).font(DS.Typo.rowTitle)
+                Text(subtitle).font(DS.Typo.caption).foregroundStyle(.secondary)
+            }
             content()
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 大号时钟选择器：直观展示 `HH : MM`，支持点击弹出时分网格/直输精确时间，以及左右上下微调。
+private struct ScheduleTimePicker: View {
+    @Binding var time: String
+    @State private var showingPopover = false
+    @State private var manualInput = ""
+
+    private var parsed: (hour: Int, minute: Int) {
+        ScheduleCLI.parseTime(time) ?? (23, 30)
     }
 
-    private func nextDisplay(_ iso: String) -> String {
-        String(iso.replacingOccurrences(of: "T", with: " ").prefix(16))
+    var body: some View {
+        HStack(spacing: DS.Space.xs) {
+            stepperColumn(
+                value: String(format: "%02d", parsed.hour),
+                label: "小时",
+                onIncrement: { update(hour: (parsed.hour + 1) % 24, minute: parsed.minute) },
+                onDecrement: { update(hour: (parsed.hour + 23) % 24, minute: parsed.minute) }
+            )
+
+            Text(":")
+                .font(.system(size: 24, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 2)
+
+            stepperColumn(
+                value: String(format: "%02d", parsed.minute),
+                label: "分钟",
+                onIncrement: { stepMinute(by: 5) },
+                onDecrement: { stepMinute(by: -5) }
+            )
+        }
+        .padding(.horizontal, DS.Space.md)
+        .padding(.vertical, DS.Space.sm)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(Color.accentColor.opacity(0.10))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.28))
+        }
+        .popover(isPresented: $showingPopover, arrowEdge: .bottom) {
+            timePopover
+        }
     }
 
+    private func stepperColumn(
+        value: String,
+        label: String,
+        onIncrement: @escaping () -> Void,
+        onDecrement: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                manualInput = ScheduleCLI.formatTime(hour: parsed.hour, minute: parsed.minute)
+                showingPopover = true
+            } label: {
+                Text(value)
+                    .font(.system(size: 28, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .frame(minWidth: 42)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点击选择或输入精确时间（\(label)）")
+            .accessibilityLabel("定时任务\(label)：\(value)")
+
+            VStack(spacing: 2) {
+                stepArrow("chevron.up", help: "增加\(label)", action: onIncrement)
+                stepArrow("chevron.down", help: "减少\(label)", action: onDecrement)
+            }
+        }
+    }
+
+    private func stepArrow(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 15)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private var timePopover: some View {
+        let minutePresets = stride(from: 0, through: 55, by: 5).map { $0 }
+        let inputValid = ScheduleCLI.normalizeTime(manualInput) != nil
+
+        return VStack(alignment: .leading, spacing: DS.Space.md) {
+            HStack(spacing: DS.Space.sm) {
+                TextField("HH:MM", text: $manualInput)
+                    .font(.system(size: 16, weight: .medium).monospacedDigit())
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 96)
+                    .onSubmit { applyManualInput() }
+                Button("应用") { applyManualInput() }
+                    .buttonStyle(.pressableProminent)
+                    .disabled(!inputValid)
+                Spacer(minLength: 0)
+                Text("24 小时制")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.tertiary)
+            }
+
+            Divider().opacity(0.45)
+
+            HStack(alignment: .top, spacing: DS.Space.lg) {
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text("小时").font(DS.Typo.caption).foregroundStyle(.secondary)
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 4), count: 6), spacing: 4) {
+                        ForEach(0..<24, id: \.self) { hour in
+                            gridCell(
+                                text: String(format: "%02d", hour),
+                                selected: parsed.hour == hour
+                            ) {
+                                update(hour: hour, minute: parsed.minute)
+                            }
+                        }
+                    }
+                }
+
+                Divider().opacity(0.4)
+
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    Text("分钟").font(DS.Typo.caption).foregroundStyle(.secondary)
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 4), count: 3), spacing: 4) {
+                        ForEach(minutePresets, id: \.self) { minute in
+                            gridCell(
+                                text: String(format: "%02d", minute),
+                                selected: parsed.minute == minute
+                            ) {
+                                update(hour: parsed.hour, minute: minute)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(DS.Space.md)
+    }
+
+    private func gridCell(text: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(.system(size: 12.5, weight: selected ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .frame(width: 34, height: 26)
+                .background {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(selected ? Color.accentColor : Color.primary.opacity(0.05))
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func stepMinute(by delta: Int) {
+        let total = (parsed.hour * 60 + parsed.minute + delta + 1440) % 1440
+        update(hour: total / 60, minute: total % 60)
+    }
+
+    private func update(hour: Int, minute: Int) {
+        let formatted = ScheduleCLI.formatTime(hour: hour, minute: minute)
+        time = formatted
+        manualInput = formatted
+    }
+
+    private func applyManualInput() {
+        guard let normalized = ScheduleCLI.normalizeTime(manualInput) else { return }
+        time = normalized
+        manualInput = normalized
+        showingPopover = false
+    }
+}
+
+private func scheduleBadgeInfo(state: ScheduleState, dirty: Bool) -> (color: Color, text: String, tintText: Bool) {
+    if state.error != nil { return (DS.StatusColor.fail, "读取失败", true) }
+    if !state.configured { return (DS.StatusColor.idle, "未配置", false) }
+    if !state.enabled { return (DS.StatusColor.idle, "已停用", false) }
+    if !state.installed { return (DS.StatusColor.warn, "调度未注册", true) }
+    if dirty { return (DS.StatusColor.warn, "未保存", true) }
+    return (DS.StatusColor.ok, "已启用", true)
 }
