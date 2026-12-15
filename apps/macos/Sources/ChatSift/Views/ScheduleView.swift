@@ -33,9 +33,7 @@ struct ScheduleCard: View {
     @EnvironmentObject private var model: AppModel
     @State private var scheduleTime = "23:30"
     @State private var scheduleTarget = ScheduleCLI.today
-    @State private var scheduleSources: Set<AgentSource> = []
     @State private var schedulePipeline = true
-    @State private var scheduleLoaded = false
 
     private var unavailable: Bool { model.isRunning || model.binaryURL == nil }
 
@@ -70,20 +68,12 @@ struct ScheduleCard: View {
                 .pickerStyle(.segmented).labelsHidden()
                 .accessibilityLabel("定时任务总结日期")
             }
-            VStack(alignment: .leading, spacing: DS.Space.sm) {
-                HStack {
-                    Text("总结来源").font(DS.Typo.rowTitle).frame(width: 82, alignment: .leading)
-                    Text("到点依次总结所选来源，空来源自动跳过")
+            row("总结来源") {
+                VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                    Text(model.orderedDefaults.map(\.title).joined(separator: "、"))
+                        .font(DS.Typo.rowTitle)
+                    Text("沿用「常用设置」的默认来源，到点依次总结；空来源自动跳过")
                         .font(DS.Typo.caption).foregroundStyle(.secondary)
-                }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: DS.Space.sm)], spacing: DS.Space.sm) {
-                    ForEach(AgentSource.allCases) { source in
-                        SourceChip(source: source, selected: scheduleSources.contains(source)) {
-                            toggleScheduleSource(source)
-                        }
-                        .disabled(scheduleSources == [source])
-                        .help(scheduleSources == [source] ? "先选其他来源，再取消这一项" : source.title)
-                    }
                 }
             }
             HStack(spacing: DS.Space.md) {
@@ -105,12 +95,11 @@ struct ScheduleCard: View {
                     model.saveSchedule(
                         time: scheduleTime,
                         target: scheduleTarget,
-                        sources: scheduleSources,
                         pipeline: schedulePipeline
                     )
                 }
                 .buttonStyle(.pressableProminent)
-                .disabled(unavailable || scheduleSources.isEmpty || !scheduleTimeValid)
+                .disabled(unavailable || !scheduleTimeValid)
             }
             if let next = model.scheduleState.nextRun, model.scheduleState.isActive {
                 Text("下次执行：\(nextDisplay(next)) → 总结 \(model.scheduleState.nextTarget ?? "—")")
@@ -124,16 +113,9 @@ struct ScheduleCard: View {
             }
         }
         .cardSurface()
-        .task {
-            if !scheduleLoaded { scheduleSources = model.defaultSources }
-            model.refreshSchedule()
-        }
+        .task { model.refreshSchedule() }
         .onChange(of: model.scheduleState) { _, state in
             syncSchedule(from: state)
-        }
-        .onAppear {
-            // 设置页里与「常用设置」并排时也能先填好默认来源，避免来源区空着。
-            if !scheduleLoaded { scheduleSources = model.defaultSources }
         }
     }
 
@@ -170,23 +152,10 @@ struct ScheduleCard: View {
         String(iso.replacingOccurrences(of: "T", with: " ").prefix(16))
     }
 
-    private func toggleScheduleSource(_ source: AgentSource) {
-        if scheduleSources.contains(source) {
-            scheduleSources.remove(source)
-        } else {
-            scheduleSources.insert(source)
-        }
-    }
-
     private func syncSchedule(from state: ScheduleState) {
-        if state.configured {
-            if let time = ScheduleCLI.normalizeTime(state.time) { scheduleTime = time }
-            scheduleTarget = state.target == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today
-            if !state.sources.isEmpty { scheduleSources = Set(state.sources) }
-            schedulePipeline = state.pipeline
-        } else if !scheduleLoaded || scheduleSources.isEmpty {
-            scheduleSources = model.defaultSources
-        }
-        scheduleLoaded = true
+        guard state.configured else { return }
+        if let time = ScheduleCLI.normalizeTime(state.time) { scheduleTime = time }
+        scheduleTarget = state.target == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today
+        schedulePipeline = state.pipeline
     }
 }

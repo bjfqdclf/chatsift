@@ -1351,23 +1351,14 @@ def action_schedule() -> None:
         return
     target = schedule_mod.TARGETS[target_index]
 
-    keys = list(summarize.AGENTS)
-    ready = {key: summarize.agent_available(key) for key in keys}
-    choices = []
-    for key in keys:
-        agent = summarize.AGENTS[key]
-        state = f"{agent.executable} 已就绪" if ready[key] else f"没找到 {agent.executable}"
-        choices.append(f"{agent.label}（{state}）")
-    preselected = (
-        {i for i, key in enumerate(keys) if key in current.sources}
-        if current is not None
-        else {i for i, key in enumerate(keys) if ready[key]}
-    )
-    indexes = choose_many(choices, "定时总结哪些来源", preselected=preselected)
-    if not indexes:
+    try:
+        sources = schedule_mod.default_sources()
+    except ValueError as exc:
+        print(style.warn(f"  {exc}"))
         return
-    sources = tuple(keys[i] for i in indexes)
-    missing = [summarize.AGENTS[key].label for key in sources if not ready[key]]
+    ready = [key for key in sources if summarize.agent_available(key)]
+    missing = [summarize.AGENTS[key].label for key in sources if key not in ready]
+    print(style.info(f"  总结来源：{'、'.join(sources)}（默认来源）"))
     if missing:
         print(style.warn(f"  注意：这些 agent 命令行没找到：{'、'.join(missing)}，到点会失败。"))
 

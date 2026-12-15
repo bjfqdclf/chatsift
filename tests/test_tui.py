@@ -1431,20 +1431,16 @@ def test_action_schedule_unconfigured_back(tmp_path, monkeypatch, capsys):
 
 def test_action_schedule_configures_and_installs(tmp_path, monkeypatch, capsys):
     _schedule_env(tmp_path, monkeypatch)
-    keys = list(tui.summarize.AGENTS)
     monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: False)
+    monkeypatch.setattr(
+        tui.schedule_mod, "default_sources", lambda: ("claude", "codex")
+    )
     monkeypatch.setattr(tui.summarize, "agent_available", lambda key: key == "codex")
     monkeypatch.setattr(tui, "ask", lambda prompt="": "7:05")
     monkeypatch.setattr(
         tui, "choose_from", lambda options, title: 1 if "到点总结" in title else 0
     )
-    seen = {}
-
-    def fake_many(options, title, *, confirm_label="确认开始", preselected=None):
-        seen["preselected"] = preselected
-        return [keys.index("claude"), keys.index("codex")]
-
-    monkeypatch.setattr(tui, "choose_many", fake_many)
+    monkeypatch.setattr(tui, "choose_many", lambda *a, **k: pytest.fail("不该选来源"))
     monkeypatch.setattr(tui, "confirm", lambda prompt, default=True: True)
     installed = []
 
@@ -1463,8 +1459,8 @@ def test_action_schedule_configures_and_installs(tmp_path, monkeypatch, capsys):
     assert cfg.pipeline is True
     assert cfg.enabled is True
     assert installed == [cfg]
-    assert seen["preselected"] == {keys.index("codex")}
     out = capsys.readouterr().out
+    assert "总结来源：claude、codex（默认来源）" in out
     assert "已安装" in out
     assert "下次执行" in out
 

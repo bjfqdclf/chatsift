@@ -655,15 +655,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron。
-    func saveSchedule(time: String, target: String, sources: Set<AgentSource>, pipeline: Bool) {
+    /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron；来源固定沿用「常用设置」的默认来源。
+    func saveSchedule(time: String, target: String, pipeline: Bool) {
         guard let normalized = ScheduleCLI.normalizeTime(time) else {
             append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
             return
         }
-        let ordered = AgentSource.allCases.filter { sources.contains($0) }
+        let ordered = orderedDefaults
         guard !ordered.isEmpty else {
-            append("定时任务至少要选择一个总结来源", kind: .notice)
+            append("定时任务至少要保留一个默认总结来源", kind: .notice)
             return
         }
         run(
