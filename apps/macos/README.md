@@ -62,7 +62,7 @@ open dist/ChatSift.app
 ## 发布
 
 1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 2.0.2），并与根目录 `pyproject.toml` 的 `version` 同号。
-2. 写一版说明：`docs/release/v<版本>.md`。`docs/` 只留本地、不入库，发版时用本地这份文件即可。
+2. 写一版说明：`docs/release/v<版本>.md`。`docs/` 只留本地、不入库，发版时用本地这份文件即可。说明保持简短，只写「更新概要 + 更新内容（简单列更新点）+ 官网」三部分，不写安装步骤、已知限制或实现细节。
 3. 打包并上传：
 
 ```bash
