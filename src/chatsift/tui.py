@@ -25,6 +25,7 @@ from chatsift import (
     api,
     compile as wiki_compile,
     digest,
+    schedule as schedule_mod,
     setup as quickstart,
     status,
     style,
@@ -117,6 +118,7 @@ SETTINGS_MENU: tuple[Item, ...] = (
     Item("hook", "配置 hook", "让总结自动落盘：安装 / 移除 / 预览"),
     Item("skill", "配置 skill", "装提示词：安装 / 移除 / 预览"),
     Item("model", "大模型接口", "OpenAI 兼容：自动拉模型列表并选一个"),
+    Item("schedule", "定时任务", "按设定时间自动总结：当天执行 / 当天时间总结前一天"),
     Item("web", "Web 端口", "图谱网页端口，写进 ~/.config/chatsift/.env"),
     Item("doctor", "体检", "库目录、agent、hook、skill 的当前状态"),
     Item("uninstall", "卸载 sift", "移除 hook 与 skill，笔记和配置都保留"),
@@ -1284,6 +1286,127 @@ def action_web_port() -> None:
     print(style.dim(hint))
 
 
+def action_schedule() -> None:
+    """设置：定时任务（当天执行 / 当天时间执行前一天的总结）。"""
+    print()
+    try:
+        current = schedule_mod.load_schedule()
+    except schedule_mod.ScheduleError as exc:
+        print(style.warn(f"  {exc}"))
+        current = None
+    installed = schedule_mod.is_installed()
+    if current is None:
+        print(style.info("  当前：未配置定时任务"))
+    else:
+        if current.enabled and installed:
+            state = "已启用"
+        elif not current.enabled:
+            state = "已停用"
+        else:
+            state = "已启用，但系统调度还没安装"
+        print(style.info(f"  当前：{state}"))
+        for line in schedule_mod.format_schedule(current):
+            print(style.dim(f"    {line}"))
+        next_at = schedule_mod.next_run(current)
+        target_day = schedule_mod.resolve_target(current.target, next_at)
+        print(style.dim(f"    下次执行：{next_at:%Y-%m-%d %H:%M} → 总结 {target_day.isoformat()}"))
+    print(style.dim(f"  日志：{schedule_mod.schedule_log_path()}"))
+    print()
+
+    options = (
+        ["设置 / 更新定时任务", "停用并移除定时任务", "返回"]
+        if current is not None
+        else ["设置定时任务", "返回"]
+    )
+    index = choose_from(options, "定时任务")
+    if index is None or index == len(options) - 1:
+        return
+    if current is not None and index == 1:
+        if not confirm("停用并移除系统里的定时任务吗？（配置会保留为已停用）"):
+            return
+        try:
+            changed = schedule_mod.uninstall()
+        except schedule_mod.ScheduleError as exc:
+            print(style.error(f"  移除失败：{exc}"))
+            return
+        disabled = schedule_mod.Schedule.from_dict({**current.to_dict(), "enabled": False})
+        schedule_mod.save_schedule(disabled)
+        print(style.ok("  已停用定时任务"))
+        print(style.dim("  系统调度条目已移除" if changed else "  系统里本来就没有调度条目"))
+        return
+
+    default_time = current.time if current is not None else schedule_mod.DEFAULT_TIME
+    raw = ask(f"每天执行时间 HH:MM [{default_time}]：").strip()
+    try:
+        scheduled_time = schedule_mod.normalize_time(raw or default_time)
+    except ValueError as exc:
+        print(style.warn(f"  {exc}"))
+        return
+
+    target_index = choose_from(
+        [schedule_mod.TARGET_LABELS[target] for target in schedule_mod.TARGETS],
+        "到点总结哪一天",
+    )
+    if target_index is None:
+        return
+    target = schedule_mod.TARGETS[target_index]
+
+    keys = list(summarize.AGENTS)
+    ready = {key: summarize.agent_available(key) for key in keys}
+    choices = []
+    for key in keys:
+        agent = summarize.AGENTS[key]
+        state = f"{agent.executable} 已就绪" if ready[key] else f"没找到 {agent.executable}"
+        choices.append(f"{agent.label}（{state}）")
+    preselected = (
+        {i for i, key in enumerate(keys) if key in current.sources}
+        if current is not None
+        else {i for i, key in enumerate(keys) if ready[key]}
+    )
+    indexes = choose_many(choices, "定时总结哪些来源", preselected=preselected)
+    if not indexes:
+        return
+    sources = tuple(keys[i] for i in indexes)
+    missing = [summarize.AGENTS[key].label for key in sources if not ready[key]]
+    if missing:
+        print(style.warn(f"  注意：这些 agent 命令行没找到：{'、'.join(missing)}，到点会失败。"))
+
+    with_wiki = confirm(
+        "总结后继续汇总并编译 Wiki 吗？", default=current.pipeline if current is not None else True
+    )
+    try:
+        config = schedule_mod.Schedule(
+            time=scheduled_time,
+            target=target,
+            sources=sources,
+            model=current.model if current is not None else "",
+            pipeline=with_wiki,
+            enabled=True,
+        )
+    except ValueError as exc:
+        print(style.warn(f"  {exc}"))
+        return
+
+    print()
+    for line in schedule_mod.format_schedule(config):
+        print(style.info(f"  {line}"))
+    if not confirm("\n按上面配置安装定时任务吗？", default=True):
+        return
+    try:
+        result = schedule_mod.install(config)
+    except schedule_mod.ScheduleError as exc:
+        print(style.error(f"  安装失败：{exc}"))
+        return
+    config_file = schedule_mod.save_schedule(config)
+    next_at = schedule_mod.next_run(config)
+    target_day = schedule_mod.resolve_target(config.target, next_at)
+    where = result.path if result.backend == "launchd" else "crontab"
+    print(style.ok(f"  已安装：{result.backend} · {where}"))
+    print(style.info(f"  下次执行：{next_at:%Y-%m-%d %H:%M} → 总结 {target_day.isoformat()}"))
+    print(style.dim(f"  配置：{config_file}"))
+    print(style.dim(f"  日志：{schedule_mod.schedule_log_path()}"))
+
+
 def action_settings() -> None:
     """设置二级菜单：改配置、装 hook / skill、体检。"""
     while True:
@@ -1403,6 +1526,7 @@ SETTINGS_ACTIONS = {
     "hook": action_setup_hook,
     "skill": action_setup_skill,
     "model": action_model,
+    "schedule": action_schedule,
     "web": action_web_port,
     "doctor": action_doctor,
     "uninstall": action_uninstall,

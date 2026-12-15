@@ -56,6 +56,8 @@ struct ChatSiftApp: App {
                     .keyboardShortcut("6", modifiers: .command)
                 Button("集成") { model.openSection(.integrations) }
                     .keyboardShortcut("7", modifiers: .command)
+                Button("定时任务") { model.openSection(.schedule) }
+                    .keyboardShortcut("8", modifiers: .command)
                 Divider()
                 Button("刷新总览") { model.reload() }
                     .keyboardShortcut("r", modifiers: .command)

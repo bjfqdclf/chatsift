@@ -3,6 +3,7 @@ import SwiftUI
 enum AppSection: String, CaseIterable, Identifiable {
     case dashboard
     case summarize
+    case schedule
     case activity
     case graph
     case doctor
@@ -16,6 +17,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard: "总览"
         case .summarize: "总结"
+        case .schedule: "定时任务"
         case .activity: "活动"
         case .graph: "图谱"
         case .doctor: "体检"
@@ -29,6 +31,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard: "⌘1"
         case .summarize: "⌘2"
+        case .schedule: "⌘8"
         case .activity: "⌘3"
         case .graph: "⌘4"
         case .doctor: "⌘5"
@@ -42,6 +45,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard: "square.grid.2x2"
         case .summarize: "wand.and.stars"
+        case .schedule: "clock.arrow.2.circlepath"
         case .activity: "bolt.horizontal"
         case .graph: "point.3.connected.trianglepath.dotted"
         case .doctor: "stethoscope"
@@ -51,6 +55,6 @@ enum AppSection: String, CaseIterable, Identifiable {
         }
     }
 
-    static let workspace: [AppSection] = [.dashboard, .summarize, .activity, .graph]
+    static let workspace: [AppSection] = [.dashboard, .summarize, .schedule, .activity, .graph]
     static let maintenance: [AppSection] = [.doctor, .cli, .integrations, .settings]
 }

@@ -1406,3 +1406,117 @@ def test_render_many_never_exceeds_terminal_width():
     )
 
     assert all(tui.display_width(line) <= 39 for line in lines)
+
+
+# ---------------------------------------------------------------- 定时任务设置
+
+
+def _schedule_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SIFT_VAULT", raising=False)
+
+
+def test_action_schedule_unconfigured_back(tmp_path, monkeypatch, capsys):
+    _schedule_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: False)
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: len(options) - 1)
+
+    tui.action_schedule()
+
+    out = capsys.readouterr().out
+    assert "未配置定时任务" in out
+    assert not tui.schedule_mod.schedule_config_path().exists()
+
+
+def test_action_schedule_configures_and_installs(tmp_path, monkeypatch, capsys):
+    _schedule_env(tmp_path, monkeypatch)
+    keys = list(tui.summarize.AGENTS)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: False)
+    monkeypatch.setattr(tui.summarize, "agent_available", lambda key: key == "codex")
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "7:05")
+    monkeypatch.setattr(
+        tui, "choose_from", lambda options, title: 1 if "到点总结" in title else 0
+    )
+    seen = {}
+
+    def fake_many(options, title, *, confirm_label="确认开始", preselected=None):
+        seen["preselected"] = preselected
+        return [keys.index("claude"), keys.index("codex")]
+
+    monkeypatch.setattr(tui, "choose_many", fake_many)
+    monkeypatch.setattr(tui, "confirm", lambda prompt, default=True: True)
+    installed = []
+
+    def fake_install(cfg):
+        installed.append(cfg)
+        return tui.schedule_mod.InstallResult("launchd", "/tmp/schedule.plist", True)
+
+    monkeypatch.setattr(tui.schedule_mod, "install", fake_install)
+
+    tui.action_schedule()
+
+    cfg = tui.schedule_mod.load_schedule()
+    assert cfg.time == "07:05"
+    assert cfg.target == tui.schedule_mod.TARGET_YESTERDAY
+    assert cfg.sources == ("claude", "codex")
+    assert cfg.pipeline is True
+    assert cfg.enabled is True
+    assert installed == [cfg]
+    assert seen["preselected"] == {keys.index("codex")}
+    out = capsys.readouterr().out
+    assert "已安装" in out
+    assert "下次执行" in out
+
+
+def test_action_schedule_disable_keeps_config(tmp_path, monkeypatch, capsys):
+    _schedule_env(tmp_path, monkeypatch)
+    cfg = tui.schedule_mod.Schedule(
+        time="23:30", target=tui.schedule_mod.TARGET_TODAY, sources=("claude",)
+    )
+    tui.schedule_mod.save_schedule(cfg)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: True)
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 1)
+    monkeypatch.setattr(tui, "confirm", lambda prompt, default=False: True)
+    removed = []
+    monkeypatch.setattr(
+        tui.schedule_mod, "uninstall", lambda: removed.append(True) or True
+    )
+
+    tui.action_schedule()
+
+    assert removed == [True]
+    saved = tui.schedule_mod.load_schedule()
+    assert saved.enabled is False
+    assert "已停用" in capsys.readouterr().out
+
+
+def test_action_schedule_invalid_time_does_nothing(tmp_path, monkeypatch, capsys):
+    _schedule_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: False)
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "99:99")
+
+    tui.action_schedule()
+
+    assert "超出范围" in capsys.readouterr().out
+    assert tui.schedule_mod.load_schedule() is None
+
+
+def test_action_schedule_install_failure_reports(tmp_path, monkeypatch, capsys):
+    _schedule_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: False)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "23:30")
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+    monkeypatch.setattr(tui, "choose_many", lambda options, title, **kw: [0])
+    monkeypatch.setattr(tui, "confirm", lambda prompt, default=True: True)
+
+    def boom(cfg):
+        raise tui.schedule_mod.ScheduleError("launchctl 不可用")
+
+    monkeypatch.setattr(tui.schedule_mod, "install", boom)
+
+    tui.action_schedule()
+
+    assert "安装失败" in capsys.readouterr().out
+    assert tui.schedule_mod.load_schedule() is None

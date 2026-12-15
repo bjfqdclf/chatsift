@@ -16,6 +16,7 @@ from chatsift import (
     ingest as wiki_ingest,
     lint as wiki_lint,
     runlog,
+    schedule as schedule_mod,
     setup as quickstart,
     status,
     style,
@@ -515,6 +516,206 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         print(style.dim("索引 / 关系 / 图谱已刷新"))
     if result.errors:
         raise SystemExit(1)
+
+
+def _print_schedule_status(info: dict) -> None:
+    """把 schedule.status_payload() 打印成中文说明（show / set 共用）。"""
+    if info.get("error"):
+        print(style.warn(info["error"]))
+        return
+    if not info.get("configured"):
+        print(style.warn("还没有配置定时任务。"))
+        print(style.dim("当天执行：sift schedule set --time 23:30 --target today"))
+        print(style.dim("总结昨天：sift schedule set --time 00:30 --target yesterday"))
+        if info.get("installed"):
+            print(style.warn("系统调度里还残留着定时任务条目，运行 sift schedule remove 清理。"))
+        return
+
+    enabled = bool(info.get("enabled"))
+    installed = bool(info.get("installed"))
+    if enabled and installed:
+        print(style.ok("定时任务：已启用"))
+    elif enabled:
+        print(style.warn("定时任务：已启用，但系统调度还没安装（运行 sift schedule enable）"))
+    elif installed:
+        print(style.warn("定时任务：已停用，但系统调度里还留着条目（运行 sift schedule disable）"))
+    else:
+        print(style.info("定时任务：已停用"))
+
+    print(style.info(f"执行时间：每天 {info['time']}（{info['timezone']}）"))
+    print(style.info(f"总结日期：{info['target_label']}"))
+    print(style.info(f"总结来源：{'、'.join(info['sources'])}"))
+    steps = "总结 → 汇总 → 编译 Wiki" if info.get("pipeline") else "仅总结，不汇总 / 编译"
+    print(style.info(f"运行步骤：{steps}"))
+    if info.get("model"):
+        print(style.info(f"总结模型：{info['model']}"))
+    if info.get("next_run"):
+        next_at = datetime.fromisoformat(info["next_run"])
+        line = f"下次执行：{next_at:%Y-%m-%d %H:%M} → 总结 {info['next_target']}"
+        if enabled and installed:
+            print(style.info(line))
+        else:
+            print(style.dim(line + "（启用后生效）"))
+    backend = info.get("platform", "")
+    where = info.get("scheduler_path") or ""
+    print(style.dim(f"调度方式：{backend} · {where}" if where else f"调度方式：{backend}"))
+    if info.get("log_path"):
+        print(style.dim(f"日志：{info['log_path']}"))
+    if info.get("config_path"):
+        print(style.dim(f"配置：{info['config_path']}"))
+
+
+def cmd_schedule_show(args: argparse.Namespace) -> None:
+    """查看定时任务状态。"""
+    info = schedule_mod.status_payload()
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return
+    _print_schedule_status(info)
+
+
+def cmd_schedule_set(args: argparse.Namespace) -> None:
+    """保存定时任务配置并安装到系统调度器。"""
+    try:
+        existing = schedule_mod.load_schedule()
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    try:
+        time_value = schedule_mod.normalize_time(args.time)
+        if args.sources is not None:
+            sources = schedule_mod.normalize_sources(args.sources)
+        elif existing is not None:
+            sources = existing.sources
+        else:
+            sources = schedule_mod.default_sources()
+        target = args.target if args.target is not None else (
+            existing.target if existing is not None else schedule_mod.TARGET_TODAY
+        )
+        model = args.model.strip() if args.model is not None else (
+            existing.model if existing is not None else ""
+        )
+        config = schedule_mod.Schedule(
+            time=time_value,
+            target=target,
+            sources=sources,
+            model=model,
+            pipeline=not args.only_summary,
+            enabled=True,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    try:
+        result = schedule_mod.install(config, dry_run=args.dry_run)
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not args.dry_run:
+        config_file = schedule_mod.save_schedule(config)
+    else:
+        config_file = schedule_mod.schedule_config_path()
+
+    if args.dry_run:
+        print(style.info(f"[dry-run] 将写入 {config_file} 并安装到 {result.backend}"))
+        for line in schedule_mod.format_schedule(config):
+            print(style.info(line))
+        if result.backend == "launchd":
+            print(style.dim(f"将写入 {result.path}："))
+            print(result.content, end="")
+        else:
+            print(style.dim("将写入 crontab："))
+            print(result.content)
+        return
+
+    print(style.ok(f"已保存：{config_file}"))
+    for line in schedule_mod.format_schedule(config):
+        print(style.info(line))
+    if result.backend == "launchd":
+        state = "已更新" if result.changed else "无需改动"
+        print(style.ok(f"launchd {state}：{result.path}"))
+    else:
+        state = "已写入" if result.changed else "无需改动"
+        print(style.ok(f"crontab {state}"))
+    next_at = schedule_mod.next_run(config)
+    target_day = schedule_mod.resolve_target(config.target, next_at)
+    print(style.info(f"下次执行：{next_at:%Y-%m-%d %H:%M} → 总结 {target_day.isoformat()}"))
+    print(style.dim(f"日志：{schedule_mod.schedule_log_path()}"))
+
+
+def cmd_schedule_enable(args: argparse.Namespace) -> None:
+    """启用已保存的定时任务（并确保系统调度已安装）。"""
+    try:
+        existing = schedule_mod.load_schedule()
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if existing is None:
+        raise SystemExit("还没有配置定时任务，先运行 sift schedule set --time HH:MM")
+    config = schedule_mod.Schedule.from_dict({**existing.to_dict(), "enabled": True})
+    try:
+        result = schedule_mod.install(config)
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    schedule_mod.save_schedule(config)
+    print(style.ok("已启用定时任务"))
+    for line in schedule_mod.format_schedule(config):
+        print(style.info(line))
+    where = result.path if result.backend == "launchd" else "crontab"
+    print(style.dim(f"调度：{result.backend} · {where}"))
+    next_at = schedule_mod.next_run(config)
+    target_day = schedule_mod.resolve_target(config.target, next_at)
+    print(style.info(f"下次执行：{next_at:%Y-%m-%d %H:%M} → 总结 {target_day.isoformat()}"))
+
+
+def cmd_schedule_disable(args: argparse.Namespace) -> None:
+    """停用定时任务：移除系统调度，保留已保存的配置。"""
+    try:
+        existing = schedule_mod.load_schedule()
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if existing is None:
+        raise SystemExit("还没有配置定时任务")
+    config = schedule_mod.Schedule.from_dict({**existing.to_dict(), "enabled": False})
+    try:
+        changed = schedule_mod.uninstall()
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    schedule_mod.save_schedule(config)
+    print(style.ok("已停用定时任务"))
+    if changed:
+        print(style.dim("系统调度条目已移除，配置保留；重新启用用 sift schedule enable"))
+    else:
+        print(style.dim("系统里本来就没有已安装的调度条目，配置保留"))
+
+
+def cmd_schedule_remove(args: argparse.Namespace) -> None:
+    """移除定时任务：删系统调度条目和 schedule.json。"""
+    try:
+        changed = schedule_mod.uninstall()
+        removed_config = schedule_mod.delete_schedule_config()
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if changed or removed_config:
+        print(style.ok("已移除定时任务"))
+    else:
+        print(style.dim("没有可移除的定时任务"))
+
+
+def cmd_schedule_run(args: argparse.Namespace) -> None:
+    """执行一次定时任务（launchd / cron 到点调用，也可手动补跑）。"""
+    try:
+        config = schedule_mod.load_schedule()
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if config is None:
+        raise SystemExit("还没有配置定时任务，先运行 sift schedule set --time HH:MM")
+    schedule_mod.trim_log()
+    day = date.fromisoformat(args.date) if args.date else None
+    try:
+        result = schedule_mod.run_scheduled(config, day=day, dry_run=args.dry_run)
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if result.exit_code:
+        raise SystemExit(result.exit_code)
 
 
 def cmd_pipeline(args: argparse.Namespace) -> None:
@@ -1198,6 +1399,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_quick.add_argument("--yes", action="store_true", help="不问问题，新库默认建在 ~/chatsift")
     p_quick.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_quick.set_defaults(func=cmd_setup)
+
+    p_sched = subparsers.add_parser(
+        "schedule", help="定时任务：按设定时间自动跑总结（当天 / 前一天的总结）"
+    )
+    p_sched.add_argument("--json", action="store_true", help="输出 JSON 状态")
+    p_sched.set_defaults(
+        func=cmd_schedule_show, action="show", json=False
+    )
+    sched_sub = p_sched.add_subparsers(dest="action")
+
+    p_sched_show = sched_sub.add_parser("show", help="查看定时任务（默认）")
+    p_sched_show.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="输出 JSON 状态",
+    )
+    p_sched_show.set_defaults(func=cmd_schedule_show)
+
+    p_sched_set = sched_sub.add_parser("set", help="设置并启用定时任务")
+    p_sched_set.add_argument(
+        "--time", required=True, help="每天执行时间 HH:MM（24 小时制，Asia/Shanghai）"
+    )
+    p_sched_set.add_argument(
+        "--target",
+        choices=list(schedule_mod.TARGETS),
+        default=None,
+        help="today=当天时间总结今天；yesterday=当天时间总结前一天（默认 today）",
+    )
+    p_sched_set.add_argument(
+        "--sources",
+        help="总结来源，逗号分隔：claude,codex,opencode,gemini；缺省用本机检测到的 agent",
+    )
+    p_sched_set.add_argument("--model", help="覆盖总结模型；缺省用 agent 默认")
+    p_sched_set.add_argument(
+        "--only-summary", action="store_true", help="只跑各来源总结，不做汇总和编译"
+    )
+    p_sched_set.add_argument("--dry-run", action="store_true", help="只预览，不写配置、不改系统调度")
+    p_sched_set.set_defaults(func=cmd_schedule_set)
+
+    p_sched_enable = sched_sub.add_parser("enable", help="启用已保存的定时任务")
+    p_sched_enable.set_defaults(func=cmd_schedule_enable)
+
+    p_sched_disable = sched_sub.add_parser("disable", help="停用定时任务（保留配置）")
+    p_sched_disable.set_defaults(func=cmd_schedule_disable)
+
+    p_sched_remove = sched_sub.add_parser("remove", help="移除定时任务（删配置和系统调度）")
+    p_sched_remove.set_defaults(func=cmd_schedule_remove)
+
+    p_sched_run = sched_sub.add_parser("run", help="执行一次定时任务（launchd / cron 调用）")
+    p_sched_run.add_argument("--date", type=valid_date, help="覆盖目标日期 YYYY-MM-DD（手动补跑用）")
+    p_sched_run.add_argument("--dry-run", action="store_true", help="只打印将执行的步骤")
+    p_sched_run.set_defaults(func=cmd_schedule_run)
 
     p_model = subparsers.add_parser(
         "model", help="配置并测试 OpenAI 兼容模型接口（地址 / Key / 模型）"

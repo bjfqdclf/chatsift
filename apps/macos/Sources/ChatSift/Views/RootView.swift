@@ -93,6 +93,7 @@ struct RootView: View {
                     switch model.section {
                     case .dashboard: DashboardView()
                     case .summarize: SummarizeView()
+                    case .schedule: ScheduleView()
                     case .activity: ActivityView()
                     case .graph: GraphView()
                     case .doctor: DoctorView()

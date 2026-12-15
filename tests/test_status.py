@@ -176,7 +176,7 @@ def test_recent_notes_orders_newest_first(tmp_path):
 
 def test_collect_returns_all_checks():
     checks = status.collect()
-    assert len(checks) == 18
+    assert len(checks) == 19
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -471,3 +471,84 @@ def test_check_summaries_ignores_map_page(tmp_path):
 
     check = status.check_summaries(tmp_path)
     assert "编译 1 页" in check.detail
+
+
+def test_check_schedule_unconfigured(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "未配置" in check.title
+    assert "sift schedule set" in check.detail
+    assert schedule.schedule_config_path() == tmp_path / "config" / "chatsift" / "schedule.json"
+
+
+def test_check_schedule_warns_when_config_invalid(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    path = schedule.schedule_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("{bad", encoding="utf-8")
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "无效" in check.title
+
+
+def test_check_schedule_warns_when_not_installed(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: False)
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", target=schedule.TARGET_YESTERDAY, sources=("claude",))
+    )
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "未安装" in check.title
+    assert "sift schedule enable" in check.detail
+
+
+def test_check_schedule_ok_when_installed(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(
+        schedule,
+        "next_run",
+        lambda cfg, now=None: __import__("datetime").datetime(
+            2026, 12, 16, 8, 0, tzinfo=schedule.TZ
+        ),
+    )
+    schedule.save_schedule(
+        schedule.Schedule(
+            time="08:00", target=schedule.TARGET_YESTERDAY, sources=("claude", "codex")
+        )
+    )
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "08:00" in check.title
+    assert "前一天" in check.title
+    assert "12-16 08:00" in check.detail
+    assert "claude、codex" in check.detail
+
+
+def test_check_schedule_disabled(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    schedule.save_schedule(
+        schedule.Schedule(
+            time="23:30", sources=("claude",), enabled=False
+        )
+    )
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "已停用" in check.title
+    assert "清理" in check.detail

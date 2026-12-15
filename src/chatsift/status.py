@@ -439,6 +439,46 @@ def check_wiki_map(root: Path | None = None) -> Check:
     return Check(OK, f"图谱页可用：{target}", f"{len(pages)} 页已生成结构图")
 
 
+def check_schedule() -> Check:
+    """定时任务配置与系统调度是否就位（只读，不装、不改）。"""
+    from chatsift import schedule as schedule_mod
+
+    try:
+        config = schedule_mod.load_schedule()
+    except schedule_mod.ScheduleError as exc:
+        return Check(WARN, "定时任务配置无效", str(exc))
+    if config is None:
+        return Check(
+            OK,
+            "定时任务未配置",
+            "想每天自动总结：sift schedule set --time 23:30 --target today（或 --target yesterday）",
+        )
+    summary = f"每天 {config.time} · {schedule_mod.TARGET_LABELS[config.target]}"
+    try:
+        installed = schedule_mod.is_installed()
+    except Exception:  # noqa: BLE001 - 只读探测失败按未安装提示
+        installed = False
+    if not config.enabled:
+        tail = "系统里还留着调度条目，运行 sift schedule disable 清理" if installed else "重新启用用 sift schedule enable"
+        return Check(OK, f"定时任务已停用（{summary}）", tail)
+    if not installed:
+        return Check(
+            WARN,
+            "定时任务已配置但未安装",
+            "运行 sift schedule enable 重新注册系统调度（launchd / cron）",
+        )
+    try:
+        next_at = schedule_mod.next_run(config)
+        next_text = f"下次 {next_at:%m-%d %H:%M} · "
+    except Exception:  # noqa: BLE001
+        next_text = ""
+    detail = (
+        f"{next_text}来源：{'、'.join(config.sources)} · "
+        f"日志：{schedule_mod.schedule_log_path()}"
+    )
+    return Check(OK, f"定时任务：{summary}", detail)
+
+
 def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
@@ -460,6 +500,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_layout(root),
         check_summaries(root),
         check_recent(root),
+        check_schedule(),
     ]
 
 

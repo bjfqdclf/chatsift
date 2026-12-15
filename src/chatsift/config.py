@@ -279,3 +279,12 @@ def set_api_config(base_url: str, api_key: str, model: str) -> Path:
 def clear_api_config() -> Path:
     """删掉三项接口配置（其他键与注释都保留）。"""
     return update_env(remove=(API_BASE_URL_ENV, API_KEY_ENV, API_MODEL_ENV))
+
+def schedule_config_path() -> Path:
+    """定时任务配置文件的路径：与用户级 .env 同目录的 schedule.json。"""
+    return user_config_path().parent / "schedule.json"
+
+
+def schedule_log_path() -> Path:
+    """定时任务运行日志：launchd / cron 都往这里追加。"""
+    return user_config_path().parent / "logs" / "schedule.log"

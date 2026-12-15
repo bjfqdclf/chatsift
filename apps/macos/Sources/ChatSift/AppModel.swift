@@ -170,6 +170,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var savedModel = ModelConfig()
     @Published private(set) var modelStatus: ModelStatusNote?
     @Published private(set) var modelList: [String] = []
+    @Published private(set) var scheduleState = ScheduleState()
+    private var scheduleSession = UUID()
 
     private let defaults: UserDefaults
     private let runner = SiftRunner()
@@ -448,6 +450,7 @@ final class AppModel: ObservableObject {
             append("完整报错：\(log.path)", kind: .notice)
         }
         if runCommand == "model" { finishModel(code: code) }
+        if runCommand == "schedule" { refreshSchedule() }
         let command = currentCommand
         currentCommand = nil
         let wasCancelled = cancelledRun
@@ -630,6 +633,57 @@ final class AppModel: ObservableObject {
         default:
             break
         }
+    }
+
+    // MARK: - 定时任务
+
+    /// 从 CLI 读一次定时任务状态（只读，不注册/修改系统调度）。
+    func refreshSchedule() {
+        let session = UUID()
+        scheduleSession = session
+        guard let binary = binaryURL else {
+            scheduleState = ScheduleState(error: "找不到 sift 可执行文件")
+            return
+        }
+        let env = envForChild
+        Task.detached(priority: .utility) {
+            let state = ScheduleCLI.load(binary: binary, environment: env)
+            await MainActor.run { [weak self] in
+                guard let self, self.scheduleSession == session else { return }
+                self.scheduleState = state
+            }
+        }
+    }
+
+    /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron。
+    func saveSchedule(time: String, target: String, sources: Set<AgentSource>, pipeline: Bool) {
+        guard let normalized = ScheduleCLI.normalizeTime(time) else {
+            append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
+            return
+        }
+        let ordered = AgentSource.allCases.filter { sources.contains($0) }
+        guard !ordered.isEmpty else {
+            append("定时任务至少要选择一个总结来源", kind: .notice)
+            return
+        }
+        run(
+            "设置定时任务",
+            arguments: ScheduleCLI.setArguments(
+                time: normalized,
+                target: target == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today,
+                sources: ordered,
+                pipeline: pipeline,
+                model: summarizeModel
+            )
+        )
+    }
+
+    func disableSchedule() {
+        run("停用定时任务", arguments: ["schedule", "disable"])
+    }
+
+    func removeSchedule() {
+        run("移除定时任务", arguments: ["schedule", "remove"])
     }
 
     // MARK: - 流水线
