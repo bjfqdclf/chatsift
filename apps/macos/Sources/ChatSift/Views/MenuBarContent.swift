@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// 菜单栏控制中心（`.menuBarExtraStyle(.window)`）：
@@ -5,6 +6,7 @@ import SwiftUI
 struct MenuBarContent: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var contentHeight: CGFloat = 0
 
     private var todayDoneSources: [(source: AgentSource, note: NoteInfo)] {
         model.orderedDefaults.compactMap { source in
@@ -38,7 +40,16 @@ struct MenuBarContent: View {
         .padding(DS.Space.md + 2)
         .frame(width: 340)
         .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { contentHeight = proxy.size.height }
+                    .onChange(of: proxy.size.height) { _, newValue in contentHeight = newValue }
+            }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+        .background(MenuBarWindowSync(targetHeight: contentHeight))
         .onAppear {
             model.reload()
             model.refreshSchedule()
@@ -160,68 +171,70 @@ struct MenuBarContent: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 主动作：一键总结今天
+    // MARK: - 主动作：总结今天（点卡片进总览，点右侧按钮执行总结）
 
     private var primaryAction: some View {
         let total = model.orderedDefaults.count
         let done = todayDoneSources.count
         let sourcesText = model.orderedDefaults.map(\.title).joined(separator: " · ")
+        let canSummarize = !model.isRunning && !model.orderedDefaults.isEmpty
 
-        return Button {
-            model.summarizeToday()
-        } label: {
-            HStack(spacing: DS.Space.sm + 2) {
-                Image(systemName: "wand.and.stars")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        return HStack(spacing: DS.Space.sm) {
+            Button {
+                openMain(.dashboard)
+            } label: {
+                HStack(spacing: DS.Space.sm + 2) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: DS.Space.xs) {
-                        Text("总结今天")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                        if total > 0 {
-                            Text("\(done)/\(total)")
-                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(.white.opacity(0.18), in: Capsule())
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: DS.Space.xs) {
+                            Text("总结今天")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                            if total > 0 {
+                                Text("\(done)/\(total)")
+                                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(.white.opacity(0.18), in: Capsule())
+                            }
                         }
+                        Text(sourcesText.isEmpty ? "尚未选择默认来源" : sourcesText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    Text(sourcesText.isEmpty ? "尚未选择默认来源" : sourcesText)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.84))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+
+                    Spacer(minLength: 0)
                 }
-
-                Spacer(minLength: 0)
-
-                Image(systemName: "play.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.9))
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, DS.Space.md)
-            .padding(.vertical, DS.Space.sm + 2)
-            .background {
-                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor, Color.accentColor.opacity(0.86)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+            .buttonStyle(.plain)
+            .help("进入主窗口总览页面")
+
+            SummarizeTriggerButton(disabled: !canSummarize) {
+                model.summarizeToday()
             }
-            .opacity(model.isRunning || model.orderedDefaults.isEmpty ? 0.5 : 1)
-            .contentShape(Rectangle())
+            .help(canSummarize ? "立即总结今天默认来源的对话" : (model.isRunning ? "已有任务正在运行" : "请先在设置中选择默认来源"))
         }
-        .buttonStyle(.plain)
-        .disabled(model.isRunning || model.orderedDefaults.isEmpty)
-        .help("依次总结今天默认来源的对话记录")
+        .padding(.horizontal, DS.Space.md)
+        .padding(.vertical, DS.Space.sm + 2)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.accentColor, Color.accentColor.opacity(0.86)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        }
     }
 
     // MARK: - 快捷双卡：图谱 + 定时任务
@@ -475,6 +488,68 @@ struct MenuBarContent: View {
         if let section { model.section = section }
         dismiss()
         WindowReopener.reopenMain()
+    }
+}
+
+/// 保持 `MenuBarExtra(.window)` 宿主窗口高度与内容精确贴合（顶部锚定），
+/// 防止内容增高后再变矮时窗口底部残留多余高度或透明色块。
+private struct MenuBarWindowSync: NSViewRepresentable {
+    let targetHeight: CGFloat
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        sync(view)
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        sync(view)
+    }
+
+    private func sync(_ view: NSView) {
+        let desired = ceil(targetHeight)
+        guard desired > 100 else { return }
+        DispatchQueue.main.async {
+            guard let window = view.window else { return }
+            let currentFrame = window.frame
+            let contentHeight = window.contentRect(forFrameRect: currentFrame).height
+            guard abs(contentHeight - desired) > 1 else { return }
+            let delta = desired - contentHeight
+            var nextFrame = currentFrame
+            nextFrame.size.height += delta
+            nextFrame.origin.y -= delta
+            window.setFrame(nextFrame, display: true)
+        }
+    }
+}
+
+/// 蓝色主卡右侧独立的「执行总结」按钮，与左侧点击进总览清晰分离、避免误触。
+private struct SummarizeTriggerButton: View {
+    let disabled: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "play.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(.white.opacity(hovering && !disabled ? 0.30 : 0.20))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(.white.opacity(0.24))
+                }
+                .opacity(disabled ? 0.45 : 1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovering = $0 }
+        .accessibilityLabel("立即总结今天")
     }
 }
 
