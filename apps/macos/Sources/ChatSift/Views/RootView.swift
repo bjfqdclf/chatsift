@@ -291,6 +291,9 @@ struct RootView: View {
     private func trailingStatus(for section: AppSection) -> some View {
         if (section == .activity && model.isRunning) || (section == .graph && model.wikiState.isBusy) {
             ProgressView().controlSize(.small)
+        } else if section == .graph && model.wikiState.url != nil {
+            StatusDot(color: DS.StatusColor.ok)
+                .accessibilityLabel("图谱在后台运行")
         } else if section == .cli && model.binaryURL == nil {
             StatusDot(color: DS.StatusColor.warn)
                 .accessibilityLabel("CLI 未安装")

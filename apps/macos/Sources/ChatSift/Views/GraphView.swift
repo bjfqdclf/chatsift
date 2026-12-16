@@ -49,7 +49,6 @@ struct GraphView: View {
         }
         .padding(DS.Space.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onDisappear { model.stopWiki() }
     }
 
     private var launchPanel: some View {
@@ -80,7 +79,7 @@ struct GraphView: View {
                     }
                     .buttonStyle(.pressableProminent)
                 }
-                Text("本地只读服务 · 离开图谱页时自动停止")
+                Text("本地只读服务 · 离开图谱页后继续在后台运行，可手动停止")
                     .font(DS.Typo.caption).foregroundStyle(.secondary)
             }
         }
