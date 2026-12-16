@@ -36,7 +36,9 @@ struct MenuBarContent: View {
             footer
         }
         .padding(DS.Space.md + 2)
-        .frame(width: 320)
+        .frame(width: 340)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
         .onAppear {
             model.reload()
             model.refreshSchedule()
