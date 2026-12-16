@@ -56,6 +56,18 @@ class CompileError(RuntimeError):
     """编译失败：没素材、模型不可用、输出不是合法 JSON、路径越界等。"""
 
 
+class CompileConflictError(CompileError):
+    """模型生成期间目标页被手工改动：整批暂停，不写盘、不记成功状态。"""
+
+    def __init__(self, conflicts: list[str]) -> None:
+        self.conflicts = conflicts
+        detail = "\n".join(f"- {item}" for item in conflicts)
+        super().__init__(
+            "编译期间目标页面有手工改动，已暂停本批写入（未写盘、未记成功状态，重跑可重新生成）：\n"
+            f"{detail}"
+        )
+
+
 @dataclass
 class CompileResult:
     """一次编译的结果。"""
@@ -333,6 +345,34 @@ def _save_state(root: Path, state: dict) -> None:
     )
 
 
+def _detect_conflicts(
+    root: Path, snapshot: dict[str, str], targets: list[str]
+) -> list[str]:
+    """写入前核对模型直接写入的目标页相对扫描时是否被改动。
+
+    ``snapshot`` 来自扫描时的 ``PageInfo.text``。只检查本批 ``targets``，
+    不把其它页面的变化当成冲突。覆盖修改、删除、同名新建和读取失败。
+    """
+    conflicts: list[str] = []
+    for relative in targets:
+        path = root / relative
+        before = snapshot.get(relative)
+        if not path.exists():
+            if before is not None:
+                conflicts.append(f"{relative}（已删除）")
+            continue
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError:
+            conflicts.append(f"{relative}（读取失败）")
+            continue
+        if before is None:
+            conflicts.append(f"{relative}（同名新建）")
+        elif current != before:
+            conflicts.append(f"{relative}（已修改）")
+    return conflicts
+
+
 def _backup(root: Path, relatives: list[str], stamp: str) -> list[Path]:
     """覆盖前把已有页面复制到 ``wiki/.backups/<时间戳>/``。"""
     backups: list[Path] = []
@@ -432,6 +472,7 @@ def compile_wiki(
     entries = _render_entries(summary)
     root = compiled_dir()
     pages = _scan_pages(root)
+    snapshot = {page.relative: page.text for page in pages}
     related = _related_pages(pages, summary)
     catalog = _catalog(pages, _tokens(summary))
     notify(
@@ -482,6 +523,11 @@ def compile_wiki(
         state[target.isoformat()] = digest_hash
         _save_state(root, state)
         return result
+
+    conflicts = _detect_conflicts(root, snapshot, list(compiled))
+    if conflicts:
+        # 不备份、不写盘、不落成功哈希，现有备份保持不变；重跑时按最新页面重新生成
+        raise CompileConflictError(conflicts)
 
     notify(on_stage, f"校验通过：{len(compiled)} 页，备份旧版本并写盘…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

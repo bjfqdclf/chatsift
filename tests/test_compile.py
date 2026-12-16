@@ -462,3 +462,184 @@ def test_compile_forwards_progress_callback(vault, monkeypatch):
     wiki_compile.compile_wiki(date(2026, 11, 30), on_progress=progress)
 
     assert seen.get("on_progress") is progress
+
+
+def _seed_compile_target(vault):
+    target = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("---\ntitle: Git worktree\ntype: concept\nupdated: 2026-11-29\n---\n\n旧正文。\n", encoding="utf-8")
+    sibling = vault / "SiftWiki" / "concepts" / "git.md"
+    sibling.write_text(
+        "---\ntitle: Git\ntype: concept\ntags: [git]\nupdated: 2026-11-29\n---\n\n版本控制。\n",
+        encoding="utf-8",
+    )
+    return target, sibling
+
+
+def _two_page_output(*, first=PAGE):
+    return _output(
+        pages=[
+            {"path": "concepts/git-worktree.md", "content": first},
+            {"path": "concepts/git.md", "content": PAGE.replace("Git worktree", "Git 基础")},
+        ]
+    )
+
+
+def _manual_state(vault):
+    state = vault / "SiftWiki" / ".state.json"
+    return json.loads(state.read_text(encoding="utf-8")) if state.is_file() else {}
+
+
+def test_compile_detects_manual_edit_before_write(vault, monkeypatch):
+    """模型等待期间用户改了目标页：整批暂停、保留人工内容、可重跑。"""
+    from datetime import date
+
+    target, sibling = _seed_compile_target(vault)
+    before_sibling = sibling.read_text(encoding="utf-8")
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            target.write_text(
+                target.read_text(encoding="utf-8") + "\n手工补充的一行。\n", encoding="utf-8"
+            )
+        return _two_page_output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    with pytest.raises(wiki_compile.CompileConflictError, match="已修改") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert "concepts/git-worktree.md" in str(caught.value)
+    # 人工改动保留，同批其它页也没被半写
+    assert "手工补充的一行" in target.read_text(encoding="utf-8")
+    assert sibling.read_text(encoding="utf-8") == before_sibling
+    assert _manual_state(vault) == {}
+    assert not (vault / "SiftWiki" / ".backups").exists()
+
+    # 重跑可执行，写入成功并记录状态
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert not result.skipped
+    assert len(calls) == 2
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+    assert "手工补充的一行" not in target.read_text(encoding="utf-8")
+    assert _manual_state(vault).get("2026-11-30", "").startswith("sha256:")
+
+
+def test_compile_detects_same_name_new_page(vault, monkeypatch):
+    """模型等待期间同名新建了目标页：不覆盖新建内容，整批暂停。"""
+    from datetime import date
+
+    target, sibling = _seed_compile_target(vault)
+    target.unlink()  # 扫描时不存在
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            target.write_text(
+                "---\ntitle: 手工新页\ntype: concept\nupdated: 2026-11-30\n---\n\n手写内容。\n",
+                encoding="utf-8",
+            )
+        return _two_page_output()
+
+    sibling_before = sibling.read_text(encoding="utf-8")
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    with pytest.raises(wiki_compile.CompileConflictError, match="同名新建"):
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert "手写内容" in target.read_text(encoding="utf-8")
+    assert sibling.read_text(encoding="utf-8") == sibling_before
+    assert _manual_state(vault) == {}
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert not result.skipped
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+
+
+def test_compile_detects_deleted_page(vault, monkeypatch):
+    """模型等待期间目标页被删除：不落盘、不记成功状态，重跑可重建。"""
+    from datetime import date
+
+    target, sibling = _seed_compile_target(vault)
+    sibling_before = sibling.read_text(encoding="utf-8")
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            target.unlink()
+        return _two_page_output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    with pytest.raises(wiki_compile.CompileConflictError, match="已删除"):
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert not target.exists()
+    assert sibling.read_text(encoding="utf-8") == sibling_before
+    assert _manual_state(vault) == {}
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert not result.skipped
+    assert target.is_file()
+
+
+def test_detect_conflicts_reports_read_failure(tmp_path):
+    root = tmp_path / "wiki"
+    (root / "concepts" / "broken.md").mkdir(parents=True)
+
+    conflicts = wiki_compile._detect_conflicts(
+        root, {"concepts/broken.md": "old"}, ["concepts/broken.md"]
+    )
+
+    assert conflicts == ["concepts/broken.md（读取失败）"]
+
+
+def test_compile_conflict_keeps_existing_backups(vault, monkeypatch):
+    """冲突前已有的历史备份不被清理，本批也不产生新备份。"""
+    from datetime import date
+
+    target, _ = _seed_compile_target(vault)
+    old_backup = vault / "SiftWiki" / ".backups" / "20261129-120000" / "concepts" / "git-worktree.md"
+    old_backup.parent.mkdir(parents=True)
+    old_backup.write_text("历史备份", encoding="utf-8")
+
+    def fake_chat(*args, **kwargs):
+        target.write_text("---\ntitle: 改过\ntype: concept\nupdated: 2026-11-30\n---\n\n手工。\n", encoding="utf-8")
+        return _output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    with pytest.raises(wiki_compile.CompileConflictError):
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    backups = sorted(p.relative_to(vault / "SiftWiki" / ".backups").as_posix() for p in (vault / "SiftWiki" / ".backups").rglob("*") if p.is_file())
+    assert backups == ["20261129-120000/concepts/git-worktree.md"]
+    assert old_backup.read_text(encoding="utf-8") == "历史备份"
+
+
+def test_compile_without_conflict_writes_all_pages_and_skips_second_run(vault, monkeypatch):
+    from datetime import date
+
+    target, sibling = _seed_compile_target(vault)
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return _two_page_output()
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert not result.skipped
+    assert len(result.pages) == 2
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+    assert "Git 基础" in sibling.read_text(encoding="utf-8")
+    assert _manual_state(vault).get("2026-11-30", "").startswith("sha256:")
+
+    second = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert second.skipped
+    assert len(calls) == 1
