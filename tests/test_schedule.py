@@ -278,6 +278,7 @@ def test_merge_crontab_empty_existing():
 
 
 def test_install_launchd_writes_plist_and_calls_launchctl(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(schedule, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
     monkeypatch.setattr(schedule, "schedule_log_path", lambda: tmp_path / "logs" / "schedule.log")
     monkeypatch.setattr(schedule, "sift_command", lambda: ["/opt/sift"])
@@ -323,6 +324,7 @@ def test_install_launchd_writes_plist_and_calls_launchctl(tmp_path, monkeypatch)
 
 
 def test_install_launchd_dry_run_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(schedule, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
     monkeypatch.setattr(schedule, "schedule_log_path", lambda: tmp_path / "logs" / "schedule.log")
     cfg = schedule.Schedule(time="23:30", sources=("claude",))
@@ -335,6 +337,7 @@ def test_install_launchd_dry_run_writes_nothing(tmp_path, monkeypatch):
 
 
 def test_install_launchd_falls_back_to_load_on_bootstrap_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(schedule, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
     monkeypatch.setattr(schedule, "schedule_log_path", lambda: tmp_path / "logs" / "schedule.log")
     monkeypatch.setattr(schedule, "sift_command", lambda: ["/opt/sift"])
@@ -353,6 +356,7 @@ def test_install_launchd_falls_back_to_load_on_bootstrap_failure(tmp_path, monke
 
 
 def test_install_launchd_reports_both_failures(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(schedule, "launch_agents_dir", lambda: tmp_path / "LaunchAgents")
     monkeypatch.setattr(schedule, "schedule_log_path", lambda: tmp_path / "logs" / "schedule.log")
     monkeypatch.setattr(schedule, "sift_command", lambda: ["/opt/sift"])
