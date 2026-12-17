@@ -26,6 +26,7 @@ from chatsift.compile import (
     CompileError,
     _backup,
     _catalog,
+    _detect_conflicts,
     _load_state,
     _prune_backups,
     _save_state,
@@ -278,6 +279,9 @@ def ingest(
             result.items.append(item)
             continue
 
+        if not dry_run:
+            # 每篇调用模型前重新扫描：快照与提示词同源，且能看到同批前一篇刚写入的页
+            pages_index = _scan_pages(wiki)
         related = _related(pages_index, title, tags)
         tokens = {title.strip().lower(), *(tag.lstrip("#").lower() for tag in tags)}
         tokens.discard("")
@@ -289,6 +293,7 @@ def ingest(
                 result.prompt = prompt
             result.items.append(item)
             continue
+        snapshot = {page.relative: page.text for page in pages_index}
 
         notify(on_stage, f"摄入 {relative}：调模型…")
         try:
@@ -323,6 +328,13 @@ def ingest(
             notify(on_stage, f"{relative}：没有需要沉淀的页面")
             continue
 
+        conflicts = _detect_conflicts(wiki, snapshot, list(compiled))
+        if conflicts:
+            item.error = "写入前发现手工改动，已跳过本篇：" + "；".join(conflicts)
+            result.items.append(item)
+            notify(on_stage, f"{relative}：发现手工改动，已跳过本篇")
+            continue
+
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         _backup(wiki, list(compiled), stamp)
         item.pages = write_compiled_pages(compiled, wiki_root=wiki)
@@ -334,8 +346,6 @@ def ingest(
         state[key] = digest
         _save_state(wiki, state)
 
-        # 后续文档能看到刚写入的页，避免同一批里重复建页
-        pages_index = _scan_pages(wiki)
         result.items.append(item)
         notify(on_stage, f"{relative}：写入 {len(item.pages)} 页")
 

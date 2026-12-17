@@ -193,3 +193,251 @@ def test_cli_ingest_json(tmp_path, monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["items"][0]["status"] == "new"
     assert payload["pages"] == [str(tmp_path / "wiki" / "concepts" / "git-worktree.md")]
+
+
+MANUAL_PAGE = PAGE.replace("多工作区。", "手工补充的结论。")
+OTHER_PAGE = (
+    "---\n"
+    "title: 另一个主题\n"
+    "type: concept\n"
+    "tags: [other]\n"
+    "sources:\n"
+    "  - raw/articles/b.md\n"
+    "updated: 2026-12-05\n"
+    "---\n\n"
+    "## 一句话\n\n另一个主题。\n"
+)
+
+
+def _state(wiki):
+    path = wiki / ".state.json"
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _seed_target(tmp_path, text=MANUAL_PAGE):
+    wiki = tmp_path / "wiki"
+    target = wiki / "concepts" / "git-worktree.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return wiki, target
+
+
+def _write_docs(tmp_path, docs):
+    (tmp_path / "raw" / "articles").mkdir(parents=True, exist_ok=True)
+    for name, content in docs.items():
+        (tmp_path / "raw" / "articles" / name).write_text(content, encoding="utf-8")
+
+
+def test_ingest_conflict_keeps_manual_edit_and_retries(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    docs = {"git.md": DOC}
+    _write_docs(tmp_path, docs)
+    wiki, target = _seed_target(tmp_path)
+    index = wiki / "index.md"
+    index.write_text("旧索引\n", encoding="utf-8")
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            target.write_text(
+                target.read_text(encoding="utf-8") + "\n手工追加的一行。\n",
+                encoding="utf-8",
+            )
+        return _output()
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    result = wiki_ingest.ingest()
+
+    assert len(result.errors) == 1
+    item = result.errors[0]
+    assert item.pages == []
+    assert "写入前发现手工改动，已跳过本篇：" in item.error
+    assert "concepts/git-worktree.md" in item.error
+    assert "已修改" in item.error
+    assert "手工追加的一行" in target.read_text(encoding="utf-8")
+    assert not (wiki / ".backups").exists()
+    assert _state(wiki) == {}
+    assert index.read_text(encoding="utf-8") == "旧索引\n"
+
+    # 冲突解除后重跑：正常写入并记录哈希
+    retry = wiki_ingest.ingest()
+
+    assert not retry.errors
+    assert retry.pages == [target]
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+    assert "手工追加的一行" not in target.read_text(encoding="utf-8")
+    assert _state(wiki)["raw:raw/articles/git.md"].startswith("sha256:")
+    assert len(calls) == 2
+
+
+def test_ingest_conflict_detects_deleted_page(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+    wiki, target = _seed_target(tmp_path)
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            target.unlink()
+        return _output()
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    result = wiki_ingest.ingest()
+
+    assert len(result.errors) == 1
+    assert result.errors[0].pages == []
+    assert "已删除" in result.errors[0].error
+    assert "concepts/git-worktree.md" in result.errors[0].error
+    assert not target.exists()
+    assert not (wiki / ".backups").exists()
+    assert _state(wiki) == {}
+
+    retry = wiki_ingest.ingest()
+
+    assert not retry.errors
+    assert target.is_file()
+    assert _state(wiki)["raw:raw/articles/git.md"].startswith("sha256:")
+
+
+def test_ingest_conflict_detects_same_name_new_page(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+    wiki = tmp_path / "wiki"
+    target = wiki / "concepts" / "git-worktree.md"
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(MANUAL_PAGE, encoding="utf-8")
+        return _output()
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    result = wiki_ingest.ingest()
+
+    assert len(result.errors) == 1
+    assert result.errors[0].pages == []
+    assert "同名新建" in result.errors[0].error
+    assert "concepts/git-worktree.md" in result.errors[0].error
+    assert target.read_text(encoding="utf-8") == MANUAL_PAGE
+    assert not (wiki / ".backups").exists()
+    assert _state(wiki) == {}
+    assert not (wiki / "index.md").exists()
+
+    retry = wiki_ingest.ingest()
+
+    assert not retry.errors
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+    assert _state(wiki)["raw:raw/articles/git.md"].startswith("sha256:")
+
+
+def test_ingest_conflict_passes_through_read_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+    wiki = tmp_path / "wiki"
+    target = wiki / "concepts" / "git-worktree.md"
+
+    def fake_chat(*args, **kwargs):
+        target.mkdir(parents=True, exist_ok=True)
+        return _output()
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    result = wiki_ingest.ingest()
+
+    assert len(result.errors) == 1
+    assert result.errors[0].pages == []
+    assert "读取失败" in result.errors[0].error
+    assert "concepts/git-worktree.md" in result.errors[0].error
+    assert target.is_dir()
+    assert _state(wiki) == {}
+    assert not (wiki / ".backups").exists()
+
+
+def test_ingest_mixed_batch_continues_after_conflict(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC.replace("Git worktree", "Git worktree conflict"),
+            "b.md": DOC.replace("Git worktree", "Other topic"),
+        },
+    )
+    wiki, target = _seed_target(tmp_path)
+
+    def fake_chat(*args, **kwargs):
+        prompt = args[0][0]["content"]
+        if "raw/articles/a.md" in prompt:
+            target.write_text(
+                target.read_text(encoding="utf-8") + "\nA 等待期间的手工补充。\n",
+                encoding="utf-8",
+            )
+            return _output()
+        return _output(
+            [{"path": "concepts/other.md", "content": OTHER_PAGE}],
+            log="新增 concepts/other.md",
+        )
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    result = wiki_ingest.ingest()
+
+    assert [item.relative for item in result.errors] == ["raw/articles/a.md"]
+    assert "A 等待期间的手工补充" in target.read_text(encoding="utf-8")
+    other = wiki / "concepts" / "other.md"
+    assert other.is_file()
+    state = _state(wiki)
+    assert "raw:raw/articles/a.md" not in state
+    assert state["raw:raw/articles/b.md"].startswith("sha256:")
+    assert (wiki / "index.md").is_file()
+
+
+def test_ingest_sequential_same_target_does_not_false_conflict(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"a.md": DOC, "b.md": DOC.replace("Git worktree", "Git worktree B")})
+    wiki = tmp_path / "wiki"
+    target = wiki / "concepts" / "git-worktree.md"
+    page_a = PAGE.replace("Git worktree", "Git worktree A")
+    page_b = PAGE.replace("Git worktree", "Git worktree B")
+
+    def fake_chat(*args, **kwargs):
+        prompt = args[0][0]["content"]
+        if "raw/articles/a.md" in prompt:
+            return _output([{"path": "concepts/git-worktree.md", "content": page_a}])
+        return _output([{"path": "concepts/git-worktree.md", "content": page_b}])
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    result = wiki_ingest.ingest()
+
+    assert result.errors == []
+    assert len(result.items) == 2
+    assert all(item.pages == [target] for item in result.items)
+    state = _state(wiki)
+    assert state["raw:raw/articles/a.md"].startswith("sha256:")
+    assert state["raw:raw/articles/b.md"].startswith("sha256:")
+    assert "Git worktree B" in target.read_text(encoding="utf-8")
+
+
+def test_ingest_dry_run_does_not_run_conflict_check(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+
+    def boom(*args, **kwargs):
+        raise AssertionError("dry-run 不应执行冲突检查")
+
+    monkeypatch.setattr(wiki_ingest, "_detect_conflicts", boom)
+    monkeypatch.setattr(wiki_ingest.api, "chat", boom)
+
+    result = wiki_ingest.ingest(dry_run=True)
+
+    assert result.prompt and "Raw 摄入" in result.prompt
+    assert not (tmp_path / "wiki").exists()
