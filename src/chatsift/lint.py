@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+from chatsift import wiki_similarity
 from chatsift.parse import parse_frontmatter
 from chatsift.vault import outputs_dir
 from chatsift.wiki_index import (
@@ -61,6 +62,7 @@ class LintResult:
     report: str = ""
     path: Path | None = None
     dry_run: bool = False
+    near_duplicates: list[wiki_similarity.NearDuplicate] | None = None
 
     @property
     def errors(self) -> list[Issue]:
@@ -189,7 +191,12 @@ def _check_misplaced(root: Path) -> list[Issue]:
     return issues
 
 
-def collect(root: Path | None = None, *, today: date | None = None) -> LintResult:
+def collect(
+    root: Path | None = None,
+    *,
+    today: date | None = None,
+    near_duplicates: bool = False,
+) -> LintResult:
     """扫描整个知识库，返回检查结果（不写盘）。"""
     base = Path(root) if root is not None else wiki_root()
     anchor = today or date.today()
@@ -212,11 +219,45 @@ def collect(root: Path | None = None, *, today: date | None = None) -> LintResul
     issues.extend(_check_misplaced(base))
 
     issues.sort(key=lambda issue: (LEVEL_ORDER[issue.level], issue.page, issue.code))
-    report = render_report(pages, issues, today=anchor)
-    return LintResult(root=base, pages=len(pages), issues=issues, report=report)
+    candidates = (
+        wiki_similarity.find_near_duplicates(pages) if near_duplicates else None
+    )
+    report = render_report(pages, issues, today=anchor, near_duplicates=candidates)
+    return LintResult(
+        root=base,
+        pages=len(pages),
+        issues=issues,
+        report=report,
+        near_duplicates=candidates,
+    )
 
 
-def render_report(pages: list, issues: list[Issue], *, today: date | None = None) -> str:
+def _render_near_duplicates(
+    candidates: list[wiki_similarity.NearDuplicate], *, page_count: int
+) -> list[str]:
+    lines = ["", f"## 近义重复候选（{len(candidates)}）", ""]
+    if not candidates:
+        if page_count == 0:
+            lines.append("知识库不存在或无页面，未发现候选。")
+        else:
+            lines.append("未发现候选。")
+        return lines
+    for item in candidates:
+        lines.append(
+            f"- `{item.left}`（{item.left_title}） ↔ `{item.right}`（{item.right_title}）"
+            f" — 相似度 {item.score:.2f}"
+        )
+        lines.append(f"  - 依据：{item.signals.describe()}")
+    return lines
+
+
+def render_report(
+    pages: list,
+    issues: list[Issue],
+    *,
+    today: date | None = None,
+    near_duplicates: list[wiki_similarity.NearDuplicate] | None = None,
+) -> str:
     """生成 ``outputs/lint.md`` 的完整文本。"""
     stamp = (today or date.today()).isoformat()
     counts = {level: sum(1 for issue in issues if issue.level == level) for level in LEVELS}
@@ -246,16 +287,17 @@ def render_report(pages: list, issues: list[Issue], *, today: date | None = None
             lines.append(f"- 类型：{text}")
 
     if not issues:
-        lines.extend(["", "没有发现问题 ✅", ""])
-        return "\n".join(lines)
-
-    for level in LEVELS:
-        items = [issue for issue in issues if issue.level == level]
-        if not items:
-            continue
-        lines.extend(["", f"## {LEVEL_LABELS[level]}（{len(items)}）", ""])
-        for issue in items:
-            lines.append(f"- `{issue.page}` — {issue.message}")
+        lines.extend(["", "没有发现问题 ✅"])
+    else:
+        for level in LEVELS:
+            items = [issue for issue in issues if issue.level == level]
+            if not items:
+                continue
+            lines.extend(["", f"## {LEVEL_LABELS[level]}（{len(items)}）", ""])
+            for issue in items:
+                lines.append(f"- `{issue.page}` — {issue.message}")
+    if near_duplicates is not None:
+        lines.extend(_render_near_duplicates(near_duplicates, page_count=len(pages)))
     lines.append("")
     return "\n".join(lines)
 
@@ -271,9 +313,10 @@ def lint(
     output: Path | None = None,
     dry_run: bool = False,
     today: date | None = None,
+    near_duplicates: bool = False,
 ) -> LintResult:
     """检查并写报告；内容没变就不写盘。"""
-    result = collect(root, today=today)
+    result = collect(root, today=today, near_duplicates=near_duplicates)
     result.dry_run = dry_run
     target = (
         Path(output).expanduser()
@@ -292,22 +335,23 @@ def lint(
 
 def as_json(result: LintResult) -> str:
     """给 ``--json`` 用的稳定结构。"""
-    return json.dumps(
-        {
-            "root": str(result.root),
-            "pages": result.pages,
-            "counts": result.counts(),
-            "issues": [
-                {
-                    "level": issue.level,
-                    "code": issue.code,
-                    "page": issue.page,
-                    "message": issue.message,
-                }
-                for issue in result.issues
-            ],
-            "path": str(result.path) if result.path else None,
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
+    payload: dict[str, object] = {
+        "root": str(result.root),
+        "pages": result.pages,
+        "counts": result.counts(),
+        "issues": [
+            {
+                "level": issue.level,
+                "code": issue.code,
+                "page": issue.page,
+                "message": issue.message,
+            }
+            for issue in result.issues
+        ],
+        "path": str(result.path) if result.path else None,
+    }
+    if result.near_duplicates is not None:
+        payload["near_duplicates"] = [
+            item.to_dict() for item in result.near_duplicates
+        ]
+    return json.dumps(payload, ensure_ascii=False, indent=2)

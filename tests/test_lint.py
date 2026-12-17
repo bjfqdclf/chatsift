@@ -153,3 +153,142 @@ def test_cli_wiki_lint_ok_on_healthy_kb(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "0 错误" in out
     assert (tmp_path / "outputs" / "lint.md").is_file()
+
+
+def _near_duplicate_wiki(tmp_path):
+    root = tmp_path / "wiki"
+    body = "git rebase rewrites commit history safely and keeps patches linear"
+    _page(
+        root / "concepts" / "git-rebase.md",
+        title="Git Rebase",
+        tags="[git]",
+        sources="[wiki/sources/2026-12-01.md]",
+        body=body,
+    )
+    _page(
+        root / "concepts" / "rebase-usage.md",
+        title="Rebase 用法",
+        tags="[git]",
+        sources="[wiki/sources/2026-12-01.md]",
+        body=body,
+    )
+    return root
+
+
+def test_collect_near_duplicates_off_by_default(tmp_path):
+    root = _near_duplicate_wiki(tmp_path)
+
+    default = wiki_lint.collect(root, today=TODAY)
+    enabled = wiki_lint.collect(root, today=TODAY, near_duplicates=True)
+
+    assert default.near_duplicates is None
+    assert "近义重复候选" not in default.report
+    default_payload = json.loads(wiki_lint.as_json(default))
+    assert "near_duplicates" not in default_payload
+
+    assert enabled.near_duplicates is not None
+    assert len(enabled.near_duplicates) == 1
+    assert "## 近义重复候选（1）" in enabled.report
+    assert "`concepts/git-rebase.md`" in enabled.report
+    assert "依据：" in enabled.report
+
+    payload = json.loads(wiki_lint.as_json(enabled))
+    entries = payload["near_duplicates"]
+    assert len(entries) == 1
+    assert set(entries[0]) >= {"left", "right", "score", "signals"}
+    assert entries[0]["left"] < entries[0]["right"]
+
+
+def test_collect_near_duplicates_reports_no_candidates(tmp_path):
+    root = tmp_path / "wiki"
+    _page(
+        root / "concepts" / "alpha.md",
+        title="Alpha",
+        tags="[tag-a]",
+        sources="[s1]",
+        body="alpha one two three",
+    )
+    _page(
+        root / "concepts" / "beta.md",
+        title="Beta",
+        tags="[tag-b]",
+        sources="[s2]",
+        body="beta four five six",
+    )
+
+    result = wiki_lint.collect(root, today=TODAY, near_duplicates=True)
+
+    assert result.near_duplicates == []
+    assert "## 近义重复候选（0）" in result.report
+    assert "未发现候选。" in result.report
+
+
+def test_collect_near_duplicates_notes_missing_kb(tmp_path):
+    result = wiki_lint.collect(tmp_path / "missing", today=TODAY, near_duplicates=True)
+
+    assert result.near_duplicates == []
+    assert "知识库不存在或无页面，未发现候选。" in result.report
+
+
+def test_lint_near_duplicates_dry_run_does_not_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _near_duplicate_wiki(tmp_path)
+
+    result = wiki_lint.lint(dry_run=True, today=TODAY, near_duplicates=True)
+
+    assert result.near_duplicates is not None and len(result.near_duplicates) == 1
+    assert "近义重复候选" in result.report
+    assert not (tmp_path / "outputs" / "lint.md").exists()
+
+
+def test_lint_near_duplicates_writes_report_section(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _near_duplicate_wiki(tmp_path)
+
+    wiki_lint.lint(today=TODAY, near_duplicates=True)
+
+    report = (tmp_path / "outputs" / "lint.md").read_text(encoding="utf-8")
+    assert "## 近义重复候选（1）" in report
+    assert "Git Rebase" in report
+    assert "Rebase 用法" in report
+
+
+def test_cli_wiki_lint_json_adds_near_duplicates_only_with_flag(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _near_duplicate_wiki(tmp_path)
+
+    default_args = cli.build_parser().parse_args(["wiki", "lint", "--json", "--dry-run"])
+    default_args.func(default_args)
+    default_payload = json.loads(capsys.readouterr().out)
+    assert "near_duplicates" not in default_payload
+
+    args = cli.build_parser().parse_args(
+        ["wiki", "lint", "--json", "--dry-run", "--near-duplicates"]
+    )
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["near_duplicates"]) == 1
+    entry = payload["near_duplicates"][0]
+    assert set(entry) >= {"left", "right", "score", "signals"}
+
+
+def test_cli_wiki_lint_near_duplicates_prints_and_writes_section(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _near_duplicate_wiki(tmp_path)
+
+    args = cli.build_parser().parse_args(["wiki", "lint", "--near-duplicates"])
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "近义重复候选：1 对" in out
+    assert "依据：" in out
+    report = (tmp_path / "outputs" / "lint.md").read_text(encoding="utf-8")
+    assert "近义重复候选" in report

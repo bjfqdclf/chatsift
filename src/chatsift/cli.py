@@ -201,7 +201,11 @@ def cmd_wiki_lint(args: argparse.Namespace) -> None:
     """静态检查知识库，报告写到 outputs/lint.md。"""
     output = Path(args.output).expanduser() if args.output else None
     try:
-        result = wiki_lint.lint(output=output, dry_run=args.dry_run)
+        result = wiki_lint.lint(
+            output=output,
+            dry_run=args.dry_run,
+            near_duplicates=getattr(args, "near_duplicates", False),
+        )
     except OSError as exc:
         raise SystemExit(f"检查失败：{exc}") from exc
 
@@ -231,6 +235,22 @@ def cmd_wiki_lint(args: argparse.Namespace) -> None:
                 print(style.dim(head))
         if len(result.issues) > 20:
             print(style.dim(f"  …其余 {len(result.issues) - 20} 条见报告"))
+        if result.near_duplicates is not None:
+            if result.near_duplicates:
+                print(style.info(f"近义重复候选：{len(result.near_duplicates)} 对"))
+                for item in result.near_duplicates:
+                    print(
+                        style.dim(
+                            f"  {item.left}（{item.left_title}） ↔ "
+                            f"{item.right}（{item.right_title}） — "
+                            f"相似度 {item.score:.2f}"
+                        )
+                    )
+                    print(style.dim(f"    依据：{item.signals.describe()}"))
+            elif result.pages == 0:
+                print(style.dim("近义重复候选：知识库不存在或无页面，未发现候选"))
+            else:
+                print(style.dim("近义重复候选：未发现候选"))
 
     if result.errors or (args.strict and result.warnings):
         raise SystemExit(1)
@@ -1298,6 +1318,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiki_lint.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_wiki_lint.add_argument(
         "--strict", action="store_true", help="有警告也返回非零退出码"
+    )
+    p_wiki_lint.add_argument(
+        "--near-duplicates",
+        action="store_true",
+        help="实验性：追加标题不同、内容相近的页面候选（最多 5 对）",
     )
     p_wiki_lint.set_defaults(func=cmd_wiki_lint)
 
