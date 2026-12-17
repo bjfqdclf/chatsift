@@ -113,10 +113,19 @@ def test_run_times_out(fake_agent):
 
 
 def test_run_fails_when_agent_missing(monkeypatch):
-    monkeypatch.setattr(summarize.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(summarize, "resolve_executable", lambda _name: None)
     with pytest.raises(summarize.SummarizeError) as excinfo:
         summarize.run("claude", "x")
     assert "没有找到 claude" in str(excinfo.value)
+
+
+def test_run_child_env_contains_resolved_script_dir(fake_agent, tmp_path, monkeypatch):
+    monkeypatch.setattr(summarize, "_extra_bin_dirs", lambda: [])
+    script = fake_agent("import os, sys\nsys.stdin.read()\nprint(os.environ.get('PATH', ''))")
+
+    result = summarize.run("claude", "x", timeout=30)
+
+    assert str(script.parent) in result.text.split(":")
 
 
 def test_run_raises_on_nonzero_without_output(fake_agent):
@@ -189,9 +198,42 @@ def test_summarize_rejects_unsupported_source():
 
 
 def test_available_agents_reflects_path(monkeypatch):
+    monkeypatch.setattr(summarize, "_extra_bin_dirs", lambda: [])
     monkeypatch.setattr(summarize.shutil, "which", lambda name: "/usr/bin/" + name if name == "claude" else None)
     assert summarize.available_agents() == ["claude"]
     assert summarize.agent_available("codex") is False
+
+
+def test_resolve_executable_falls_back_to_common_dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr(summarize.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(summarize, "_extra_bin_dirs", lambda: [tmp_path])
+    codex = tmp_path / "codex"
+    codex.write_text("#!/bin/sh\n", encoding="utf-8")
+    codex.chmod(0o755)
+
+    assert summarize.resolve_executable("codex") == str(codex)
+    assert summarize.agent_available("codex") is True
+
+
+def test_resolve_executable_ignores_non_executable(tmp_path, monkeypatch):
+    monkeypatch.setattr(summarize.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(summarize, "_extra_bin_dirs", lambda: [tmp_path])
+    (tmp_path / "opencode").write_text("not executable", encoding="utf-8")
+
+    assert summarize.resolve_executable("opencode") is None
+    assert summarize.agent_available("opencode") is False
+
+
+def test_child_env_adds_executable_dir_and_extra_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(summarize, "_extra_bin_dirs", lambda: [tmp_path / "lib" / "bin"])
+    exe = tmp_path / "npm-global" / "bin" / "codex"
+
+    path = summarize._child_env(str(exe))["PATH"].split(":")
+
+    assert path[:2] == ["/usr/bin", "/bin"]
+    assert str(exe.parent) in path
+    assert str(tmp_path / "lib" / "bin") in path
 
 
 def test_prompt_contains_materials(monkeypatch):

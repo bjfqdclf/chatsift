@@ -89,6 +89,59 @@ AGENTS: dict[str, Agent] = {
 }
 
 
+# 常见安装目录：Finder / launchd 启动的进程 PATH 往往很短，只看 PATH 会漏掉
+# npm 全局、opencode、uv / bun / volta 等装进用户目录的命令。
+_EXTRA_BIN_DIRS = (
+    "~/.npm-global/bin",
+    "~/.opencode/bin",
+    "~/.local/bin",
+    "~/.bun/bin",
+    "~/.volta/bin",
+    "~/.cargo/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+)
+
+
+def _extra_bin_dirs() -> list[Path]:
+    dirs = [Path(path).expanduser() for path in _EXTRA_BIN_DIRS]
+    nvm = Path.home() / ".nvm" / "versions" / "node"
+    if nvm.is_dir():
+        dirs.extend(sorted(nvm.glob("*/bin"), reverse=True))
+    return [folder for folder in dirs if folder.is_dir()]
+
+
+def resolve_executable(name: str) -> str | None:
+    """解析 agent 可执行文件：先看 PATH，再补查常见安装目录。"""
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.sep in name:
+        return None
+    for folder in _extra_bin_dirs():
+        candidate = folder / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _child_env(executable: str | None = None) -> dict[str, str]:
+    """给子进程的 PATH 补上实参目录与常见安装目录（兼容 `#!/usr/bin/env node`）。"""
+    env = os.environ.copy()
+    parts = [item for item in env.get("PATH", "").split(":") if item]
+    extras: list[str] = []
+    if executable and os.sep in executable:
+        parent = str(Path(executable).parent)
+        if parent:
+            extras.append(parent)
+    extras.extend(str(folder) for folder in _extra_bin_dirs())
+    for item in extras:
+        if item not in parts:
+            parts.append(item)
+    env["PATH"] = ":".join(parts)
+    return env
+
+
 class SummarizeError(RuntimeError):
     """总结失败（缺素材、agent 不可用、输出不是总结等）。"""
 
@@ -111,7 +164,7 @@ class RunResult:
 
 def agent_available(source: str) -> bool:
     agent = AGENTS.get(source)
-    return bool(agent and shutil.which(agent.executable))
+    return bool(agent and resolve_executable(agent.executable))
 
 
 def available_agents() -> list[str]:
@@ -135,7 +188,7 @@ def build_command(
     if not agent:
         raise SummarizeError(f"未知来源：{source}")
 
-    exe = shutil.which(agent.executable) or agent.executable
+    exe = resolve_executable(agent.executable) or agent.executable
     chosen = agent.model(model)
 
     if source == "claude":
@@ -294,6 +347,7 @@ def _exec(
             encoding="utf-8",
             errors="replace",
             cwd=str(workdir),
+            env=_child_env(cmd[0]),
         )
     except OSError as exc:
         raise SummarizeError(f"启动 {agent.label} 失败：{exc}") from exc
@@ -383,7 +437,7 @@ def run(
     agent = AGENTS.get(source)
     if not agent:
         raise SummarizeError(f"未知来源：{source}")
-    if not shutil.which(agent.executable):
+    if not resolve_executable(agent.executable):
         raise SummarizeError(
             f"没有找到 {agent.executable} 命令，先安装 {agent.label}，或改用「生成提示词」手动粘贴"
         )
