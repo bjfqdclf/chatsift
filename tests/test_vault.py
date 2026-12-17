@@ -2,6 +2,8 @@
 
 from datetime import date
 
+import pytest
+
 from chatsift.vault import write_daily_summary
 
 
@@ -179,3 +181,73 @@ def test_iter_notes_reads_raw_sessions_in_knowledge_layout(tmp_path, monkeypatch
     notes = vault.iter_notes()
 
     assert [path.name for path in notes] == ["claude.md"]
+
+
+def test_backup_digest_copies_existing_and_keeps_latest_20(tmp_path):
+    import chatsift.vault as vault
+
+    target = vault.wiki_summary_path(date(2026, 11, 30), root=tmp_path)
+    missing = vault.todo_summary_path(date(2026, 11, 30), root=tmp_path)
+    assert vault.backup_digest([target, missing], root=tmp_path, stamp="2026-01-01") is None
+    assert not (tmp_path / ".backups").exists()
+
+    target.parent.mkdir(parents=True)
+    target.write_text("v1\n", encoding="utf-8")
+    first = vault.backup_digest([target, missing], root=tmp_path, stamp="2026-01-01")
+    assert first == tmp_path / ".backups" / "digest" / "2026-01-01"
+    assert (first / "DailySiftWiki" / "2026-11-30.md").read_text(encoding="utf-8") == "v1\n"
+    assert not (first / "DailySiftTODO").exists()
+
+    for day in range(2, 24):
+        target.write_text(f"v{day}\n", encoding="utf-8")
+        vault.backup_digest([target], root=tmp_path, stamp=f"2026-01-{day:02d}")
+
+    dirs = sorted((tmp_path / ".backups" / "digest").iterdir())
+    assert len(dirs) == 20
+    assert dirs[0].name == "2026-01-04"
+    assert dirs[-1].name == "2026-01-23"
+
+
+def test_write_digest_rolls_back_when_second_replace_fails(tmp_path, monkeypatch):
+    import chatsift.vault as vault
+
+    first = vault.write_digest(date(2026, 11, 30), "W1\n", "T1\n", root=tmp_path)
+    original_replace = vault.os.replace
+    calls = {"count": 0}
+
+    def flaky(src, dst):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟替换失败")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(vault.os, "replace", flaky)
+
+    with pytest.raises(OSError, match="模拟替换失败"):
+        vault.write_digest(date(2026, 11, 30), "W2\n", "T2\n", root=tmp_path)
+
+    assert first[0].read_text(encoding="utf-8") == "W1\n"
+    assert first[1].read_text(encoding="utf-8") == "T1\n"
+    assert not [path for path in tmp_path.rglob("*") if path.name.startswith(".")]
+
+
+def test_write_digest_removes_new_files_when_second_replace_fails(tmp_path, monkeypatch):
+    import chatsift.vault as vault
+
+    original_replace = vault.os.replace
+    calls = {"count": 0}
+
+    def flaky(src, dst):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟替换失败")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(vault.os, "replace", flaky)
+
+    with pytest.raises(OSError, match="模拟替换失败"):
+        vault.write_digest(date(2026, 11, 30), "W\n", "T\n", root=tmp_path)
+
+    assert not (tmp_path / "DailySiftWiki" / "2026-11-30.md").exists()
+    assert not (tmp_path / "DailySiftTODO" / "2026-11-30.md").exists()
+    assert not [path for path in tmp_path.rglob("*") if path.name.startswith(".")]

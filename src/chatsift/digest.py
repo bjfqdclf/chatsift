@@ -36,17 +36,38 @@ from chatsift.schemas import (
     TodoItem,
 )
 from chatsift.skills import render_body
-from chatsift.vault import day_dir, todo_summary_path, wiki_summary_path, write_digest
+from chatsift.vault import (
+    backup_digest,
+    data_root,
+    day_dir,
+    todo_summary_path,
+    wiki_summary_path,
+    write_digest,
+)
 
 SKILL_NAME = "sift-daily-digest"
 
 _WIKI_MARK = re.compile(r"^[ \t]*#{1,3}[ \t]*SIFT-WIKI[ \t]*$", re.MULTILINE | re.IGNORECASE)
 _TODO_MARK = re.compile(r"^[ \t]*#{1,3}[ \t]*SIFT-TODO[ \t]*$", re.MULTILINE | re.IGNORECASE)
 _FENCE_WRAP = re.compile(r"^\s*```[a-zA-Z]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+_UNREADABLE = object()
 
 
 class DigestError(RuntimeError):
     """汇总失败：没素材、模型不可用、输出格式不对。"""
+
+
+class DigestConflictError(DigestError):
+    """模型生成期间来源笔记或目标汇总被改动：暂停写入，不备份、不记成功状态。"""
+
+    def __init__(self, conflicts: list[str]) -> None:
+        self.conflicts = conflicts
+        detail = "\n".join(f"- {item}" for item in conflicts)
+        super().__init__(
+            "汇总期间来源笔记或目标汇总有改动，已暂停写入"
+            "（未写盘、未记成功状态，重跑会按最新内容重新生成）：\n"
+            f"{detail}"
+        )
 
 
 @dataclass
@@ -276,6 +297,82 @@ def source_notes(target: date) -> list[Path]:
     return [path for path in sorted(folder.glob("*.md")) if not path.name.startswith("_")]
 
 
+def _display_path(path: Path) -> str:
+    try:
+        return path.relative_to(data_root()).as_posix()
+    except (ValueError, SystemExit):
+        return str(path)
+
+
+def _snapshot_target(path: Path) -> object:
+    """目标汇总在调模型前的状态：``None`` 表示不存在，``_UNREADABLE`` 表示读不了。"""
+    if not path.exists():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return _UNREADABLE
+
+
+def _detect_note_conflicts(target: date, snapshot: dict[Path, str]) -> list[str]:
+    current = set(source_notes(target))
+    previous = set(snapshot)
+    conflicts: list[str] = []
+    for path in sorted(current | previous, key=lambda item: item.as_posix()):
+        display = _display_path(path)
+        if path not in previous:
+            conflicts.append(f"{display}（新增）")
+            continue
+        if path not in current:
+            conflicts.append(f"{display}（已删除）")
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            conflicts.append(f"{display}（读取失败）")
+            continue
+        if text != snapshot[path]:
+            conflicts.append(f"{display}（已修改）")
+    return conflicts
+
+
+def _detect_target_conflicts(snapshot: dict[Path, object]) -> list[str]:
+    conflicts: list[str] = []
+    for path, before in snapshot.items():
+        display = _display_path(path)
+        if not path.exists():
+            if before is None:
+                continue
+            if before is _UNREADABLE:
+                conflicts.append(f"{display}（读取失败）")
+            else:
+                conflicts.append(f"{display}（已删除）")
+            continue
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError:
+            conflicts.append(f"{display}（读取失败）")
+            continue
+        if before is None:
+            conflicts.append(f"{display}（同名新建）")
+        elif before is _UNREADABLE:
+            conflicts.append(f"{display}（读取失败）")
+        elif current != before:
+            conflicts.append(f"{display}（已修改）")
+    return conflicts
+
+
+def _detect_conflicts(
+    target: date,
+    note_snapshot: dict[Path, str],
+    target_snapshot: dict[Path, object],
+) -> list[str]:
+    """写入前核对来源笔记与两份目标汇总相对调模型前是否变化。"""
+    return _detect_note_conflicts(target, note_snapshot) + _detect_target_conflicts(
+        target_snapshot
+    )
+
+
 def digest(
     target: date,
     *,
@@ -298,11 +395,13 @@ def digest(
         raise DigestError(f"{target.isoformat()} 没有可汇总的笔记：先让 agent 总结当天内容")
 
     payloads: list[tuple[str, str, SessionSummary]] = []
+    note_snapshot: dict[Path, str] = {}
     for path in notes:
         try:
             markdown = path.read_text(encoding="utf-8")
         except OSError as exc:
             raise DigestError(f"读不了 {path}：{exc}") from exc
+        note_snapshot[path] = markdown
         summary = parse_summary(markdown, raw_path=str(path))
         payloads.append((summary.source or path.stem, markdown, summary))
 
@@ -325,6 +424,9 @@ def digest(
         result.prompt = prompt
         return result
 
+    wiki_path = wiki_summary_path(target)
+    todo_path = todo_summary_path(target)
+    target_snapshot = {path: _snapshot_target(path) for path in (wiki_path, todo_path)}
     notify(on_stage, f"合并 {len(sources)} 个来源：素材 {len(input_text):,} 字符，等模型返回…")
     try:
         output = api.chat(
@@ -340,10 +442,20 @@ def digest(
         raise DigestError("已中断，未写盘")
 
     wiki_body, todo_body = split_output(output)
-    notify(on_stage, "拆分 WIKI / TODO 两段，写盘…")
+    conflicts = _detect_conflicts(target, note_snapshot, target_snapshot)
+    if conflicts:
+        raise DigestConflictError(conflicts)
+    notify(on_stage, "拆分 WIKI / TODO 两段，备份旧汇总并写盘…")
     wiki_markdown = _render_document("daily-wiki", target, sources, digest_hash, wiki_body)
     todo_markdown = _render_document("daily-todo", target, sources, digest_hash, todo_body)
-    wiki_path, todo_path = write_digest(target, wiki_markdown, todo_markdown)
+    try:
+        backup_digest([wiki_path, todo_path])
+    except OSError as exc:
+        raise DigestError(f"备份旧汇总失败：{exc}") from exc
+    try:
+        wiki_path, todo_path = write_digest(target, wiki_markdown, todo_markdown)
+    except OSError as exc:
+        raise DigestError(f"写入汇总失败：{exc}") from exc
 
     result.wiki_path = wiki_path
     result.todo_path = todo_path

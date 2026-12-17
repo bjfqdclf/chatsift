@@ -313,3 +313,275 @@ def test_digest_abort_skips_write(vault, monkeypatch):
 
     assert not (vault / "DailySiftWiki").exists()
     assert not (vault / "DailySiftTODO").exists()
+
+
+def _hash_line(markdown: str) -> str:
+    return next(line for line in markdown.splitlines() if line.startswith("input_hash: "))
+
+
+def test_digest_conflict_on_modified_source_note(vault, monkeypatch):
+    """模型等待期间来源笔记被改：暂停写入并列出路径，不产生目标或备份。"""
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+    stages: list[str] = []
+
+    def fake_chat(*args, **kwargs):
+        note.write_text(note.read_text(encoding="utf-8") + "\n补充一行\n", encoding="utf-8")
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    with pytest.raises(digest.DigestConflictError, match="已修改") as caught:
+        digest.digest(date(2026, 11, 30), on_stage=stages.append)
+
+    message = str(caught.value)
+    assert "Daily/2026-11-30/claude.md（已修改）" in message
+    assert "未写盘" in message and "重跑" in message
+    assert not (vault / "DailySiftWiki").exists()
+    assert not (vault / "DailySiftTODO").exists()
+    assert not (vault / ".backups").exists()
+    assert not any("写盘" in stage for stage in stages)
+
+
+def test_digest_conflict_on_added_source_note(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+
+    def fake_chat(*args, **kwargs):
+        _write_note(vault, "codex", "做了 B")
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    with pytest.raises(digest.DigestConflictError, match="新增") as caught:
+        digest.digest(date(2026, 11, 30))
+
+    assert "Daily/2026-11-30/codex.md（新增）" in str(caught.value)
+    assert not (vault / "DailySiftWiki").exists()
+    assert not (vault / "DailySiftTODO").exists()
+
+
+def test_digest_conflict_on_deleted_source_note(vault, monkeypatch):
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+
+    def fake_chat(*args, **kwargs):
+        note.unlink()
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    with pytest.raises(digest.DigestConflictError, match="已删除") as caught:
+        digest.digest(date(2026, 11, 30))
+
+    assert "Daily/2026-11-30/claude.md（已删除）" in str(caught.value)
+    assert not (vault / "DailySiftWiki").exists()
+    assert not (vault / "DailySiftTODO").exists()
+
+
+def test_digest_conflict_on_modified_target_summary(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    first = digest.digest(date(2026, 11, 30))
+    wiki_path = first.wiki_path
+    manual = wiki_path.read_text(encoding="utf-8") + "\n手改一行\n"
+    wiki_path.write_text(manual, encoding="utf-8")
+
+    def fake_chat(*args, **kwargs):
+        wiki_path.write_text(
+            wiki_path.read_text(encoding="utf-8") + "\n等待时再改一行\n", encoding="utf-8"
+        )
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    with pytest.raises(digest.DigestConflictError, match="已修改") as caught:
+        digest.digest(date(2026, 11, 30), force=True)
+
+    assert "DailySiftWiki/2026-11-30.md（已修改）" in str(caught.value)
+    assert wiki_path.read_text(encoding="utf-8") == manual + "\n等待时再改一行\n"
+    assert _hash_line(wiki_path.read_text(encoding="utf-8")) == _hash_line(manual)
+    assert not (vault / ".backups").exists()
+
+
+def test_digest_conflict_on_deleted_target_summary(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    first = digest.digest(date(2026, 11, 30))
+    todo_before = first.todo_path.read_text(encoding="utf-8")
+
+    def fake_chat(*args, **kwargs):
+        first.wiki_path.unlink()
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    with pytest.raises(digest.DigestConflictError, match="已删除") as caught:
+        digest.digest(date(2026, 11, 30), force=True)
+
+    assert "DailySiftWiki/2026-11-30.md（已删除）" in str(caught.value)
+    assert not first.wiki_path.exists()
+    assert first.todo_path.read_text(encoding="utf-8") == todo_before
+    assert not (vault / ".backups").exists()
+
+
+def test_digest_conflict_on_same_name_new_target(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    wiki_path = vault / "DailySiftWiki" / f"{DAY}.md"
+    manual = "---\ntitle: 手写汇总\n---\n\n手工内容。\n"
+
+    def fake_chat(*args, **kwargs):
+        wiki_path.parent.mkdir(parents=True, exist_ok=True)
+        wiki_path.write_text(manual, encoding="utf-8")
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    with pytest.raises(digest.DigestConflictError, match="同名新建") as caught:
+        digest.digest(date(2026, 11, 30))
+
+    assert "DailySiftWiki/2026-11-30.md（同名新建）" in str(caught.value)
+    assert wiki_path.read_text(encoding="utf-8") == manual
+    assert not (vault / "DailySiftTODO").exists()
+    assert not (vault / ".backups").exists()
+
+
+def test_digest_conflict_on_unreadable_target(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    blocked = vault / "DailySiftWiki" / f"{DAY}.md"
+    blocked.mkdir(parents=True)
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+
+    with pytest.raises(digest.DigestConflictError, match="读取失败") as caught:
+        digest.digest(date(2026, 11, 30))
+
+    assert "DailySiftWiki/2026-11-30.md（读取失败）" in str(caught.value)
+    assert blocked.is_dir()
+    assert not (vault / "DailySiftTODO").exists()
+
+
+def test_digest_backs_up_old_summaries_and_writes_new_hash(vault, monkeypatch):
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    first = digest.digest(date(2026, 11, 30))
+    old_wiki = first.wiki_path.read_text(encoding="utf-8")
+    old_todo = first.todo_path.read_text(encoding="utf-8")
+    old_hash = _hash_line(old_wiki)
+
+    note.write_text(
+        NOTE.format(source="claude", done="做了 A 并补充分支"), encoding="utf-8"
+    )
+    second = digest.digest(date(2026, 11, 30))
+
+    assert not second.skipped
+    new_wiki = second.wiki_path.read_text(encoding="utf-8")
+    assert _hash_line(new_wiki) != old_hash
+    backup_dirs = sorted((vault / ".backups" / "digest").iterdir())
+    assert len(backup_dirs) == 1
+    backup = backup_dirs[0]
+    assert (backup / "DailySiftWiki" / f"{DAY}.md").read_text(
+        encoding="utf-8"
+    ) == old_wiki
+    assert (backup / "DailySiftTODO" / f"{DAY}.md").read_text(
+        encoding="utf-8"
+    ) == old_todo
+
+
+def test_digest_manual_target_edit_skips_until_forced(vault, monkeypatch):
+    """仅手改目标汇总且输入未变时跳过并保留修改；--force 先备份再覆盖。"""
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    first = digest.digest(date(2026, 11, 30))
+    wiki_path = first.wiki_path
+    wiki_path.write_text(
+        wiki_path.read_text(encoding="utf-8") + "\n手改一行\n", encoding="utf-8"
+    )
+    manual = wiki_path.read_text(encoding="utf-8")
+    calls: list[int] = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    skipped = digest.digest(date(2026, 11, 30))
+    assert skipped.skipped is True
+    assert calls == []
+    assert wiki_path.read_text(encoding="utf-8") == manual
+
+    forced = digest.digest(date(2026, 11, 30), force=True)
+    assert not forced.skipped
+    assert calls == [1]
+    backups = sorted((vault / ".backups" / "digest").iterdir())
+    assert len(backups) == 1
+    backed = backups[0] / "DailySiftWiki" / f"{DAY}.md"
+    assert backed.read_text(encoding="utf-8") == manual
+    assert "手改一行" not in wiki_path.read_text(encoding="utf-8")
+
+
+def test_digest_backup_failure_keeps_previous_summaries(vault, monkeypatch):
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    first = digest.digest(date(2026, 11, 30))
+    old_wiki = first.wiki_path.read_text(encoding="utf-8")
+    old_todo = first.todo_path.read_text(encoding="utf-8")
+    note.write_text(NOTE.format(source="claude", done="做了 B"), encoding="utf-8")
+
+    def boom(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(digest, "backup_digest", boom)
+
+    with pytest.raises(DigestError, match="备份旧汇总失败"):
+        digest.digest(date(2026, 11, 30))
+
+    assert first.wiki_path.read_text(encoding="utf-8") == old_wiki
+    assert first.todo_path.read_text(encoding="utf-8") == old_todo
+
+
+def test_digest_knowledge_layout_backup_paths(tmp_path, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    folder = tmp_path / "raw" / "sessions" / DAY
+    folder.mkdir(parents=True)
+    note = folder / "claude.md"
+    note.write_text(NOTE.format(source="claude", done="做了 A"), encoding="utf-8")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+
+    first = digest.digest(date(2026, 11, 30))
+
+    assert first.wiki_path == tmp_path / "wiki" / "sources" / f"{DAY}.md"
+    assert first.todo_path == tmp_path / "raw" / "todo" / f"{DAY}.md"
+    old_wiki = first.wiki_path.read_text(encoding="utf-8")
+    old_todo = first.todo_path.read_text(encoding="utf-8")
+
+    note.write_text(NOTE.format(source="claude", done="做了 B"), encoding="utf-8")
+    digest.digest(date(2026, 11, 30))
+
+    backups = sorted((tmp_path / ".backups" / "digest").iterdir())
+    assert len(backups) == 1
+    assert (backups[0] / "wiki" / "sources" / f"{DAY}.md").read_text(
+        encoding="utf-8"
+    ) == old_wiki
+    assert (backups[0] / "raw" / "todo" / f"{DAY}.md").read_text(
+        encoding="utf-8"
+    ) == old_todo

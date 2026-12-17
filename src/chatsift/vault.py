@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -92,6 +94,63 @@ def todo_summary_path(target: date, *, root: Path | None = None) -> Path:
     return data_root(root) / layout().todo / f"{target.isoformat()}.md"
 
 
+DIGEST_BACKUP_KEEP = 20
+
+
+def _write_staging(path: Path, text: str) -> Path:
+    """把文本写进同目录临时文件，返回临时路径，由调用方原子替换目标。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, staging = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    except BaseException:
+        Path(staging).unlink(missing_ok=True)
+        raise
+    return Path(staging)
+
+
+def backup_digest(
+    paths: list[Path] | tuple[Path, ...],
+    *,
+    root: Path | None = None,
+    stamp: str | None = None,
+    keep: int = DIGEST_BACKUP_KEEP,
+) -> Path | None:
+    """覆盖旧汇总前备份到 ``数据根/.backups/digest/<时间戳>/``。
+
+    只备份已存在的目标，按相对数据根的路径存放，保留最近 ``keep`` 份。
+    没有旧文件时不创建目录并返回 ``None``。
+    """
+    base = data_root(root)
+    existing = [Path(path) for path in paths if Path(path).is_file()]
+    if not existing:
+        return None
+    folder_root = base / ".backups" / "digest"
+    name = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
+    if (folder_root / name).exists():
+        index = 2
+        while (folder_root / f"{name}-{index}").exists():
+            index += 1
+        name = f"{name}-{index}"
+    folder = folder_root / name
+    for source in existing:
+        try:
+            relative = source.relative_to(base)
+        except ValueError:
+            relative = Path(source.name)
+        target = folder / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    if folder_root.is_dir():
+        stamps = sorted(path for path in folder_root.iterdir() if path.is_dir())
+        for old in stamps[: -keep if keep > 0 else None]:
+            shutil.rmtree(old, ignore_errors=True)
+    return folder
+
+
 def write_digest(
     target: date,
     wiki_markdown: str,
@@ -101,15 +160,38 @@ def write_digest(
 ) -> tuple[Path, Path]:
     """把当天整体总结写成两份：知识进 DailySiftWiki，待办进 DailySiftTODO。
 
-    同一天重复跑时覆盖，返回两个文件路径。
+    同一天重复跑时覆盖，返回两个文件路径。先在同目录写好两个临时文件再原子替换；
+    第二个替换失败时把已替换的文件恢复为原内容，不留半写的新旧混合状态。
     """
     paths = (
         wiki_summary_path(target, root=root),
         todo_summary_path(target, root=root),
     )
-    for path, text in zip(paths, (wiki_markdown, todo_markdown), strict=True):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    texts = (wiki_markdown.rstrip() + "\n", todo_markdown.rstrip() + "\n")
+    staged: list[Path] = []
+    originals: list[bytes | None] = []
+    replaced: list[Path] = []
+    try:
+        for path, text in zip(paths, texts, strict=True):
+            staged.append(_write_staging(path, text))
+        for path in paths:
+            originals.append(path.read_bytes() if path.is_file() else None)
+        for path, staging in zip(paths, staged, strict=True):
+            os.replace(staging, path)
+            replaced.append(path)
+    except BaseException:
+        for path, original in zip(replaced, originals[: len(replaced)], strict=True):
+            try:
+                if original is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(original)
+            except OSError:
+                pass
+        raise
+    finally:
+        for staging in staged:
+            staging.unlink(missing_ok=True)
     return paths
 
 
