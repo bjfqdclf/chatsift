@@ -24,6 +24,21 @@ struct ScheduleView: View {
             .frame(maxWidth: 860)
             .frame(maxWidth: .infinity)
         }
+        // 运行中的输出放在滚动内容之外的浮层里：以前按 `isRunningSchedule`
+        // 直接插进 ScrollView，内容高度突变时若指针正停在窗口内，macOS 27
+        // 的 SwiftUI 会在 layout ↔ hover/hit-test 间反复重排，主线程打满并卡死。
+        .overlay(alignment: .bottom) {
+            if model.isRunningSchedule {
+                LogConsole(minHeight: 160, title: "本次执行输出")
+                    .frame(maxWidth: 860)
+                    .background {
+                        RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                            .fill(Color(nsColor: .windowBackgroundColor))
+                            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+                    }
+                    .padding(DS.Space.lg)
+            }
+        }
         .task { model.refreshSchedule() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !model.isRunning { model.refreshSchedule() }
@@ -438,10 +453,6 @@ struct ScheduleView: View {
                     }
                 )
             )
-
-            if model.isRunningSchedule {
-                LogConsole(minHeight: 160, title: "本次执行输出")
-            }
 
             if !model.scheduleState.logPath.isEmpty {
                 HStack(spacing: DS.Space.xs) {
