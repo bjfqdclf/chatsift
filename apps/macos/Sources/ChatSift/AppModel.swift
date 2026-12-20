@@ -763,9 +763,14 @@ final class AppModel: ObservableObject {
         run("移除定时任务", arguments: ["schedule", "remove"])
     }
 
-    /// 按当前已保存的定时任务规则立即执行一次（不等待到点）。
+    /// 按当前已保存的定时任务规则立即执行一次（不等待到点，不写自动执行记录）。
     func runScheduleNow() {
-        run("立即运行定时任务", arguments: ["schedule", "run"])
+        run("立即运行定时任务", arguments: ["schedule", "run", "--now"])
+    }
+
+    /// 重跑指定目标日期（失败 / 错过补跑窗口后的一键重跑，绕过窗口与自动重试上限）。
+    func runScheduleRetry(_ target: String) {
+        run("重跑定时任务 \(target)", arguments: ScheduleCLI.retryArguments(target: target))
     }
 
     /// 用默认应用打开定时任务日志文件。

@@ -6,8 +6,11 @@
 * macOS：``~/Library/LaunchAgents/ai.flkj.chatsift.schedule.plist``（launchd）
 * Linux：当前用户 crontab 里的一段托管块（``# >>> chatsift-schedule >>>``）
 
-到点后系统调用 ``sift schedule run``；该命令按配置重新计算目标日期：
-``today`` 取当天，``yesterday`` 取前一天（均为 Asia/Shanghai）。
+到点后系统调用 ``sift schedule run``：按原定执行时间重新计算目标日期
+（``today`` 取当天，``yesterday`` 取前一天，均为 Asia/Shanghai），并借
+每 15 分钟的心跳在休眠 / 关机 / 未登录恢复后自动补跑最近 3 天内漏掉的时段；
+失败最多自动尝试 2 次（首次 + 一次心跳重试）。执行记录保存在
+``schedule-state.json``，供历史展示与手动重跑。
 
 这个模块里只放纯逻辑与少量文件 / 子进程操作，命令行、交互界面和桌面端
 都复用它，避免把时间解析和调度器细节散落到各处。
@@ -15,6 +18,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import plistlib
@@ -22,9 +26,11 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
+import tempfile
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -32,7 +38,9 @@ from chatsift import compile as wiki_compile, digest, summarize
 from chatsift.config import (
     _backup_config,
     schedule_config_path,
+    schedule_lock_path,
     schedule_log_path,
+    schedule_state_path,
 )
 from chatsift.vault import day_dir
 
@@ -57,6 +65,39 @@ TARGET_SHORT = {TARGET_TODAY: "今天", TARGET_YESTERDAY: "昨天"}
 
 DEFAULT_TIME = "23:30"
 DEFAULT_SOURCE_ORDER = ("claude", "codex", "opencode", "gemini")
+
+# 漏跑补跑策略：只补最近 3 天；每个目标日期最多自动尝试 2 次（首次 + 1 次重试）；
+# 执行记录保留 30 天；心跳每 15 分钟检查一次（launchd StartInterval / cron */15）。
+CATCH_UP_WINDOW_DAYS = 3
+AUTO_ATTEMPTS_MAX = 2
+RECORD_RETENTION_DAYS = 30
+HEARTBEAT_MINUTES = 15
+HEARTBEAT_SECONDS = HEARTBEAT_MINUTES * 60
+ATTEMPT_HISTORY_MAX = 5
+STATE_VERSION = 1
+
+TRIGGER_SCHEDULED = "scheduled"
+TRIGGER_CATCHUP = "catchup"
+TRIGGER_RETRY = "retry"
+TRIGGER_MANUAL = "manual"
+_AUTO_TRIGGERS = (TRIGGER_SCHEDULED, TRIGGER_CATCHUP, TRIGGER_RETRY)
+
+TRIGGER_LABELS = {
+    TRIGGER_SCHEDULED: "到点执行",
+    TRIGGER_CATCHUP: "自动补跑",
+    TRIGGER_RETRY: "自动重试",
+    TRIGGER_MANUAL: "手动重跑",
+}
+
+DISPLAY_STATE_LABELS = {
+    "ok": "成功",
+    "running": "执行中",
+    "failed_retry_pending": "失败（等待自动重试）",
+    "failed_retry_exhausted": "失败（自动重试已用尽）",
+    "failed_window_expired": "失败（已超出补跑窗口）",
+    "missed_window": "错过补跑窗口",
+    "preexisting": "已有总结",
+}
 
 # 写进 launchd / cron 环境里的 SIFT_* 键：shell 里显式导出的覆盖值要带上，
 # 否则定时任务读不到（例如用户没写进 .env，只 export 了 SIFT_HOME）
@@ -220,6 +261,236 @@ def delete_schedule_config(path: Path | None = None) -> bool:
     return True
 
 
+# ---------------------------------------------------------------- 执行记录（状态文件）
+
+# 每次执行按「目标日期」记一条记录，用于：
+# * 避免重复执行同一目标日期；
+# * 自动补跑 / 有限重试；
+# * 执行记录展示失败原因与每次补偿时间；
+# * 错过窗口或重试失败后的手动重跑。
+
+
+def _state_path(path: Path | None = None) -> Path:
+    return Path(path) if path is not None else schedule_state_path()
+
+
+def _empty_state() -> dict:
+    return {
+        "version": STATE_VERSION,
+        "fingerprint": "",
+        "anchor": "",
+        "targets": {},
+        "last_success": None,
+        "last_catchup": None,
+    }
+
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _iso(moment: datetime) -> str:
+    return _shanghai(moment).isoformat(timespec="seconds")
+
+
+def _parse_iso(raw) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=TZ)
+    return parsed.astimezone(TZ)
+
+
+def _normalize_record(raw: dict) -> dict:
+    history = [item for item in raw.get("history", []) if isinstance(item, dict)]
+    slot_at = raw.get("slot_at") if isinstance(raw.get("slot_at"), str) else None
+    state = raw.get("state") if isinstance(raw.get("state"), str) else "failed"
+    if state not in (
+        "ok",
+        "failed",
+        "running",
+        "missed_window",
+        "preexisting",
+    ):
+        state = "failed"
+    return {
+        "slot_at": slot_at,
+        "target": str(raw.get("target") or ""),
+        "state": state,
+        "auto_attempts": max(0, _as_int(raw.get("auto_attempts"))),
+        "attempts_total": max(
+            len(history), _as_int(raw.get("attempts_total"), len(history))
+        ),
+        "history": history[-ATTEMPT_HISTORY_MAX:],
+        "last_error": str(raw.get("last_error") or ""),
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def load_state(path: Path | None = None) -> dict:
+    """读取执行记录；文件不存在或损坏时返回空状态（不让调度器因此卡死）。"""
+    target = _state_path(path)
+    if not target.is_file():
+        return _empty_state()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return _empty_state()
+    if not isinstance(data, dict):
+        return _empty_state()
+    state = _empty_state()
+    state["version"] = _as_int(data.get("version"), STATE_VERSION)
+    if isinstance(data.get("fingerprint"), str):
+        state["fingerprint"] = data["fingerprint"]
+    if isinstance(data.get("anchor"), str):
+        state["anchor"] = data["anchor"]
+    for field_name in ("last_success", "last_catchup"):
+        if isinstance(data.get(field_name), dict):
+            state[field_name] = data[field_name]
+    raw_targets = data.get("targets")
+    if isinstance(raw_targets, dict):
+        for key, raw in raw_targets.items():
+            if not isinstance(raw, dict):
+                continue
+            record = _normalize_record(raw)
+            if not record["target"]:
+                record["target"] = str(key)
+            state["targets"][str(key)] = record
+    return state
+
+
+def save_state(state: dict, path: Path | None = None) -> Path:
+    """原子写入执行记录（临时文件 + ``os.replace``，权限 0600）。"""
+    target = _state_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    fd, staging = tempfile.mkstemp(
+        dir=target.parent, prefix=".schedule-state.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        try:
+            os.chmod(staging, 0o600)
+        except OSError:
+            pass
+        os.replace(staging, target)
+    except BaseException:
+        try:
+            os.unlink(staging)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def schedule_fingerprint(schedule: Schedule) -> str:
+    """配置指纹：时间 / target / 来源 / 模型 / pipeline 变化时重置补跑起点。"""
+    return json.dumps(
+        {
+            "time": schedule.time,
+            "target": schedule.target,
+            "sources": list(schedule.sources),
+            "model": schedule.model,
+            "pipeline": schedule.pipeline,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+def _anchor_of(state: dict) -> datetime | None:
+    return _parse_iso(state.get("anchor"))
+
+
+def _prepare_state(
+    schedule: Schedule,
+    *,
+    now: datetime | None = None,
+    config_path: Path | None = None,
+    state_path: Path | None = None,
+) -> tuple[dict, bool]:
+    """同步配置指纹与 anchor；返回 ``(state, 是否老用户首次升级引导)``。
+
+    * 配置变化：重置 ``anchor = now``，不追溯配置变化前的时段；
+    * 首次生成状态文件：以 ``schedule.json`` 的修改时间为起点；若这份配置
+      已存在超过 1 小时（升级前未记录过状态），返回 ``legacy=True``，让补跑
+      规划对已有总结文件的目标日只记 ``preexisting`` 而不重跑。
+    """
+    moment = _shanghai(now)
+    state = load_state(state_path)
+    fingerprint = schedule_fingerprint(schedule)
+    legacy = False
+    anchor = _anchor_of(state)
+    if anchor is None:
+        config = Path(config_path) if config_path is not None else schedule_config_path()
+        mtime: datetime | None = None
+        try:
+            mtime = datetime.fromtimestamp(config.stat().st_mtime, tz=TZ)
+        except OSError:
+            mtime = None
+        if mtime is not None and mtime <= moment:
+            anchor = mtime
+            legacy = (moment - mtime) > timedelta(hours=1)
+        else:
+            anchor = moment
+        state["anchor"] = _iso(anchor)
+        state["fingerprint"] = fingerprint
+    elif state.get("fingerprint") != fingerprint:
+        state["anchor"] = _iso(moment)
+        state["fingerprint"] = fingerprint
+    elif not state.get("fingerprint"):
+        state["fingerprint"] = fingerprint
+    state["version"] = STATE_VERSION
+    return state, legacy
+
+
+@contextmanager
+def schedule_lock(
+    *,
+    blocking: bool = False,
+    path: Path | None = None,
+    state_path: Path | None = None,
+) -> Iterator[bool]:
+    """跨进程独占锁；yield 是否拿到锁。
+
+    默认非阻塞：拿不到说明已有实例在跑，调用方应跳过本次触发。
+    进程被终止时内核自动释放锁，不会留下死锁。
+    """
+    if path is not None:
+        lock_path = Path(path)
+    elif state_path is not None:
+        lock_path = Path(state_path).with_name("schedule-state.lock")
+    else:
+        lock_path = schedule_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    locked = False
+    try:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(handle.fileno(), flags)
+            locked = True
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        if locked:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
 # ---------------------------------------------------------------- 日期与下一次执行
 
 
@@ -342,7 +613,9 @@ def launchd_payload(
         "Label": LABEL,
         "ProgramArguments": args,
         "StartCalendarInterval": {"Hour": hour, "Minute": minute},
-        "RunAtLoad": False,
+        # 到点精确触发之外，再用心跳与登录/加载时检查补上休眠、关机、未登录期间漏掉的时段
+        "StartInterval": HEARTBEAT_SECONDS,
+        "RunAtLoad": True,
         "WorkingDirectory": str(Path.home()),
         "StandardOutPath": log,
         "StandardErrorPath": log,
@@ -366,6 +639,39 @@ def render_launchd_plist(
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False).decode("utf-8")
 
 
+def _cron_command(
+    *,
+    program_arguments: Sequence[str] | None = None,
+    log_path: Path | str | None = None,
+    env_path: str | None = None,
+) -> str:
+    args = list(program_arguments or [*sift_command(), "schedule", "run"])
+    command = " ".join(shlex.quote(part) for part in args)
+    log = shlex.quote(str(log_path if log_path is not None else schedule_log_path()))
+    path = shlex.quote(job_path_env(env_path))
+    return f"PATH={path} {command} >> {log} 2>&1"
+
+
+def cron_entries(
+    schedule: Schedule,
+    *,
+    program_arguments: Sequence[str] | None = None,
+    log_path: Path | str | None = None,
+    env_path: str | None = None,
+) -> list[str]:
+    """生成 crontab 托管块里的所有行：准点行 + 每 15 分钟心跳行。"""
+    hour, minute = parse_time(schedule.time)
+    command = _cron_command(
+        program_arguments=program_arguments,
+        log_path=log_path,
+        env_path=env_path,
+    )
+    return [
+        f"{minute} {hour} * * * {command}",
+        f"*/{HEARTBEAT_MINUTES} * * * * {command}",
+    ]
+
+
 def cron_line(
     schedule: Schedule,
     *,
@@ -373,13 +679,13 @@ def cron_line(
     log_path: Path | str | None = None,
     env_path: str | None = None,
 ) -> str:
-    """生成 crontab 里的一行命令。"""
-    hour, minute = parse_time(schedule.time)
-    args = list(program_arguments or [*sift_command(), "schedule", "run"])
-    command = " ".join(shlex.quote(part) for part in args)
-    log = shlex.quote(str(log_path if log_path is not None else schedule_log_path()))
-    path = shlex.quote(job_path_env(env_path))
-    return f"{minute} {hour} * * * PATH={path} {command} >> {log} 2>&1"
+    """生成 crontab 里准点触发的那一行（心跳行见 ``cron_entries``）。"""
+    return cron_entries(
+        schedule,
+        program_arguments=program_arguments,
+        log_path=log_path,
+        env_path=env_path,
+    )[0]
 
 
 def merge_crontab(existing: str, entry: str | None) -> str:
@@ -486,11 +792,11 @@ def _read_crontab(runner) -> str:
 
 
 def _install_cron(schedule: Schedule, *, dry_run: bool, runner) -> InstallResult:
-    entry = cron_line(schedule)
+    entries = "\n".join(cron_entries(schedule))
     existing = _read_crontab(runner) if not dry_run else ""
-    content = merge_crontab(existing, entry)
+    content = merge_crontab(existing, entries)
     if dry_run:
-        return InstallResult("cron", "crontab", True, entry, True)
+        return InstallResult("cron", "crontab", True, entries, True)
     log = schedule_log_path()
     log.parent.mkdir(parents=True, exist_ok=True)
     if content != existing:
@@ -500,7 +806,7 @@ def _install_cron(schedule: Schedule, *, dry_run: bool, runner) -> InstallResult
         if result.returncode != 0:
             raise ScheduleError(f"写入 crontab 失败：{(result.stderr or '').strip()}")
     return InstallResult(
-        "cron", "crontab", content != existing, entry, False, ["crontab 已更新"]
+        "cron", "crontab", content != existing, entries, False, ["crontab 已更新"]
     )
 
 
@@ -580,6 +886,39 @@ def is_installed() -> bool:
     return False
 
 
+def heartbeat_installed() -> bool:
+    """已安装的系统调度是否包含补跑心跳（旧版 plist / crontab 没有）。"""
+    if sys.platform == "darwin":
+        try:
+            data = plistlib.loads(plist_path().read_bytes())
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            return False
+        interval = data.get("StartInterval")
+        return isinstance(interval, int) and interval > 0
+    if sys.platform.startswith("linux"):
+        try:
+            result = subprocess.run(
+                ["crontab", "-l"], capture_output=True, text=True, check=False
+            )
+        except OSError:
+            return False
+        if result.returncode != 0:
+            return False
+        inside = False
+        for raw in (result.stdout or "").splitlines():
+            stripped = raw.strip()
+            if stripped == CRON_BEGIN:
+                inside = True
+                continue
+            if stripped == CRON_END:
+                inside = False
+                continue
+            if inside and stripped.startswith(f"*/{HEARTBEAT_MINUTES} * * * *"):
+                return True
+        return False
+    return False
+
+
 # ---------------------------------------------------------------- 状态与计划
 
 
@@ -600,11 +939,14 @@ def status_payload(now: datetime | None = None) -> dict:
         "configured": False,
         "enabled": False,
         "installed": False,
+        "catch_up_installed": False,
         "platform": platform_name(),
         "scheduler_path": scheduler_path(),
         "log_path": str(schedule_log_path()),
         "config_path": str(schedule_config_path()),
+        "state_path": str(schedule_state_path()),
         "timezone": TZ_NAME,
+        "records": history_records(now=now),
     }
     try:
         schedule = load_schedule()
@@ -615,7 +957,12 @@ def status_payload(now: datetime | None = None) -> dict:
         installed = is_installed()
     except Exception:  # noqa: BLE001 - 状态查询失败不该把整个命令打挂
         installed = False
+    try:
+        catch_up_installed = heartbeat_installed() if installed else False
+    except Exception:  # noqa: BLE001
+        catch_up_installed = False
     payload["installed"] = installed
+    payload["catch_up_installed"] = catch_up_installed
     if schedule is None:
         return payload
 
@@ -670,6 +1017,26 @@ class RunResult:
     dry_run: bool = False
 
 
+@dataclass(frozen=True)
+class DueSlot:
+    """一个到点或漏跑待补的时段。"""
+
+    slot_at: datetime
+    day: date
+    trigger: str
+
+
+@dataclass
+class TickResult:
+    """一次调度入口（含补跑 / 重试）的结果。"""
+
+    due: list[DueSlot] = field(default_factory=list)
+    results: list[RunResult] = field(default_factory=list)
+    exit_code: int = 0
+    dry_run: bool = False
+    busy: bool = False
+
+
 def _has_notes(day: date) -> bool:
     try:
         folder = day_dir(day)
@@ -684,6 +1051,476 @@ def _error_text(exc: BaseException) -> str:
     return str(exc)
 
 
+# ---------------------------------------------------------------- 补跑规划与执行
+
+
+def _format_delay(delta: timedelta) -> str:
+    seconds = max(0, int(delta.total_seconds()))
+    if seconds >= 86400:
+        days, rest = divmod(seconds, 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes = rest // 60
+        return f"{days} 天 {hours} 小时 {minutes} 分钟"
+    if seconds >= 3600:
+        hours, rest = divmod(seconds, 3600)
+        return f"{hours} 小时 {rest // 60} 分钟"
+    if seconds >= 60:
+        return f"{seconds // 60} 分钟"
+    return f"{seconds} 秒"
+
+
+def _new_record(slot_at: datetime | None, target: date) -> dict:
+    return {
+        "slot_at": _iso(slot_at) if slot_at is not None else None,
+        "target": target.isoformat(),
+        "state": "failed",
+        "auto_attempts": 0,
+        "attempts_total": 0,
+        "history": [],
+        "last_error": "",
+        "updated_at": "",
+    }
+
+
+def plan_due(
+    schedule: Schedule,
+    state: dict,
+    now: datetime | None = None,
+    *,
+    legacy_bootstrap: bool = False,
+) -> list[DueSlot]:
+    """计算当前需要执行的时段，并维护状态里的跳过 / 已有 / 过期记录。
+
+    * 只用原定执行时间 ``slot_at`` 计算目标日期，跨午夜补跑不会算错天；
+    * 窗口外且从未执行的时段记 ``missed_window``（可一键重跑），不自动执行；
+    * 已失败且还有自动重试次数、仍在窗口内的时段排入 ``retry``；
+    * 上次进程中断残留的 ``running`` 在持有锁时视为失效，按失败处理。
+    """
+    moment = _shanghai(now)
+    anchor = _anchor_of(state) or moment
+    hour, minute = parse_time(schedule.time)
+    targets = state.setdefault("targets", {})
+
+    # 清理过期记录
+    cutoff = moment.date() - timedelta(days=RECORD_RETENTION_DAYS)
+    for key in list(targets):
+        try:
+            day = date.fromisoformat(key)
+        except ValueError:
+            continue
+        if day < cutoff:
+            targets.pop(key, None)
+
+    due: list[DueSlot] = []
+    seen: set[str] = set()
+    retention_start = moment.date() - timedelta(days=RECORD_RETENTION_DAYS - 1)
+    start_day = max(anchor.date(), retention_start)
+    window = timedelta(days=CATCH_UP_WINDOW_DAYS)
+    cur = start_day
+    while cur <= moment.date():
+        slot_at = datetime.combine(cur, dt_time(hour, minute), tzinfo=TZ)
+        cur += timedelta(days=1)
+        if slot_at < anchor or slot_at > moment:
+            continue
+        target_day = resolve_target(schedule.target, slot_at)
+        key = target_day.isoformat()
+        if key in seen:
+            continue
+        record = targets.get(key)
+        if record is not None:
+            state_value = record.get("state")
+            if state_value == "running":
+                record["state"] = "failed"
+                record["last_error"] = "上次执行被中断（未正常结束）"
+                record["updated_at"] = _iso(moment)
+                state_value = "failed"
+            if state_value in ("ok", "preexisting", "missed_window"):
+                continue
+            if state_value == "failed":
+                if slot_at < moment - window:
+                    continue
+                if _as_int(record.get("auto_attempts")) >= AUTO_ATTEMPTS_MAX:
+                    continue
+                due.append(DueSlot(slot_at=slot_at, day=target_day, trigger=TRIGGER_RETRY))
+                seen.add(key)
+            continue
+
+        if legacy_bootstrap and _has_notes(target_day):
+            record = _new_record(slot_at, target_day)
+            record["state"] = "preexisting"
+            record["updated_at"] = _iso(moment)
+            targets[key] = record
+            continue
+        if slot_at < moment - window:
+            record = _new_record(slot_at, target_day)
+            record["state"] = "missed_window"
+            record["last_error"] = (
+                f"超出 {CATCH_UP_WINDOW_DAYS} 天补跑窗口，未自动执行，可手动重跑"
+            )
+            record["updated_at"] = _iso(moment)
+            targets[key] = record
+            continue
+        trigger = (
+            TRIGGER_SCHEDULED
+            if moment - slot_at <= timedelta(minutes=HEARTBEAT_MINUTES)
+            else TRIGGER_CATCHUP
+        )
+        due.append(DueSlot(slot_at=slot_at, day=target_day, trigger=trigger))
+        seen.add(key)
+    return due
+
+
+def _begin_attempt(
+    state: dict,
+    *,
+    slot_at: datetime | None,
+    target_day: date,
+    trigger: str,
+    started_at: datetime,
+) -> dict:
+    key = target_day.isoformat()
+    record = state.setdefault("targets", {}).get(key)
+    if record is None:
+        record = _new_record(slot_at, target_day)
+    if record.get("slot_at") is None and slot_at is not None:
+        record["slot_at"] = _iso(slot_at)
+    record["target"] = key
+    record["state"] = "running"
+    record["updated_at"] = _iso(started_at)
+    record["attempts_total"] = _as_int(record.get("attempts_total")) + 1
+    if trigger in _AUTO_TRIGGERS:
+        record["auto_attempts"] = _as_int(record.get("auto_attempts")) + 1
+    attempt = {
+        "started_at": _iso(started_at),
+        "finished_at": None,
+        "trigger": trigger,
+        "exit_code": None,
+        "sources": {},
+        "digest_status": "",
+        "compile_status": "",
+        "errors": [],
+    }
+    history = list(record.get("history") or [])
+    history.append(attempt)
+    record["history"] = history[-ATTEMPT_HISTORY_MAX:]
+    state["targets"][key] = record
+    return attempt
+
+
+def _finish_attempt(
+    state: dict,
+    *,
+    target_day: date,
+    attempt: dict,
+    result: RunResult,
+    finished_at: datetime,
+) -> None:
+    record = state["targets"][target_day.isoformat()]
+    attempt["finished_at"] = _iso(finished_at)
+    attempt["exit_code"] = result.exit_code
+    attempt["sources"] = dict(result.sources)
+    attempt["digest_status"] = result.digest_status
+    attempt["compile_status"] = result.compile_status
+    attempt["errors"] = list(result.errors)
+    if result.exit_code == 0:
+        record["state"] = "ok"
+        record["last_error"] = ""
+    else:
+        record["state"] = "failed"
+        reason = "；".join(result.errors) if result.errors else f"退出码 {result.exit_code}"
+        record["last_error"] = reason
+    record["updated_at"] = _iso(finished_at)
+
+
+def _safe_run(
+    schedule: Schedule,
+    *,
+    day: date,
+    now: datetime,
+    trigger: str,
+    slot_at: datetime | None,
+    dry_run: bool,
+    emit: Callable[[str], None],
+) -> RunResult:
+    try:
+        return run_scheduled(
+            schedule,
+            day=day,
+            now=now,
+            dry_run=dry_run,
+            emit=emit,
+            trigger=trigger,
+            slot_at=slot_at,
+        )
+    except Exception as exc:  # noqa: BLE001 - 记录失败原因后继续执行后面的日期
+        detail = f"{type(exc).__name__}: {_error_text(exc)}"
+        emit(f"  失败：{detail}")
+        return RunResult(
+            day=day,
+            target=schedule.target,
+            errors=[detail],
+            exit_code=1,
+            dry_run=dry_run,
+        )
+
+
+def run_tick(
+    schedule: Schedule,
+    *,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    emit: Callable[[str], None] | None = None,
+    state_path: Path | None = None,
+    config_path: Path | None = None,
+) -> TickResult:
+    """调度入口：处理到点时段、漏跑补跑与失败的有限重试。
+
+    ``now`` 显式给定时用于测试 / dry-run；实际运行时每个时段重新取当前时间。
+    """
+    out = emit or print
+    fixed = _shanghai(now) if now is not None else None
+
+    def clock() -> datetime:
+        return fixed if fixed is not None else _shanghai()
+
+    if not schedule.enabled:
+        return TickResult()
+
+    if dry_run:
+        state, legacy = _prepare_state(
+            schedule, now=clock(), config_path=config_path, state_path=state_path
+        )
+        due = plan_due(schedule, state, clock(), legacy_bootstrap=legacy)
+        results: list[RunResult] = []
+        for item in due:
+            result = _safe_run(
+                schedule,
+                day=item.day,
+                now=clock(),
+                trigger=item.trigger,
+                slot_at=item.slot_at,
+                dry_run=True,
+                emit=out,
+            )
+            results.append(result)
+        return TickResult(due=due, results=results, exit_code=0, dry_run=True)
+
+    with schedule_lock(state_path=state_path, blocking=False) as acquired:
+        if not acquired:
+            return TickResult(busy=True)
+        started = clock()
+        state, legacy = _prepare_state(
+            schedule, now=started, config_path=config_path, state_path=state_path
+        )
+        due = plan_due(schedule, state, started, legacy_bootstrap=legacy)
+        save_state(state, state_path)
+        results = []
+        for item in due:
+            started_at = clock()
+            attempt = _begin_attempt(
+                state,
+                slot_at=item.slot_at,
+                target_day=item.day,
+                trigger=item.trigger,
+                started_at=started_at,
+            )
+            save_state(state, state_path)
+            result = _safe_run(
+                schedule,
+                day=item.day,
+                now=started_at,
+                trigger=item.trigger,
+                slot_at=item.slot_at,
+                dry_run=False,
+                emit=out,
+            )
+            finished_at = clock()
+            _finish_attempt(
+                state,
+                target_day=item.day,
+                attempt=attempt,
+                result=result,
+                finished_at=finished_at,
+            )
+            results.append(result)
+            if result.exit_code == 0:
+                state["last_success"] = {
+                    "target": item.day.isoformat(),
+                    "slot_at": _iso(item.slot_at),
+                    "at": _iso(finished_at),
+                }
+            if item.trigger in (TRIGGER_CATCHUP, TRIGGER_RETRY):
+                state["last_catchup"] = {
+                    "at": _iso(finished_at),
+                    "target": item.day.isoformat(),
+                    "slot_at": _iso(item.slot_at),
+                    "trigger": item.trigger,
+                }
+            save_state(state, state_path)
+        exit_code = 1 if any(result.exit_code for result in results) else 0
+        return TickResult(due=due, results=results, exit_code=exit_code)
+
+
+def retry_target(
+    schedule: Schedule,
+    day: date,
+    *,
+    trigger: str = TRIGGER_MANUAL,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    emit: Callable[[str], None] | None = None,
+    state_path: Path | None = None,
+    config_path: Path | None = None,
+) -> RunResult:
+    """强制重跑指定目标日期：绕过补跑窗口与自动重试上限，记一次手动尝试。"""
+    out = emit or print
+    fixed = _shanghai(now) if now is not None else None
+    if dry_run:
+        return _safe_run(
+            schedule,
+            day=day,
+            now=fixed or _shanghai(),
+            trigger=trigger,
+            slot_at=None,
+            dry_run=True,
+            emit=out,
+        )
+    with schedule_lock(state_path=state_path, blocking=False) as acquired:
+        if not acquired:
+            raise ScheduleError("定时任务正在运行，请稍后再试")
+        started_at = fixed if fixed is not None else _shanghai()
+        state, _ = _prepare_state(
+            schedule, now=started_at, config_path=config_path, state_path=state_path
+        )
+        key = day.isoformat()
+        existing = state.setdefault("targets", {}).get(key)
+        slot_at = _parse_iso(existing.get("slot_at")) if existing else None
+        attempt = _begin_attempt(
+            state,
+            slot_at=slot_at,
+            target_day=day,
+            trigger=trigger,
+            started_at=started_at,
+        )
+        save_state(state, state_path)
+        result = _safe_run(
+            schedule,
+            day=day,
+            now=started_at,
+            trigger=trigger,
+            slot_at=slot_at,
+            dry_run=False,
+            emit=out,
+        )
+        finished_at = fixed if fixed is not None else _shanghai()
+        _finish_attempt(
+            state,
+            target_day=day,
+            attempt=attempt,
+            result=result,
+            finished_at=finished_at,
+        )
+        if result.exit_code == 0:
+            state["last_success"] = {
+                "target": key,
+                "slot_at": _iso(slot_at) if slot_at is not None else None,
+                "at": _iso(finished_at),
+            }
+        save_state(state, state_path)
+        return result
+
+
+# ---------------------------------------------------------------- 执行记录展示
+
+
+def _display_state(record: dict, now: datetime) -> str:
+    state_value = record.get("state")
+    if state_value == "failed":
+        slot_at = _parse_iso(record.get("slot_at"))
+        if slot_at is not None and slot_at < now - timedelta(days=CATCH_UP_WINDOW_DAYS):
+            return "failed_window_expired"
+        if _as_int(record.get("auto_attempts")) >= AUTO_ATTEMPTS_MAX:
+            return "failed_retry_exhausted"
+        return "failed_retry_pending"
+    if state_value == "running":
+        return "running"
+    if state_value == "ok":
+        return "ok"
+    if state_value == "missed_window":
+        return "missed_window"
+    if state_value == "preexisting":
+        return "preexisting"
+    return "failed_window_expired"
+
+
+def _record_view(target: str, record: dict, now: datetime) -> dict:
+    display = _display_state(record, now)
+    history = [dict(item) for item in record.get("history") or []]
+    latest = history[-1] if history else {}
+    slot_at = record.get("slot_at")
+    slot_dt = _parse_iso(slot_at)
+    delay_seconds = None
+    if slot_dt is not None and latest.get("started_at"):
+        started = _parse_iso(latest.get("started_at"))
+        if started is not None:
+            delay_seconds = max(0, int((started - slot_dt).total_seconds()))
+    return {
+        "target": record.get("target") or target,
+        "slot_at": slot_at,
+        "state": record.get("state", ""),
+        "status": display,
+        "status_label": DISPLAY_STATE_LABELS.get(display, display),
+        "attempts": _as_int(record.get("attempts_total"), len(history)),
+        "auto_attempts": _as_int(record.get("auto_attempts")),
+        "started_at": latest.get("started_at"),
+        "finished_at": latest.get("finished_at"),
+        "delay_seconds": delay_seconds,
+        "last_error": record.get("last_error", ""),
+        "retryable": display
+        in ("failed_retry_pending", "failed_retry_exhausted", "failed_window_expired", "missed_window"),
+        "history": history,
+        "updated_at": record.get("updated_at", ""),
+    }
+
+
+def history_records(
+    now: datetime | None = None,
+    *,
+    state_path: Path | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """按目标日期倒序返回执行记录视图（含派生状态、失败原因与补偿时间）。"""
+    moment = _shanghai(now)
+    state = load_state(state_path)
+    views = [
+        _record_view(key, record, moment)
+        for key, record in state.get("targets", {}).items()
+        if isinstance(record, dict)
+    ]
+    views.sort(key=lambda item: str(item.get("target") or ""), reverse=True)
+    if limit is not None and limit >= 0:
+        views = views[:limit]
+    return views
+
+
+def history_payload(
+    now: datetime | None = None,
+    *,
+    state_path: Path | None = None,
+    limit: int | None = None,
+) -> dict:
+    path = _state_path(state_path)
+    records = history_records(now=now, state_path=state_path)
+    return {
+        "records": records if limit is None or limit < 0 else records[:limit],
+        "total": len(records),
+        "state_path": str(path),
+        "window_days": CATCH_UP_WINDOW_DAYS,
+        "auto_attempts_max": AUTO_ATTEMPTS_MAX,
+        "heartbeat_minutes": HEARTBEAT_MINUTES,
+    }
+
+
 def run_scheduled(
     schedule: Schedule,
     *,
@@ -691,6 +1528,8 @@ def run_scheduled(
     now: datetime | None = None,
     dry_run: bool = False,
     emit: Callable[[str], None] | None = None,
+    trigger: str = "",
+    slot_at: datetime | None = None,
 ) -> RunResult:
     """按配置执行一次：逐个来源总结，再（可选）汇总、编译。
 
@@ -706,10 +1545,25 @@ def run_scheduled(
         planned=plan_commands(schedule, target),
         dry_run=dry_run,
     )
-    out(
-        f"[{moment:%Y-%m-%d %H:%M:%S}] 定时总结 {target.isoformat()}"
-        f"（{TARGET_LABELS[schedule.target]}）"
-    )
+    if trigger in (TRIGGER_CATCHUP, TRIGGER_RETRY, TRIGGER_MANUAL):
+        label = {TRIGGER_CATCHUP: "补跑", TRIGGER_RETRY: "自动重试", TRIGGER_MANUAL: "手动重跑"}[trigger]
+        if slot_at is not None:
+            original = _shanghai(slot_at)
+            delay = _format_delay(moment - original)
+            out(
+                f"[{moment:%Y-%m-%d %H:%M:%S}] {label}：原定 {original:%Y-%m-%d %H:%M}"
+                f" → 定时总结 {target.isoformat()}（{TARGET_LABELS[schedule.target]}，延迟 {delay}）"
+            )
+        else:
+            out(
+                f"[{moment:%Y-%m-%d %H:%M:%S}] {label}：立即定时总结 {target.isoformat()}"
+                f"（{TARGET_LABELS[schedule.target]}）"
+            )
+    else:
+        out(
+            f"[{moment:%Y-%m-%d %H:%M:%S}] 定时总结 {target.isoformat()}"
+            f"（{TARGET_LABELS[schedule.target]}）"
+        )
     if dry_run:
         for command in result.planned:
             out("  " + shlex.join(command))

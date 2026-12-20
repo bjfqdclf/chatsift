@@ -37,6 +37,56 @@ struct ScheduleConfigTests {
         #expect(state.error == nil)
     }
 
+    @Test func parseStatusReadsExecutionRecords() throws {
+        let json = """
+        {
+          "configured": true,
+          "enabled": true,
+          "installed": true,
+          "catch_up_installed": true,
+          "state_path": "/tmp/schedule-state.json",
+          "records": [
+            {
+              "target": "2026-12-19",
+              "slot_at": "2026-12-19T23:30:00+08:00",
+              "state": "failed",
+              "status": "failed_retry_exhausted",
+              "status_label": "失败（自动重试已用尽）",
+              "attempts": 2,
+              "auto_attempts": 2,
+              "started_at": "2026-12-20T08:15:00+08:00",
+              "finished_at": "2026-12-20T08:16:00+08:00",
+              "delay_seconds": 31500,
+              "last_error": "digest: 模型不可用",
+              "retryable": true,
+              "history": [
+                {
+                  "started_at": "2026-12-20T08:00:00+08:00",
+                  "finished_at": "2026-12-20T08:04:00+08:00",
+                  "trigger": "catchup",
+                  "exit_code": 1,
+                  "errors": ["digest: 模型不可用"]
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        #expect(state.catchUpInstalled)
+        #expect(state.statePath == "/tmp/schedule-state.json")
+        let record = try #require(state.records.first)
+        #expect(record.id == "2026-12-19")
+        #expect(record.status == "failed_retry_exhausted")
+        #expect(record.attempts == 2)
+        #expect(record.auto_attempts == 2)
+        #expect(record.retryable == true)
+        #expect(record.last_error == "digest: 模型不可用")
+        #expect(record.delay_seconds == 31500)
+        #expect(record.history?.first?.exit_code == 1)
+        #expect(ScheduleCLI.retryArguments(target: "2026-12-19") == ["schedule", "retry", "2026-12-19"])
+    }
+
     @Test func parseStatusHandlesUnconfiguredAndInvalidJSON() throws {
         let state = try #require(ScheduleCLI.parseStatus(Data(#"{"configured": false, "platform": "launchd"}"#.utf8)))
         #expect(!state.configured)

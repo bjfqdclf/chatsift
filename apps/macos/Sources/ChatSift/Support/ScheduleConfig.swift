@@ -1,5 +1,34 @@
 import Foundation
 
+struct ScheduleAttempt: Codable, Equatable {
+    var started_at: String?
+    var finished_at: String?
+    var trigger: String?
+    var exit_code: Int?
+    var errors: [String]?
+    var digest_status: String?
+    var compile_status: String?
+}
+
+struct ScheduleRecord: Codable, Equatable, Identifiable {
+    var target: String
+    var slot_at: String?
+    var state: String?
+    var status: String?
+    var status_label: String?
+    var attempts: Int?
+    var auto_attempts: Int?
+    var started_at: String?
+    var finished_at: String?
+    var delay_seconds: Int?
+    var last_error: String?
+    var retryable: Bool?
+    var history: [ScheduleAttempt]?
+    var updated_at: String?
+
+    var id: String { target }
+}
+
 /// 定时任务的状态与命令拼装。
 ///
 /// 真正的读写与系统调度都由 CLI（`sift schedule show --json` / `set` / `disable` / `remove`）
@@ -8,6 +37,7 @@ struct ScheduleState: Equatable {
     var configured = false
     var enabled = false
     var installed = false
+    var catchUpInstalled = false
     var time = "23:30"
     var target = "today"
     var sources: [AgentSource] = []
@@ -17,6 +47,8 @@ struct ScheduleState: Equatable {
     var nextTarget: String?
     var platform = ""
     var logPath = ""
+    var statePath = ""
+    var records: [ScheduleRecord] = []
     var error: String?
 
     /// 界面状态：已启用且系统调度就位才视为真正在运行。
@@ -56,6 +88,9 @@ enum ScheduleCLI {
         var next_target: String?
         var platform: String?
         var log_path: String?
+        var state_path: String?
+        var catch_up_installed: Bool?
+        var records: [ScheduleRecord]?
         var error: String?
     }
 
@@ -77,8 +112,16 @@ enum ScheduleCLI {
         state.nextTarget = payload.next_target
         state.platform = payload.platform ?? ""
         state.logPath = payload.log_path ?? ""
+        state.statePath = payload.state_path ?? ""
+        state.catchUpInstalled = payload.catch_up_installed ?? false
+        state.records = payload.records ?? []
         state.error = payload.error
         return state
+    }
+
+    /// 拼出 `sift schedule retry <日期>` 的参数：绕过窗口与重试上限强制重跑。
+    static func retryArguments(target: String) -> [String] {
+        ["schedule", "retry", target]
     }
 
     /// 解析 `HH:MM`（兼容中文全角冒号）；格式/范围不对返回 nil。

@@ -583,6 +583,104 @@ def _print_schedule_status(info: dict) -> None:
         print(style.dim(f"日志：{info['log_path']}"))
     if info.get("config_path"):
         print(style.dim(f"配置：{info['config_path']}"))
+    if enabled and installed and info.get("catch_up_installed") is False:
+        print(style.warn("系统调度还是旧格式（缺少心跳与登录补跑），运行 sift schedule enable 重新注册"))
+    retryable = [rec for rec in info.get("records") or [] if rec.get("retryable")]
+    if retryable:
+        print(
+            style.warn(
+                f"有 {len(retryable)} 条失败或错过补跑窗口的记录，运行 sift schedule history 查看"
+            )
+        )
+
+
+def _fmt_record_time(raw, *, seconds: bool = False) -> str:
+    if not isinstance(raw, str) or not raw:
+        return "—"
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return raw
+    if seconds:
+        return f"{moment:%Y-%m-%d %H:%M:%S}"
+    return f"{moment:%Y-%m-%d %H:%M}"
+
+
+def _print_schedule_history(payload: dict) -> None:
+    records = payload.get("records") or []
+    print(
+        style.info(
+            f"执行记录：{payload.get('total', len(records))} 条"
+            f"（自动补跑窗口 {payload.get('window_days', '')} 天，"
+            f"每个日期最多自动尝试 {payload.get('auto_attempts_max', '')} 次）"
+        )
+    )
+    if not records:
+        print(style.dim("还没有执行记录；到点触发、漏跑补跑或失败后这里会出现记录。"))
+        return
+    for rec in records:
+        status = rec.get("status")
+        label = rec.get("status_label") or status or ""
+        target = rec.get("target") or "—"
+        slot = _fmt_record_time(rec.get("slot_at"))
+        started = _fmt_record_time(rec.get("started_at"), seconds=True)
+        actual = started if started != "—" else "尚未补跑"
+        line = (
+            f"{target}  {label}  原定 {slot}  实际 {actual}  "
+            f"尝试 {rec.get('attempts', 0)} 次"
+        )
+        if status == "ok" or status == "preexisting":
+            print(style.ok(line))
+        elif status == "running":
+            print(style.info(line))
+        else:
+            print(style.warn(line))
+        if rec.get("last_error"):
+            print(style.dim(f"    原因：{rec['last_error']}"))
+        failed = status not in ("ok", "preexisting", "running", "missed_window")
+        if failed:
+            for index, attempt in enumerate(rec.get("history") or [], 1):
+                when = _fmt_record_time(attempt.get("started_at"), seconds=True)
+                finish = _fmt_record_time(attempt.get("finished_at"), seconds=True)
+                trigger = schedule_mod.TRIGGER_LABELS.get(
+                    attempt.get("trigger") or "", attempt.get("trigger") or ""
+                )
+                errors = "；".join(attempt.get("errors") or []) or "执行失败"
+                print(style.dim(f"    第 {index} 次 {when} ～ {finish}（{trigger}）：{errors}"))
+        if rec.get("retryable"):
+            print(style.dim(f"    重跑：sift schedule retry {target}"))
+
+
+def cmd_schedule_history(args: argparse.Namespace) -> None:
+    """查看定时任务执行记录（失败原因、补偿时间、可重跑项）。"""
+    payload = schedule_mod.history_payload(limit=getattr(args, "limit", None))
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _print_schedule_history(payload)
+
+
+def cmd_schedule_retry(args: argparse.Namespace) -> None:
+    """手动重跑指定目标日期：绕过补跑窗口与自动重试上限。"""
+    try:
+        config = schedule_mod.load_schedule()
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if config is None:
+        raise SystemExit("还没有配置定时任务，先运行 sift schedule set --time HH:MM")
+    schedule_mod.trim_log()
+    day = date.fromisoformat(args.date)
+    try:
+        result = schedule_mod.retry_target(
+            config,
+            day,
+            trigger=schedule_mod.TRIGGER_MANUAL,
+            dry_run=args.dry_run,
+        )
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
+    if result.exit_code:
+        raise SystemExit(result.exit_code)
 
 
 def cmd_schedule_show(args: argparse.Namespace) -> None:
@@ -721,7 +819,7 @@ def cmd_schedule_remove(args: argparse.Namespace) -> None:
 
 
 def cmd_schedule_run(args: argparse.Namespace) -> None:
-    """执行一次定时任务（launchd / cron 到点调用，也可手动补跑）。"""
+    """调度入口：到点执行、漏跑补跑与有限重试；``--now`` / ``--date`` 手动执行。"""
     try:
         config = schedule_mod.load_schedule()
     except schedule_mod.ScheduleError as exc:
@@ -729,11 +827,50 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
     if config is None:
         raise SystemExit("还没有配置定时任务，先运行 sift schedule set --time HH:MM")
     schedule_mod.trim_log()
-    day = date.fromisoformat(args.date) if args.date else None
-    try:
-        result = schedule_mod.run_scheduled(config, day=day, dry_run=args.dry_run)
-    except schedule_mod.ScheduleError as exc:
-        raise SystemExit(str(exc)) from exc
+    day = date.fromisoformat(args.date) if getattr(args, "date", None) else None
+    if day is not None:
+        # --date：显式指定目标日期，强制补跑并记为手动记录（方便之后自动补跑去重）
+        try:
+            if args.dry_run:
+                result = schedule_mod.run_scheduled(
+                    config,
+                    day=day,
+                    dry_run=True,
+                    trigger=schedule_mod.TRIGGER_MANUAL,
+                )
+            else:
+                result = schedule_mod.retry_target(
+                    config, day, trigger=schedule_mod.TRIGGER_MANUAL
+                )
+        except schedule_mod.ScheduleError as exc:
+            raise SystemExit(str(exc)) from exc
+    elif getattr(args, "now", False):
+        # --now：立即按当前时刻算目标日期执行一次，不写入执行记录、不影响后续自动计划
+        try:
+            result = schedule_mod.run_scheduled(config, dry_run=args.dry_run)
+        except schedule_mod.ScheduleError as exc:
+            raise SystemExit(str(exc)) from exc
+    else:
+        try:
+            tick = schedule_mod.run_tick(config, dry_run=args.dry_run)
+        except schedule_mod.ScheduleError as exc:
+            raise SystemExit(str(exc)) from exc
+        if tick.busy:
+            if sys.stdout.isatty():
+                print(style.dim("已有定时任务正在运行，跳过本次触发"))
+            return
+        if not tick.due:
+            if args.dry_run or sys.stdout.isatty():
+                print(
+                    style.dim(
+                        "没有到点或漏跑的定时任务；立即执行用 sift schedule run --now，"
+                        "指定日期补跑用 sift schedule run --date YYYY-MM-DD"
+                    )
+                )
+            return
+        if tick.exit_code:
+            raise SystemExit(tick.exit_code)
+        return
     if result.exit_code:
         raise SystemExit(result.exit_code)
 
@@ -1473,8 +1610,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched_remove = sched_sub.add_parser("remove", help="移除定时任务（删配置和系统调度）")
     p_sched_remove.set_defaults(func=cmd_schedule_remove)
 
-    p_sched_run = sched_sub.add_parser("run", help="执行一次定时任务（launchd / cron 调用）")
-    p_sched_run.add_argument("--date", type=valid_date, help="覆盖目标日期 YYYY-MM-DD（手动补跑用）")
+    p_sched_history = sched_sub.add_parser(
+        "history", help="查看执行记录（失败原因、补偿时间、可重跑项）"
+    )
+    p_sched_history.add_argument("--limit", type=int, default=None, help="只显示最近 N 条记录")
+    p_sched_history.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="输出 JSON 执行记录",
+    )
+    p_sched_history.set_defaults(func=cmd_schedule_history)
+
+    p_sched_retry = sched_sub.add_parser(
+        "retry", help="手动重跑指定目标日期（绕过补跑窗口与重试上限）"
+    )
+    p_sched_retry.add_argument("date", type=valid_date, help="目标日期 YYYY-MM-DD")
+    p_sched_retry.add_argument("--dry-run", action="store_true", help="只打印将执行的步骤")
+    p_sched_retry.set_defaults(func=cmd_schedule_retry)
+
+    p_sched_run = sched_sub.add_parser(
+        "run", help="执行定时任务（调度器到点调用；也可手动立即执行或补跑）"
+    )
+    run_mode = p_sched_run.add_mutually_exclusive_group()
+    run_mode.add_argument(
+        "--date", type=valid_date, help="覆盖目标日期 YYYY-MM-DD（手动补跑，会记入手动记录）"
+    )
+    run_mode.add_argument(
+        "--now",
+        action="store_true",
+        help="立即执行一次（按当前时刻算目标日期，不写执行记录）",
+    )
     p_sched_run.add_argument("--dry-run", action="store_true", help="只打印将执行的步骤")
     p_sched_run.set_defaults(func=cmd_schedule_run)
 

@@ -472,10 +472,27 @@ def check_schedule() -> Check:
         next_text = f"下次 {next_at:%m-%d %H:%M} · "
     except Exception:  # noqa: BLE001
         next_text = ""
+    try:
+        retryable = [
+            rec for rec in schedule_mod.history_records() if rec.get("retryable")
+        ]
+    except Exception:  # noqa: BLE001 - 只读体检不让执行记录异常打断
+        retryable = []
+    if retryable:
+        return Check(
+            WARN,
+            f"定时任务有 {len(retryable)} 条失败或错过补跑窗口",
+            "运行 sift schedule history 查看原因并重跑（sift schedule retry YYYY-MM-DD）",
+        )
     detail = (
         f"{next_text}来源：{'、'.join(config.sources)} · "
         f"日志：{schedule_mod.schedule_log_path()}"
     )
+    try:
+        if not schedule_mod.heartbeat_installed():
+            detail += " · 旧系统调度缺少心跳，运行 sift schedule enable 启用漏跑补跑"
+    except Exception:  # noqa: BLE001
+        pass
     return Check(OK, f"定时任务：{summary}", detail)
 
 

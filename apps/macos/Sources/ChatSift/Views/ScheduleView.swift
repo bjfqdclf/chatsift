@@ -17,6 +17,7 @@ struct ScheduleView: View {
                 heroCard
                 if model.binaryURL == nil { missingCLI }
                 ScheduleCard(compact: false)
+                historySection
                 logSection
             }
             .padding(DS.Space.xl)
@@ -252,6 +253,156 @@ struct ScheduleView: View {
         .overlay {
             RoundedRectangle(cornerRadius: DS.Radius.card)
                 .strokeBorder(DS.StatusColor.warn.opacity(0.28))
+        }
+    }
+
+    // MARK: - 执行记录区（失败原因、补偿时间与一键重跑）
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            CardHeader(
+                "执行记录",
+                symbol: "clock.badge.checkmark",
+                trailing: AnyView(
+                    Button {
+                        model.refreshSchedule()
+                    } label: {
+                        Label("刷新执行记录", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(model.isRunning)
+                    .help("重新读取执行记录")
+                )
+            )
+
+            if model.scheduleState.records.isEmpty {
+                EmptyState(
+                    title: "还没有执行记录",
+                    detail: "到点自动触发、睡醒后漏跑补跑或失败重试后，结果会记录在这里。"
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(model.scheduleState.records.enumerated()), id: \.element.id) { index, record in
+                        if index > 0 {
+                            Divider().opacity(0.35)
+                        }
+                        historyRow(record)
+                            .padding(.vertical, DS.Space.sm)
+                    }
+                }
+            }
+        }
+        .cardSurface()
+    }
+
+    private func historyRow(_ record: ScheduleRecord) -> some View {
+        let color = recordStatusColor(record.status)
+        let retryable = record.retryable ?? false
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.sm) {
+                StatusDot(color: color, size: 6.5)
+                Text(record.target)
+                    .font(DS.Typo.rowTitle)
+                    .monospacedDigit()
+                Text(record.status_label ?? record.status ?? "未知状态")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.12), in: Capsule())
+                Spacer(minLength: DS.Space.sm)
+                if retryable {
+                    Button {
+                        model.runScheduleRetry(record.target)
+                    } label: {
+                        Label("重新运行", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(unavailable)
+                    .help("绕过补跑窗口与重试上限，立即重跑 \(record.target) 的完整流程")
+                }
+            }
+
+            HStack(spacing: DS.Space.md) {
+                Text("原定 \(formatRecordTime(record.slot_at))")
+                Text("实际补偿 \(formatRecordTime(record.started_at, seconds: true))")
+                if let delay = record.delay_seconds, delay > 0 {
+                    Text("延迟 \(formatDelay(delay))")
+                }
+                Text("尝试 \(record.attempts ?? 0) 次（自动 \(record.auto_attempts ?? 0) 次）")
+                Spacer(minLength: 0)
+            }
+            .font(DS.Typo.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+            if let reason = record.last_error, !reason.isEmpty {
+                Text("失败原因：\(reason)")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(color)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let history = record.history, !history.isEmpty,
+               record.status != "ok" || history.count > 1 {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(history.enumerated()), id: \.offset) { index, attempt in
+                        let when = formatRecordTime(attempt.started_at, seconds: true)
+                        let finish = formatRecordTime(attempt.finished_at, seconds: true)
+                        let trigger = attemptTriggerLabel(attempt.trigger)
+                        let outcome = attempt.exit_code == 0 ? "成功" :
+                            ((attempt.errors ?? []).isEmpty ? "失败" : (attempt.errors ?? []).joined(separator: "；"))
+                        Text("第 \(index + 1) 次 · \(when) ～ \(finish) · \(trigger) · \(outcome)")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle((attempt.exit_code == 0) ? Color.secondary : color)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func recordStatusColor(_ status: String?) -> Color {
+        switch status {
+        case "ok", "preexisting": return DS.StatusColor.ok
+        case "failed_retry_pending": return DS.StatusColor.warn
+        case "running": return DS.StatusColor.idle
+        default: return DS.StatusColor.fail
+        }
+    }
+
+    private func formatRecordTime(_ raw: String?, seconds: Bool = false) -> String {
+        guard let raw, !raw.isEmpty else { return "—" }
+        let cleaned = raw.replacingOccurrences(of: "T", with: " ")
+        return String(cleaned.prefix(seconds ? 19 : 16))
+    }
+
+    private func formatDelay(_ seconds: Int) -> String {
+        if seconds >= 86400 {
+            let days = seconds / 86400
+            let hours = (seconds % 86400) / 3600
+            return "\(days) 天 \(hours) 小时"
+        }
+        if seconds >= 3600 {
+            return "\(seconds / 3600) 小时 \((seconds % 3600) / 60) 分钟"
+        }
+        if seconds >= 60 {
+            return "\(seconds / 60) 分钟"
+        }
+        return "\(seconds) 秒"
+    }
+
+    private func attemptTriggerLabel(_ trigger: String?) -> String {
+        switch trigger {
+        case "scheduled": return "到点执行"
+        case "catchup": return "自动补跑"
+        case "retry": return "自动重试"
+        case "manual": return "手动重跑"
+        default: return trigger ?? "执行"
         }
     }
 

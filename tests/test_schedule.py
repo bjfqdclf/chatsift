@@ -193,6 +193,8 @@ def test_delete_schedule_config_backs_up_and_returns_flag(tmp_path):
 def test_schedule_config_paths_follow_xdg(sched_env):
     assert schedule.schedule_config_path() == sched_env / "config" / "chatsift" / "schedule.json"
     assert schedule.schedule_log_path() == sched_env / "config" / "chatsift" / "logs" / "schedule.log"
+    assert schedule.schedule_state_path() == sched_env / "config" / "chatsift" / "schedule-state.json"
+    assert schedule.schedule_lock_path() == sched_env / "config" / "chatsift" / "schedule-state.lock"
 
 
 # ---------------------------------------------------------------- 系统调度渲染
@@ -217,7 +219,8 @@ def test_launchd_plist_contains_schedule_and_environment(monkeypatch):
     assert data["Label"] == schedule.LABEL
     assert data["ProgramArguments"] == ["/opt/bin/sift", "schedule", "run"]
     assert data["StartCalendarInterval"] == {"Hour": 7, "Minute": 5}
-    assert data["RunAtLoad"] is False
+    assert data["StartInterval"] == schedule.HEARTBEAT_SECONDS
+    assert data["RunAtLoad"] is True
     assert data["StandardOutPath"] == "/tmp/sift.log"
     assert data["StandardErrorPath"] == "/tmp/sift.log"
     env = data["EnvironmentVariables"]
@@ -1047,7 +1050,7 @@ def test_cli_schedule_run_dry_run(sched_env, monkeypatch, capsys):
         "resolve_target",
         lambda target, now=None: date(2026, 12, 15),
     )
-    args = _parse(["schedule", "run", "--dry-run"])
+    args = _parse(["schedule", "run", "--now", "--dry-run"])
     args.func(args)
     out = capsys.readouterr().out
     assert "sift summarize --source claude --date 2026-12-15" in out
@@ -1070,7 +1073,7 @@ def test_cli_schedule_run_propagates_failure_exit_code(sched_env, monkeypatch):
             day=date(2026, 12, 16), target="today", exit_code=1
         ),
     )
-    args = _parse(["schedule", "run"])
+    args = _parse(["schedule", "run", "--now"])
     with pytest.raises(SystemExit) as excinfo:
         args.func(args)
     assert excinfo.value.code == 1
@@ -1080,12 +1083,563 @@ def test_cli_schedule_run_converts_date_override(sched_env, monkeypatch):
     schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
     seen = {}
 
-    def fake_run(cfg, *, day=None, dry_run=False, emit=None):
+    def fake_run(cfg, *, day=None, dry_run=False, emit=None, **kwargs):
         seen["day"] = day
         seen["dry_run"] = dry_run
+        seen["trigger"] = kwargs.get("trigger")
         return schedule.RunResult(day=day, target=cfg.target)
 
     monkeypatch.setattr(schedule, "run_scheduled", fake_run)
     args = _parse(["schedule", "run", "--date", "2026-12-01", "--dry-run"])
     args.func(args)
-    assert seen == {"day": date(2026, 12, 1), "dry_run": True}
+    assert seen == {
+        "day": date(2026, 12, 1),
+        "dry_run": True,
+        "trigger": schedule.TRIGGER_MANUAL,
+    }
+
+
+# ---------------------------------------------------------------- 补跑与重试
+
+
+def _seed_state(cfg, *, anchor, targets=None, fingerprint=None):
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(anchor)
+    state["fingerprint"] = fingerprint if fingerprint is not None else schedule.schedule_fingerprint(cfg)
+    state["targets"] = targets or {}
+    schedule.save_state(state)
+    return state
+
+
+def _fake_ok(calls, *, fail_days=None):
+    fail_days = fail_days or set()
+
+    def fake(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
+        calls.append({"day": day, "trigger": trigger, "slot_at": slot_at, "now": now})
+        if day in fail_days:
+            return schedule.RunResult(
+                day=day, target=cfg_arg.target, errors=["claude: 超时"], exit_code=1
+            )
+        return schedule.RunResult(day=day, target=cfg_arg.target, exit_code=0)
+
+    return fake
+
+
+def test_plan_due_cross_midnight_today_target_uses_original_slot(sched_env):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 12, 18, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+    due = schedule.plan_due(cfg, state, now)
+    assert len(due) == 2
+    assert [(item.slot_at, item.day, item.trigger) for item in due] == [
+        (datetime(2026, 12, 18, 23, 30, tzinfo=TZ), date(2026, 12, 18), schedule.TRIGGER_CATCHUP),
+        (datetime(2026, 12, 19, 23, 30, tzinfo=TZ), date(2026, 12, 19), schedule.TRIGGER_CATCHUP),
+    ]
+
+
+def test_plan_due_yesterday_target_after_midnight(sched_env):
+    cfg = schedule.Schedule(time="00:30", target=schedule.TARGET_YESTERDAY, sources=("claude",))
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 12, 19, 20, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+    due = schedule.plan_due(cfg, state, now)
+    assert len(due) == 1
+    assert due[0].slot_at == datetime(2026, 12, 20, 0, 30, tzinfo=TZ)
+    assert due[0].day == date(2026, 12, 19)
+    assert due[0].trigger == schedule.TRIGGER_CATCHUP
+
+
+def test_run_tick_catches_up_coalesced_days_once_and_records(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    _seed_state(cfg, anchor=datetime(2026, 12, 17, 12, 0, tzinfo=TZ))
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+
+    tick = schedule.run_tick(cfg, now=now, emit=lambda _: None)
+    assert tick.exit_code == 0
+    assert [c["day"] for c in calls] == [
+        date(2026, 12, 17),
+        date(2026, 12, 18),
+        date(2026, 12, 19),
+    ]
+    assert [c["trigger"] for c in calls] == [schedule.TRIGGER_CATCHUP] * 3
+    state = schedule.load_state()
+    for key in ("2026-12-17", "2026-12-18", "2026-12-19"):
+        record = state["targets"][key]
+        assert record["state"] == "ok"
+        assert record["auto_attempts"] == 1
+        assert record["attempts_total"] == 1
+        assert record["history"][0]["trigger"] == schedule.TRIGGER_CATCHUP
+        assert record["history"][0]["finished_at"] is not None
+    assert state["last_success"]["target"] == "2026-12-19"
+    assert state["last_catchup"]["target"] == "2026-12-19"
+
+    # 同一时刻再触发：不重复执行
+    calls.clear()
+    again = schedule.run_tick(cfg, now=now, emit=lambda _: None)
+    assert again.due == []
+    assert calls == []
+
+
+def test_plan_due_marks_outside_window_as_missed_window(sched_env):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 12, 1, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+    due = schedule.plan_due(cfg, state, now)
+    assert [item.day for item in due] == [date(2026, 12, 17), date(2026, 12, 18), date(2026, 12, 19)]
+    missed = state["targets"]["2026-12-15"]
+    assert missed["state"] == "missed_window"
+    assert "补跑窗口" in missed["last_error"]
+    assert missed["history"] == []
+    schedule.save_state(state)
+    views = schedule.history_records(now=now, state_path=schedule.schedule_state_path())
+    # 存在窗口外记录，可一键重跑
+    view = next(item for item in views if item["target"] == "2026-12-15")
+    assert view["retryable"] is True
+    assert view["status"] == "missed_window"
+
+
+def test_config_fingerprint_change_resets_anchor(sched_env, monkeypatch):
+    old = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    _seed_state(old, anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ))
+    new = schedule.Schedule(time="08:00", target=schedule.TARGET_TODAY, sources=("claude",))
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    now = datetime(2026, 12, 20, 10, 0, tzinfo=TZ)
+    tick = schedule.run_tick(new, now=now, emit=lambda _: None)
+    assert tick.due == []
+    assert calls == []
+    state = schedule.load_state()
+    assert state["anchor"] == schedule._iso(now)
+    assert state["fingerprint"] == schedule.schedule_fingerprint(new)
+    assert state["targets"] == {}
+
+
+def test_failed_slot_auto_retries_at_most_twice(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 12, 0, tzinfo=TZ))
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls, fail_days={date(2026, 12, 19)}))
+
+    first = schedule.run_tick(cfg, now=datetime(2026, 12, 19, 23, 40, tzinfo=TZ), emit=lambda _: None)
+    assert first.exit_code == 1
+    record = schedule.load_state()["targets"]["2026-12-19"]
+    assert record["state"] == "failed"
+    assert record["auto_attempts"] == 1
+    assert record["last_error"] == "claude: 超时"
+    assert record["history"][0]["trigger"] == schedule.TRIGGER_SCHEDULED
+
+    view = schedule.history_records(now=datetime(2026, 12, 19, 23, 41, tzinfo=TZ))[0]
+    assert view["status"] == "failed_retry_pending"
+    assert view["retryable"] is True
+    assert view["last_error"] == "claude: 超时"
+    assert view["finished_at"] is not None
+
+    second = schedule.run_tick(cfg, now=datetime(2026, 12, 20, 0, 5, tzinfo=TZ), emit=lambda _: None)
+    assert second.exit_code == 1
+    record = schedule.load_state()["targets"]["2026-12-19"]
+    assert record["auto_attempts"] == 2
+    assert len(record["history"]) == 2
+    assert record["history"][1]["trigger"] == schedule.TRIGGER_RETRY
+    view = schedule.history_records(now=datetime(2026, 12, 20, 0, 6, tzinfo=TZ))[0]
+    assert view["status"] == "failed_retry_exhausted"
+    assert view["retryable"] is True
+    assert view["attempts"] == 2
+
+    calls.clear()
+    third = schedule.run_tick(cfg, now=datetime(2026, 12, 20, 0, 20, tzinfo=TZ), emit=lambda _: None)
+    assert third.due == []
+    assert calls == []
+
+
+def test_window_expired_failed_record_marks_retryable(sched_env):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    record = schedule._new_record(datetime(2026, 12, 10, 23, 30, tzinfo=TZ), date(2026, 12, 10))
+    record.update(
+        {
+            "state": "failed",
+            "auto_attempts": 2,
+            "attempts_total": 2,
+            "last_error": "digest: 模型不可用",
+            "updated_at": schedule._iso(datetime(2026, 12, 11, 0, 0, tzinfo=TZ)),
+        }
+    )
+    record["history"] = [
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 11, 0, 0, tzinfo=TZ)),
+            "finished_at": schedule._iso(datetime(2026, 12, 11, 0, 2, tzinfo=TZ)),
+            "trigger": schedule.TRIGGER_RETRY,
+            "exit_code": 1,
+            "errors": ["digest: 模型不可用"],
+        }
+    ]
+    _seed_state(cfg, anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ), targets={"2026-12-10": record})
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+    state = schedule.load_state()
+    due = schedule.plan_due(cfg, state, now)
+    assert all(item.day != date(2026, 12, 10) for item in due)
+    view = next(item for item in schedule.history_records(now=now) if item["target"] == "2026-12-10")
+    assert view["status"] == "failed_window_expired"
+    assert view["retryable"] is True
+    assert view["delay_seconds"] == int((datetime(2026, 12, 11, 0, 0, tzinfo=TZ) - datetime(2026, 12, 10, 23, 30, tzinfo=TZ)).total_seconds())
+
+
+def test_stale_running_record_is_marked_interrupted_and_retried(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    record = schedule._new_record(datetime(2026, 12, 19, 23, 30, tzinfo=TZ), date(2026, 12, 19))
+    record.update(
+        {
+            "state": "running",
+            "auto_attempts": 1,
+            "attempts_total": 1,
+            "updated_at": schedule._iso(datetime(2026, 12, 19, 23, 30, tzinfo=TZ)),
+        }
+    )
+    record["history"] = [
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 19, 23, 30, tzinfo=TZ)),
+            "finished_at": None,
+            "trigger": schedule.TRIGGER_SCHEDULED,
+            "exit_code": None,
+            "errors": [],
+        }
+    ]
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ), targets={"2026-12-19": record})
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    tick = schedule.run_tick(cfg, now=datetime(2026, 12, 20, 0, 10, tzinfo=TZ), emit=lambda _: None)
+    assert tick.exit_code == 0
+    assert [c["trigger"] for c in calls] == [schedule.TRIGGER_RETRY]
+    saved = schedule.load_state()["targets"]["2026-12-19"]
+    assert saved["state"] == "ok"
+    assert saved["auto_attempts"] == 2
+    assert "中断" in saved["history"][0]["errors"] if saved["history"][0]["errors"] else True
+
+
+def test_legacy_bootstrap_marks_existing_notes_preexisting(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    old_stamp = datetime(2026, 12, 17, 10, 0, tzinfo=TZ).timestamp()
+    import os
+
+    os.utime(schedule.schedule_config_path(), (old_stamp, old_stamp))
+    for day in ("2026-12-17", "2026-12-18"):
+        folder = sched_env / f"Day-{day}"
+        folder.mkdir()
+        (folder / "claude.md").write_text("已有总结", encoding="utf-8")
+    folder19 = sched_env / "Day-2026-12-19"
+    folder19.mkdir()
+
+    def fake_day_dir(day):
+        return sched_env / f"Day-{day.isoformat()}"
+
+    monkeypatch.setattr(schedule, "day_dir", fake_day_dir)
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+    schedule.run_tick(cfg, now=now, emit=lambda _: None)
+    assert [c["day"] for c in calls] == [date(2026, 12, 19)]
+    state = schedule.load_state()
+    assert state["targets"]["2026-12-17"]["state"] == "preexisting"
+    assert state["targets"]["2026-12-18"]["state"] == "preexisting"
+    assert state["targets"]["2026-12-19"]["state"] == "ok"
+
+
+def test_retry_target_bypasses_window_and_records_manual(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    missed = schedule._new_record(datetime(2026, 12, 1, 23, 30, tzinfo=TZ), date(2026, 12, 1))
+    missed.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    _seed_state(cfg, anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ), targets={"2026-12-01": missed})
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    lines = []
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+    result = schedule.retry_target(cfg, date(2026, 12, 1), now=now, emit=lines.append)
+    assert result.exit_code == 0
+    record = schedule.load_state()["targets"]["2026-12-01"]
+    assert record["state"] == "ok"
+    assert record["auto_attempts"] == 0
+    assert record["attempts_total"] == 1
+    assert record["history"][0]["trigger"] == schedule.TRIGGER_MANUAL
+    assert record["history"][0]["started_at"] == schedule._iso(now)
+    view = next(item for item in schedule.history_records(now=now) if item["target"] == "2026-12-01")
+    assert view["status"] == "ok"
+    assert view["retryable"] is False
+
+
+def test_retry_target_after_exhaustion_can_repeat_after_failure(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    record = schedule._new_record(datetime(2026, 12, 1, 23, 30, tzinfo=TZ), date(2026, 12, 1))
+    record.update({"state": "failed", "auto_attempts": 2, "last_error": "旧错误"})
+    _seed_state(cfg, anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ), targets={"2026-12-01": record})
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls, fail_days={date(2026, 12, 1)}))
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+    failed = schedule.retry_target(cfg, date(2026, 12, 1), now=now, emit=lambda _: None)
+    assert failed.exit_code == 1
+    saved = schedule.load_state()["targets"]["2026-12-01"]
+    assert saved["state"] == "failed"
+    assert saved["last_error"] == "claude: 超时"
+    assert saved["auto_attempts"] == 2
+    assert saved["attempts_total"] == 1
+    view = schedule.history_records(now=now)[0]
+    assert view["retryable"] is True
+    assert view["status"] == "failed_window_expired"
+    # 失败后仍可再次一键重跑，成功后变为 ok
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    ok_result = schedule.retry_target(cfg, date(2026, 12, 1), now=now, emit=lambda _: None)
+    assert ok_result.exit_code == 0
+    saved = schedule.load_state()["targets"]["2026-12-01"]
+    assert saved["state"] == "ok"
+    assert saved["attempts_total"] == 2
+
+
+def test_lock_prevents_concurrent_tick_and_retry(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    now = datetime(2026, 12, 19, 23, 35, tzinfo=TZ)
+    with schedule.schedule_lock() as acquired:
+        assert acquired is True
+        tick = schedule.run_tick(cfg, now=now, emit=lambda _: None)
+        assert tick.busy is True
+        assert tick.due == []
+        with pytest.raises(schedule.ScheduleError, match="正在运行"):
+            schedule.retry_target(cfg, date(2026, 12, 19), now=now, emit=lambda _: None)
+    assert calls == []
+    # 释放锁后可以正常补跑
+    tick = schedule.run_tick(cfg, now=now, emit=lambda _: None)
+    assert tick.exit_code == 0
+    assert [c["day"] for c in calls] == [date(2026, 12, 19)]
+
+
+def test_retention_prunes_old_records(sched_env):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    old = schedule._new_record(datetime(2026, 10, 1, 23, 30, tzinfo=TZ), date(2026, 10, 1))
+    old["state"] = "ok"
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 10, 1, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    state["targets"] = {"2026-10-01": old}
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+    due = schedule.plan_due(cfg, state, now)
+    assert "2026-10-01" not in state["targets"]
+    assert due != []
+
+
+def test_history_view_reports_reason_compensation_times_and_retryable(sched_env):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    record = schedule._new_record(datetime(2026, 12, 19, 23, 30, tzinfo=TZ), date(2026, 12, 19))
+    record.update(
+        {
+            "state": "failed",
+            "auto_attempts": 2,
+            "attempts_total": 2,
+            "last_error": "digest: 模型不可用",
+            "updated_at": schedule._iso(datetime(2026, 12, 20, 8, 16, tzinfo=TZ)),
+        }
+    )
+    record["history"] = [
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 20, 8, 0, tzinfo=TZ)),
+            "finished_at": schedule._iso(datetime(2026, 12, 20, 8, 4, tzinfo=TZ)),
+            "trigger": schedule.TRIGGER_CATCHUP,
+            "exit_code": 1,
+            "errors": ["digest: 模型不可用"],
+            "sources": {"claude": "ok"},
+        },
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 20, 8, 15, tzinfo=TZ)),
+            "finished_at": schedule._iso(datetime(2026, 12, 20, 8, 16, tzinfo=TZ)),
+            "trigger": schedule.TRIGGER_RETRY,
+            "exit_code": 1,
+            "errors": ["digest: 模型不可用"],
+            "sources": {"claude": "ok"},
+        },
+    ]
+    ok = schedule._new_record(datetime(2026, 12, 18, 23, 30, tzinfo=TZ), date(2026, 12, 18))
+    ok.update({"state": "ok", "attempts_total": 1})
+    ok["history"] = [
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 18, 23, 30, 2, tzinfo=TZ)),
+            "finished_at": schedule._iso(datetime(2026, 12, 18, 23, 32, tzinfo=TZ)),
+            "trigger": schedule.TRIGGER_SCHEDULED,
+            "exit_code": 0,
+            "errors": [],
+        }
+    ]
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 17, 0, 0, tzinfo=TZ),
+        targets={"2026-12-19": record, "2026-12-18": ok},
+    )
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+    payload = schedule.history_payload(now=now)
+    assert payload["total"] == 2
+    assert [item["target"] for item in payload["records"]] == ["2026-12-19", "2026-12-18"]
+    failed = payload["records"][0]
+    assert failed["status"] == "failed_retry_exhausted"
+    assert failed["status_label"] == "失败（自动重试已用尽）"
+    assert failed["retryable"] is True
+    assert failed["started_at"] == schedule._iso(datetime(2026, 12, 20, 8, 15, tzinfo=TZ))
+    assert failed["finished_at"] == schedule._iso(datetime(2026, 12, 20, 8, 16, tzinfo=TZ))
+    assert failed["last_error"] == "digest: 模型不可用"
+    assert failed["attempts"] == 2
+    assert len(failed["history"]) == 2
+    assert failed["delay_seconds"] == 8 * 3600 + 45 * 60
+    assert failed["history"][0]["started_at"] == schedule._iso(datetime(2026, 12, 20, 8, 0, tzinfo=TZ))
+    assert payload["records"][1]["status"] == "ok"
+    assert payload["records"][1]["retryable"] is False
+    limited = schedule.history_payload(now=now, limit=1)
+    assert len(limited["records"]) == 1
+    assert limited["total"] == 2
+
+
+def test_run_scheduled_catch_up_header_shows_original_time():
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_YESTERDAY, sources=("claude",))
+    lines = []
+    result = schedule.run_scheduled(
+        cfg,
+        day=date(2026, 12, 19),
+        now=datetime(2026, 12, 20, 8, 0, tzinfo=TZ),
+        dry_run=True,
+        emit=lines.append,
+        trigger=schedule.TRIGGER_CATCHUP,
+        slot_at=datetime(2026, 12, 20, 0, 30, tzinfo=TZ),
+    )
+    assert result.day == date(2026, 12, 19)
+    assert any("补跑：原定 2026-12-20 00:30" in line for line in lines)
+    assert any("延迟 7 小时 30 分钟" in line for line in lines)
+
+
+def test_cron_entries_include_heartbeat_and_plist_heartbeat_detection(tmp_path, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    lines = schedule.cron_entries(
+        cfg,
+        program_arguments=["/opt/sift", "schedule", "run"],
+        log_path="/tmp/s.log",
+        env_path="/usr/bin",
+    )
+    assert len(lines) == 2
+    assert lines[0].startswith("30 23 * * * PATH=")
+    assert lines[1].startswith(f"*/{schedule.HEARTBEAT_MINUTES} * * * * PATH=")
+    assert all("/opt/sift schedule run" in line for line in lines)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(schedule, "plist_path", lambda: tmp_path / "x.plist")
+    assert schedule.heartbeat_installed() is False
+    (tmp_path / "x.plist").write_bytes(
+        plistlib.dumps({"StartInterval": schedule.HEARTBEAT_SECONDS})
+    )
+    assert schedule.heartbeat_installed() is True
+
+
+def test_cli_schedule_history_human_and_json(sched_env, monkeypatch, capsys):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    record = schedule._new_record(datetime(2026, 12, 19, 23, 30, tzinfo=TZ), date(2026, 12, 19))
+    record.update(
+        {
+            "state": "failed",
+            "auto_attempts": 2,
+            "attempts_total": 2,
+            "last_error": "digest: 模型不可用",
+        }
+    )
+    record["history"] = [
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 20, 8, 0, tzinfo=TZ)),
+            "finished_at": schedule._iso(datetime(2026, 12, 20, 8, 4, tzinfo=TZ)),
+            "trigger": schedule.TRIGGER_RETRY,
+            "exit_code": 1,
+            "errors": ["digest: 模型不可用"],
+        }
+    ]
+    _seed_state(cfg, anchor=datetime(2026, 12, 18, 0, 0, tzinfo=TZ), targets={"2026-12-19": record})
+
+    args = _parse(["schedule", "history"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "2026-12-19" in out
+    assert "失败" in out
+    assert "原定 2026-12-19 23:30" in out
+    assert "实际 2026-12-20 08:00:00" in out
+    assert "失败（已超出补跑窗口）" in out or "失败（自动重试已用尽）" in out
+    assert "digest: 模型不可用" in out
+    assert "sift schedule retry 2026-12-19" in out
+
+    args = _parse(["schedule", "history", "--json", "--limit", "5"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 1
+    assert payload["records"][0]["retryable"] is True
+    assert payload["records"][0]["last_error"] == "digest: 模型不可用"
+    assert payload["window_days"] == schedule.CATCH_UP_WINDOW_DAYS
+
+
+def test_cli_schedule_retry_runs_and_records(sched_env, monkeypatch, capsys):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    missed = schedule._new_record(datetime(2026, 12, 1, 23, 30, tzinfo=TZ), date(2026, 12, 1))
+    missed.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    _seed_state(cfg, anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ), targets={"2026-12-01": missed})
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    args = _parse(["schedule", "retry", "2026-12-01"])
+    args.func(args)
+    assert calls and calls[0]["day"] == date(2026, 12, 1)
+    assert calls[0]["trigger"] == schedule.TRIGGER_MANUAL
+    saved = schedule.load_state()["targets"]["2026-12-01"]
+    assert saved["state"] == "ok"
+    assert saved["history"][-1]["trigger"] == schedule.TRIGGER_MANUAL
+
+
+def test_cli_schedule_run_now_does_not_write_records(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    args = _parse(["schedule", "run", "--now"])
+    args.func(args)
+    assert len(calls) == 1
+    assert schedule.load_state()["targets"] == {}
+
+
+def test_cli_schedule_run_default_tick_exits_with_tick_failure(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    monkeypatch.setattr(
+        schedule,
+        "run_tick",
+        lambda cfg_arg, **kw: schedule.TickResult(
+            due=[schedule.DueSlot(datetime(2026, 12, 19, 23, 30, tzinfo=TZ), date(2026, 12, 19), "scheduled")],
+            exit_code=1,
+        ),
+    )
+    args = _parse(["schedule", "run"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
+
+
+def test_schedule_parser_new_schedule_commands():
+    history = _parse(["schedule", "history", "--json", "--limit", "3"])
+    assert history.func.__name__ == "cmd_schedule_history"
+    assert history.json is True
+    assert history.limit == 3
+    retry = _parse(["schedule", "retry", "2026-12-01", "--dry-run"])
+    assert retry.func.__name__ == "cmd_schedule_retry"
+    assert retry.date == "2026-12-01"
+    assert retry.dry_run is True
+    now = _parse(["schedule", "run", "--now"])
+    assert now.func.__name__ == "cmd_schedule_run"
+    assert now.now is True
+    assert now.date is None

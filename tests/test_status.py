@@ -552,3 +552,42 @@ def test_check_schedule_disabled(tmp_path, monkeypatch):
     assert check.level == status.OK
     assert "已停用" in check.title
     assert "清理" in check.detail
+
+
+def test_check_schedule_warns_when_record_needs_retry(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    record = schedule._new_record(
+        __import__("datetime").datetime(2026, 12, 19, 23, 30, tzinfo=schedule.TZ),
+        __import__("datetime").date(2026, 12, 19),
+    )
+    record.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(
+        __import__("datetime").datetime(2026, 12, 1, 0, 0, tzinfo=schedule.TZ)
+    )
+    state["fingerprint"] = schedule.schedule_fingerprint(schedule.load_schedule())
+    state["targets"] = {"2026-12-19": record}
+    schedule.save_state(state)
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "1 条" in check.title
+    assert "sift schedule history" in check.detail
+
+
+def test_check_schedule_hints_old_scheduler_without_heartbeat(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: False)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "旧系统调度缺少心跳" in check.detail

@@ -288,3 +288,13 @@ def schedule_config_path() -> Path:
 def schedule_log_path() -> Path:
     """定时任务运行日志：launchd / cron 都往这里追加。"""
     return user_config_path().parent / "logs" / "schedule.log"
+
+
+def schedule_state_path() -> Path:
+    """定时任务执行记录（按目标日期保存成功/失败原因/补偿时间）。"""
+    return user_config_path().parent / "schedule-state.json"
+
+
+def schedule_lock_path() -> Path:
+    """定时任务执行锁，避免系统触发与心跳同时跑同一批日期。"""
+    return user_config_path().parent / "schedule-state.lock"

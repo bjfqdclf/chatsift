@@ -1286,6 +1286,64 @@ def action_web_port() -> None:
     print(style.dim(hint))
 
 
+def _schedule_history_menu(current: schedule_mod.Schedule | None) -> None:
+    """查看定时任务执行记录，并可直接重跑失败 / 错过窗口的日期。"""
+    payload = schedule_mod.history_payload()
+    records = payload.get("records") or []
+    print()
+    print(style.info(f"  执行记录：{payload.get('total', len(records))} 条"))
+    if not records:
+        print(style.dim("  还没有执行记录"))
+        return
+    for rec in records:
+        status = rec.get("status")
+        label = rec.get("status_label") or status or ""
+        target = rec.get("target") or "—"
+        slot = (rec.get("slot_at") or "").replace("T", " ")[:16] or "—"
+        started = (rec.get("started_at") or "").replace("T", " ")[:19] or "尚未补跑"
+        line = (
+            f"  {target}  {label}  原定 {slot}  实际 {started}  "
+            f"尝试 {rec.get('attempts', 0)} 次"
+        )
+        if status in ("ok", "preexisting"):
+            print(style.ok(line))
+        elif status == "running":
+            print(style.info(line))
+        else:
+            print(style.warn(line))
+        if rec.get("last_error"):
+            print(style.dim(f"      原因：{rec['last_error']}"))
+    retryable = [rec for rec in records if rec.get("retryable")]
+    if not retryable:
+        return
+    options = [f"重新运行 {rec['target']}（{rec.get('status_label', '')}）" for rec in retryable]
+    options.append("返回")
+    choice = choose_from(options, "选择要重跑的日期")
+    if choice is None or choice == len(options) - 1:
+        return
+    target = retryable[choice]["target"]
+    if current is None:
+        try:
+            current = schedule_mod.load_schedule()
+        except schedule_mod.ScheduleError as exc:
+            print(style.warn(f"  {exc}"))
+            return
+    if current is None:
+        print(style.warn("  还没有配置定时任务"))
+        return
+    try:
+        result = schedule_mod.retry_target(
+            current, date.fromisoformat(target), trigger=schedule_mod.TRIGGER_MANUAL
+        )
+    except schedule_mod.ScheduleError as exc:
+        print(style.error(f"  重跑失败：{exc}"))
+        return
+    if result.exit_code == 0:
+        print(style.ok(f"  已重跑 {target}"))
+    else:
+        print(style.warn(f"  {target} 重跑失败，原因已记入执行记录"))
+
+
 def action_schedule() -> None:
     """设置：定时任务（当天执行 / 当天时间执行前一天的总结）。"""
     print()
@@ -1314,14 +1372,22 @@ def action_schedule() -> None:
     print()
 
     options = (
-        ["设置 / 更新定时任务", "停用并移除定时任务", "返回"]
-        if current is not None
-        else ["设置定时任务", "返回"]
+        ["设置定时任务", "查看执行记录", "返回"]
+        if current is None
+        else ["设置 / 更新定时任务", "停用并移除定时任务", "查看执行记录", "返回"]
     )
     index = choose_from(options, "定时任务")
-    if index is None or index == len(options) - 1:
+    if index is None:
         return
-    if current is not None and index == 1:
+    choice = options[index]
+    if choice == "返回":
+        return
+    if choice == "查看执行记录":
+        _schedule_history_menu(current)
+        return
+    if choice == "停用并移除定时任务":
+        if current is None:
+            return
         if not confirm("停用并移除系统里的定时任务吗？（配置会保留为已停用）"):
             return
         try:
