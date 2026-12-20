@@ -172,6 +172,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelList: [String] = []
     @Published private(set) var scheduleState = ScheduleState()
     @Published private(set) var scheduleLogPreview: String?
+    private var snapshotSession = UUID()
     /// 定时任务编辑草稿放在 AppModel：切换页面再回来也不会被重建的视图重置。
     @Published var scheduleTime = "23:30" {
         didSet { if !syncingScheduleDraft && scheduleTime != oldValue { scheduleDraftEdited = true } }
@@ -304,15 +305,24 @@ final class AppModel: ObservableObject {
 
     // MARK: - 刷新
 
-    func reload() {
+    func reload(scanVault: Bool = true) {
         let discovered = SiftLocator.detect(manual: binaryPathSetting)
         let changed = discovered != binaryURL
         binaryURL = discovered
         // 只在可执行文件变了或还没读到过版本时重新跑，避免每次刷新都多起一个进程。
         if changed || cliVersion == nil { refreshCliVersion() }
+        guard scanVault else { return }
         let env = envForChild
-        let snapshot = VaultScanner.scan(env: env)
-        withAnimation(.easeOut(duration: 0.15)) { self.snapshot = snapshot }
+        let session = UUID()
+        snapshotSession = session
+        // 知识库在 iCloud / 外置盘时目录扫描可能卡住；放到后台，主线程先保持可交互。
+        Task.detached(priority: .utility) {
+            let snapshot = VaultScanner.scan(env: env)
+            await MainActor.run { [weak self] in
+                guard let self, self.snapshotSession == session else { return }
+                withAnimation(.easeOut(duration: 0.15)) { self.snapshot = snapshot }
+            }
+        }
     }
 
     /// 后台跑一次 `sift --version`，回来只在入口没被换掉时写回。
@@ -464,7 +474,10 @@ final class AppModel: ObservableObject {
         }
         if runCommand == "model" { finishModel(code: code) }
         if runCommand == "schedule" {
-            if code == 0 { scheduleDraftEdited = false }
+            if code == 0 {
+                scheduleDraftEdited = false
+                applyScheduleCommandSuccess()
+            }
             refreshSchedule()
         }
         let command = currentCommand
@@ -526,7 +539,9 @@ final class AppModel: ObservableObject {
             return
         }
 
-        reload()
+        let affectsVault = !(runCommand == "schedule"
+            && ["set", "enable", "disable", "remove"].contains(runArguments.dropFirst().first ?? ""))
+        reload(scanVault: affectsVault)
         startNextInQueue()
     }
 
@@ -725,6 +740,28 @@ final class AppModel: ObservableObject {
         if let time = ScheduleCLI.normalizeTime(state.time) { scheduleTime = time }
         scheduleTarget = state.target == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today
         schedulePipeline = state.pipeline
+    }
+
+    /// 启用 / 停用 / 保存成功时先就地更新状态，界面不必等下一次 `schedule show --json` 才变。
+    private func applyScheduleCommandSuccess() {
+        let sub = runArguments.dropFirst().first ?? ""
+        var state = scheduleState
+        switch sub {
+        case "enable", "set":
+            state.configured = true
+            state.enabled = true
+            state.installed = true
+            state.catchUpInstalled = true
+            state.error = nil
+        case "disable":
+            state.enabled = false
+            state.installed = false
+        case "remove":
+            state = ScheduleState()
+        default:
+            return
+        }
+        scheduleState = state
     }
 
     /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron；来源固定沿用「常用设置」的默认来源。
