@@ -92,6 +92,6 @@ sift
 - [官网 sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · 特性总览、双端协同说明与完整文档中心
 - [文档中心](https://sift.bjfqdclf.cn/docs/) · [安装与配置](https://sift.bjfqdclf.cn/docs/setup.html) · [知识库与 Wiki](https://sift.bjfqdclf.cn/docs/wiki.html) · [命令参考](https://sift.bjfqdclf.cn/docs/cli.html) · [macOS 客户端](https://sift.bjfqdclf.cn/docs/macos.html)
 - [macOS 客户端源码说明](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令，内置 CLI 安装 / 更新、Hook / Skill / MCP 集成与首次启动的新手指引（需 macOS 14+）
-- [下载 macOS 客户端](https://sift.bjfqdclf.cn/dmg) · 当前版本 `ChatSift-2.0.4.dmg`，拖进「应用程序」即可；历史版本在 [Releases](https://github.com/bjfqdclf/chatsift/releases)
+- [下载 macOS 客户端](https://sift.bjfqdclf.cn/dmg) · 当前版本 `ChatSift-2.0.5.dmg`，拖进「应用程序」即可；历史版本在 [Releases](https://github.com/bjfqdclf/chatsift/releases)
 
 [MIT](LICENSE) © 2026 Leianhua
