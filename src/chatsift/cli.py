@@ -640,6 +640,16 @@ def _print_schedule_status(info: dict) -> None:
     print(style.info(f"运行步骤：{steps}"))
     if info.get("model"):
         print(style.info(f"总结模型：{info['model']}"))
+    preflight_issues = info.get("preflight") or []
+    if preflight_issues:
+        suffix = "（重新启用前请先处理）" if not enabled else ""
+        print(style.warn(f"启用前检查：发现 {len(preflight_issues)} 个问题{suffix}"))
+        for item in preflight_issues:
+            print(style.warn(f"  - {item.get('message', '')}"))
+            if item.get("hint"):
+                print(style.dim(f"    建议：{item['hint']}"))
+    else:
+        print(style.ok("启用前检查：通过"))
     if info.get("next_run"):
         next_at = datetime.fromisoformat(info["next_run"])
         line = f"下次执行：{next_at:%Y-%m-%d %H:%M} → 总结 {info['next_target']}"
@@ -755,6 +765,85 @@ def cmd_schedule_retry(args: argparse.Namespace) -> None:
         raise SystemExit(result.exit_code)
 
 
+def _print_schedule_preflight(issues: list) -> None:
+    if not issues:
+        print(style.ok("启用前检查：通过"))
+        return
+    print(style.warn(f"启用前检查发现 {len(issues)} 个问题："))
+    for issue in issues:
+        print(style.warn(f"  - {issue.message}"))
+        if issue.hint:
+            print(style.dim(f"    建议：{issue.hint}"))
+
+
+def _schedule_preflight_gate(
+    config: schedule_mod.Schedule,
+    *,
+    yes: bool,
+    dry_run: bool,
+    command: str,
+) -> bool:
+    """在写入配置 / 注册系统调度前做只读预检并处理确认。"""
+    issues = schedule_mod.preflight(config)
+    if not issues:
+        return True
+    _print_schedule_preflight(issues)
+    if dry_run:
+        return True
+    if yes:
+        print(style.warn("已确认：带上述缺失项继续。"))
+        return True
+    if not sys.stdin.isatty():
+        raise SystemExit(
+            "启用前检查未通过；补齐配置，或在非交互环境加 --yes 确认后重试"
+            f"（sift schedule {command} --yes …）。已取消，未修改配置或系统调度"
+        )
+    try:
+        raw = input("仍要启用 / 保存吗？[y/N] ")
+    except EOFError:
+        raw = ""
+    answer = raw.strip().lower()
+    if answer not in ("y", "yes"):
+        print(style.info("已取消，未修改配置或系统调度"))
+        return False
+    print(style.warn("已确认：带上述缺失项继续。"))
+    return True
+
+
+def cmd_schedule_preflight(args: argparse.Namespace) -> None:
+    """只读检查候选定时任务配置的来源 agent 与汇总模型接口。"""
+    try:
+        if args.sources is not None:
+            sources = schedule_mod.normalize_sources(args.sources)
+        else:
+            sources = schedule_mod.default_sources()
+        config = schedule_mod.Schedule(
+            time=schedule_mod.DEFAULT_TIME,
+            sources=sources,
+            pipeline=not getattr(args, "only_summary", False),
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    issues = schedule_mod.preflight(config)
+    if getattr(args, "json", False):
+        payload = {
+            "ok": not issues,
+            "sources": list(config.sources),
+            "pipeline": config.pipeline,
+            "issues": [issue.to_dict() for issue in issues],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if issues:
+        print(style.warn(f"启用前检查发现 {len(issues)} 个问题："))
+        for issue in issues:
+            print(style.warn(f"  - {issue.message}"))
+            if issue.hint:
+                print(style.dim(f"    建议：{issue.hint}"))
+        return
+    print(style.ok("启用前检查：通过"))
+
+
 def cmd_schedule_show(args: argparse.Namespace) -> None:
     """查看定时任务状态。"""
     info = schedule_mod.status_payload()
@@ -796,6 +885,13 @@ def cmd_schedule_set(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
+    if not _schedule_preflight_gate(
+        config,
+        yes=getattr(args, "yes", False),
+        dry_run=args.dry_run,
+        command="set",
+    ):
+        return
     try:
         result = schedule_mod.install(config, dry_run=args.dry_run)
     except schedule_mod.ScheduleError as exc:
@@ -841,6 +937,13 @@ def cmd_schedule_enable(args: argparse.Namespace) -> None:
     if existing is None:
         raise SystemExit("还没有配置定时任务，先运行 sift schedule set --time HH:MM")
     config = schedule_mod.Schedule.from_dict({**existing.to_dict(), "enabled": True})
+    if not _schedule_preflight_gate(
+        config,
+        yes=getattr(args, "yes", False),
+        dry_run=False,
+        command="enable",
+    ):
+        return
     try:
         result = schedule_mod.install(config)
     except schedule_mod.ScheduleError as exc:
@@ -1680,10 +1783,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--only-summary", action="store_true", help="只跑各来源总结，不做汇总和编译"
     )
     p_sched_set.add_argument("--dry-run", action="store_true", help="只预览，不写配置、不改系统调度")
+    p_sched_set.add_argument(
+        "--yes", action="store_true", help="启用前检查有缺失项时不再询问，直接确认继续"
+    )
     p_sched_set.set_defaults(func=cmd_schedule_set)
 
     p_sched_enable = sched_sub.add_parser("enable", help="启用已保存的定时任务")
+    p_sched_enable.add_argument(
+        "--yes", action="store_true", help="启用前检查有缺失项时不再询问，直接确认继续"
+    )
     p_sched_enable.set_defaults(func=cmd_schedule_enable)
+
+    p_sched_preflight = sched_sub.add_parser(
+        "preflight", help="只读检查来源 agent 与汇总模型接口是否就绪"
+    )
+    p_sched_preflight.add_argument(
+        "--sources", help="候选来源，逗号分隔；缺省用本机检测到的 agent"
+    )
+    p_sched_preflight.add_argument(
+        "--only-summary", action="store_true", help="只检查来源 agent，不检查汇总模型接口"
+    )
+    p_sched_preflight.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="输出 JSON 检查结果",
+    )
+    p_sched_preflight.set_defaults(func=cmd_schedule_preflight)
 
     p_sched_disable = sched_sub.add_parser("disable", help="停用定时任务（保留配置）")
     p_sched_disable.set_defaults(func=cmd_schedule_disable)

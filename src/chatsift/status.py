@@ -453,19 +453,44 @@ def check_schedule() -> Check:
             "定时任务未配置",
             "想每天自动总结：sift schedule set --time 23:30 --target today（或 --target yesterday）",
         )
+
+    try:
+        preflight_issues = schedule_mod.preflight(config)
+    except Exception as exc:  # noqa: BLE001 - 预检探测异常按问题项提示，不让体检失败
+        preflight_issues = [
+            schedule_mod.PreflightIssue(
+                schedule_mod.PREFLIGHT_PROBE_ERROR,
+                f"启用前检查失败：{exc}",
+                "稍后重试，或运行 sift schedule preflight 复查",
+            )
+        ]
+    if preflight_issues:
+        preflight_detail = (
+            "启用前检查：" + "；".join(schedule_mod.format_preflight_lines(preflight_issues))
+        )
+    else:
+        preflight_detail = "启用前检查：通过"
+
+    def with_preflight(detail: str) -> str:
+        return f"{detail}；{preflight_detail}" if detail else preflight_detail
+
     summary = f"每天 {config.time} · {schedule_mod.TARGET_LABELS[config.target]}"
     try:
         installed = schedule_mod.is_installed()
     except Exception:  # noqa: BLE001 - 只读探测失败按未安装提示
         installed = False
     if not config.enabled:
-        tail = "系统里还留着调度条目，运行 sift schedule disable 清理" if installed else "重新启用用 sift schedule enable"
-        return Check(OK, f"定时任务已停用（{summary}）", tail)
+        tail = (
+            "系统里还留着调度条目，运行 sift schedule disable 清理"
+            if installed
+            else "重新启用用 sift schedule enable"
+        )
+        return Check(OK, f"定时任务已停用（{summary}）", with_preflight(tail))
     if not installed:
         return Check(
             WARN,
             "定时任务已配置但未安装",
-            "运行 sift schedule enable 重新注册系统调度（launchd / cron）",
+            with_preflight("运行 sift schedule enable 重新注册系统调度（launchd / cron）"),
         )
     try:
         next_at = schedule_mod.next_run(config)
@@ -482,7 +507,9 @@ def check_schedule() -> Check:
         return Check(
             WARN,
             f"定时任务有 {len(retryable)} 条失败或错过补跑窗口",
-            "运行 sift schedule history 查看原因并重跑（sift schedule retry YYYY-MM-DD）",
+            with_preflight(
+                "运行 sift schedule history 查看原因并重跑（sift schedule retry YYYY-MM-DD）"
+            ),
         )
     try:
         last_run = schedule_mod.load_last_run()
@@ -505,7 +532,7 @@ def check_schedule() -> Check:
             return Check(
                 WARN,
                 f"最近一次定时任务执行失败（{day_text}）",
-                " · ".join(parts),
+                with_preflight(" · ".join(parts)),
             )
     detail = (
         f"{next_text}来源：{'、'.join(config.sources)} · "
@@ -516,6 +543,14 @@ def check_schedule() -> Check:
             detail += " · 旧系统调度缺少心跳，运行 sift schedule enable 启用漏跑补跑"
     except Exception:  # noqa: BLE001
         pass
+    if preflight_issues:
+        head = preflight_issues[0].message
+        title = (
+            f"定时任务启用前检查未通过：{head}"
+            if len(preflight_issues) == 1
+            else f"定时任务启用前检查未通过（{len(preflight_issues)} 项）：{head}"
+        )
+        return Check(WARN, title, with_preflight(detail))
     return Check(OK, f"定时任务：{summary}", detail)
 
 

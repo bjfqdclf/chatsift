@@ -1566,3 +1566,121 @@ def test_action_schedule_install_failure_reports(tmp_path, monkeypatch, capsys):
 
     assert "安装失败" in capsys.readouterr().out
     assert tui.schedule_mod.load_schedule() is None
+
+
+def test_action_schedule_shows_preflight_and_rejects_by_default(tmp_path, monkeypatch, capsys):
+    _schedule_env(tmp_path, monkeypatch)
+    existing = tui.schedule_mod.Schedule(
+        time="22:00", sources=("claude",), pipeline=True
+    )
+    tui.schedule_mod.save_schedule(existing)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: True)
+    monkeypatch.setattr(tui.schedule_mod, "default_sources", lambda: ("claude",))
+    issue = tui.schedule_mod.PreflightIssue(
+        tui.schedule_mod.PREFLIGHT_MISSING_AGENT,
+        "来源 Claude Code（claude）命令不可用",
+        "先安装 Claude Code",
+    )
+    monkeypatch.setattr(tui.schedule_mod, "preflight", lambda cfg: [issue])
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "23:30")
+    confirm_defaults = []
+
+    def fake_confirm(prompt, default=True):
+        confirm_defaults.append((prompt, default))
+        if "安装" in prompt:
+            return False
+        return True
+
+    monkeypatch.setattr(tui, "confirm", fake_confirm)
+    installed = []
+    monkeypatch.setattr(
+        tui.schedule_mod,
+        "install",
+        lambda cfg: installed.append(cfg)
+        or tui.schedule_mod.InstallResult("launchd", "/tmp/x.plist", True),
+    )
+
+    tui.action_schedule()
+
+    out = capsys.readouterr().out
+    assert "启用前检查发现 1 个问题" in out
+    assert "Claude Code（claude）命令不可用" in out
+    assert "建议：先安装 Claude Code" in out
+    assert installed == []
+    assert tui.schedule_mod.load_schedule().time == "22:00"
+    install_prompts = [default for prompt, default in confirm_defaults if "安装" in prompt]
+    assert install_prompts == [False]
+
+
+def test_action_schedule_preflight_issue_confirmed_still_installs(
+    tmp_path, monkeypatch, capsys
+):
+    _schedule_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: False)
+    monkeypatch.setattr(tui.schedule_mod, "default_sources", lambda: ("claude",))
+    issue = tui.schedule_mod.PreflightIssue(
+        tui.schedule_mod.PREFLIGHT_MISSING_API,
+        "汇总模型接口没配齐：缺模型",
+        "运行 sift model set 补齐",
+    )
+    monkeypatch.setattr(tui.schedule_mod, "preflight", lambda cfg: [issue])
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "23:30")
+    confirm_defaults = []
+
+    def fake_confirm(prompt, default=True):
+        confirm_defaults.append((prompt, default))
+        return True
+
+    monkeypatch.setattr(tui, "confirm", fake_confirm)
+    installed = []
+    monkeypatch.setattr(
+        tui.schedule_mod,
+        "install",
+        lambda cfg: installed.append(cfg)
+        or tui.schedule_mod.InstallResult("launchd", "/tmp/x.plist", True),
+    )
+
+    tui.action_schedule()
+
+    cfg = tui.schedule_mod.load_schedule()
+    assert cfg is not None
+    assert cfg.time == "23:30"
+    assert installed == [cfg]
+    out = capsys.readouterr().out
+    assert "缺模型" in out
+    assert "启用前检查发现 1 个问题" in out
+    install_prompts = [default for prompt, default in confirm_defaults if "安装" in prompt]
+    assert install_prompts == [False]
+
+
+def test_action_schedule_preflight_pass_keeps_default_confirm(tmp_path, monkeypatch, capsys):
+    _schedule_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(tui.schedule_mod, "is_installed", lambda: False)
+    monkeypatch.setattr(tui.schedule_mod, "default_sources", lambda: ("claude",))
+    monkeypatch.setattr(tui.schedule_mod, "preflight", lambda cfg: [])
+    monkeypatch.setattr(tui, "choose_from", lambda options, title: 0)
+    monkeypatch.setattr(tui, "ask", lambda prompt="": "23:30")
+    confirm_defaults = []
+
+    def fake_confirm(prompt, default=True):
+        confirm_defaults.append((prompt, default))
+        return True
+
+    monkeypatch.setattr(tui, "confirm", fake_confirm)
+    installed = []
+    monkeypatch.setattr(
+        tui.schedule_mod,
+        "install",
+        lambda cfg: installed.append(cfg)
+        or tui.schedule_mod.InstallResult("launchd", "/tmp/x.plist", True),
+    )
+
+    tui.action_schedule()
+
+    out = capsys.readouterr().out
+    assert "启用前检查：通过" in out
+    install_prompts = [default for prompt, default in confirm_defaults if "安装" in prompt]
+    assert install_prompts == [True]
+    assert len(installed) == 1

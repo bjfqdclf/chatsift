@@ -26,6 +26,23 @@ struct ScheduleLastRun: Codable, Equatable {
     var conflicts: [String]?
 }
 
+struct SchedulePreflightIssue: Codable, Equatable {
+    var code: String
+    var message: String
+    var hint: String
+}
+
+struct SchedulePreflightResult: Equatable {
+    var ok: Bool
+    var sources: [String]
+    var pipeline: Bool
+    var issues: [SchedulePreflightIssue]
+}
+
+struct SchedulePreflightFailure: Error, Equatable {
+    var message: String
+}
+
 struct ScheduleRecord: Codable, Equatable, Identifiable {
     var target: String
     var slot_at: String?
@@ -67,6 +84,7 @@ struct ScheduleState: Equatable {
     var lastRunPath: String?
     var lastRun: ScheduleLastRun?
     var records: [ScheduleRecord] = []
+    var preflight: [SchedulePreflightIssue] = []
     var error: String?
 
     /// 界面状态：已启用且系统调度就位才视为真正在运行。
@@ -111,6 +129,7 @@ enum ScheduleCLI {
         var last_run: ScheduleLastRun?
         var catch_up_installed: Bool?
         var records: [ScheduleRecord]?
+        var preflight: [SchedulePreflightIssue]?
         var error: String?
     }
 
@@ -137,8 +156,89 @@ enum ScheduleCLI {
         state.lastRun = payload.last_run
         state.catchUpInstalled = payload.catch_up_installed ?? false
         state.records = payload.records ?? []
+        state.preflight = payload.preflight ?? []
         state.error = payload.error
         return state
+    }
+
+    /// 解析 `sift schedule preflight --json`；缺少 `ok` 或不是 JSON 时返回 nil。
+    static func parsePreflight(_ data: Data) -> SchedulePreflightResult? {
+        struct Payload: Codable {
+            var ok: Bool?
+            var sources: [String]?
+            var pipeline: Bool?
+            var issues: [SchedulePreflightIssue]?
+        }
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              let ok = payload.ok
+        else { return nil }
+        return SchedulePreflightResult(
+            ok: ok,
+            sources: payload.sources ?? [],
+            pipeline: payload.pipeline ?? true,
+            issues: payload.issues ?? []
+        )
+    }
+
+    /// 拼出 `sift schedule preflight --sources … [--only-summary] --json` 的参数。
+    static func preflightArguments(sources: [AgentSource], pipeline: Bool) -> [String] {
+        var arguments = ["schedule", "preflight"]
+        if !sources.isEmpty {
+            arguments += ["--sources", sources.map(\.rawValue).joined(separator: ",")]
+        }
+        if !pipeline { arguments.append("--only-summary") }
+        arguments.append("--json")
+        return arguments
+    }
+
+    /// 拼出 `sift schedule enable` 的参数；`yes` 用于确认带缺失项继续。
+    static func enableArguments(yes: Bool = false) -> [String] {
+        var arguments = ["schedule", "enable"]
+        if yes { arguments.append("--yes") }
+        return arguments
+    }
+
+    /// 只读跑一次 `sift schedule preflight` 并解析结果。
+    static func preflight(
+        binary: URL?,
+        arguments: [String],
+        environment: [String: String]
+    ) -> Result<SchedulePreflightResult, SchedulePreflightFailure> {
+        guard let binary else {
+            return .failure(SchedulePreflightFailure(message: "找不到 sift 可执行文件"))
+        }
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = arguments
+        var env = environment
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        process.environment = env
+        process.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        do {
+            try process.run()
+        } catch {
+            return .failure(SchedulePreflightFailure(message: "无法运行 sift：\(error.localizedDescription)"))
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            let text = String(decoding: errData, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = text.isEmpty
+                ? "启用前检查失败（exit \(process.terminationStatus)）"
+                : text
+            return .failure(SchedulePreflightFailure(message: message))
+        }
+        guard let result = parsePreflight(outData) else {
+            return .failure(SchedulePreflightFailure(message: "启用前检查返回的不是合法 JSON，请更新 sift CLI 后重试"))
+        }
+        return .success(result)
     }
 
     /// 拼出 `sift schedule retry <日期>` 的参数：绕过窗口与重试上限强制重跑。
@@ -214,7 +314,8 @@ enum ScheduleCLI {
         target: String,
         sources: [AgentSource],
         pipeline: Bool,
-        model: String
+        model: String,
+        yes: Bool = false
     ) -> [String] {
         var arguments = ["schedule", "set", "--time", time, "--target", target]
         if !sources.isEmpty {
@@ -223,6 +324,7 @@ enum ScheduleCLI {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { arguments += ["--model", trimmed] }
         if !pipeline { arguments.append("--only-summary") }
+        if yes { arguments.append("--yes") }
         return arguments
     }
 

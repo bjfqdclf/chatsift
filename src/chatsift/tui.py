@@ -1346,6 +1346,20 @@ def _schedule_history_menu(current: schedule_mod.Schedule | None) -> None:
         print(style.warn(f"  {target} 重跑失败，原因已记入执行记录"))
 
 
+def _print_schedule_preflight(config: schedule_mod.Schedule, indent: str = "  ") -> list:
+    """展示一份定时任务配置的启用前预检结果，返回问题列表。"""
+    issues = schedule_mod.preflight(config)
+    if not issues:
+        print(style.ok(f"{indent}启用前检查：通过"))
+        return issues
+    print(style.warn(f"{indent}启用前检查发现 {len(issues)} 个问题："))
+    for issue in issues:
+        print(style.warn(f"{indent}  - {issue.message}"))
+        if issue.hint:
+            print(style.dim(f"{indent}    建议：{issue.hint}"))
+    return issues
+
+
 def action_schedule() -> None:
     """设置：定时任务（当天执行 / 当天时间执行前一天的总结）。"""
     print()
@@ -1370,6 +1384,7 @@ def action_schedule() -> None:
         next_at = schedule_mod.next_run(current)
         target_day = schedule_mod.resolve_target(current.target, next_at)
         print(style.dim(f"    下次执行：{next_at:%Y-%m-%d %H:%M} → 总结 {target_day.isoformat()}"))
+        _print_schedule_preflight(current, indent="    ")
     print(style.dim(f"  日志：{schedule_mod.schedule_log_path()}"))
     print()
 
@@ -1424,11 +1439,7 @@ def action_schedule() -> None:
     except ValueError as exc:
         print(style.warn(f"  {exc}"))
         return
-    ready = [key for key in sources if summarize.agent_available(key)]
-    missing = [summarize.AGENTS[key].label for key in sources if key not in ready]
     print(style.info(f"  总结来源：{'、'.join(sources)}（默认来源）"))
-    if missing:
-        print(style.warn(f"  注意：这些 agent 命令行没找到：{'、'.join(missing)}，到点会失败。"))
 
     with_wiki = confirm(
         "总结后继续汇总并编译 Wiki 吗？", default=current.pipeline if current is not None else True
@@ -1447,9 +1458,11 @@ def action_schedule() -> None:
         return
 
     print()
+    issues = _print_schedule_preflight(config, indent="  ")
+    print()
     for line in schedule_mod.format_schedule(config):
         print(style.info(f"  {line}"))
-    if not confirm("\n按上面配置安装定时任务吗？", default=True):
+    if not confirm("\n按上面配置安装定时任务吗？", default=not issues):
         return
     try:
         result = schedule_mod.install(config)

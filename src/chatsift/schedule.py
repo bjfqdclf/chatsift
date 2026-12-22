@@ -34,7 +34,7 @@ from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import compile as wiki_compile, digest, summarize
+from chatsift import api, compile as wiki_compile, digest, summarize
 from chatsift.config import (
     _backup_config,
     schedule_config_path,
@@ -119,6 +119,41 @@ _ENV_PASSTHROUGH = (
 
 class ScheduleError(RuntimeError):
     """定时任务配置、安装或执行失败。"""
+
+
+# 启用前预检问题类型
+PREFLIGHT_MISSING_AGENT = "missing_agent"
+PREFLIGHT_MISSING_API = "missing_api"
+PREFLIGHT_PROBE_ERROR = "probe_error"
+
+_API_FIELD_LABELS = (
+    ("base_url", "接口地址"),
+    ("api_key", "API Key"),
+    ("model", "模型"),
+)
+
+
+@dataclass(frozen=True)
+class PreflightIssue:
+    """启用定时任务前发现的一项配置缺失或探测失败。"""
+
+    code: str
+    message: str
+    hint: str = ""
+
+    def to_dict(self) -> dict:
+        return {"code": self.code, "message": self.message, "hint": self.hint}
+
+
+def format_preflight_lines(issues: Sequence[PreflightIssue]) -> list[str]:
+    """把预检问题压成每项一行的中文说明（含修复提示）。"""
+    lines: list[str] = []
+    for issue in issues:
+        line = issue.message
+        if issue.hint:
+            line += f"（{issue.hint}）"
+        lines.append(line)
+    return lines
 
 
 # ---------------------------------------------------------------- 基础校验
@@ -222,6 +257,68 @@ class Schedule:
             pipeline=bool(pipeline),
             enabled=bool(enabled),
         )
+
+
+def preflight(schedule: Schedule) -> list[PreflightIssue]:
+    """只读检查启用定时任务所需的来源 agent 与汇总模型接口。
+
+    不发起网络请求、不写任何文件、不输出 API Key / 凭据；探测异常会转成问题项，
+    让 ``show`` / 保存流程可以继续展示而不是直接崩溃。
+    """
+    issues: list[PreflightIssue] = []
+    for source in schedule.sources:
+        agent = summarize.AGENTS.get(source)
+        if agent is None:
+            issues.append(
+                PreflightIssue(
+                    PREFLIGHT_MISSING_AGENT,
+                    f"来源 {source} 不可用（不认识的来源）",
+                    "运行 sift schedule set 重新选择已安装的来源",
+                )
+            )
+            continue
+        try:
+            available = summarize.agent_available(source)
+        except Exception as exc:  # noqa: BLE001 - 探测失败转成问题项
+            issues.append(
+                PreflightIssue(
+                    PREFLIGHT_PROBE_ERROR,
+                    f"检查来源 {agent.label}（{agent.executable}）失败：{exc}",
+                    "稍后重试，或在终端运行 sift schedule preflight 复查",
+                )
+            )
+            continue
+        if not available:
+            issues.append(
+                PreflightIssue(
+                    PREFLIGHT_MISSING_AGENT,
+                    f"来源 {agent.label}（{agent.executable}）命令不可用",
+                    f"先安装 {agent.label}，或把 {agent.executable} 加入 PATH；也可临时改用已安装的来源",
+                )
+            )
+
+    if schedule.pipeline:
+        try:
+            info = api.current()
+            absent = [label for key, label in _API_FIELD_LABELS if not info.get(key)]
+        except Exception:  # noqa: BLE001 - 不暴露异常里可能夹带的凭据
+            issues.append(
+                PreflightIssue(
+                    PREFLIGHT_PROBE_ERROR,
+                    "检查汇总模型接口失败，请确认环境变量配置可读",
+                    "运行 sift model show 查看配置，或稍后重试",
+                )
+            )
+        else:
+            if absent:
+                issues.append(
+                    PreflightIssue(
+                        PREFLIGHT_MISSING_API,
+                        f"汇总模型接口没配齐：缺{'、'.join(absent)}",
+                        "运行 sift model set 补齐；不需要汇总 / 编译时可改用 --only-summary",
+                    )
+                )
+    return issues
 
 
 # ---------------------------------------------------------------- 配置读写
@@ -1124,6 +1221,7 @@ def status_payload(now: datetime | None = None) -> dict:
         "last_run": load_last_run(),
         "timezone": TZ_NAME,
         "records": history_records(now=now),
+        "preflight": [],
     }
     try:
         schedule = load_schedule()
@@ -1142,6 +1240,17 @@ def status_payload(now: datetime | None = None) -> dict:
     payload["catch_up_installed"] = catch_up_installed
     if schedule is None:
         return payload
+
+    try:
+        payload["preflight"] = [issue.to_dict() for issue in preflight(schedule)]
+    except Exception as exc:  # noqa: BLE001 - 状态查询不该因探测异常打挂
+        payload["preflight"] = [
+            PreflightIssue(
+                PREFLIGHT_PROBE_ERROR,
+                f"启用前检查失败：{exc}",
+                "稍后重试，或在终端运行 sift schedule preflight 复查",
+            ).to_dict()
+        ]
 
     next_at = next_run(schedule, now)
     payload.update(

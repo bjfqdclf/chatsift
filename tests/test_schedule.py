@@ -2297,3 +2297,413 @@ def test_last_run_corrupt_file_overwritten_by_next_run(sched_env, monkeypatch):
     summary = schedule.load_last_run()
     assert summary["date"] == "2026-12-22"
     assert summary["exit_code"] == 0
+
+
+# ---------------------------------------------------------------- 启用前预检（IDEA-0012）
+
+
+def _ready_api():
+    return {"base_url": "https://example.test/v1", "api_key": "sk-test-key", "model": "m"}
+
+
+def test_preflight_reports_missing_agents_and_missing_api(monkeypatch):
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: False)
+    monkeypatch.setattr(schedule.api, "current", lambda: {"base_url": "", "api_key": "", "model": ""})
+    cfg = schedule.Schedule(
+        time="23:30", sources=("claude", "codex"), pipeline=True
+    )
+
+    issues = schedule.preflight(cfg)
+
+    assert [issue.code for issue in issues] == [
+        schedule.PREFLIGHT_MISSING_AGENT,
+        schedule.PREFLIGHT_MISSING_AGENT,
+        schedule.PREFLIGHT_MISSING_API,
+    ]
+    assert "Claude Code" in issues[0].message
+    assert "claude" in issues[0].message
+    assert "Codex" in issues[1].message
+    assert "codex" in issues[1].message
+    api_issue = issues[2]
+    assert "接口地址" in api_issue.message
+    assert "API Key" in api_issue.message
+    assert "模型" in api_issue.message
+    assert "sift model set" in api_issue.hint
+    assert "--only-summary" in api_issue.hint
+    for issue in issues:
+        assert issue.hint
+        assert issue.to_dict() == {
+            "code": issue.code,
+            "message": issue.message,
+            "hint": issue.hint,
+        }
+
+
+def test_preflight_partial_config_and_only_summary(monkeypatch):
+    monkeypatch.setattr(
+        schedule.summarize, "agent_available", lambda key: key == "codex"
+    )
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "https://example.test/v1", "api_key": "", "model": "m"},
+    )
+
+    only_agents = schedule.preflight(
+        schedule.Schedule(
+            time="23:30", sources=("claude", "codex"), pipeline=False
+        )
+    )
+    assert [issue.code for issue in only_agents] == [schedule.PREFLIGHT_MISSING_AGENT]
+    assert "claude" in only_agents[0].message
+
+    with_pipeline = schedule.preflight(
+        schedule.Schedule(
+            time="23:30", sources=("claude", "codex"), pipeline=True
+        )
+    )
+    assert [issue.code for issue in with_pipeline] == [
+        schedule.PREFLIGHT_MISSING_AGENT,
+        schedule.PREFLIGHT_MISSING_API,
+    ]
+    assert "缺API Key" in with_pipeline[1].message
+    assert "缺接口地址" not in with_pipeline[1].message
+    assert "缺模型" not in with_pipeline[1].message
+
+
+def test_preflight_all_ready_returns_empty_without_writing(sched_env, monkeypatch):
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    monkeypatch.setattr(schedule.api, "current", _ready_api)
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"), pipeline=True)
+
+    assert schedule.preflight(cfg) == []
+    assert not schedule.schedule_config_path().exists()
+    assert not schedule.schedule_state_path().exists()
+    assert not schedule.schedule_last_run_path().exists()
+
+
+def test_preflight_probe_exception_becomes_issue_without_leaking_key(monkeypatch):
+    def boom(key):
+        raise OSError("目录扫描失败")
+
+    def api_boom():
+        raise RuntimeError("sk-super-secret-key 不应出现")
+
+    monkeypatch.setattr(schedule.summarize, "agent_available", boom)
+    monkeypatch.setattr(schedule.api, "current", api_boom)
+    issues = schedule.preflight(
+        schedule.Schedule(time="23:30", sources=("claude",), pipeline=True)
+    )
+
+    assert [issue.code for issue in issues] == [
+        schedule.PREFLIGHT_PROBE_ERROR,
+        schedule.PREFLIGHT_PROBE_ERROR,
+    ]
+    assert "Claude Code" in issues[0].message
+    assert "目录扫描失败" in issues[0].message
+    assert "sk-super-secret-key" not in issues[1].message
+    assert "sk-super-secret-key" not in str([issue.to_dict() for issue in issues])
+    assert issues[1].hint
+
+
+def test_cli_schedule_preflight_json_and_human(sched_env, monkeypatch, capsys):
+    monkeypatch.setattr(
+        schedule.summarize, "agent_available", lambda key: key == "codex"
+    )
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "https://example.test/v1", "api_key": "", "model": "m"},
+    )
+
+    args = _parse(
+        ["schedule", "preflight", "--sources", "claude,codex", "--json"]
+    )
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["sources"] == ["claude", "codex"]
+    assert payload["pipeline"] is True
+    assert [item["code"] for item in payload["issues"]] == [
+        schedule.PREFLIGHT_MISSING_AGENT,
+        schedule.PREFLIGHT_MISSING_API,
+    ]
+    assert set(payload["issues"][0]) == {"code", "message", "hint"}
+
+    args = _parse(
+        [
+            "schedule",
+            "preflight",
+            "--sources",
+            "claude,codex",
+            "--only-summary",
+            "--json",
+        ]
+    )
+    args.func(args)
+    only_summary = json.loads(capsys.readouterr().out)
+    assert only_summary["pipeline"] is False
+    assert [item["code"] for item in only_summary["issues"]] == [
+        schedule.PREFLIGHT_MISSING_AGENT
+    ]
+
+    args = _parse(["schedule", "preflight", "--sources", "codex", "--only-summary"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "启用前检查：通过" in out
+
+    args = _parse(["schedule", "preflight", "--sources", "claude", "--only-summary"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "启用前检查发现 1 个问题" in out
+    assert "Claude Code" in out
+    assert "建议：" in out
+    assert not schedule.schedule_config_path().exists()
+
+
+def test_cli_schedule_preflight_rejects_unknown_sources(sched_env):
+    args = _parse(["schedule", "preflight", "--sources", "nope"])
+    with pytest.raises(SystemExit, match="不认识"):
+        args.func(args)
+
+
+def test_status_payload_includes_preflight_and_stays_read_only(sched_env, monkeypatch):
+    monkeypatch.setattr(schedule, "is_installed", lambda: False)
+    unconfigured = schedule.status_payload()
+    assert unconfigured["preflight"] == []
+
+    cfg = schedule.Schedule(time="23:30", sources=("claude",), pipeline=True)
+    schedule.save_schedule(cfg)
+    before = schedule.schedule_config_path().read_bytes()
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: False)
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "", "api_key": "sk-hidden", "model": ""},
+    )
+    payload = schedule.status_payload()
+    assert [item["code"] for item in payload["preflight"]] == [
+        schedule.PREFLIGHT_MISSING_AGENT,
+        schedule.PREFLIGHT_MISSING_API,
+    ]
+    assert "sk-hidden" not in json.dumps(payload, ensure_ascii=False)
+    assert schedule.schedule_config_path().read_bytes() == before
+
+    schedule.schedule_config_path().write_text("{bad", encoding="utf-8")
+    invalid = schedule.status_payload()
+    assert invalid["preflight"] == []
+
+
+def test_cli_schedule_set_preflight_confirm_paths(sched_env, monkeypatch, capsys):
+    issue = schedule.PreflightIssue(
+        schedule.PREFLIGHT_MISSING_AGENT,
+        "来源 Codex（codex）命令不可用",
+        "先安装 Codex",
+    )
+    monkeypatch.setattr(schedule, "preflight", lambda cfg: [issue])
+    installed: list[tuple] = []
+
+    def fake_install(cfg, *, dry_run=False, runner=None):
+        installed.append((cfg, dry_run))
+        return schedule.InstallResult("launchd", "/tmp/x.plist", True)
+
+    monkeypatch.setattr(schedule, "install", fake_install)
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+
+    # 非交互且未带 --yes：非 0 退出，不写配置、不安装
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    args = _parse(["schedule", "set", "--time", "23:30", "--sources", "codex"])
+    with pytest.raises(SystemExit, match="--yes"):
+        args.func(args)
+    out = capsys.readouterr().out
+    assert "启用前检查发现 1 个问题" in out
+    assert "先安装 Codex" in out
+    assert not schedule.schedule_config_path().exists()
+    assert installed == []
+
+    # 交互终端默认拒绝
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    args = _parse(["schedule", "set", "--time", "23:30", "--sources", "codex"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已取消，未修改配置或系统调度" in out
+    assert not schedule.schedule_config_path().exists()
+    assert installed == []
+
+    # 交互终端明确同意
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    args = _parse(["schedule", "set", "--time", "23:30", "--sources", "codex"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已确认：带上述缺失项继续" in out
+    assert schedule.load_schedule() is not None
+    assert len(installed) == 1
+    assert installed[-1][1] is False
+
+    # --yes 在非交互终端直接继续
+    installed.clear()
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    args = _parse(
+        ["schedule", "set", "--time", "08:00", "--sources", "codex", "--yes"]
+    )
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已确认：带上述缺失项继续" in out
+    assert schedule.load_schedule().time == "08:00"
+    assert len(installed) == 1
+
+
+def test_cli_schedule_set_dry_run_with_issues_does_not_prompt_or_write(
+    sched_env, monkeypatch, capsys
+):
+    issue = schedule.PreflightIssue(
+        schedule.PREFLIGHT_MISSING_API,
+        "汇总模型接口没配齐：缺模型",
+        "运行 sift model set 补齐",
+    )
+    monkeypatch.setattr(schedule, "preflight", lambda cfg: [issue])
+    installed: list[tuple] = []
+    monkeypatch.setattr(
+        schedule,
+        "install",
+        lambda cfg, *, dry_run=False, runner=None: (
+            installed.append((cfg, dry_run))
+            or schedule.InstallResult("launchd", "/tmp/x.plist", True)
+        ),
+    )
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt="": pytest.fail("dry-run 不该询问")
+    )
+
+    args = _parse(["schedule", "set", "--time", "23:30", "--sources", "codex", "--dry-run"])
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "启用前检查发现 1 个问题" in out
+    assert "缺模型" in out
+    assert "[dry-run]" in out
+    assert not schedule.schedule_config_path().exists()
+    assert [dry_run for _, dry_run in installed] == [True]
+
+
+def test_cli_schedule_set_no_issues_keeps_quiet_flow(sched_env, monkeypatch, capsys):
+    monkeypatch.setattr(schedule, "preflight", lambda cfg: [])
+    monkeypatch.setattr(
+        schedule,
+        "install",
+        lambda cfg, *, dry_run=False, runner=None: schedule.InstallResult(
+            "launchd", "/tmp/x.plist", True
+        ),
+    )
+    args = _parse(["schedule", "set", "--time", "23:30", "--sources", "codex"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "启用前检查" not in out
+    assert "已保存" in out
+
+
+def test_cli_schedule_enable_preflight_confirm_paths(sched_env, monkeypatch, capsys):
+    schedule.save_schedule(
+        schedule.Schedule(
+            time="23:30",
+            sources=("claude", "codex"),
+            pipeline=False,
+            enabled=False,
+        )
+    )
+    issue = schedule.PreflightIssue(
+        schedule.PREFLIGHT_MISSING_AGENT,
+        "来源 Codex（codex）命令不可用",
+        "先安装 Codex",
+    )
+    monkeypatch.setattr(schedule, "preflight", lambda cfg: [issue])
+    installed: list[tuple] = []
+
+    def fake_install(cfg, *, dry_run=False, runner=None):
+        installed.append((cfg, dry_run))
+        return schedule.InstallResult("launchd", "/tmp/x.plist", True)
+
+    monkeypatch.setattr(schedule, "install", fake_install)
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    args = _parse(["schedule", "enable"])
+    with pytest.raises(SystemExit, match="--yes"):
+        args.func(args)
+    assert installed == []
+    assert schedule.load_schedule().enabled is False
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    args = _parse(["schedule", "enable"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已取消，未修改配置或系统调度" in out
+    assert installed == []
+    assert schedule.load_schedule().enabled is False
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    args = _parse(["schedule", "enable", "--yes"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已确认：带上述缺失项继续" in out
+    assert len(installed) == 1
+    assert schedule.load_schedule().enabled is True
+
+
+def test_cli_schedule_enable_no_issues_keeps_quiet_flow(sched_env, monkeypatch, capsys):
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), enabled=False)
+    )
+    monkeypatch.setattr(schedule, "preflight", lambda cfg: [])
+    monkeypatch.setattr(
+        schedule,
+        "install",
+        lambda cfg, *, dry_run=False, runner=None: schedule.InstallResult(
+            "launchd", "/tmp/x.plist", True
+        ),
+    )
+    args = _parse(["schedule", "enable"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "启用前检查" not in out
+    assert "已启用定时任务" in out
+
+
+def test_cli_schedule_show_and_json_include_preflight(sched_env, monkeypatch, capsys):
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), enabled=False)
+    )
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: False)
+    monkeypatch.setattr(schedule.api, "current", lambda: _ready_api())
+
+    args = _parse(["schedule", "show", "--json"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["code"] for item in payload["preflight"]] == [
+        schedule.PREFLIGHT_MISSING_AGENT
+    ]
+
+    args = _parse(["schedule", "show"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "启用前检查：发现 1 个问题（重新启用前请先处理）" in out
+    assert "Claude Code" in out
+    assert "建议：" in out
+
+
+def test_cli_schedule_parser_preflight_and_yes_flags():
+    pre = _parse(
+        ["schedule", "preflight", "--sources", "claude,codex", "--only-summary", "--json"]
+    )
+    assert pre.func.__name__ == "cmd_schedule_preflight"
+    assert pre.sources == "claude,codex"
+    assert pre.only_summary is True
+    assert pre.json is True
+
+    assert _parse(["schedule", "set", "--time", "23:30", "--yes"]).yes is True
+    assert _parse(["schedule", "enable", "--yes"]).yes is True
+    assert _parse(["schedule", "enable"]).yes is False

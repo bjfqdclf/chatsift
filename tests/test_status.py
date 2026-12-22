@@ -693,3 +693,130 @@ def test_check_schedule_keeps_retryable_warning_over_last_run_failure(
     assert check.level == status.WARN
     assert "1 条失败或错过补跑窗口" in check.title
     assert "最近一次定时任务执行失败" not in check.title
+
+
+def test_check_schedule_warns_on_preflight_issue(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: False)
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "https://x", "api_key": "k", "model": "m"},
+    )
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "启用前检查" in check.title
+    assert "Claude Code" in check.title
+    assert "Claude Code" in check.detail
+    assert "PATH" in check.detail or "安装" in check.detail
+
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    fixed = status.check_schedule()
+    assert fixed.level == status.OK
+    assert "启用前检查" not in fixed.title
+
+
+def test_check_schedule_only_summary_does_not_warn_missing_api(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    monkeypatch.setattr(
+        schedule.api, "current", lambda: {"base_url": "", "api_key": "", "model": ""}
+    )
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    )
+
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "汇总模型接口" not in check.title
+    assert "Claude Code" not in check.detail
+
+
+def test_check_schedule_disabled_keeps_ok_and_mentions_preflight(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: False)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: False)
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "", "api_key": "", "model": ""},
+    )
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), enabled=False)
+    )
+
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "已停用" in check.title
+    assert "Claude Code" in check.detail
+    assert "汇总模型接口" in check.detail
+
+
+def test_check_schedule_keeps_existing_warnings_and_appends_preflight(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: False)
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "", "api_key": "", "model": ""},
+    )
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "date": "2026-12-22",
+            "exit_code": 1,
+            "errors": ["claude: 模型不可用"],
+        }
+    )
+
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert check.title == "最近一次定时任务执行失败（2026-12-22）"
+    assert "claude: 模型不可用" in check.detail
+    assert "启用前检查：" in check.detail
+    assert "Claude Code" in check.detail
+    assert "汇总模型接口" in check.detail
+
+
+def test_check_schedule_preflight_probe_exception_is_warn_not_crash(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+
+    def boom(cfg):
+        raise RuntimeError("探测异常")
+
+    monkeypatch.setattr(schedule, "preflight", boom)
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "启用前检查" in check.title
+    assert "探测异常" in check.detail

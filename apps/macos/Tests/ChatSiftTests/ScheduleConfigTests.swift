@@ -261,4 +261,84 @@ struct ScheduleConfigTests {
         #expect(AppSection.schedule.title == "定时任务")
         #expect(AppSection.schedule.shortcutHint == "⌘8")
     }
+
+    @Test func parseStatusReadsPreflightIssues() throws {
+        let json = """
+        {
+          "configured": true,
+          "enabled": true,
+          "installed": true,
+          "preflight": [
+            {
+              "code": "missing_agent",
+              "message": "来源 Claude Code（claude）命令不可用",
+              "hint": "先安装 Claude Code"
+            }
+          ]
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        #expect(state.preflight.count == 1)
+        #expect(state.preflight[0].code == "missing_agent")
+        #expect(state.preflight[0].message.contains("Claude Code"))
+        #expect(state.preflight[0].hint == "先安装 Claude Code")
+
+        let legacy = try #require(ScheduleCLI.parseStatus(Data(#"{"configured": true, "enabled": true}"#.utf8)))
+        #expect(legacy.preflight.isEmpty)
+    }
+
+    @Test func parsePreflightPayload() throws {
+        let json = """
+        {
+          "ok": false,
+          "sources": ["claude"],
+          "pipeline": true,
+          "issues": [
+            {
+              "code": "missing_api",
+              "message": "汇总模型接口没配齐：缺模型",
+              "hint": "运行 sift model set 补齐"
+            }
+          ]
+        }
+        """
+        let result = try #require(ScheduleCLI.parsePreflight(Data(json.utf8)))
+        #expect(!result.ok)
+        #expect(result.sources == ["claude"])
+        #expect(result.pipeline)
+        #expect(result.issues.count == 1)
+        #expect(result.issues[0].code == "missing_api")
+
+        let ok = try #require(ScheduleCLI.parsePreflight(Data(#"{"ok": true, "issues": []}"#.utf8)))
+        #expect(ok.ok)
+        #expect(ok.issues.isEmpty)
+        #expect(ScheduleCLI.parsePreflight(Data(#"{"issues": []}"#.utf8)) == nil)
+        #expect(ScheduleCLI.parsePreflight(Data("not json".utf8)) == nil)
+    }
+
+    @Test func preflightAndYesArgumentsMatchCLI() {
+        #expect(ScheduleCLI.preflightArguments(sources: [.claude, .codex], pipeline: true) == [
+            "schedule", "preflight", "--sources", "claude,codex", "--json",
+        ])
+        #expect(ScheduleCLI.preflightArguments(sources: [.codex], pipeline: false) == [
+            "schedule", "preflight", "--sources", "codex", "--only-summary", "--json",
+        ])
+        #expect(ScheduleCLI.setArguments(
+            time: "23:30",
+            target: ScheduleCLI.today,
+            sources: [.codex],
+            pipeline: false,
+            model: "",
+            yes: true
+        ) == [
+            "schedule", "set",
+            "--time", "23:30",
+            "--target", "today",
+            "--sources", "codex",
+            "--only-summary",
+            "--yes",
+        ])
+        #expect(ScheduleCLI.enableArguments() == ["schedule", "enable"])
+        #expect(ScheduleCLI.enableArguments(yes: true) == ["schedule", "enable", "--yes"])
+    }
 }

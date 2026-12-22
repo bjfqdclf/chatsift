@@ -43,6 +43,47 @@ struct UpdatePrompt: Equatable {
     var hasUpdate: Bool { appVersion != nil || cliVersion != nil }
 }
 
+/// 点击保存 / 启用定时任务时，预检发现缺失项后等待用户确认的动作。
+struct SchedulePreflightConfirmation: Equatable {
+    enum Action: Equatable {
+        case save
+        case enable
+
+        var runTitle: String {
+            switch self {
+            case .save: "设置定时任务"
+            case .enable: "启用定时任务"
+            }
+        }
+
+        var confirmLabel: String {
+            switch self {
+            case .save: "仍要保存"
+            case .enable: "仍要启用"
+            }
+        }
+    }
+
+    var action: Action
+    var issues: [SchedulePreflightIssue]
+    var baseArguments: [String]
+
+    var alertTitle: String { "启用前检查发现 \(issues.count) 个问题" }
+    var confirmLabel: String { action.confirmLabel }
+    var runTitle: String { action.runTitle }
+
+    /// 用户确认后实际执行的命令：在原命令末尾追加 `--yes`。
+    var argumentsWithYes: [String] {
+        baseArguments.contains("--yes") ? baseArguments : baseArguments + ["--yes"]
+    }
+
+    var message: String {
+        issues.map { issue in
+            issue.hint.isEmpty ? "• \(issue.message)" : "• \(issue.message)\n  \(issue.hint)"
+        }.joined(separator: "\n")
+    }
+}
+
 /// 一键更新的现场状态：下载安装包 → 准备替换 → 退出重启。
 enum AppUpdatePhase: Equatable {
     case idle
@@ -172,6 +213,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelList: [String] = []
     @Published private(set) var scheduleState = ScheduleState()
     @Published private(set) var scheduleLogPreview: String?
+    /// 保存 / 启用前预检发现缺失项时，等待用户确认的待执行命令。
+    @Published private(set) var schedulePendingConfirmation: SchedulePreflightConfirmation?
+    /// 正在后台运行 `sift schedule preflight`；用于禁用重复点击。
+    @Published private(set) var isCheckingSchedulePreflight = false
+    /// 测试可替换预检执行器；默认调用真实 CLI。
+    var schedulePreflightProvider: ((URL, [String], [String: String]) -> Result<SchedulePreflightResult, SchedulePreflightFailure>)?
+    /// 测试可替换命令启动器，避免真的起子进程。
+    var scheduleCommandLauncher: ((String, [String]) -> Void)?
     private var snapshotSession = UUID()
     /// 定时任务编辑草稿放在 AppModel：切换页面再回来也不会被重建的视图重置。
     @Published var scheduleTime = "23:30" {
@@ -771,6 +820,7 @@ final class AppModel: ObservableObject {
     }
 
     /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron；来源固定沿用「常用设置」的默认来源。
+    /// 写入前先只读预检当前草稿，有缺失项时等待用户确认后再追加 `--yes` 执行。
     func saveSchedule() {
         guard let normalized = ScheduleCLI.normalizeTime(scheduleTime) else {
             append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
@@ -781,21 +831,114 @@ final class AppModel: ObservableObject {
             append("定时任务至少要保留一个默认总结来源", kind: .notice)
             return
         }
-        run(
-            "设置定时任务",
-            arguments: ScheduleCLI.setArguments(
-                time: normalized,
-                target: scheduleTarget == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today,
-                sources: ordered,
-                pipeline: schedulePipeline,
-                model: summarizeModel
-            )
+        let arguments = ScheduleCLI.setArguments(
+            time: normalized,
+            target: scheduleTarget == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today,
+            sources: ordered,
+            pipeline: schedulePipeline,
+            model: summarizeModel
+        )
+        beginSchedulePreflight(
+            action: .save,
+            baseArguments: arguments,
+            sources: ordered,
+            pipeline: schedulePipeline
         )
     }
 
-    /// 重新启用已保存的定时任务（注册系统调度）。
+    /// 重新启用已保存的定时任务（注册系统调度）；同样先做启用前预检。
     func enableSchedule() {
-        run("启用定时任务", arguments: ["schedule", "enable"])
+        let sources = orderedDefaults.isEmpty ? scheduleState.sources : orderedDefaults
+        beginSchedulePreflight(
+            action: .enable,
+            baseArguments: ScheduleCLI.enableArguments(),
+            sources: sources,
+            pipeline: schedulePipeline
+        )
+    }
+
+    /// 后台运行只读预检；无问题直接执行，有问题停在待确认状态，预检失败则停止保存。
+    private func beginSchedulePreflight(
+        action: SchedulePreflightConfirmation.Action,
+        baseArguments: [String],
+        sources: [AgentSource],
+        pipeline: Bool
+    ) {
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        guard !isCheckingSchedulePreflight else { return }
+        let binary = binaryURL
+        if schedulePreflightProvider == nil, binary == nil {
+            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            return
+        }
+        isCheckingSchedulePreflight = true
+        let arguments = ScheduleCLI.preflightArguments(sources: sources, pipeline: pipeline)
+        let env = envForChild
+        let binaryURL = binary ?? URL(fileURLWithPath: "/dev/null")
+        let provider = schedulePreflightProvider ?? {
+            ScheduleCLI.preflight(binary: $0, arguments: $1, environment: $2)
+        }
+        Task.detached(priority: .utility) {
+            let result = provider(binaryURL, arguments, env)
+            await MainActor.run { [weak self] in
+                self?.finishSchedulePreflight(
+                    result,
+                    action: action,
+                    baseArguments: baseArguments
+                )
+            }
+        }
+    }
+
+    /// 预检结果处理：无问题直接跑原命令；有缺失项先弹确认；预检失败停止保存。
+    func finishSchedulePreflight(
+        _ result: Result<SchedulePreflightResult, SchedulePreflightFailure>,
+        action: SchedulePreflightConfirmation.Action,
+        baseArguments: [String]
+    ) {
+        isCheckingSchedulePreflight = false
+        switch result {
+        case let .success(preflight):
+            if preflight.issues.isEmpty {
+                launchScheduleCommand(title: action.runTitle, arguments: baseArguments)
+            } else {
+                schedulePendingConfirmation = SchedulePreflightConfirmation(
+                    action: action,
+                    issues: preflight.issues,
+                    baseArguments: baseArguments
+                )
+            }
+        case let .failure(failure):
+            append(
+                "启用前检查失败：\(failure.message)；请更新 sift CLI，或改在终端加 --yes 继续。",
+                kind: .failure
+            )
+        }
+    }
+
+    /// 用户确认带缺失项继续：执行原命令并追加 `--yes`。
+    func confirmSchedulePendingConfirmation() {
+        guard let pending = schedulePendingConfirmation else { return }
+        schedulePendingConfirmation = nil
+        launchScheduleCommand(title: pending.runTitle, arguments: pending.argumentsWithYes)
+    }
+
+    /// 用户取消确认：不执行写命令，原有配置与系统调度保持不变。
+    func cancelSchedulePendingConfirmation() {
+        guard schedulePendingConfirmation != nil else { return }
+        schedulePendingConfirmation = nil
+        append("已取消，未修改配置或系统调度。", kind: .notice)
+    }
+
+    private func launchScheduleCommand(title: String, arguments: [String]) {
+        if let launcher = scheduleCommandLauncher {
+            launcher(title, arguments)
+        } else {
+            run(title, arguments: arguments)
+        }
     }
 
     func disableSchedule() {

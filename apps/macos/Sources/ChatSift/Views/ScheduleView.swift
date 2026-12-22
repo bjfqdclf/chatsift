@@ -9,13 +9,18 @@ struct ScheduleView: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirmRemove = false
 
-    private var unavailable: Bool { model.isRunning || model.binaryURL == nil }
+    private var unavailable: Bool {
+        model.isRunning || model.binaryURL == nil || model.isCheckingSchedulePreflight
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
                 heroCard
                 if model.binaryURL == nil { missingCLI }
+                if model.scheduleState.configured, model.scheduleState.error == nil {
+                    preflightSection
+                }
                 ScheduleCard()
                 historySection
                 logSection
@@ -326,6 +331,76 @@ struct ScheduleView: View {
         return "每天 \(state.time) 自动总结\(targetText)对话\(stepsText)。"
     }
 
+    // MARK: - 启用前预检状态（配置来源 agent 与汇总模型接口）
+
+    private var preflightSection: some View {
+        let issues = model.scheduleState.preflight
+        return Group {
+            if issues.isEmpty {
+                HStack(spacing: DS.Space.sm) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(DS.StatusColor.ok)
+                    Text("启用前检查通过")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, DS.Space.md)
+                .padding(.vertical, DS.Space.sm)
+                .background(
+                    DS.StatusColor.ok.opacity(0.07),
+                    in: RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .strokeBorder(DS.StatusColor.ok.opacity(0.18))
+                }
+            } else {
+                VStack(alignment: .leading, spacing: DS.Space.sm) {
+                    HStack(spacing: DS.Space.sm) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(DS.StatusColor.warn)
+                        Text("启用前检查发现 \(issues.count) 个问题")
+                            .font(DS.Typo.rowTitle)
+                            .foregroundStyle(DS.StatusColor.warn)
+                        Spacer(minLength: 0)
+                        Text("保存或重新启用前请先处理")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("• \(issue.message)")
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !issue.hint.isEmpty {
+                                Text("  建议：\(issue.hint)")
+                                    .font(DS.Typo.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+                .padding(DS.Space.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    DS.StatusColor.warn.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                        .strokeBorder(DS.StatusColor.warn.opacity(0.24))
+                }
+            }
+        }
+    }
+
     // MARK: - 缺失 CLI 提示
 
     private var missingCLI: some View {
@@ -634,6 +709,22 @@ struct ScheduleCard: View {
         }
         .cardSurface()
         .task { model.refreshSchedule() }
+        .alert(
+            model.schedulePendingConfirmation?.alertTitle ?? "启用前检查未通过",
+            isPresented: Binding(
+                get: { model.schedulePendingConfirmation != nil },
+                set: { presented in
+                    if !presented { model.cancelSchedulePendingConfirmation() }
+                }
+            )
+        ) {
+            Button("取消", role: .cancel) { model.cancelSchedulePendingConfirmation() }
+            Button(model.schedulePendingConfirmation?.confirmLabel ?? "仍要继续") {
+                model.confirmSchedulePendingConfirmation()
+            }
+        } message: {
+            Text(model.schedulePendingConfirmation?.message ?? "")
+        }
     }
 
     // MARK: - 卡片头
@@ -895,7 +986,14 @@ struct ScheduleCard: View {
 
     @ViewBuilder
     private var footerHint: some View {
-        if model.isRunningSchedule {
+        if model.isCheckingSchedulePreflight {
+            HStack(spacing: DS.Space.xs) {
+                ProgressView().controlSize(.small)
+                Text("正在检查启用前配置…")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if model.isRunningSchedule {
             HStack(spacing: DS.Space.xs) {
                 ProgressView().controlSize(.small)
                 Text(model.runningTask ?? "正在处理…")
