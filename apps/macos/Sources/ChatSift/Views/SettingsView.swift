@@ -30,7 +30,6 @@ struct SettingsView: View {
                 }
                 connection
                 preferences
-                ScheduleCard()
                 DisclosureGroup(isExpanded: $advanced) {
                     advancedSettings.padding(.top, DS.Space.lg)
                 } label: {

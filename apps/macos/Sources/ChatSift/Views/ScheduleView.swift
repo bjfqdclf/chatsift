@@ -16,7 +16,7 @@ struct ScheduleView: View {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
                 heroCard
                 if model.binaryURL == nil { missingCLI }
-                ScheduleCard(compact: false)
+                ScheduleCard()
                 historySection
                 logSection
             }
@@ -596,11 +596,9 @@ struct ScheduleView: View {
     }
 }
 
-/// 定时任务规则配置卡片：独立页（`compact: false`）和设置页（`compact: true`）共用。
+/// 定时任务规则配置卡片：只在独立定时任务页使用。
 struct ScheduleCard: View {
     @EnvironmentObject private var model: AppModel
-    var compact: Bool = true
-    @State private var confirmRemove = false
 
     private static let presetTimes = ["09:00", "10:30", "22:00", "23:30"]
     private var unavailable: Bool { model.isRunning || model.binaryURL == nil }
@@ -636,62 +634,23 @@ struct ScheduleCard: View {
         }
         .cardSurface()
         .task { model.refreshSchedule() }
-        .alert("移除定时任务？", isPresented: $confirmRemove) {
-            Button("取消", role: .cancel) {}
-            Button("移除", role: .destructive) { model.removeSchedule() }
-        } message: {
-            Text("将同时移除系统定时调度和本地配置文件（schedule.json），后续需要重新配置。")
-        }
     }
 
     // MARK: - 卡片头
 
-    @ViewBuilder
     private var cardHeader: some View {
-        if compact {
-            let badge = scheduleBadgeInfo(state: model.scheduleState, dirty: model.scheduleHasUnsavedChanges)
-            HStack(spacing: DS.Space.sm) {
-                CardHeader("定时任务", symbol: "clock")
-                StatusDot(color: badge.color)
-                Text(badge.text)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                Button("管理") { model.section = .schedule }
-                    .buttonStyle(.pressable)
-                    .help("打开独立定时任务页，查看下次执行与运行日志")
-                if model.scheduleState.configured {
-                    Menu {
-                        Button("立即运行") { model.runScheduleNow() }
-                            .disabled(unavailable)
-                        if !model.scheduleState.logPath.isEmpty {
-                            Button("打开日志文件") { model.openScheduleLog() }
-                        }
-                        Divider()
-                        Button("移除定时任务…", role: .destructive) { confirmRemove = true }
-                            .disabled(unavailable)
-                    } label: {
-                        Label("更多定时任务操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
+        HStack(spacing: DS.Space.sm) {
+            CardHeader("调度规则", symbol: "slider.horizontal.3")
+            if model.scheduleHasUnsavedChanges {
+                HStack(spacing: 5) {
+                    StatusDot(color: DS.StatusColor.warn, size: 6.5)
+                    Text("有未保存的修改")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(DS.StatusColor.warn)
                 }
-            }
-        } else {
-            HStack(spacing: DS.Space.sm) {
-                CardHeader("调度规则", symbol: "slider.horizontal.3")
-                if model.scheduleHasUnsavedChanges {
-                    HStack(spacing: 5) {
-                        StatusDot(color: DS.StatusColor.warn, size: 6.5)
-                        Text("有未保存的修改")
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(DS.StatusColor.warn)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(DS.StatusColor.warn.opacity(0.12), in: Capsule())
-                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(DS.StatusColor.warn.opacity(0.12), in: Capsule())
             }
         }
     }
@@ -874,11 +833,9 @@ struct ScheduleCard: View {
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                if !compact {
-                    Button("调整来源") { model.section = .settings }
-                        .buttonStyle(.pressable)
-                        .help("前往「设置 → 常用设置」修改默认来源")
-                }
+                Button("调整来源") { model.section = .settings }
+                    .buttonStyle(.pressable)
+                    .help("前往「设置 → 常用设置」修改默认来源")
             }
 
             HStack(spacing: DS.Space.xs) {
@@ -945,12 +902,6 @@ struct ScheduleCard: View {
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
             }
-        } else if compact, model.scheduleState.isActive, let next = model.scheduleState.nextRun {
-            Text("下次执行：\(String(next.replacingOccurrences(of: "T", with: " ").prefix(16))) → \(model.scheduleState.nextTarget ?? "—")")
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .textSelection(.enabled)
         } else {
             let targetDesc = model.scheduleTarget == ScheduleCLI.yesterday ? "前一天" : "当天"
             Text("当前计划：每天 \(normalizedDraftTime) 总结\(targetDesc)对话")
