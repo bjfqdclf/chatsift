@@ -36,4 +36,27 @@ struct DefaultSourcesTests {
         #expect(model.orderedDefaults == [.codex])
         #expect(AppModel(defaults: defaults).summarizeSelection == [.codex])
     }
+
+    @Test func todaySummaryProgressUsesSelectedDefaults() {
+        let note = NoteInfo(
+            url: URL(fileURLWithPath: "/tmp/2026-12-22/claude.md"),
+            modified: Date(),
+            bytes: 12,
+            day: "2026-12-22"
+        )
+        let snapshot = VaultSnapshot(
+            knowledgeRoot: nil,
+            dailyRoot: nil,
+            today: "2026-12-22",
+            todayNotes: ["claude": note]
+        )
+
+        let progress = snapshot.todaySummaryProgress(for: [.claude, .codex])
+        #expect(progress.done == 1)
+        #expect(progress.total == 2)
+        #expect(snapshot.todaySummaryProgress(for: [.codex]).done == 0)
+        #expect(snapshot.todaySummaryProgress(for: [.codex]).total == 1)
+        #expect(snapshot.todaySummaryProgress(for: []).done == 0)
+        #expect(snapshot.todaySummaryProgress(for: []).total == 0)
+    }
 }

@@ -99,21 +99,23 @@ struct DashboardView: View {
     }
 
     private var overview: some View {
-        let done = AgentSource.allCases.filter { model.snapshot.todayNote($0) != nil }.count
-        let total = AgentSource.allCases.count
+        let progress = model.snapshot.todaySummaryProgress(for: model.orderedDefaults)
+        let done = progress.done
+        let total = progress.total
+        let ratio = total > 0 ? CGFloat(done) / CGFloat(total) : 0
         return HStack(spacing: DS.Space.lg) {
             ZStack {
                 Circle().stroke(Color.accentColor.opacity(0.14), lineWidth: 7)
-                Circle().trim(from: 0, to: CGFloat(done) / CGFloat(total))
+                Circle().trim(from: 0, to: ratio)
                     .stroke(Color.accentColor.gradient, style: StrokeStyle(lineWidth: 7, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                Text("\(done)/\(total)").font(DS.Typo.display(19)).monospacedDigit()
+                Text(total > 0 ? "\(done)/\(total)" : "—").font(DS.Typo.display(19)).monospacedDigit()
             }
             .frame(width: 68, height: 68)
             .animation(DS.Motion.state(reduceMotion), value: done)
-            .accessibilityLabel("今天已总结 \(done) 个来源，共 \(total) 个")
+            .accessibilityLabel(total > 0 ? "今天已总结 \(done) 个默认来源，共 \(total) 个" : "今天尚未选择默认来源")
             VStack(alignment: .leading, spacing: DS.Space.sm) {
-                Text(done == total ? "今日总结已完成" : "今日总结")
+                Text(total > 0 && done == total ? "今日总结已完成" : "今日总结")
                     .font(DS.Typo.display(23))
                 Text("\(model.snapshot.today)  ·  累计 \(model.snapshot.totalNotes) 篇笔记")
                     .font(DS.Typo.body).foregroundStyle(.secondary).monospacedDigit()

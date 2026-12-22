@@ -174,8 +174,9 @@ struct MenuBarContent: View {
     // MARK: - 主动作：总结今天（点卡片进总览，点右侧按钮执行总结）
 
     private var primaryAction: some View {
-        let total = model.orderedDefaults.count
-        let done = todayDoneSources.count
+        let progress = model.snapshot.todaySummaryProgress(for: model.orderedDefaults)
+        let total = progress.total
+        let done = progress.done
         let sourcesText = model.orderedDefaults.map(\.title).joined(separator: " · ")
         let canSummarize = !model.isRunning && !model.orderedDefaults.isEmpty
 

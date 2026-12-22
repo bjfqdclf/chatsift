@@ -50,6 +50,12 @@ struct VaultSnapshot: Equatable {
 
     func todayNote(_ source: AgentSource) -> NoteInfo? { todayNotes[source.rawValue] }
     func latestNote(_ source: AgentSource) -> NoteInfo? { latestNotes[source.rawValue] }
+
+    /// 指定来源今天的总结进度（总览页与菜单栏共用同一口径）。
+    func todaySummaryProgress(for sources: [AgentSource]) -> (done: Int, total: Int) {
+        let done = sources.filter { todayNote($0) != nil }.count
+        return (done, sources.count)
+    }
 }
 
 /// 从 `~/.config/chatsift/.env` 与进程环境里解析配置。
