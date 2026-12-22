@@ -152,7 +152,10 @@ def test_summarize_writes_note(monkeypatch, tmp_path):
     assert result.path == tmp_path / "Daily" / "2026-11-30" / "claude.md"
     assert result.path.read_text(encoding="utf-8").strip().endswith("- [ ] 明天继续")
     assert result.counts["done"] == 1
+    assert result.backup is None
+    assert not (tmp_path / ".backups").exists()
     assert any("已写入" in line for line in stages)
+    assert not any("已备份旧笔记" in line for line in stages)
 
 
 def test_summarize_no_write_keeps_vault_untouched(monkeypatch, tmp_path):
@@ -167,7 +170,9 @@ def test_summarize_no_write_keeps_vault_untouched(monkeypatch, tmp_path):
     result = summarize.summarize("claude", DAY, write=False)
 
     assert result.path == Path("")
+    assert result.backup is None
     assert not (tmp_path / "Daily").exists()
+    assert not (tmp_path / ".backups").exists()
 
 
 def test_summarize_errors_when_no_materials(monkeypatch):
@@ -304,3 +309,227 @@ def test_final_text_parses_gemini_json():
 def test_final_text_raises_on_gemini_error():
     with pytest.raises(summarize.SummarizeError, match="额度不足"):
         summarize.final_text("gemini", '{"error":{"message":"额度不足"}}')
+
+
+# ---------------------------------------------------------------- 覆盖保护、冲突与备份
+
+
+def _valid_summary_text() -> str:
+    return (
+        "---\ndate: 2026-11-30\nsource: claude\nschema: 2\n---\n\n"
+        "## 今日完成\n"
+        "- 完成：做完了｜产出：测试\n\n"
+        "## 待办\n"
+        "- [ ] 继续\n"
+    )
+
+
+def _stub_summarize(monkeypatch, tmp_path, *, during_run=None):
+    """固定素材与 agent 返回，返回目标每日笔记路径；``during_run`` 在返回前执行。"""
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    materials = collect.Materials(source="claude", day=DAY, text="素材", files=1)
+    monkeypatch.setattr(summarize.collect, "extract", lambda *a, **k: materials)
+
+    def fake_run(*args, **kwargs):
+        if during_run is not None:
+            during_run()
+        return summarize.RunResult(_valid_summary_text(), 0, "", 1.0)
+
+    monkeypatch.setattr(summarize, "run", fake_run)
+    return tmp_path / "Daily" / "2026-11-30" / "claude.md"
+
+
+def _tmp_files(root: Path) -> list[Path]:
+    return [path for path in root.rglob("*") if path.is_file() and path.name.endswith(".tmp")]
+
+
+def test_summarize_successful_overwrite_backs_up_old_note(monkeypatch, tmp_path):
+    note = _stub_summarize(monkeypatch, tmp_path)
+    note.parent.mkdir(parents=True)
+    note.write_text("# 旧笔记\n", encoding="utf-8")
+    stages: list[str] = []
+
+    result = summarize.summarize("claude", DAY, on_stage=stages.append)
+
+    assert result.path == note
+    assert result.path.read_text(encoding="utf-8") == _valid_summary_text()
+    assert result.backup is not None
+    assert result.backup.read_text(encoding="utf-8") == "# 旧笔记\n"
+    assert tmp_path / ".backups" / "daily" in result.backup.parents
+    assert any(f"已备份旧笔记：{result.backup}" in line for line in stages)
+    assert any("已写入" in line for line in stages)
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_conflict_when_note_modified_during_run(monkeypatch, tmp_path):
+    note = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+
+    def tamper():
+        note.write_text("生成期间手改\n", encoding="utf-8")
+
+    _stub_summarize(monkeypatch, tmp_path, during_run=tamper)
+    note.parent.mkdir(parents=True)
+    note.write_text("生成前内容\n", encoding="utf-8")
+
+    with pytest.raises(summarize.SummarizeConflictError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    assert excinfo.value.conflicts == ["Daily/2026-11-30/claude.md（已修改）"]
+    message = str(excinfo.value)
+    assert "Daily/2026-11-30/claude.md（已修改）" in message
+    assert "--force" in message
+    assert isinstance(excinfo.value, summarize.SummarizeError)
+    assert note.read_text(encoding="utf-8") == "生成期间手改\n"
+    assert not (tmp_path / ".backups").exists()
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_conflict_when_same_name_note_created_during_run(monkeypatch, tmp_path):
+    note = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+
+    def create_note():
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text("用户新建\n", encoding="utf-8")
+
+    _stub_summarize(monkeypatch, tmp_path, during_run=create_note)
+
+    with pytest.raises(summarize.SummarizeConflictError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    assert excinfo.value.conflicts == ["Daily/2026-11-30/claude.md（同名新建）"]
+    assert "--force" in str(excinfo.value)
+    assert note.read_text(encoding="utf-8") == "用户新建\n"
+    assert not (tmp_path / ".backups").exists()
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_conflict_when_note_deleted_during_run(monkeypatch, tmp_path):
+    note = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("旧内容\n", encoding="utf-8")
+
+    _stub_summarize(monkeypatch, tmp_path, during_run=note.unlink)
+
+    with pytest.raises(summarize.SummarizeConflictError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    assert excinfo.value.conflicts == ["Daily/2026-11-30/claude.md（已删除）"]
+    assert not note.exists()
+    assert not (tmp_path / ".backups").exists()
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_conflict_when_note_becomes_unreadable(monkeypatch, tmp_path):
+    note = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("旧内容\n", encoding="utf-8")
+
+    def turn_into_directory():
+        note.unlink()
+        note.mkdir()
+
+    _stub_summarize(monkeypatch, tmp_path, during_run=turn_into_directory)
+
+    with pytest.raises(summarize.SummarizeConflictError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    assert excinfo.value.conflicts == ["Daily/2026-11-30/claude.md（读取失败）"]
+    assert note.is_dir()
+    assert not (tmp_path / ".backups").exists()
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_force_skips_conflict_and_backs_up_modified_note(monkeypatch, tmp_path):
+    note = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+
+    def modify():
+        note.write_text("用户最新修改\n", encoding="utf-8")
+
+    _stub_summarize(monkeypatch, tmp_path, during_run=modify)
+    note.parent.mkdir(parents=True)
+    note.write_text("旧内容\n", encoding="utf-8")
+    stages: list[str] = []
+
+    result = summarize.summarize("claude", DAY, force=True, on_stage=stages.append)
+
+    assert result.path == note
+    assert result.path.read_text(encoding="utf-8") == _valid_summary_text()
+    assert result.backup is not None
+    assert result.backup.read_text(encoding="utf-8") == "用户最新修改\n"
+    assert any(f"已备份旧笔记：{result.backup}" in line for line in stages)
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_no_write_skips_snapshot_and_conflict(monkeypatch, tmp_path):
+    note = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("旧内容\n", encoding="utf-8")
+    snapshot_calls: list[Path] = []
+    original_snapshot = summarize._read_note_snapshot
+
+    def spy(path):
+        snapshot_calls.append(path)
+        return original_snapshot(path)
+
+    monkeypatch.setattr(summarize, "_read_note_snapshot", spy)
+
+    def modify():
+        note.write_text("生成期间手改\n", encoding="utf-8")
+
+    _stub_summarize(monkeypatch, tmp_path, during_run=modify)
+
+    result = summarize.summarize("claude", DAY, write=False)
+
+    assert result.path == Path("")
+    assert result.backup is None
+    assert snapshot_calls == []
+    assert note.read_text(encoding="utf-8") == "生成期间手改\n"
+    assert not (tmp_path / ".backups").exists()
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_wraps_backup_failure_and_keeps_original(monkeypatch, tmp_path):
+    import chatsift.vault as vault
+
+    note = _stub_summarize(monkeypatch, tmp_path)
+    note.parent.mkdir(parents=True)
+    note.write_text("原笔记\n", encoding="utf-8")
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(vault.shutil, "copy2", fail_copy)
+
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    message = str(excinfo.value)
+    assert message.startswith("备份旧每日笔记失败")
+    assert "磁盘满" in message
+    assert note.read_text(encoding="utf-8") == "原笔记\n"
+    assert not (tmp_path / ".backups").exists()
+    assert _tmp_files(tmp_path) == []
+
+
+def test_summarize_wraps_write_failure_and_keeps_original(monkeypatch, tmp_path):
+    import chatsift.vault as vault
+
+    note = _stub_summarize(monkeypatch, tmp_path)
+    note.parent.mkdir(parents=True)
+    note.write_text("原笔记\n", encoding="utf-8")
+    note.chmod(0o640)
+
+    def fail_replace(src, dst):
+        raise OSError("模拟替换失败")
+
+    monkeypatch.setattr(vault.os, "replace", fail_replace)
+
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    message = str(excinfo.value)
+    assert message.startswith("写入每日笔记失败")
+    assert "模拟替换失败" in message
+    assert note.read_text(encoding="utf-8") == "原笔记\n"
+    assert note.stat().st_mode & 0o777 == 0o640
+    assert _tmp_files(tmp_path) == []

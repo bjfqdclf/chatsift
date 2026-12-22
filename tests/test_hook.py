@@ -172,3 +172,78 @@ def test_is_internal_run_detects_gemini_marker():
     assert is_internal_run({"prompt": f"素材\n\n{GEMINI_INTERNAL_MARKER}"})
     assert not is_internal_run({"prompt": "普通提问"})
     assert not is_internal_run({})
+
+
+def test_cmd_hook_backs_up_existing_note_before_overwrite(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    payload = json.dumps({"last_assistant_message": SUMMARY})
+    args = cli.build_parser().parse_args(["hook"])
+
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(payload))
+    args.func(args)
+    capsys.readouterr()
+
+    target = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    assert target.is_file()
+    target.write_text("用户手改内容\n", encoding="utf-8")
+
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(payload))
+    args.func(args)
+    captured = capsys.readouterr()
+
+    assert captured.out == ""
+    assert "已写入" in captured.err
+    backups = list(
+        (tmp_path / ".backups" / "daily").glob("*/Daily/2026-11-30/claude.md")
+    )
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "用户手改内容\n"
+    assert target.read_text(encoding="utf-8") == SUMMARY.rstrip() + "\n"
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_cmd_hook_write_failure_reports_stderr_and_keeps_original(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+
+    import pytest
+
+    from chatsift import cli, vault
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    target = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("原笔记\n", encoding="utf-8")
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(vault.shutil, "copy2", fail_copy)
+    payload = json.dumps({"last_assistant_message": SUMMARY})
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(payload))
+    args = cli.build_parser().parse_args(["hook"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "备份旧每日笔记失败" in captured.err
+    assert "磁盘满" in captured.err
+    assert target.read_text(encoding="utf-8") == "原笔记\n"
+    assert not (tmp_path / ".backups").exists()
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]

@@ -27,7 +27,7 @@ from pathlib import Path
 from chatsift import collect
 from chatsift.hook import is_summary, normalize_summary
 from chatsift.skills import render_body
-from chatsift.vault import write_daily_summary
+from chatsift.vault import data_root, note_path, save_daily_summary
 
 DEFAULT_SKILL = "sift-daily-summary"
 DEFAULT_TIMEOUT = 900.0  # 15 分钟；中文长素材实测 3~6 分钟
@@ -148,6 +148,55 @@ class SummarizeError(RuntimeError):
 
 class EmptySourceError(SummarizeError):
     """当天该来源没有任何对话记录——不是失败，流水线里按「空」跳过即可。"""
+
+
+class SummarizeConflictError(SummarizeError):
+    """生成期间目标每日笔记发生变化：暂停写入，避免覆盖用户修改。"""
+
+    def __init__(self, conflicts: list[str] | str, message: str | None = None) -> None:
+        self.conflicts = [conflicts] if isinstance(conflicts, str) else list(conflicts)
+        if message is None:
+            details = "\n".join(f"- {item}" for item in self.conflicts)
+            message = (
+                "生成期间目标每日笔记发生变化，已暂停写入，避免覆盖你的修改：\n"
+                f"{details}\n"
+                "如果确认要覆盖，请重新运行并加 --force。"
+            )
+        super().__init__(message)
+
+
+def _read_note_snapshot(path: Path) -> tuple[str, str | None]:
+    """读取目标每日笔记快照：不存在 / 可读内容 / 不可读。"""
+    try:
+        return "file", path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, UnicodeError):
+        return "unreadable", None
+
+
+def _note_display_path(path: Path) -> str:
+    """冲突文案里展示相对数据根的路径（如 ``Daily/2026-12-22/claude.md``）。"""
+    try:
+        return str(path.relative_to(data_root()))
+    except (ValueError, SystemExit):
+        return str(path)
+
+
+def _note_conflicts(path: Path, before: tuple[str, str | None]) -> list[str]:
+    """重新读取目标笔记并与生成前快照比较，返回冲突描述列表。"""
+    before_status, before_text = before
+    after_status, after_text = _read_note_snapshot(path)
+    label = _note_display_path(path)
+    if before_status == "unreadable" or after_status == "unreadable":
+        return [f"{label}（读取失败）"]
+    if before_status == "missing" and after_status == "file":
+        return [f"{label}（同名新建）"]
+    if before_status == "file" and after_status == "missing":
+        return [f"{label}（已删除）"]
+    if before_status == "file" and after_status == "file" and before_text != after_text:
+        return [f"{label}（已修改）"]
+    return []
 
 
 @dataclass
@@ -500,6 +549,7 @@ class SummaryResult:
     output_chars: int
     elapsed: float
     counts: dict[str, int] = field(default_factory=dict)
+    backup: Path | None = None
 
 
 def build_prompt(
@@ -523,11 +573,14 @@ def summarize(
     timeout: float = DEFAULT_TIMEOUT,
     write: bool = True,
     skill_name: str = DEFAULT_SKILL,
+    force: bool = False,
 ) -> SummaryResult:
     """读素材 → 跑 agent → 校验 → 写笔记。
 
     ``on_stage(text)`` 报告阶段变化（读素材、跑 agent、写笔记、完成），
     交给交互界面打日志；``on_progress`` 用于转圈动画。
+    ``write=True`` 且 ``force=False`` 时在调 agent 前记录目标笔记快照，生成期间
+    目标被修改 / 新建 / 删除 / 读取失败会在写盘前中止，除非显式 ``force=True``。
     """
     def stage(message: str) -> None:
         if on_stage:
@@ -551,6 +604,13 @@ def summarize(
     chosen = agent.model(model)
     stage(f"启动 {agent.label}" + (f"（{chosen}）" if chosen else "（默认模型）") + "…")
 
+    target_path = note_path(day, source) if write else None
+    snapshot = (
+        _read_note_snapshot(target_path)
+        if write and not force and target_path is not None
+        else None
+    )
+
     result = run(
         source,
         prompt,
@@ -569,8 +629,24 @@ def summarize(
     counts = parsed.counts()
 
     path = Path("")  # 占位，write=False 时不写盘
+    backup: Path | None = None
     if write:
-        path = write_daily_summary(day, source, text)
+        assert target_path is not None  # write=True 且 force=False 时已在上方取快照
+        if snapshot is not None:
+            conflicts = _note_conflicts(target_path, snapshot)
+            if conflicts:
+                raise SummarizeConflictError(conflicts)
+        try:
+            saved = save_daily_summary(day, source, text)
+        except OSError as exc:
+            detail = str(exc)
+            if not detail.startswith(("备份旧每日笔记失败", "写入每日笔记失败")):
+                detail = f"写入每日笔记失败：{target_path}：{detail}"
+            raise SummarizeError(detail) from exc
+        path = saved.path
+        backup = saved.backup
+        if backup is not None:
+            stage(f"已备份旧笔记：{backup}")
         stage(f"已写入 {path}")
     else:
         stage("已生成（未写盘）")
@@ -585,6 +661,7 @@ def summarize(
         output_chars=len(text),
         elapsed=result.elapsed,
         counts=counts,
+        backup=backup,
     )
 
 

@@ -75,6 +75,9 @@ struct QueueStatus: Equatable {
 /// 队列据此把它当成「空」而不是失败。
 enum PipelineExit {
     static let emptySource: Int32 = 3
+    /// summarize 检测到生成期间目标每日笔记被修改 / 新建 / 删除 / 不可读：
+    /// 已暂停写入，队列不得自动重试，以免覆盖用户刚改的内容。
+    static let summaryConflict: Int32 = 4
 }
 
 /// 把「步骤 + 日期 + 来源」翻译成真正要跑的命令。

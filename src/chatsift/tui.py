@@ -770,6 +770,8 @@ def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> str:
     counts = result.counts
     print()
     print(style.ok(f"  笔记：{result.path}"))
+    if result.backup is not None:
+        print(style.info(f"  备份：{result.backup}"))
     if counts:
         print(style.info("  条目：" + "  ".join(f"{key}={value}" for key, value in counts.items())))
 

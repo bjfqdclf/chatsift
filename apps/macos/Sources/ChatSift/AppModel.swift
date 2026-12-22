@@ -514,6 +514,12 @@ final class AppModel: ObservableObject {
                 reload()
                 startNextInQueue()
                 return
+            } else if code == PipelineExit.summaryConflict {
+                summarizeOutcomes[source] = .failed
+                append("\(source.title)：生成期间笔记被修改，已暂停写入，未自动重试。", kind: .failure)
+                reload()
+                startNextInQueue()
+                return
             } else if attempts < Self.maxAttemptsPerCommand, let command {
                 attempts += 1
                 append(

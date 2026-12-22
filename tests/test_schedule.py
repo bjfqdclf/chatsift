@@ -1719,6 +1719,44 @@ def test_last_run_summary_on_source_failure_and_permissions(sched_env, monkeypat
     ]
 
 
+def test_schedule_conflict_marks_source_failed_and_continues_pipeline(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    _install_fake_pipeline(sched_env, monkeypatch)
+    calls: list[tuple[str, dict]] = []
+    conflict = schedule.summarize.SummarizeConflictError(
+        ["Daily/2026-12-22/claude.md（已修改）"]
+    )
+
+    def fake_summarize(source, day, **kwargs):
+        calls.append((source, kwargs))
+        if source == "claude":
+            raise conflict
+        return type("R", (), {"path": sched_env / f"{source}.md"})()
+
+    monkeypatch.setattr(schedule.summarize, "summarize", fake_summarize)
+    result = schedule.run_scheduled(cfg, day=date(2026, 12, 22), emit=lambda _: None)
+
+    assert result.exit_code == 1
+    assert result.sources == {"claude": "failed", "codex": "ok"}
+    assert result.digest_status == "ok"
+    assert result.compile_status == "ok"
+    assert len(result.errors) == 1
+    assert result.errors[0].startswith("claude: ")
+    assert "Daily/2026-12-22/claude.md（已修改）" in result.errors[0]
+    assert "--force" in result.errors[0]
+    assert [source for source, _ in calls] == ["claude", "codex"]
+    assert all("force" not in kwargs for _, kwargs in calls)
+
+    payload = schedule.load_last_run()
+    assert payload["sources"] == {"claude": "failed", "codex": "ok"}
+    assert payload["errors"] == result.errors
+    assert payload["digest_status"] == "ok"
+    assert payload["compile_status"] == "ok"
+    assert payload["exit_code"] == 1
+
+
 def test_last_run_summary_captures_digest_and_compile_conflicts(
     sched_env, monkeypatch
 ):

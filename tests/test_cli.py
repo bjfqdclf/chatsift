@@ -694,3 +694,124 @@ def test_wiki_link_text_warns_on_conflicts(monkeypatch, capsys):
     assert "冲突：2 页" in out
     assert "concepts/gone.md（已删除）" in out
     assert "skills/locked.md（读取失败）" in out
+
+
+def test_summarize_parser_accepts_force():
+    from chatsift import cli
+
+    args = cli.build_parser().parse_args(["summarize", "--force"])
+    assert args.command == "summarize"
+    assert args.force is True
+    assert args.func.__name__ == "cmd_summarize"
+    assert cli.build_parser().parse_args(["summarize"]).force is False
+
+
+def test_cmd_summarize_prints_backup_after_note(monkeypatch, capsys):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from chatsift import cli
+
+    seen = {}
+
+    def fake_summarize(source, day, **kwargs):
+        seen.update(source=source, day=day, **kwargs)
+        return SimpleNamespace(
+            path=Path("/tmp/new.md"),
+            backup=Path("/tmp/backup.md"),
+            elapsed=1.2,
+            output_chars=345,
+            counts={"done": 1},
+        )
+
+    monkeypatch.setattr(cli.summarize, "summarize", fake_summarize)
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22", "--force"]
+    )
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "笔记：/tmp/new.md" in out
+    assert "备份：/tmp/backup.md" in out
+    assert out.index("笔记：/tmp/new.md") < out.index("备份：/tmp/backup.md")
+    assert seen["source"] == "claude"
+    assert seen["force"] is True
+    assert seen["write"] is True
+
+
+def test_cmd_summarize_no_write_omits_backup_line(monkeypatch, capsys):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from chatsift import cli
+
+    seen = {}
+
+    def fake_summarize(source, day, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(
+            path=Path(""),
+            backup=None,
+            elapsed=0.5,
+            output_chars=10,
+            counts={},
+        )
+
+    monkeypatch.setattr(cli.summarize, "summarize", fake_summarize)
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22", "--no-write"]
+    )
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "笔记：" in out
+    assert "备份：" not in out
+    assert seen["write"] is False
+    assert seen["force"] is False
+
+
+def test_cmd_summarize_conflict_exits_4_with_message(monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, summarize
+
+    def boom(*args, **kwargs):
+        raise summarize.SummarizeConflictError(
+            ["Daily/2026-12-22/claude.md（已修改）"]
+        )
+
+    monkeypatch.setattr(cli.summarize, "summarize", boom)
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22"]
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+
+    assert excinfo.value.code == cli.SUMMARY_CONFLICT_EXIT_CODE == 4
+    assert "Daily/2026-12-22/claude.md（已修改）" in excinfo.value.log_message
+    assert "--force" in excinfo.value.log_message
+    captured = capsys.readouterr()
+    assert "Daily/2026-12-22/claude.md（已修改）" in captured.err
+    assert "--force" in captured.err
+    assert "笔记：" not in captured.out
+
+
+def test_cmd_summarize_empty_source_still_exits_3(monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, summarize
+
+    def empty(*args, **kwargs):
+        raise summarize.EmptySourceError("今天没说话")
+
+    monkeypatch.setattr(cli.summarize, "summarize", empty)
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22"]
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+
+    assert excinfo.value.code == cli.EMPTY_SOURCE_EXIT_CODE == 3
+    assert "跳过" in capsys.readouterr().err

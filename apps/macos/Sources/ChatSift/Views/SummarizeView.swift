@@ -100,13 +100,15 @@ struct SummarizeView: View {
 
     private var dayStatus: String {
         guard selectedDay == model.snapshot.today else {
-            return "重新总结会覆盖所选日期和来源的同名笔记。"
+            return "重新总结会覆盖所选日期和来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
         }
         let done = AgentSource.allCases.filter { model.snapshot.todayNote($0) != nil }
-        if done.isEmpty { return "今天还没有生成总结笔记。" }
+        if done.isEmpty { return "今天还没有生成总结笔记（生成期间手改同名笔记会暂停写入；覆盖前自动备份）。" }
         let completed = "今天已生成 \(done.count)/\(AgentSource.allCases.count) 个来源的笔记。"
         let rewritesNote = done.contains { model.summarizeSelection.contains($0) }
-        return rewritesNote ? completed + "重新总结会覆盖所选来源的同名笔记。" : completed
+        return rewritesNote
+            ? completed + "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
+            : completed
     }
 
     private var sourceSection: some View {

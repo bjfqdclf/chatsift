@@ -74,16 +74,125 @@ def note_path(target: date, source: str, *, root: Path | None = None) -> Path:
     return day_dir(target, root=root) / f"{source}.md"
 
 
-def write_daily_summary(target: date, source: str, markdown: str) -> Path:
-    """把某来源某天的总结写入 ``Daily/YYYY-MM-DD/<source>.md``。
+DAILY_BACKUP_KEEP = 20
 
-    同一来源同一天重复总结时覆盖写入（后写的生效）。
-    返回写入的文件路径。
+
+@dataclass(frozen=True)
+class DailyWriteResult:
+    """一次每日笔记写入的结果：落盘路径与旧笔记备份文件（首次新建为空）。"""
+
+    path: Path
+    backup: Path | None = None
+
+
+def _prune_backup_dirs(folder_root: Path, keep: int) -> list[Path]:
+    """按目录名保留最近 ``keep`` 份备份，返回被删除的目录列表（兼容时间戳重名后缀）。"""
+    if not folder_root.is_dir():
+        return []
+
+    def sort_key(path: Path) -> tuple[str, int]:
+        matched = re.match(r"^(\d{8}-\d{6})(?:-(\d+))?$", path.name)
+        if matched:
+            return matched.group(1), int(matched.group(2) or 1)
+        return path.name, 0
+
+    stamps = sorted((path for path in folder_root.iterdir() if path.is_dir()), key=sort_key)
+    if keep > 0:
+        old = stamps[:-keep]
+    else:
+        old = stamps
+    for path in old:
+        shutil.rmtree(path, ignore_errors=True)
+    return old
+
+
+def backup_daily_note(
+    path: Path,
+    *,
+    root: Path | None = None,
+    stamp: str | None = None,
+    keep: int = DAILY_BACKUP_KEEP,
+) -> Path | None:
+    """覆盖旧每日笔记前备份到 ``数据根/.backups/daily/<时间戳>/<相对路径>``。
+
+    只备份已存在的文件；返回备份文件的路径，没有旧文件时不创建目录并返回 ``None``。
+    备份失败时清理未完成的备份目录并抛出 ``OSError``。
     """
-    path = note_path(target, source)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(markdown.rstrip() + "\n", encoding="utf-8")
-    return path
+    source = Path(path)
+    if not source.is_file():
+        return None
+    base = data_root(root)
+    folder_root = base / ".backups" / "daily"
+    name = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
+    if (folder_root / name).exists():
+        index = 2
+        while (folder_root / f"{name}-{index}").exists():
+            index += 1
+        name = f"{name}-{index}"
+    folder = folder_root / name
+    try:
+        relative = source.relative_to(base)
+    except ValueError:
+        relative = Path(source.name)
+    target = folder / relative
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        for parent in (folder.parent, folder.parent.parent):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+        raise
+    _prune_backup_dirs(folder_root, keep)
+    return target
+
+
+def save_daily_summary(
+    target: date,
+    source: str,
+    markdown: str,
+    *,
+    root: Path | None = None,
+    stamp: str | None = None,
+    keep: int = DAILY_BACKUP_KEEP,
+) -> DailyWriteResult:
+    """备份已有每日笔记后原子写入新内容，返回路径与备份文件路径。
+
+    新文件直接原子写入且不创建备份目录；已有文件先备份，再用同目录临时文件 +
+    ``os.replace`` 替换，替换失败不会截断原笔记。备份/写入失败分别抛出带前缀的
+    ``OSError``，原文件保持不变。
+    """
+    path = note_path(target, source, root=root)
+    try:
+        backup = backup_daily_note(path, root=root, stamp=stamp, keep=keep)
+    except OSError as exc:
+        raise OSError(f"备份旧每日笔记失败：{path}：{exc}") from exc
+    try:
+        write_text_atomic(path, markdown.rstrip() + "\n")
+    except OSError as exc:
+        raise OSError(f"写入每日笔记失败：{path}：{exc}") from exc
+    return DailyWriteResult(path=path, backup=backup)
+
+
+def write_daily_summary(
+    target: date,
+    source: str,
+    markdown: str,
+    *,
+    root: Path | None = None,
+    stamp: str | None = None,
+    keep: int = DAILY_BACKUP_KEEP,
+) -> Path:
+    """把某来源某天的总结写入每日笔记目录，返回写入路径。
+
+    保持旧签名兼容：内部委托 ``save_daily_summary``，覆盖已有笔记时先备份并原子替换。
+    """
+    return save_daily_summary(
+        target, source, markdown, root=root, stamp=stamp, keep=keep
+    ).path
 
 
 def wiki_summary_path(target: date, *, root: Path | None = None) -> Path:

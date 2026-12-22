@@ -53,6 +53,9 @@ DEFAULT_SKILL = "sift-daily-summary"
 # summarize 当天该来源没有对话记录时的专用退出码：
 # 属于「空」而不是失败，流水线（桌面端队列 / 脚本）据此跳过、继续后面的步骤。
 EMPTY_SOURCE_EXIT_CODE = 3
+# summarize 检测到等待期目标笔记被修改 / 新建 / 删除 / 不可读，暂停写入。
+# 与普通失败区分，桌面端据此不自动重试，避免覆盖用户修改。
+SUMMARY_CONFLICT_EXIT_CODE = 4
 
 
 def package_version() -> str:
@@ -119,7 +122,12 @@ def cmd_hook(args: argparse.Namespace) -> None:
     target = meta_date or today()
     source = (args.source or meta_source or "unknown").strip().lower()
 
-    path = write_daily_summary(target, source, normalize_summary(text))
+    path = ""
+    try:
+        path = write_daily_summary(target, source, normalize_summary(text))
+    except OSError as exc:
+        print(style.error(str(exc), stream=sys.stderr), file=sys.stderr)
+        raise SystemExit(1) from exc
     print(style.ok(f"已写入 {path}", stream=sys.stderr), file=sys.stderr)
 
 
@@ -349,11 +357,18 @@ def cmd_summarize(args: argparse.Namespace) -> None:
             on_progress=lambda elapsed, chars: spinner.tick(elapsed, chars),
             timeout=args.timeout,
             write=not args.no_write,
+            force=args.force,
         )
     except summarize.EmptySourceError as exc:
         spinner.done()
         print(style.dim(f"跳过：{exc}"), file=sys.stderr)
         raise SystemExit(EMPTY_SOURCE_EXIT_CODE) from exc
+    except summarize.SummarizeConflictError as exc:
+        spinner.done()
+        print(style.error(str(exc), stream=sys.stderr), file=sys.stderr)
+        exit_exc = SystemExit(SUMMARY_CONFLICT_EXIT_CODE)
+        exit_exc.log_message = str(exc)  # 供 main._log_failure 留档冲突原因
+        raise exit_exc from exc
     except summarize.SummarizeError as exc:
         spinner.done()
         raise SystemExit(str(exc)) from exc
@@ -362,6 +377,8 @@ def cmd_summarize(args: argparse.Namespace) -> None:
 
     print()
     print(style.ok(f"笔记：{result.path or '（未写盘）'}"))
+    if result.backup is not None:
+        print(style.info(f"备份：{result.backup}"))
     print(style.info(f"耗时：{result.elapsed:.1f} 秒 · 输出 {result.output_chars:,} 字符"))
     if result.counts:
         print(style.info("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items())))
@@ -1409,6 +1426,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--model", help="覆盖模型，如 sonnet / gpt-5.6-sol；缺省用 agent 默认")
     p_sum.add_argument("--timeout", type=float, default=summarize.DEFAULT_TIMEOUT, help="超时秒数，默认 900")
     p_sum.add_argument("--no-write", action="store_true", help="只跑一遍，不写笔记（调试用）")
+    p_sum.add_argument(
+        "--force",
+        action="store_true",
+        help="跳过生成期间的笔记冲突检查，强制覆盖（覆盖前仍会备份旧笔记）",
+    )
     p_sum.set_defaults(func=cmd_summarize)
 
     p_digest = subparsers.add_parser(
@@ -1847,6 +1869,7 @@ def _log_failure(
             message = exit_code
         else:
             code = int(exit_code)
+            message = getattr(exc, "log_message", "")
     else:
         message = f"{type(exc).__name__}: {exc}"
 

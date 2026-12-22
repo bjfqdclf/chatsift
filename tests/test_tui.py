@@ -271,6 +271,56 @@ def test_run_summary_handles_failure(monkeypatch, capsys):
     assert "没成功" in capsys.readouterr().out
 
 
+def test_run_summary_prints_backup_after_note(monkeypatch, tmp_path, capsys):
+    from datetime import date
+
+    from chatsift import summarize
+
+    note = tmp_path / "new.md"
+    backup = tmp_path / ".backups" / "daily" / "20261222-101500" / "new.md"
+    result = summarize.SummaryResult(
+        source="claude",
+        day=date(2026, 12, 1),
+        path=note,
+        materials=summarize.collect.Materials(source="claude", day=date(2026, 12, 1), text="素材"),
+        prompt_chars=100,
+        output_chars=200,
+        elapsed=12.5,
+        counts={"done": 3},
+        backup=backup,
+    )
+    monkeypatch.setattr(summarize, "summarize", lambda *a, **k: result)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+
+    assert tui.run_summary("claude", "2026-12-01") == "ok"
+
+    out = capsys.readouterr().out
+    assert f"笔记：{note}" in out
+    assert f"备份：{backup}" in out
+    assert out.index(f"笔记：{note}") < out.index(f"备份：{backup}")
+
+
+def test_run_summary_conflict_returns_failed_without_opening(monkeypatch, capsys):
+    from chatsift import summarize
+
+    def conflict(*args, **kwargs):
+        raise summarize.SummarizeConflictError(
+            ["Daily/2026-12-01/claude.md（已修改）"]
+        )
+
+    confirm_calls = []
+    monkeypatch.setattr(summarize, "summarize", conflict)
+    monkeypatch.setattr(tui, "confirm", lambda *a, **k: confirm_calls.append(True) or True)
+
+    assert tui.run_summary("claude", "2026-12-01") == "failed"
+
+    out = capsys.readouterr().out
+    assert "没成功" in out
+    assert "Daily/2026-12-01/claude.md（已修改）" in out
+    assert "--force" in out
+    assert confirm_calls == []
+
+
 def test_action_summarize_uses_today(monkeypatch):
     from chatsift.hook import today
 

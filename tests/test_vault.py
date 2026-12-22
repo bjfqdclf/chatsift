@@ -30,6 +30,9 @@ def test_write_daily_summary_overwrites(tmp_path, monkeypatch):
 
     assert first == second
     assert second.read_text(encoding="utf-8") == "# 第二次\n"
+    backups = list(tmp_path.glob(".backups/daily/*/Daily/2026-11-30/claude.md"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "# 第一次\n"
 
 
 def test_note_path_groups_by_day(tmp_path):
@@ -428,6 +431,193 @@ def test_write_compiled_pages_normalizes_and_uses_atomic_write(tmp_path):
     assert paths[0].read_text(encoding="utf-8") == "正文\n"
     assert paths[1].read_text(encoding="utf-8") == "无换行\n"
     assert stat.S_IMODE(paths[1].stat().st_mode) == 0o644
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+# ---------------------------------------------------------------- 每日笔记备份与原子写
+
+
+def test_save_daily_summary_first_write_has_no_backup(tmp_path):
+    import chatsift.vault as vault
+
+    result = vault.save_daily_summary(
+        date(2026, 11, 30), "claude", "# 第一版\n", root=tmp_path
+    )
+
+    assert result.path == tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    assert result.path.read_text(encoding="utf-8") == "# 第一版\n"
+    assert result.backup is None
+    assert not (tmp_path / ".backups").exists()
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_save_daily_summary_backs_up_old_note_before_overwrite(tmp_path):
+    import chatsift.vault as vault
+
+    first = vault.save_daily_summary(
+        date(2026, 11, 30), "claude", "# 第一版\n", root=tmp_path, stamp="20261222-101500"
+    )
+    assert first.backup is None
+
+    second = vault.save_daily_summary(
+        date(2026, 11, 30), "claude", "# 第二版\n", root=tmp_path, stamp="20261222-101501"
+    )
+
+    assert second.path == first.path
+    assert second.path.read_text(encoding="utf-8") == "# 第二版\n"
+    assert second.backup == (
+        tmp_path
+        / ".backups"
+        / "daily"
+        / "20261222-101501"
+        / "Daily"
+        / "2026-11-30"
+        / "claude.md"
+    )
+    assert second.backup.read_text(encoding="utf-8") == "# 第一版\n"
+
+
+def test_save_daily_summary_appends_suffix_for_repeated_timestamp(tmp_path):
+    import chatsift.vault as vault
+
+    day = date(2026, 11, 30)
+    stamp = "20261222-101500"
+    vault.save_daily_summary(day, "claude", "# v1\n", root=tmp_path, stamp=stamp)
+    second = vault.save_daily_summary(day, "claude", "# v2\n", root=tmp_path, stamp=stamp)
+    third = vault.save_daily_summary(day, "claude", "# v3\n", root=tmp_path, stamp=stamp)
+
+    backup_root = tmp_path / ".backups" / "daily"
+    assert second.backup == backup_root / stamp / "Daily" / "2026-11-30" / "claude.md"
+    assert third.backup == backup_root / f"{stamp}-2" / "Daily" / "2026-11-30" / "claude.md"
+    assert second.backup.read_text(encoding="utf-8") == "# v1\n"
+    assert third.backup.read_text(encoding="utf-8") == "# v2\n"
+
+
+def test_save_daily_summary_keeps_latest_20_backups(tmp_path):
+    import chatsift.vault as vault
+
+    day = date(2026, 11, 30)
+    vault.save_daily_summary(day, "claude", "# v0\n", root=tmp_path)
+    for index in range(1, 24):
+        vault.save_daily_summary(
+            day,
+            "claude",
+            f"# v{index}\n",
+            root=tmp_path,
+            stamp=f"20261222-{index:02d}0000",
+        )
+
+    folder_root = tmp_path / ".backups" / "daily"
+    dirs = sorted(folder_root.iterdir())
+    assert len(dirs) == vault.DAILY_BACKUP_KEEP == 20
+    assert dirs[0].name == "20261222-040000"
+    assert dirs[-1].name == "20261222-230000"
+    assert (
+        dirs[-1] / "Daily" / "2026-11-30" / "claude.md"
+    ).read_text(encoding="utf-8") == "# v22\n"
+
+
+def test_save_daily_summary_new_layout_backup_uses_raw_sessions_relative_path(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path))
+    root = tmp_path / "chatsift-knowledge"
+    day = date(2026, 11, 30)
+    vault.save_daily_summary(day, "claude", "# v1\n", stamp="20261222-101500")
+    result = vault.save_daily_summary(day, "claude", "# v2\n", stamp="20261222-101501")
+
+    assert result.path == root / "raw" / "sessions" / "2026-11-30" / "claude.md"
+    assert result.path.read_text(encoding="utf-8") == "# v2\n"
+    assert result.backup == (
+        root
+        / ".backups"
+        / "daily"
+        / "20261222-101501"
+        / "raw"
+        / "sessions"
+        / "2026-11-30"
+        / "claude.md"
+    )
+    assert result.backup.read_text(encoding="utf-8") == "# v1\n"
+
+
+def test_save_daily_summary_backup_failure_keeps_original_and_cleans_folder(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    first = vault.save_daily_summary(
+        date(2026, 11, 30), "claude", "# 原笔记\n", root=tmp_path, stamp="20261222-101500"
+    )
+    first.path.chmod(0o640)
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(vault.shutil, "copy2", fail_copy)
+
+    with pytest.raises(OSError, match="备份旧每日笔记失败") as caught:
+        vault.save_daily_summary(
+            date(2026, 11, 30), "claude", "# 新笔记\n", root=tmp_path, stamp="20261222-101501"
+        )
+
+    assert "磁盘满" in str(caught.value)
+    assert first.path.read_text(encoding="utf-8") == "# 原笔记\n"
+    assert stat.S_IMODE(first.path.stat().st_mode) == 0o640
+    assert not (tmp_path / ".backups" / "daily" / "20261222-101501").exists()
+    assert not (tmp_path / ".backups").exists()
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_save_daily_summary_replace_failure_keeps_original_and_cleans_tmp(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    first = vault.save_daily_summary(
+        date(2026, 11, 30), "claude", "# 原笔记\n", root=tmp_path, stamp="20261222-101500"
+    )
+    first.path.chmod(0o640)
+    before_mtime = first.path.stat().st_mtime_ns
+
+    def fail_replace(src, dst):
+        raise OSError("模拟替换失败")
+
+    monkeypatch.setattr(vault.os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="写入每日笔记失败") as caught:
+        vault.save_daily_summary(
+            date(2026, 11, 30), "claude", "# 新笔记\n", root=tmp_path, stamp="20261222-101501"
+        )
+
+    assert "模拟替换失败" in str(caught.value)
+    assert first.path.read_text(encoding="utf-8") == "# 原笔记\n"
+    assert stat.S_IMODE(first.path.stat().st_mode) == 0o640
+    assert first.path.stat().st_mtime_ns == before_mtime
+    backup = (
+        tmp_path
+        / ".backups"
+        / "daily"
+        / "20261222-101501"
+        / "Daily"
+        / "2026-11-30"
+        / "claude.md"
+    )
+    assert backup.read_text(encoding="utf-8") == "# 原笔记\n"
     assert not [
         path
         for path in tmp_path.rglob("*")
