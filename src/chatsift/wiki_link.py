@@ -20,8 +20,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -72,6 +75,7 @@ class LinkResult:
     skipped: list[str] = field(default_factory=list)
     dry_run: bool = False
     remove: bool = False
+    conflicts: list[str] = field(default_factory=list)
 
 
 def _tag_map(tags: tuple[str, ...]) -> dict[str, str]:
@@ -93,7 +97,9 @@ def _explicit_links(pages: list[Page], index: WikiIndex) -> dict[str, set[str]]:
     return outgoing
 
 
-def build_relations(index: WikiIndex | None = None) -> dict[str, list[Relation]]:
+def build_relations(
+    index: WikiIndex | None = None, *, pages: list[Page] | None = None
+) -> dict[str, list[Relation]]:
     """算出每页的相关页面，按分数从高到低，最多 ``MAX_RELATED`` 条。
 
     只比较「可能产生关系」的页面（有双链、共享标签或同来源）：其它页面的分数
@@ -101,7 +107,8 @@ def build_relations(index: WikiIndex | None = None) -> dict[str, list[Relation]]
     「每页的候选数²」量级。
     """
     idx = index if index is not None else WikiIndex()
-    pages = idx.pages()
+    if pages is None:
+        pages = idx.pages()
     outgoing = _explicit_links(pages, idx)
     incoming: dict[str, set[str]] = defaultdict(set)
     for source, targets in outgoing.items():
@@ -239,6 +246,28 @@ def _prune_backups(root: Path, keep: int = MAX_BACKUPS) -> None:
         shutil.rmtree(old, ignore_errors=True)
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """同目录临时文件写完后原子替换，沿用原文件权限位并在失败时清理临时文件。"""
+    fd, staging_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    staging = Path(staging_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mask = os.umask(0)
+            os.umask(mask)
+            mode = 0o666 & ~mask
+        os.chmod(staging, mode)
+        os.replace(staging, path)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -252,13 +281,14 @@ def refresh(
 ) -> LinkResult:
     """刷新全部页面的相关页面块。"""
     index = WikiIndex(root)
+    pages = index.pages()
     base = index.root
-    relations = build_relations(index)
+    relations = build_relations(index, pages=pages)
 
-    changes: list[tuple[str, str]] = []
+    changes: list[tuple[str, str, str]] = []
     unchanged = 0
     skipped: list[str] = []
-    for page in index.pages():
+    for page in pages:
         new_text, status = apply_relations(
             page.text, relations.get(page.relative, []), remove=remove
         )
@@ -268,10 +298,10 @@ def refresh(
         if status == "unchanged":
             unchanged += 1
             continue
-        changes.append((page.relative, new_text))
+        changes.append((page.relative, page.text, new_text))
 
     result = LinkResult(
-        changed=[relative for relative, _ in changes],
+        changed=[relative for relative, _, _ in changes],
         unchanged=unchanged,
         skipped=skipped,
         dry_run=dry_run,
@@ -280,15 +310,51 @@ def refresh(
     if not changes or dry_run:
         return result
 
+    conflicts: list[str] = []
+    final_changes: list[tuple[str, str]] = []
+    for relative, baseline, new_text in changes:
+        path = base / relative
+        try:
+            latest = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            conflicts.append(f"{relative}（已删除）")
+            continue
+        except (OSError, UnicodeDecodeError):
+            conflicts.append(f"{relative}（读取失败）")
+            continue
+
+        if latest != baseline:
+            new_text, status = apply_relations(
+                latest, relations.get(relative, []), remove=remove
+            )
+            if status == "manual":
+                skipped.append(relative)
+                continue
+            if status == "unchanged":
+                unchanged += 1
+                continue
+        final_changes.append((relative, new_text))
+
+    result = LinkResult(
+        changed=[relative for relative, _ in final_changes],
+        unchanged=unchanged,
+        skipped=skipped,
+        dry_run=dry_run,
+        remove=remove,
+        conflicts=conflicts,
+    )
+    if not final_changes:
+        return result
+
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    _backup(base, [relative for relative, _ in changes], stamp)
-    for relative, new_text in changes:
-        (base / relative).write_text(new_text, encoding="utf-8")
+    _backup(base, [relative for relative, _ in final_changes], stamp)
+    for relative, new_text in final_changes:
+        _atomic_write(base / relative, new_text)
     _prune_backups(base)
 
     action = "移除" if remove else "更新"
     append_compiled_log(
-        f"- {datetime.now():%Y-%m-%d %H:%M} · link · {action} {len(changes)} 页的相关页面",
+        f"- {datetime.now():%Y-%m-%d %H:%M} · link · {action} {len(final_changes)} 页的相关页面",
         root=base.parent,
     )
     return result

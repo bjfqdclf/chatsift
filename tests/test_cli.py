@@ -648,3 +648,49 @@ def test_wiki_serve_explicit_port_wins(monkeypatch):
     args.func(args)
 
     assert seen["port"] == 9222
+
+
+def test_wiki_link_json_includes_conflicts(monkeypatch, capsys):
+    from chatsift import cli, wiki_link
+
+    result = wiki_link.LinkResult(
+        changed=["concepts/new.md"],
+        unchanged=2,
+        skipped=["concepts/manual.md"],
+        conflicts=["concepts/gone.md（已删除）"],
+    )
+    monkeypatch.setattr(cli.wiki_link, "refresh", lambda **kwargs: result)
+
+    args = cli.build_parser().parse_args(["wiki", "link", "--json"])
+    args.func(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "changed": ["concepts/new.md"],
+        "unchanged": 2,
+        "skipped": ["concepts/manual.md"],
+        "dry_run": False,
+        "remove": False,
+        "conflicts": ["concepts/gone.md（已删除）"],
+    }
+
+
+def test_wiki_link_text_warns_on_conflicts(monkeypatch, capsys):
+    from chatsift import cli, wiki_link
+
+    result = wiki_link.LinkResult(
+        changed=["concepts/new.md"],
+        unchanged=2,
+        skipped=["concepts/manual.md"],
+        conflicts=["concepts/gone.md（已删除）", "skills/locked.md（读取失败）"],
+    )
+    monkeypatch.setattr(cli.wiki_link, "refresh", lambda **kwargs: result)
+
+    args = cli.build_parser().parse_args(["wiki", "link"])
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "更新 1 页的相关页面" in out
+    assert "冲突：2 页" in out
+    assert "concepts/gone.md（已删除）" in out
+    assert "skills/locked.md（读取失败）" in out

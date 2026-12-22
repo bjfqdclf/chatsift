@@ -157,6 +157,7 @@ def cmd_wiki_link(args: argparse.Namespace) -> None:
                     "skipped": result.skipped,
                     "dry_run": result.dry_run,
                     "remove": result.remove,
+                    "conflicts": result.conflicts,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -180,6 +181,10 @@ def cmd_wiki_link(args: argparse.Namespace) -> None:
         print(style.warn(f"跳过：{len(result.skipped)} 页有手工「相关页面」小节"))
         for relative in result.skipped:
             print(style.dim(f"  {relative}"))
+    if result.conflicts:
+        print(style.warn(f"冲突：{len(result.conflicts)} 页在写入前已删除或无法读取，未写盘"))
+        for conflict in result.conflicts:
+            print(style.dim(f"  {conflict}"))
 
 
 def cmd_wiki_map(args: argparse.Namespace) -> None:

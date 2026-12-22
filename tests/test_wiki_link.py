@@ -1,5 +1,12 @@
 """wiki_link 测试：关系打分、标记块幂等、备份与卸载。"""
 
+import os
+import stat
+from datetime import datetime, timedelta
+
+import pytest
+
+from chatsift import wiki_link
 from chatsift.wiki_index import Page, WikiIndex
 from chatsift.wiki_link import (
     BLOCK_END,
@@ -213,3 +220,293 @@ def test_generated_links_are_visible_to_index(tmp_path):
     links = WikiIndex(root).links("a-page")
     assert links is not None
     assert {page.relative for page in links.out} >= {"skills/b-page.md"}
+
+
+def _after_relations(monkeypatch, action):
+    original = wiki_link.build_relations
+
+    def wrapped(index=None, **kwargs):
+        relations = original(index, **kwargs)
+        action(relations)
+        return relations
+
+    monkeypatch.setattr(wiki_link, "build_relations", wrapped)
+
+
+def _backup_copies(root, filename):
+    folder = root / ".backups"
+    if not folder.is_dir():
+        return []
+    return [path for path in folder.rglob(filename) if path.is_file()]
+
+
+def _temp_files(root):
+    return [
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_refresh_reapplies_block_on_latest_concurrent_body_edit(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+    original = target.read_text(encoding="utf-8")
+    appended = "用户并发追加的正文。\n"
+    expected_backup = original + "\n" + appended
+
+    def append_body(relations):
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write("\n" + appended)
+
+    _after_relations(monkeypatch, append_body)
+    result = refresh(root)
+
+    text = target.read_text(encoding="utf-8")
+    assert appended in text
+    assert "[[skills/b-page|B 页]]" in text
+    assert text.rstrip().endswith(BLOCK_END)
+    assert text.index(appended) < text.index(RELATED_HEADING)
+    assert "concepts/a-page.md" in result.changed
+    assert result.conflicts == []
+    copies = _backup_copies(root, "a-page.md")
+    assert [path.read_text(encoding="utf-8") for path in copies] == [expected_backup]
+
+
+def test_refresh_skips_page_that_gains_manual_section(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+    manual = target.read_text(encoding="utf-8") + "\n## 相关页面\n\n- 手工写的\n"
+
+    def add_manual(relations):
+        target.write_text(manual, encoding="utf-8")
+
+    _after_relations(monkeypatch, add_manual)
+    result = refresh(root)
+
+    assert target.read_text(encoding="utf-8") == manual
+    assert "concepts/a-page.md" in result.skipped
+    assert "concepts/a-page.md" not in result.changed
+    assert "skills/b-page.md" in result.changed
+    assert result.conflicts == []
+    assert _backup_copies(root, "a-page.md") == []
+
+
+def test_refresh_records_deleted_page_and_continues(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+
+    _after_relations(monkeypatch, lambda relations: target.unlink())
+    result = refresh(root)
+
+    assert not target.exists()
+    assert "concepts/a-page.md（已删除）" in result.conflicts
+    assert "concepts/a-page.md" not in result.changed
+    assert "skills/b-page.md" in result.changed
+    assert _backup_copies(root, "a-page.md") == []
+    assert _temp_files(root) == []
+
+
+def test_refresh_records_unreadable_page_and_continues(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+
+    def replace_with_directory(relations):
+        target.unlink()
+        target.mkdir()
+
+    _after_relations(monkeypatch, replace_with_directory)
+    result = refresh(root)
+
+    assert target.is_dir()
+    assert "concepts/a-page.md（读取失败）" in result.conflicts
+    assert "concepts/a-page.md" not in result.changed
+    assert "skills/b-page.md" in result.changed
+    assert _backup_copies(root, "a-page.md") == []
+    assert _temp_files(root) == []
+
+
+def test_refresh_marks_unchanged_when_page_already_has_same_block(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+    dry = refresh(root, dry_run=True)
+    state = {}
+
+    def add_expected_block(relations):
+        expected, _ = apply_relations(
+            target.read_text(encoding="utf-8"),
+            relations["concepts/a-page.md"],
+        )
+        state["expected"] = expected
+        target.write_text(expected, encoding="utf-8")
+
+    _after_relations(monkeypatch, add_expected_block)
+    result = refresh(root)
+
+    assert target.read_text(encoding="utf-8") == state["expected"]
+    assert "concepts/a-page.md" not in result.changed
+    assert result.unchanged == dry.unchanged + 1
+    assert result.conflicts == []
+    assert _backup_copies(root, "a-page.md") == []
+
+
+def test_refresh_marks_unchanged_when_page_already_stripped_for_remove(
+    tmp_path, monkeypatch
+):
+    root = _build(tmp_path)
+    refresh(root)
+    target = root / "concepts" / "a-page.md"
+    stripped, status = apply_relations(
+        target.read_text(encoding="utf-8"), [], remove=True
+    )
+    assert status == "updated"
+    (root / ".backups").rename(tmp_path / "old-backups")
+    log_path = root / "log.md"
+    before_log = log_path.read_text(encoding="utf-8")
+    dry = refresh(root, dry_run=True, remove=True)
+
+    def strip_block(relations):
+        target.write_text(stripped, encoding="utf-8")
+
+    _after_relations(monkeypatch, strip_block)
+    result = refresh(root, remove=True)
+
+    assert target.read_text(encoding="utf-8") == stripped
+    assert "concepts/a-page.md" not in result.changed
+    assert result.unchanged == dry.unchanged + 1
+    assert result.conflicts == []
+    assert _backup_copies(root, "a-page.md") == []
+    new_lines = log_path.read_text(encoding="utf-8")[len(before_log):].strip().splitlines()
+    assert new_lines
+    assert f"移除 {len(result.changed)} 页" in new_lines[-1]
+
+
+def test_refresh_all_conflicts_creates_no_backup_or_log(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+
+    def delete_all_pages(relations):
+        for folder in ("concepts", "skills"):
+            for path in (root / folder).glob("*.md"):
+                path.unlink()
+
+    _after_relations(monkeypatch, delete_all_pages)
+    result = refresh(root)
+
+    assert result.changed == []
+    assert result.conflicts
+    assert all(conflict.endswith("（已删除）") for conflict in result.conflicts)
+    assert not (root / ".backups").exists()
+    assert not (root / "log.md").exists()
+
+
+def test_refresh_all_skips_creates_no_backup_or_log(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    manual = "\n## 相关页面\n\n- 手工写的\n"
+
+    def add_manual_to_all(relations):
+        for folder in ("concepts", "skills"):
+            for path in (root / folder).glob("*.md"):
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write(manual)
+
+    _after_relations(monkeypatch, add_manual_to_all)
+    result = refresh(root)
+
+    assert result.changed == []
+    assert result.skipped
+    assert not (root / ".backups").exists()
+    assert not (root / "log.md").exists()
+
+
+def test_refresh_keeps_latest_20_backups(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    tick = iter(range(1, 1000))
+
+    class FakeDatetime:
+        @classmethod
+        def now(cls):
+            return datetime(2026, 12, 1) + timedelta(seconds=next(tick))
+
+    monkeypatch.setattr(wiki_link, "datetime", FakeDatetime)
+    for index in range(22):
+        refresh(root, remove=index % 2 == 1)
+
+    stamps = sorted(
+        path for path in (root / ".backups").iterdir() if path.is_dir()
+    )
+    assert len(stamps) == 20
+
+
+def test_refresh_atomic_write_failure_keeps_old_content_and_cleans_temp(
+    tmp_path, monkeypatch
+):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+    before = target.read_text(encoding="utf-8")
+
+    def fail_replace(source, destination):
+        raise OSError("模拟替换失败")
+
+    monkeypatch.setattr(wiki_link.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="模拟替换失败"):
+        refresh(root)
+
+    assert target.read_text(encoding="utf-8") == before
+    assert _temp_files(root) == []
+    assert not (root / "log.md").exists()
+
+
+def test_refresh_atomic_staging_write_failure_cleans_temp(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+    before = target.read_text(encoding="utf-8")
+    real_fdopen = os.fdopen
+
+    class FailingHandle:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+            return False
+
+        def write(self, text):
+            raise OSError("模拟写入失败")
+
+    def failing_fdopen(fd, *args, **kwargs):
+        return FailingHandle(real_fdopen(fd, *args, **kwargs))
+
+    monkeypatch.setattr(wiki_link.os, "fdopen", failing_fdopen)
+    with pytest.raises(OSError, match="模拟写入失败"):
+        refresh(root)
+
+    assert target.read_text(encoding="utf-8") == before
+    assert _temp_files(root) == []
+    assert not (root / "log.md").exists()
+
+
+def test_refresh_atomic_write_preserves_mode(tmp_path):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+    target.chmod(0o640)
+
+    refresh(root)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert _temp_files(root) == []
+
+
+def test_refresh_dry_run_skips_conflict_recheck(tmp_path, monkeypatch):
+    root = _build(tmp_path)
+    target = root / "concepts" / "a-page.md"
+
+    _after_relations(monkeypatch, lambda relations: target.unlink())
+    result = refresh(root, dry_run=True)
+
+    assert "concepts/a-page.md" in result.changed
+    assert result.conflicts == []
+    assert not target.exists()
+    assert not (root / ".backups").exists()
