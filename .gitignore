@@ -17,6 +17,10 @@ github-token
 # 文档：只留本地，不入库、不推送
 docs/
 
+# AI 协作约定：只留本地，不入库、不推送
+AGENTS.md
+**/AGENTS.md
+
 # 系统与工具产物
 .DS_Store
 .idea/
