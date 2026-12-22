@@ -295,6 +295,11 @@ def schedule_state_path() -> Path:
     return user_config_path().parent / "schedule-state.json"
 
 
+def schedule_last_run_path() -> Path:
+    """最近一次定时任务执行摘要（只保留最新一份，权限 0600）。"""
+    return user_config_path().parent / "schedule-last-run.json"
+
+
 def schedule_lock_path() -> Path:
     """定时任务执行锁，避免系统触发与心跳同时跑同一批日期。"""
     return user_config_path().parent / "schedule-state.lock"

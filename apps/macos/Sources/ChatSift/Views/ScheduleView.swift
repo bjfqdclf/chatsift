@@ -141,8 +141,92 @@ struct ScheduleView: View {
             if model.scheduleState.isActive, let next = model.scheduleState.nextRun {
                 nextRunStrip(next: next)
             }
+
+            if let last = model.scheduleState.lastRun {
+                lastRunStrip(last)
+            }
         }
         .cardSurface()
+    }
+
+    private func lastRunStrip(_ last: ScheduleLastRun) -> some View {
+        let code = last.exit_code
+        let failed = code != nil && code != 0
+        let color: Color = code == nil ? DS.StatusColor.idle : (failed ? DS.StatusColor.fail : DS.StatusColor.ok)
+        let when = formatRecordTime(last.started_at ?? last.finished_at)
+        let target = last.date ?? "—"
+        let errors = (last.errors ?? []).filter { !$0.isEmpty }
+        let conflicts = (last.conflicts ?? []).filter { !$0.isEmpty }
+        let statusText: String = {
+            guard let code else { return "结果未知" }
+            return code == 0 ? "成功" : "失败（退出码 \(code)）"
+        }()
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.sm) {
+                StatusDot(color: color, size: 6.5)
+                Text("最近一次执行")
+                    .font(DS.Typo.rowTitle)
+                Text(statusText)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(code == nil ? Color.secondary : color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (code == nil ? Color.secondary : color).opacity(0.12),
+                        in: Capsule()
+                    )
+                Text("\(when) · \(lastRunTrigger(last)) · 目标 \(target)")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Spacer(minLength: DS.Space.sm)
+                if failed, let day = last.date, !day.isEmpty {
+                    Button {
+                        model.runScheduleRetry(day)
+                    } label: {
+                        Label("重新运行", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(unavailable)
+                    .help("重跑 \(day) 的完整流程")
+                }
+            }
+            if failed {
+                if let first = errors.first {
+                    Text("错误：\(first)")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(color)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !conflicts.isEmpty {
+                    Text("冲突：\(conflicts.prefix(3).joined(separator: "；"))")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(color)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.horizontal, DS.Space.md)
+        .padding(.vertical, DS.Space.sm + 2)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(color.opacity(failed ? 0.06 : 0.03))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(color.opacity(failed ? 0.20 : 0.10))
+        }
+    }
+
+    private func lastRunTrigger(_ last: ScheduleLastRun) -> String {
+        if let label = last.trigger_label, !label.isEmpty { return label }
+        if let trigger = last.trigger, !trigger.isEmpty {
+            return attemptTriggerLabel(trigger)
+        }
+        return "执行"
     }
 
     private func nextRunStrip(next: String) -> some View {
@@ -417,6 +501,7 @@ struct ScheduleView: View {
         case "catchup": return "自动补跑"
         case "retry": return "自动重试"
         case "manual": return "手动重跑"
+        case "now": return "立即运行"
         default: return trigger ?? "执行"
         }
     }

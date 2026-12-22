@@ -87,6 +87,66 @@ struct ScheduleConfigTests {
         #expect(ScheduleCLI.retryArguments(target: "2026-12-19") == ["schedule", "retry", "2026-12-19"])
     }
 
+    @Test func parseStatusReadsLastRunSummary() throws {
+        let json = """
+        {
+          "configured": true,
+          "enabled": true,
+          "installed": true,
+          "last_run_path": "/tmp/schedule-last-run.json",
+          "last_run": {
+            "version": 1,
+            "started_at": "2026-12-22T10:36:00+08:00",
+            "finished_at": "2026-12-22T10:37:00+08:00",
+            "date": "2026-12-21",
+            "target": "today",
+            "trigger": "now",
+            "trigger_label": "立即运行",
+            "exit_code": 1,
+            "sources": {"claude": "failed", "codex": "ok"},
+            "digest_status": "failed",
+            "compile_status": "skipped",
+            "errors": ["claude: 模型不可用"],
+            "conflicts": ["compile: concepts/a.md（已修改）"]
+          }
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        #expect(state.lastRunPath == "/tmp/schedule-last-run.json")
+        let last = try #require(state.lastRun)
+        #expect(last.version == 1)
+        #expect(last.started_at == "2026-12-22T10:36:00+08:00")
+        #expect(last.finished_at == "2026-12-22T10:37:00+08:00")
+        #expect(last.date == "2026-12-21")
+        #expect(last.target == "today")
+        #expect(last.trigger == "now")
+        #expect(last.trigger_label == "立即运行")
+        #expect(last.exit_code == 1)
+        #expect(last.sources == ["claude": "failed", "codex": "ok"])
+        #expect(last.digest_status == "failed")
+        #expect(last.compile_status == "skipped")
+        #expect(last.errors == ["claude: 模型不可用"])
+        #expect(last.conflicts == ["compile: concepts/a.md（已修改）"])
+    }
+
+    @Test func parseStatusSupportsMissingAndPartialLastRun() throws {
+        let legacy = try #require(ScheduleCLI.parseStatus(Data(#"{"configured": true, "enabled": true}"#.utf8)))
+        #expect(legacy.lastRun == nil)
+        #expect(legacy.lastRunPath == nil)
+
+        let nullSummary = try #require(ScheduleCLI.parseStatus(Data(#"{"configured": true, "last_run": null, "last_run_path": "/tmp/last.json"}"#.utf8)))
+        #expect(nullSummary.lastRun == nil)
+        #expect(nullSummary.lastRunPath == "/tmp/last.json")
+
+        let partial = try #require(ScheduleCLI.parseStatus(Data(#"{"configured": true, "last_run": {"date": "2026-12-22", "exit_code": 0, "unknown": "ignored"}}"#.utf8)))
+        let last = try #require(partial.lastRun)
+        #expect(last.date == "2026-12-22")
+        #expect(last.exit_code == 0)
+        #expect(last.trigger_label == nil)
+        #expect(last.errors == nil)
+        #expect(last.conflicts == nil)
+    }
+
     @Test func parseStatusHandlesUnconfiguredAndInvalidJSON() throws {
         let state = try #require(ScheduleCLI.parseStatus(Data(#"{"configured": false, "platform": "launchd"}"#.utf8)))
         #expect(!state.configured)

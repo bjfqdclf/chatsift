@@ -38,6 +38,7 @@ from chatsift import compile as wiki_compile, digest, summarize
 from chatsift.config import (
     _backup_config,
     schedule_config_path,
+    schedule_last_run_path,
     schedule_lock_path,
     schedule_log_path,
     schedule_state_path,
@@ -75,11 +76,16 @@ HEARTBEAT_MINUTES = 15
 HEARTBEAT_SECONDS = HEARTBEAT_MINUTES * 60
 ATTEMPT_HISTORY_MAX = 5
 STATE_VERSION = 1
+LAST_RUN_VERSION = 1
+LAST_RUN_ERRORS_MAX = 20
+LAST_RUN_ERROR_CHARS = 2000
+LAST_RUN_CONFLICTS_MAX = 50
 
 TRIGGER_SCHEDULED = "scheduled"
 TRIGGER_CATCHUP = "catchup"
 TRIGGER_RETRY = "retry"
 TRIGGER_MANUAL = "manual"
+TRIGGER_NOW = "now"
 _AUTO_TRIGGERS = (TRIGGER_SCHEDULED, TRIGGER_CATCHUP, TRIGGER_RETRY)
 
 TRIGGER_LABELS = {
@@ -87,6 +93,7 @@ TRIGGER_LABELS = {
     TRIGGER_CATCHUP: "自动补跑",
     TRIGGER_RETRY: "自动重试",
     TRIGGER_MANUAL: "手动重跑",
+    TRIGGER_NOW: "立即运行",
 }
 
 DISPLAY_STATE_LABELS = {
@@ -389,6 +396,174 @@ def save_state(state: dict, path: Path | None = None) -> Path:
             pass
         raise
     return target
+
+
+def _last_run_path(path: Path | None = None) -> Path:
+    return Path(path) if path is not None else schedule_last_run_path()
+
+
+def _limit_last_run_errors(errors: Iterable[object]) -> list[str]:
+    limited: list[str] = []
+    for raw in errors:
+        if len(limited) >= LAST_RUN_ERRORS_MAX:
+            break
+        text = "" if raw is None else str(raw)
+        limited.append(text[:LAST_RUN_ERROR_CHARS])
+    return limited
+
+
+def _limit_last_run_conflicts(conflicts: Iterable[object]) -> list[str]:
+    limited: list[str] = []
+    for raw in conflicts:
+        if len(limited) >= LAST_RUN_CONFLICTS_MAX:
+            break
+        limited.append("" if raw is None else str(raw))
+    return limited
+
+
+def build_last_run(
+    result: RunResult, *, started_at: datetime, finished_at: datetime
+) -> dict:
+    """把一次执行结果组装成固定结构的最近执行摘要。"""
+    trigger = result.trigger or TRIGGER_NOW
+    return {
+        "version": LAST_RUN_VERSION,
+        "started_at": _iso(started_at),
+        "finished_at": _iso(finished_at),
+        "date": result.day.isoformat(),
+        "target": result.target,
+        "trigger": trigger,
+        "trigger_label": TRIGGER_LABELS.get(trigger, trigger),
+        "exit_code": int(result.exit_code),
+        "sources": {str(key): str(value) for key, value in result.sources.items()},
+        "digest_status": str(result.digest_status),
+        "compile_status": str(result.compile_status),
+        "errors": _limit_last_run_errors(result.errors),
+        "conflicts": _limit_last_run_conflicts(result.conflicts),
+    }
+
+
+def save_last_run(payload: dict, path: Path | None = None) -> Path:
+    """原子写入最近一次执行摘要（同目录临时文件 + ``os.replace``，权限 0600）。"""
+    target = _last_run_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, staging = tempfile.mkstemp(
+        dir=target.parent, prefix=".schedule-last-run.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        try:
+            os.chmod(staging, 0o600)
+        except OSError:
+            pass
+        os.replace(staging, target)
+    except BaseException:
+        try:
+            os.unlink(staging)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _normalize_last_run(data: dict) -> dict | None:
+    known = {
+        "version",
+        "started_at",
+        "finished_at",
+        "date",
+        "target",
+        "trigger",
+        "trigger_label",
+        "exit_code",
+        "sources",
+        "digest_status",
+        "compile_status",
+        "errors",
+        "conflicts",
+    }
+    if not any(key in data for key in known):
+        return None
+
+    def text_value(key: str) -> str:
+        value = data.get(key)
+        return value if isinstance(value, str) else ""
+
+    version = data.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        version = LAST_RUN_VERSION
+    exit_code = data.get("exit_code")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        exit_code = None
+    raw_sources = data.get("sources")
+    sources: dict[str, str] = {}
+    if isinstance(raw_sources, dict):
+        for key, value in raw_sources.items():
+            if isinstance(key, str) and isinstance(value, str):
+                sources[key] = value
+    raw_errors = data.get("errors")
+    errors = (
+        _limit_last_run_errors(item for item in raw_errors if isinstance(item, str))
+        if isinstance(raw_errors, list)
+        else []
+    )
+    raw_conflicts = data.get("conflicts")
+    conflicts = (
+        _limit_last_run_conflicts(
+            item for item in raw_conflicts if isinstance(item, str)
+        )
+        if isinstance(raw_conflicts, list)
+        else []
+    )
+    return {
+        "version": version,
+        "started_at": text_value("started_at"),
+        "finished_at": text_value("finished_at"),
+        "date": text_value("date"),
+        "target": text_value("target"),
+        "trigger": text_value("trigger"),
+        "trigger_label": text_value("trigger_label"),
+        "exit_code": exit_code,
+        "sources": sources,
+        "digest_status": text_value("digest_status"),
+        "compile_status": text_value("compile_status"),
+        "errors": errors,
+        "conflicts": conflicts,
+    }
+
+
+def load_last_run(path: Path | None = None) -> dict | None:
+    """读取最近执行摘要；文件不存在、损坏或顶层不是对象时返回 ``None``。"""
+    target = _last_run_path(path)
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _normalize_last_run(data)
+
+
+def _record_last_run(
+    result: RunResult,
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+    emit: Callable[[str], None],
+) -> None:
+    """写摘要失败只警告，不影响本次执行结果与退出码。"""
+    try:
+        payload = build_last_run(result, started_at=started_at, finished_at=finished_at)
+        save_last_run(payload)
+    except Exception as exc:  # noqa: BLE001 - 摘要故障不能改变任务结果
+        try:
+            emit(f"最近执行摘要写入失败：{exc}")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def schedule_fingerprint(schedule: Schedule) -> str:
@@ -945,6 +1120,8 @@ def status_payload(now: datetime | None = None) -> dict:
         "log_path": str(schedule_log_path()),
         "config_path": str(schedule_config_path()),
         "state_path": str(schedule_state_path()),
+        "last_run_path": str(schedule_last_run_path()),
+        "last_run": load_last_run(),
         "timezone": TZ_NAME,
         "records": history_records(now=now),
     }
@@ -1015,6 +1192,8 @@ class RunResult:
     planned: list[list[str]] = field(default_factory=list)
     exit_code: int = 0
     dry_run: bool = False
+    trigger: str = ""
+    conflicts: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1261,6 +1440,7 @@ def _safe_run(
             errors=[detail],
             exit_code=1,
             dry_run=dry_run,
+            trigger=trigger,
         )
 
 
@@ -1535,16 +1715,59 @@ def run_scheduled(
 
     ``day`` 显式给定时忽略 ``now`` / ``target`` 规则（调试或手动补跑用）。
     单个来源为空或失败不会中断其他来源；汇总或编译失败则以非零退出码结束。
+    每次非 dry-run 结束（含未预期异常）都会尽力写一份最近执行摘要。
     """
     out = emit or print
-    target = day if day is not None else resolve_target(schedule.target, now)
-    moment = _shanghai(now)
+    effective_trigger = trigger or TRIGGER_NOW
+    started_at = _shanghai(now)
     result = RunResult(
-        day=target,
+        day=day if day is not None else started_at.date(),
         target=schedule.target,
-        planned=plan_commands(schedule, target),
         dry_run=dry_run,
+        trigger=effective_trigger,
     )
+    try:
+        target = day if day is not None else resolve_target(schedule.target, started_at)
+        result.day = target
+        result.planned = plan_commands(schedule, target)
+        return _run_scheduled_impl(
+            schedule,
+            result=result,
+            now=now,
+            dry_run=dry_run,
+            emit=out,
+            trigger=effective_trigger,
+            slot_at=slot_at,
+        )
+    except Exception as exc:  # noqa: BLE001 - 失败也要留摘要后原样抛出
+        detail = f"{type(exc).__name__}: {_error_text(exc)}"
+        result.exit_code = 1
+        result.errors.append(detail)
+        raise
+    finally:
+        if not dry_run:
+            _record_last_run(
+                result,
+                started_at=started_at,
+                finished_at=_shanghai(),
+                emit=out,
+            )
+
+
+def _run_scheduled_impl(
+    schedule: Schedule,
+    *,
+    result: RunResult,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    emit: Callable[[str], None] | None = None,
+    trigger: str = "",
+    slot_at: datetime | None = None,
+) -> RunResult:
+    """执行主体：日志与各分支返回；异常交给 ``run_scheduled`` 记录摘要后重抛。"""
+    out = emit or print
+    target = result.day
+    moment = _shanghai(now)
     if trigger in (TRIGGER_CATCHUP, TRIGGER_RETRY, TRIGGER_MANUAL):
         label = {TRIGGER_CATCHUP: "补跑", TRIGGER_RETRY: "自动重试", TRIGGER_MANUAL: "手动重跑"}[trigger]
         if slot_at is not None:
@@ -1616,6 +1839,8 @@ def run_scheduled(
         digest_result = digest.digest(target, on_stage=lambda message: out(f"  {message}"))
     except (digest.DigestError, SystemExit) as exc:
         result.digest_status = "failed"
+        if isinstance(exc, digest.DigestConflictError):
+            result.conflicts.extend(f"digest: {item}" for item in exc.conflicts)
         detail = _error_text(exc)
         result.errors.append(f"digest: {detail}")
         out(f"  失败：{detail}")
@@ -1644,6 +1869,8 @@ def run_scheduled(
         )
     except (wiki_compile.CompileError, SystemExit) as exc:
         result.compile_status = "failed"
+        if isinstance(exc, wiki_compile.CompileConflictError):
+            result.conflicts.extend(f"compile: {item}" for item in exc.conflicts)
         detail = _error_text(exc)
         result.errors.append(f"compile: {detail}")
         out(f"  失败：{detail}")

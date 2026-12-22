@@ -543,6 +543,54 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def _last_run_time(raw) -> str:
+    if not isinstance(raw, str) or not raw:
+        return "—"
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return raw
+    return f"{moment:%Y-%m-%d %H:%M}"
+
+
+def _print_last_run(last_run) -> None:
+    if not isinstance(last_run, dict):
+        print(style.dim("最近一次执行：暂无最近执行摘要"))
+        return
+    exit_code = last_run.get("exit_code")
+    code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+    failed = code is not None and code != 0
+    when = _last_run_time(last_run.get("started_at") or last_run.get("finished_at"))
+    trigger = last_run.get("trigger_label") or schedule_mod.TRIGGER_LABELS.get(
+        last_run.get("trigger") or "", last_run.get("trigger") or ""
+    )
+    date_text = last_run.get("date") or ""
+    parts: list[str] = []
+    if when != "—":
+        parts.append(when)
+    if code is not None:
+        parts.append(f"失败（退出码 {code}）" if code else "成功")
+    if trigger:
+        parts.append(str(trigger))
+    if date_text:
+        parts.append(f"目标 {date_text}")
+    line = "最近一次执行：" + (" · ".join(parts) if parts else "暂无详情")
+    if failed:
+        print(style.warn(line))
+        errors = last_run.get("errors") or []
+        conflicts = last_run.get("conflicts") or []
+        if errors:
+            print(style.dim(f"    错误：{errors[0]}"))
+        if conflicts:
+            print(style.dim(f"    冲突：{'；'.join(conflicts[:3])}"))
+        if date_text:
+            print(style.dim(f"    重跑：sift schedule retry {date_text}"))
+    elif code == 0:
+        print(style.ok(line))
+    else:
+        print(style.info(line))
+
+
 def _print_schedule_status(info: dict) -> None:
     """把 schedule.status_payload() 打印成中文说明（show / set 共用）。"""
     if info.get("error"):
@@ -554,6 +602,7 @@ def _print_schedule_status(info: dict) -> None:
         print(style.dim("总结昨天：sift schedule set --time 00:30 --target yesterday"))
         if info.get("installed"):
             print(style.warn("系统调度里还残留着定时任务条目，运行 sift schedule remove 清理。"))
+        _print_last_run(info.get("last_run"))
         return
 
     enabled = bool(info.get("enabled"))
@@ -581,6 +630,7 @@ def _print_schedule_status(info: dict) -> None:
             print(style.info(line))
         else:
             print(style.dim(line + "（启用后生效）"))
+    _print_last_run(info.get("last_run"))
     backend = info.get("platform", "")
     where = info.get("scheduler_path") or ""
     print(style.dim(f"调度方式：{backend} · {where}" if where else f"调度方式：{backend}"))
@@ -852,7 +902,11 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
     elif getattr(args, "now", False):
         # --now：立即按当前时刻算目标日期执行一次，不写入执行记录、不影响后续自动计划
         try:
-            result = schedule_mod.run_scheduled(config, dry_run=args.dry_run)
+            result = schedule_mod.run_scheduled(
+                config,
+                dry_run=args.dry_run,
+                trigger=schedule_mod.TRIGGER_NOW,
+            )
         except schedule_mod.ScheduleError as exc:
             raise SystemExit(str(exc)) from exc
     else:

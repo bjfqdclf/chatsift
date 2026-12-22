@@ -484,6 +484,29 @@ def check_schedule() -> Check:
             f"定时任务有 {len(retryable)} 条失败或错过补跑窗口",
             "运行 sift schedule history 查看原因并重跑（sift schedule retry YYYY-MM-DD）",
         )
+    try:
+        last_run = schedule_mod.load_last_run()
+    except Exception:  # noqa: BLE001 - 摘要读取异常按缺失处理
+        last_run = None
+    if isinstance(last_run, dict):
+        code = last_run.get("exit_code")
+        if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+            day_text = last_run.get("date") or "未知日期"
+            errors = [str(item) for item in last_run.get("errors") or [] if item]
+            conflicts = [str(item) for item in last_run.get("conflicts") or [] if item]
+            parts = [f"日期：{day_text}"]
+            if errors:
+                parts.append(f"错误：{errors[0]}")
+            if conflicts:
+                parts.append(f"冲突：{'；'.join(conflicts[:3])}")
+            parts.append(
+                f"运行 sift schedule show 查看详情；重跑：sift schedule retry {day_text}"
+            )
+            return Check(
+                WARN,
+                f"最近一次定时任务执行失败（{day_text}）",
+                " · ".join(parts),
+            )
     detail = (
         f"{next_text}来源：{'、'.join(config.sources)} · "
         f"日志：{schedule_mod.schedule_log_path()}"

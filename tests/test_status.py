@@ -591,3 +591,105 @@ def test_check_schedule_hints_old_scheduler_without_heartbeat(tmp_path, monkeypa
     check = status.check_schedule()
     assert check.level == status.OK
     assert "旧系统调度缺少心跳" in check.detail
+
+
+def test_check_schedule_warns_when_only_last_run_failed(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "started_at": "2026-12-22T10:36:00+08:00",
+            "finished_at": "2026-12-22T10:37:00+08:00",
+            "date": "2026-12-22",
+            "target": "today",
+            "trigger": "now",
+            "trigger_label": "立即运行",
+            "exit_code": 1,
+            "sources": {"claude": "failed"},
+            "digest_status": "skipped",
+            "compile_status": "skipped",
+            "errors": ["claude: 模型不可用"],
+            "conflicts": ["compile: concepts/a.md（已修改）"],
+        }
+    )
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert check.title == "最近一次定时任务执行失败（2026-12-22）"
+    assert "2026-12-22" in check.detail
+    assert "claude: 模型不可用" in check.detail
+    assert "compile: concepts/a.md（已修改）" in check.detail
+    assert "sift schedule show" in check.detail
+    assert "sift schedule retry 2026-12-22" in check.detail
+
+
+def test_check_schedule_ok_when_last_run_success_or_corrupt(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "date": "2026-12-22",
+            "target": "today",
+            "trigger": "scheduled",
+            "exit_code": 0,
+            "sources": {"claude": "ok"},
+            "digest_status": "ok",
+            "compile_status": "ok",
+            "errors": [],
+            "conflicts": [],
+        }
+    )
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "最近一次定时任务" not in check.title
+
+    schedule.schedule_last_run_path().write_text("{bad", encoding="utf-8")
+    check = status.check_schedule()
+    assert check.level == status.OK
+
+
+def test_check_schedule_keeps_retryable_warning_over_last_run_failure(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    record = schedule._new_record(
+        __import__("datetime").datetime(2026, 12, 19, 23, 30, tzinfo=schedule.TZ),
+        __import__("datetime").date(2026, 12, 19),
+    )
+    record.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(
+        __import__("datetime").datetime(2026, 12, 1, 0, 0, tzinfo=schedule.TZ)
+    )
+    state["fingerprint"] = schedule.schedule_fingerprint(schedule.load_schedule())
+    state["targets"] = {"2026-12-19": record}
+    schedule.save_state(state)
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "date": "2026-12-22",
+            "exit_code": 1,
+            "errors": ["claude: 模型不可用"],
+        }
+    )
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "1 条失败或错过补跑窗口" in check.title
+    assert "最近一次定时任务执行失败" not in check.title

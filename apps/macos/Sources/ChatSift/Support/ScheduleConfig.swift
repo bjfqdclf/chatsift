@@ -10,6 +10,22 @@ struct ScheduleAttempt: Codable, Equatable {
     var compile_status: String?
 }
 
+struct ScheduleLastRun: Codable, Equatable {
+    var version: Int?
+    var started_at: String?
+    var finished_at: String?
+    var date: String?
+    var target: String?
+    var trigger: String?
+    var trigger_label: String?
+    var exit_code: Int?
+    var sources: [String: String]?
+    var digest_status: String?
+    var compile_status: String?
+    var errors: [String]?
+    var conflicts: [String]?
+}
+
 struct ScheduleRecord: Codable, Equatable, Identifiable {
     var target: String
     var slot_at: String?
@@ -48,6 +64,8 @@ struct ScheduleState: Equatable {
     var platform = ""
     var logPath = ""
     var statePath = ""
+    var lastRunPath: String?
+    var lastRun: ScheduleLastRun?
     var records: [ScheduleRecord] = []
     var error: String?
 
@@ -89,6 +107,8 @@ enum ScheduleCLI {
         var platform: String?
         var log_path: String?
         var state_path: String?
+        var last_run_path: String?
+        var last_run: ScheduleLastRun?
         var catch_up_installed: Bool?
         var records: [ScheduleRecord]?
         var error: String?
@@ -113,6 +133,8 @@ enum ScheduleCLI {
         state.platform = payload.platform ?? ""
         state.logPath = payload.log_path ?? ""
         state.statePath = payload.state_path ?? ""
+        state.lastRunPath = payload.last_run_path
+        state.lastRun = payload.last_run
         state.catchUpInstalled = payload.catch_up_installed ?? false
         state.records = payload.records ?? []
         state.error = payload.error

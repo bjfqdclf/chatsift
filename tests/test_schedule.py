@@ -14,6 +14,13 @@ from chatsift import schedule
 TZ = ZoneInfo("Asia/Shanghai")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_schedule_user_config(tmp_path, monkeypatch):
+    """所有用例默认把用户级配置目录隔离到临时路径，避免写真实摘要。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("HOME", str(tmp_path / "xdg-home"))
+
+
 @pytest.fixture
 def sched_env(tmp_path, monkeypatch):
     """把用户配置与 HOME 指到临时目录，避免碰到真实定时任务。"""
@@ -194,6 +201,7 @@ def test_schedule_config_paths_follow_xdg(sched_env):
     assert schedule.schedule_config_path() == sched_env / "config" / "chatsift" / "schedule.json"
     assert schedule.schedule_log_path() == sched_env / "config" / "chatsift" / "logs" / "schedule.log"
     assert schedule.schedule_state_path() == sched_env / "config" / "chatsift" / "schedule-state.json"
+    assert schedule.schedule_last_run_path() == sched_env / "config" / "chatsift" / "schedule-last-run.json"
     assert schedule.schedule_lock_path() == sched_env / "config" / "chatsift" / "schedule-state.lock"
 
 
@@ -1643,3 +1651,611 @@ def test_schedule_parser_new_schedule_commands():
     assert now.func.__name__ == "cmd_schedule_run"
     assert now.now is True
     assert now.date is None
+
+
+# ---------------------------------------------------------------- 最近执行摘要
+
+
+def _install_fake_pipeline(tmp_path, monkeypatch, *, digest=None, compile=None):
+    def fake_summarize(source, day, **kwargs):
+        return type("R", (), {"path": tmp_path / f"{source}.md"})()
+
+    monkeypatch.setattr(schedule.summarize, "summarize", fake_summarize)
+    monkeypatch.setattr(
+        schedule.digest,
+        "digest",
+        digest
+        or (
+            lambda day, **kw: type(
+                "R", (), {"skipped": False, "wiki_path": tmp_path / "wiki.md"}
+            )()
+        ),
+    )
+    monkeypatch.setattr(
+        schedule.wiki_compile,
+        "compile_wiki",
+        compile
+        or (
+            lambda day, **kw: type(
+                "R", (), {"skipped": False, "pages": [tmp_path / "page.md"]}
+            )()
+        ),
+    )
+
+
+def test_last_run_summary_on_source_failure_and_permissions(sched_env, monkeypatch):
+    path = schedule.schedule_last_run_path()
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"), pipeline=False)
+
+    def fake_summarize(source, day, **kwargs):
+        if source == "claude":
+            raise schedule.summarize.SummarizeError("模型挂了")
+        return type("R", (), {"path": sched_env / "codex.md"})()
+
+    monkeypatch.setattr(schedule.summarize, "summarize", fake_summarize)
+    moment = datetime(2026, 12, 22, 10, 36, tzinfo=TZ)
+    result = schedule.run_scheduled(cfg, now=moment, emit=lambda _: None)
+
+    assert result.exit_code == 1
+    payload = schedule.load_last_run()
+    assert payload["version"] == 1
+    assert payload["date"] == "2026-12-22"
+    assert payload["target"] == schedule.TARGET_TODAY
+    assert payload["trigger"] == schedule.TRIGGER_NOW
+    assert payload["trigger_label"] == "立即运行"
+    assert payload["started_at"] == "2026-12-22T10:36:00+08:00"
+    assert payload["exit_code"] == 1
+    assert payload["sources"] == {"claude": "failed", "codex": "ok"}
+    assert payload["errors"] == ["claude: 模型挂了"]
+    assert payload["conflicts"] == []
+    assert payload["digest_status"] == "skipped"
+    assert payload["compile_status"] == "skipped"
+    assert path.is_file()
+    import stat
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not [
+        item for item in path.parent.iterdir() if item.name.endswith(".tmp")
+    ]
+
+
+def test_last_run_summary_captures_digest_and_compile_conflicts(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    _install_fake_pipeline(sched_env, monkeypatch)
+
+    def digest_conflict(day, **kwargs):
+        raise schedule.digest.DigestConflictError(
+            ["DailySiftWiki/2026-12-22.md（已修改）"]
+        )
+
+    monkeypatch.setattr(schedule.digest, "digest", digest_conflict)
+    failed = schedule.run_scheduled(
+        cfg, day=date(2026, 12, 22), emit=lambda _: None
+    )
+    assert failed.digest_status == "failed"
+    assert failed.exit_code == 1
+    summary = schedule.load_last_run()
+    assert summary["digest_status"] == "failed"
+    assert summary["conflicts"] == ["digest: DailySiftWiki/2026-12-22.md（已修改）"]
+    assert "汇总期间来源笔记或目标汇总有改动" in summary["errors"][0]
+
+    def compile_conflict(day, **kwargs):
+        raise schedule.wiki_compile.CompileConflictError(["concepts/a.md（已修改）"])
+
+    monkeypatch.setattr(schedule.digest, "digest", lambda day, **kw: type("R", (), {"skipped": False, "wiki_path": sched_env / "w.md"})())
+    monkeypatch.setattr(schedule.wiki_compile, "compile_wiki", compile_conflict)
+    failed = schedule.run_scheduled(
+        cfg, day=date(2026, 12, 22), emit=lambda _: None
+    )
+    assert failed.compile_status == "failed"
+    assert failed.exit_code == 1
+    summary = schedule.load_last_run()
+    assert summary["compile_status"] == "failed"
+    assert summary["conflicts"] == ["compile: concepts/a.md（已修改）"]
+    assert "编译期间目标页面有手工改动" in summary["errors"][0]
+
+
+def test_last_run_summary_success_overwrites_old_failure(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "date": "2026-12-21",
+            "exit_code": 1,
+            "errors": ["旧错误"],
+            "conflicts": ["compile: concepts/old.md（已修改）"],
+        }
+    )
+    _install_fake_pipeline(sched_env, monkeypatch)
+    result = schedule.run_scheduled(
+        cfg,
+        day=date(2026, 12, 22),
+        emit=lambda _: None,
+        trigger=schedule.TRIGGER_CATCHUP,
+    )
+    assert result.exit_code == 0
+    summary = schedule.load_last_run()
+    assert summary["exit_code"] == 0
+    assert summary["errors"] == []
+    assert summary["conflicts"] == []
+    assert summary["trigger"] == schedule.TRIGGER_CATCHUP
+    assert summary["trigger_label"] == "自动补跑"
+    assert summary["digest_status"] == "ok"
+    assert summary["compile_status"] == "ok"
+    assert summary["sources"] == {"claude": "ok"}
+
+
+def test_last_run_summary_dry_run_and_no_now_writes_nothing(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    lines: list[str] = []
+    result = schedule.run_scheduled(
+        cfg, day=date(2026, 12, 22), dry_run=True, emit=lines.append
+    )
+    assert result.exit_code == 0
+    assert not schedule.schedule_last_run_path().exists()
+
+
+def test_last_run_summary_unexpected_exception_records_and_reraises(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+
+    def empty_summary(source, day, **kwargs):
+        raise schedule.summarize.EmptySourceError("今天没说话")
+
+    monkeypatch.setattr(schedule.summarize, "summarize", empty_summary)
+    monkeypatch.setattr(
+        schedule, "_has_notes", lambda day: (_ for _ in ()).throw(RuntimeError("意外"))
+    )
+    with pytest.raises(RuntimeError, match="意外"):
+        schedule.run_scheduled(cfg, day=date(2026, 12, 22), emit=lambda _: None)
+    summary = schedule.load_last_run()
+    assert summary["exit_code"] == 1
+    assert summary["errors"] == ["RuntimeError: 意外"]
+    assert summary["sources"] == {"claude": "empty"}
+
+
+def test_last_run_summary_write_failure_keeps_old_file_and_warns(
+    sched_env, monkeypatch
+):
+    schedule.save_last_run({"version": 1, "date": "2026-12-21", "exit_code": 0})
+    old_bytes = schedule.schedule_last_run_path().read_bytes()
+    cfg = schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    _install_fake_pipeline(sched_env, monkeypatch)
+    original_replace = schedule.os.replace
+
+    def fail_replace(src, dst):
+        if str(dst) == str(schedule.schedule_last_run_path()):
+            raise OSError("磁盘满")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(schedule.os, "replace", fail_replace)
+    lines: list[str] = []
+    result = schedule.run_scheduled(
+        cfg, day=date(2026, 12, 22), emit=lines.append
+    )
+    assert result.exit_code == 0
+    assert schedule.schedule_last_run_path().read_bytes() == old_bytes
+    assert any("最近执行摘要写入失败：磁盘满" in line for line in lines)
+    assert not [
+        item
+        for item in schedule.schedule_last_run_path().parent.iterdir()
+        if item.name.endswith(".tmp")
+    ]
+
+
+def test_build_last_run_truncates_errors_and_conflicts():
+    result = schedule.RunResult(
+        day=date(2026, 12, 22),
+        target=schedule.TARGET_TODAY,
+        errors=["错" * 2100] * 25,
+        conflicts=[f"compile: concepts/{index}.md（已修改）" for index in range(60)],
+    )
+    moment = datetime(2026, 12, 22, 10, 36, tzinfo=TZ)
+    payload = schedule.build_last_run(
+        result, started_at=moment, finished_at=moment
+    )
+    assert len(payload["errors"]) == schedule.LAST_RUN_ERRORS_MAX == 20
+    assert all(len(item) == 2000 for item in payload["errors"])
+    assert len(payload["conflicts"]) == schedule.LAST_RUN_CONFLICTS_MAX == 50
+
+
+def test_load_last_run_tolerates_missing_corrupt_and_partial(sched_env):
+    path = schedule.schedule_last_run_path()
+    assert schedule.load_last_run() is None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad", encoding="utf-8")
+    assert schedule.load_last_run() is None
+    path.write_text("[]", encoding="utf-8")
+    assert schedule.load_last_run() is None
+    path.write_text(
+        json.dumps({"date": "2026-12-22", "exit_code": 1, "unknown": "ignored"}),
+        encoding="utf-8",
+    )
+    summary = schedule.load_last_run()
+    assert summary["date"] == "2026-12-22"
+    assert summary["exit_code"] == 1
+    assert "unknown" not in summary
+    assert summary["errors"] == []
+
+
+def test_cli_schedule_run_now_writes_summary_without_state_record(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    before_state = schedule.schedule_state_path().read_bytes()
+    _install_fake_pipeline(sched_env, monkeypatch)
+    args = _parse(["schedule", "run", "--now"])
+    args.func(args)
+    summary = schedule.load_last_run()
+    assert summary["trigger"] == schedule.TRIGGER_NOW
+    assert summary["trigger_label"] == "立即运行"
+    assert summary["exit_code"] == 0
+    assert schedule.load_state()["targets"] == {}
+    assert schedule.schedule_state_path().read_bytes() == before_state
+
+    # dry-run 不创建 / 改写摘要
+    path = schedule.schedule_last_run_path()
+    before = path.read_bytes()
+    args = _parse(["schedule", "run", "--now", "--dry-run"])
+    args.func(args)
+    assert path.read_bytes() == before
+
+
+def test_cli_schedule_show_prints_last_run_failure_and_json(sched_env, monkeypatch, capsys):
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(
+        schedule, "next_run", lambda cfg, now=None: datetime(2026, 12, 22, 23, 30, tzinfo=TZ)
+    )
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "started_at": "2026-12-22T10:36:00+08:00",
+            "finished_at": "2026-12-22T10:37:00+08:00",
+            "date": "2026-12-21",
+            "target": "today",
+            "trigger": schedule.TRIGGER_NOW,
+            "trigger_label": "立即运行",
+            "exit_code": 1,
+            "sources": {"claude": "failed"},
+            "digest_status": "skipped",
+            "compile_status": "skipped",
+            "errors": ["claude: 模型挂了"],
+            "conflicts": ["compile: concepts/a.md（已修改）"],
+        }
+    )
+    args = _parse(["schedule", "show"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "最近一次执行" in out
+    assert "2026-12-22 10:36" in out
+    assert "失败（退出码 1）" in out
+    assert "立即运行" in out
+    assert "目标 2026-12-21" in out
+    assert "claude: 模型挂了" in out
+    assert "compile: concepts/a.md（已修改）" in out
+    assert "sift schedule retry 2026-12-21" in out
+
+    args = _parse(["schedule", "show", "--json"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["last_run"]["exit_code"] == 1
+    assert payload["last_run"]["sources"] == {"claude": "failed"}
+    assert payload["last_run"]["conflicts"] == ["compile: concepts/a.md（已修改）"]
+    assert payload["last_run_path"] == str(schedule.schedule_last_run_path())
+
+
+def test_cli_schedule_show_success_and_missing_summary(sched_env, monkeypatch, capsys):
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    args = _parse(["schedule", "show"])
+    args.func(args)
+    assert "暂无最近执行摘要" in capsys.readouterr().out
+
+    schedule.save_last_run({"version": 1, "date": "2026-12-22", "exit_code": 0})
+    args = _parse(["schedule", "show"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "最近一次执行" in out
+    assert "成功" in out
+    assert "sift schedule retry" not in out
+
+
+def test_status_payload_last_run_missing_and_corrupt(sched_env):
+    payload = schedule.status_payload()
+    assert payload["last_run"] is None
+    assert payload["last_run_path"] == str(schedule.schedule_last_run_path())
+    path = schedule.schedule_last_run_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[]", encoding="utf-8")
+    payload = schedule.status_payload()
+    assert payload["last_run"] is None
+    assert "configured" in payload
+
+
+@pytest.mark.parametrize(
+    ("trigger", "label"),
+    [
+        (schedule.TRIGGER_SCHEDULED, "到点执行"),
+        (schedule.TRIGGER_CATCHUP, "自动补跑"),
+        (schedule.TRIGGER_RETRY, "自动重试"),
+        (schedule.TRIGGER_MANUAL, "手动重跑"),
+        (schedule.TRIGGER_NOW, "立即运行"),
+        ("", "立即运行"),
+    ],
+)
+def test_last_run_summary_records_all_trigger_labels(
+    sched_env, monkeypatch, trigger, label
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    _install_fake_pipeline(sched_env, monkeypatch)
+    result = schedule.run_scheduled(
+        cfg,
+        day=date(2026, 12, 22),
+        trigger=trigger,
+        emit=lambda _: None,
+    )
+    assert result.exit_code == 0
+    assert result.trigger == (trigger or schedule.TRIGGER_NOW)
+    summary = schedule.load_last_run()
+    assert summary["trigger"] == (trigger or schedule.TRIGGER_NOW)
+    assert summary["trigger_label"] == label
+
+
+def test_last_run_summary_covers_only_summary_and_no_usable_sources_branches(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    _install_fake_pipeline(sched_env, monkeypatch)
+    result = schedule.run_scheduled(
+        cfg, day=date(2026, 12, 22), emit=lambda _: None
+    )
+    assert result.exit_code == 0
+    summary = schedule.load_last_run()
+    assert summary["digest_status"] == "skipped"
+    assert summary["compile_status"] == "skipped"
+    assert summary["sources"] == {"claude": "ok"}
+    assert summary["exit_code"] == 0
+
+    def empty_source(source, day, **kwargs):
+        raise schedule.summarize.EmptySourceError("今天没说话")
+
+    monkeypatch.setattr(schedule.summarize, "summarize", empty_source)
+    monkeypatch.setattr(schedule, "_has_notes", lambda day: False)
+    cfg_pipeline = schedule.Schedule(time="23:30", sources=("claude",))
+    result = schedule.run_scheduled(
+        cfg_pipeline, day=date(2026, 12, 21), emit=lambda _: None
+    )
+    assert result.exit_code == 0
+    summary = schedule.load_last_run()
+    assert summary["date"] == "2026-12-21"
+    assert summary["sources"] == {"claude": "empty"}
+    assert summary["digest_status"] == "skipped"
+    assert summary["compile_status"] == "skipped"
+    assert summary["errors"] == []
+
+    def failed_source(source, day, **kwargs):
+        raise schedule.summarize.SummarizeError("模型挂了")
+
+    monkeypatch.setattr(schedule.summarize, "summarize", failed_source)
+    result = schedule.run_scheduled(
+        cfg_pipeline, day=date(2026, 12, 20), emit=lambda _: None
+    )
+    assert result.exit_code == 1
+    summary = schedule.load_last_run()
+    assert summary["date"] == "2026-12-20"
+    assert summary["sources"] == {"claude": "failed"}
+    assert summary["errors"] == ["claude: 模型挂了"]
+    assert summary["exit_code"] == 1
+
+
+def test_last_run_summary_covers_digest_failure_branch(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    _install_fake_pipeline(sched_env, monkeypatch)
+
+    def boom(day, **kwargs):
+        raise schedule.digest.DigestError("模型不可用")
+
+    monkeypatch.setattr(schedule.digest, "digest", boom)
+    result = schedule.run_scheduled(
+        cfg, day=date(2026, 12, 22), emit=lambda _: None
+    )
+    assert result.exit_code == 1
+    summary = schedule.load_last_run()
+    assert summary["digest_status"] == "failed"
+    assert summary["compile_status"] == "skipped"
+    assert summary["errors"] == ["digest: 模型不可用"]
+    assert summary["conflicts"] == []
+    assert summary["exit_code"] == 1
+
+
+def test_last_run_summary_write_failure_on_exception_preserves_original_error(
+    sched_env, monkeypatch
+):
+    schedule.save_last_run({"version": 1, "date": "2026-12-21", "exit_code": 0})
+    old_bytes = schedule.schedule_last_run_path().read_bytes()
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+
+    def empty_source(source, day, **kwargs):
+        raise schedule.summarize.EmptySourceError("今天没说话")
+
+    monkeypatch.setattr(schedule.summarize, "summarize", empty_source)
+    monkeypatch.setattr(
+        schedule, "_has_notes", lambda day: (_ for _ in ()).throw(RuntimeError("原始失败"))
+    )
+    original_replace = schedule.os.replace
+
+    def fail_replace(src, dst):
+        if str(dst) == str(schedule.schedule_last_run_path()):
+            raise OSError("磁盘满")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(schedule.os, "replace", fail_replace)
+    lines: list[str] = []
+    with pytest.raises(RuntimeError, match="原始失败"):
+        schedule.run_scheduled(
+            cfg, day=date(2026, 12, 22), emit=lines.append
+        )
+    assert schedule.schedule_last_run_path().read_bytes() == old_bytes
+    assert any("最近执行摘要写入失败：磁盘满" in line for line in lines)
+    assert not [
+        item
+        for item in schedule.schedule_last_run_path().parent.iterdir()
+        if item.name.endswith(".tmp")
+    ]
+
+
+def test_run_tick_safe_run_fallback_does_not_overwrite_summary(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 12, 0, tzinfo=TZ))
+
+    def failed_source(source, day, **kwargs):
+        raise schedule.summarize.SummarizeError("来源挂了")
+
+    monkeypatch.setattr(schedule.summarize, "summarize", failed_source)
+    monkeypatch.setattr(
+        schedule, "_has_notes", lambda day: (_ for _ in ()).throw(RuntimeError("意外"))
+    )
+    tick = schedule.run_tick(
+        cfg, now=datetime(2026, 12, 19, 23, 40, tzinfo=TZ), emit=lambda _: None
+    )
+    assert tick.exit_code == 1
+    summary = schedule.load_last_run()
+    assert summary["trigger"] == schedule.TRIGGER_SCHEDULED
+    assert summary["trigger_label"] == "到点执行"
+    assert summary["exit_code"] == 1
+    assert summary["sources"] == {"claude": "failed"}
+    assert summary["errors"] == ["claude: 来源挂了", "RuntimeError: 意外"]
+    record = schedule.load_state()["targets"]["2026-12-19"]
+    assert record["history"][0]["trigger"] == schedule.TRIGGER_SCHEDULED
+    assert record["last_error"] == "RuntimeError: 意外"
+
+
+def test_run_tick_catchup_retry_and_retry_target_write_summary(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    _install_fake_pipeline(sched_env, monkeypatch)
+
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 12, 0, tzinfo=TZ))
+    tick = schedule.run_tick(
+        cfg, now=datetime(2026, 12, 20, 0, 10, tzinfo=TZ), emit=lambda _: None
+    )
+    assert tick.exit_code == 0
+    summary = schedule.load_last_run()
+    assert summary["trigger"] == schedule.TRIGGER_CATCHUP
+    assert summary["trigger_label"] == "自动补跑"
+    assert summary["date"] == "2026-12-19"
+    assert summary["exit_code"] == 0
+
+    record = schedule._new_record(
+        datetime(2026, 12, 19, 23, 30, tzinfo=TZ), date(2026, 12, 19)
+    )
+    record.update(
+        {
+            "state": "failed",
+            "auto_attempts": 1,
+            "attempts_total": 1,
+            "last_error": "旧错误",
+            "updated_at": schedule._iso(datetime(2026, 12, 19, 23, 40, tzinfo=TZ)),
+        }
+    )
+    record["history"] = [
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 19, 23, 35, tzinfo=TZ)),
+            "finished_at": schedule._iso(datetime(2026, 12, 19, 23, 40, tzinfo=TZ)),
+            "trigger": schedule.TRIGGER_SCHEDULED,
+            "exit_code": 1,
+            "errors": ["旧错误"],
+        }
+    ]
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 19, 12, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    tick = schedule.run_tick(
+        cfg, now=datetime(2026, 12, 20, 0, 10, tzinfo=TZ), emit=lambda _: None
+    )
+    assert tick.exit_code == 0
+    summary = schedule.load_last_run()
+    assert summary["trigger"] == schedule.TRIGGER_RETRY
+    assert summary["trigger_label"] == "自动重试"
+    assert summary["exit_code"] == 0
+
+    result = schedule.retry_target(
+        cfg,
+        date(2026, 12, 19),
+        now=datetime(2026, 12, 20, 1, 0, tzinfo=TZ),
+        emit=lambda _: None,
+    )
+    assert result.exit_code == 0
+    summary = schedule.load_last_run()
+    assert summary["trigger"] == schedule.TRIGGER_MANUAL
+    assert summary["trigger_label"] == "手动重跑"
+    assert summary["date"] == "2026-12-19"
+    assert summary["exit_code"] == 0
+
+
+def test_cli_schedule_run_now_failure_writes_summary_without_state(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    schedule.save_schedule(cfg)
+
+    def failed_source(source, day, **kwargs):
+        raise schedule.summarize.SummarizeError("模型挂了")
+
+    monkeypatch.setattr(schedule.summarize, "summarize", failed_source)
+    args = _parse(["schedule", "run", "--now"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
+    summary = schedule.load_last_run()
+    assert summary["trigger"] == schedule.TRIGGER_NOW
+    assert summary["trigger_label"] == "立即运行"
+    assert summary["exit_code"] == 1
+    assert summary["sources"] == {"claude": "failed"}
+    assert summary["errors"] == ["claude: 模型挂了"]
+    assert schedule.load_state()["targets"] == {}
+    assert not schedule.schedule_state_path().exists()
+
+
+def test_cli_schedule_show_tolerates_corrupt_last_run(sched_env, monkeypatch, capsys):
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    path = schedule.schedule_last_run_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[]", encoding="utf-8")
+
+    args = _parse(["schedule", "show"])
+    args.func(args)
+    assert "暂无最近执行摘要" in capsys.readouterr().out
+
+    args = _parse(["schedule", "show", "--json"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["last_run"] is None
+    assert payload["last_run_path"] == str(path)
+    assert payload["configured"] is True
+
+
+def test_last_run_corrupt_file_overwritten_by_next_run(sched_env, monkeypatch):
+    path = schedule.schedule_last_run_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("不是 JSON", encoding="utf-8")
+    assert schedule.load_last_run() is None
+    cfg = schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    _install_fake_pipeline(sched_env, monkeypatch)
+    result = schedule.run_scheduled(
+        cfg, day=date(2026, 12, 22), emit=lambda _: None
+    )
+    assert result.exit_code == 0
+    summary = schedule.load_last_run()
+    assert summary["date"] == "2026-12-22"
+    assert summary["exit_code"] == 0
