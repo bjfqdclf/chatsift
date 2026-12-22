@@ -643,3 +643,61 @@ def test_compile_without_conflict_writes_all_pages_and_skips_second_run(vault, m
     second = wiki_compile.compile_wiki(date(2026, 11, 30))
     assert second.skipped
     assert len(calls) == 1
+
+
+def test_compile_write_failure_rolls_back_and_keeps_metadata_then_retries(
+    vault, monkeypatch
+):
+    from datetime import date
+
+    from chatsift import vault as vault_mod
+
+    target, sibling = _seed_compile_target(vault)
+    old_target = target.read_text(encoding="utf-8")
+    old_sibling = sibling.read_text(encoding="utf-8")
+    wiki = vault / "SiftWiki"
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _two_page_output())
+
+    original_replace = vault_mod.os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(vault_mod.os, "replace", flaky_replace)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟替换失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert "concepts/git.md" in str(caught.value)
+    assert target.read_text(encoding="utf-8") == old_target
+    assert sibling.read_text(encoding="utf-8") == old_sibling
+    assert _manual_state(vault) == {}
+    assert not (wiki / "log.md").exists()
+    assert not (wiki / "index.md").exists()
+    assert not (wiki / "map.md").exists()
+    assert not [
+        path
+        for path in wiki.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+    backups = list((wiki / ".backups").rglob("*.md"))
+    assert {path.read_text(encoding="utf-8") for path in backups} == {
+        old_target,
+        old_sibling,
+    }
+
+    monkeypatch.setattr(vault_mod.os, "replace", original_replace)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert not result.skipped
+    assert len(result.pages) == 2
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+    assert "Git 基础" in sibling.read_text(encoding="utf-8")
+    assert _manual_state(vault)["2026-11-30"].startswith("sha256:")
+    assert (wiki / "log.md").is_file()
+    assert (wiki / "index.md").is_file()
+    assert (wiki / "map.md").is_file()

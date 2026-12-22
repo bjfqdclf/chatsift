@@ -441,3 +441,178 @@ def test_ingest_dry_run_does_not_run_conflict_check(tmp_path, monkeypatch):
 
     assert result.prompt and "Raw 摄入" in result.prompt
     assert not (tmp_path / "wiki").exists()
+
+
+def test_ingest_write_failure_reports_item_and_continues_then_retries(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    from chatsift import vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC,
+            "b.md": DOC.replace("Git worktree", "Other topic"),
+        },
+    )
+    wiki, target = _seed_target(tmp_path)
+    old_target = target.read_text(encoding="utf-8")
+    extra = wiki / "concepts" / "extra.md"
+
+    def fake_chat(*args, **kwargs):
+        prompt = args[0][0]["content"]
+        if "raw/articles/a.md" in prompt:
+            return _output(
+                [
+                    {"path": "concepts/git-worktree.md", "content": PAGE},
+                    {"path": "concepts/extra.md", "content": OTHER_PAGE},
+                ]
+            )
+        return _output(
+            [{"path": "concepts/other.md", "content": OTHER_PAGE}],
+            log="新增 concepts/other.md",
+        )
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+    original_replace = vault_mod.os.replace
+
+    def flaky_replace(source, destination):
+        if Path(destination) == extra:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(vault_mod.os, "replace", flaky_replace)
+
+    result = wiki_ingest.ingest()
+
+    assert [item.relative for item in result.errors] == ["raw/articles/a.md"]
+    failed = result.errors[0]
+    assert failed.error.startswith("写入页面失败：")
+    assert "concepts/extra.md" in failed.error
+    assert "模拟替换失败" in failed.error
+    assert failed.pages == []
+    assert target.read_text(encoding="utf-8") == old_target
+    assert "手工补充的结论" in target.read_text(encoding="utf-8")
+    assert not extra.exists()
+    other = wiki / "concepts" / "other.md"
+    assert other.is_file()
+    state = _state(wiki)
+    assert "raw:raw/articles/a.md" not in state
+    assert state["raw:raw/articles/b.md"].startswith("sha256:")
+    log = (wiki / "log.md").read_text(encoding="utf-8")
+    assert "raw/articles/a.md" not in log
+    assert "raw/articles/b.md" in log
+    assert (wiki / "index.md").is_file()
+    assert (wiki / "map.md").is_file()
+
+    monkeypatch.setattr(vault_mod.os, "replace", original_replace)
+    retried = wiki_ingest.ingest()
+
+    assert retried.errors == []
+    assert [item.relative for item in retried.skipped] == ["raw/articles/b.md"]
+    assert "多工作区" in target.read_text(encoding="utf-8")
+    assert extra.is_file()
+    state = _state(wiki)
+    assert state["raw:raw/articles/a.md"].startswith("sha256:")
+    assert state["raw:raw/articles/b.md"].startswith("sha256:")
+
+
+def test_ingest_all_write_failures_do_not_refresh_index(tmp_path, monkeypatch):
+    from chatsift import vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC,
+            "b.md": DOC.replace("Git worktree", "Other topic"),
+        },
+    )
+
+    def fake_chat(*args, **kwargs):
+        prompt = args[0][0]["content"]
+        if "raw/articles/a.md" in prompt:
+            return _output([{"path": "concepts/a.md", "content": PAGE}])
+        return _output([{"path": "concepts/b.md", "content": OTHER_PAGE}])
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    def fail_replace(source, destination):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(vault_mod.os, "replace", fail_replace)
+
+    result = wiki_ingest.ingest()
+
+    wiki = tmp_path / "wiki"
+    assert len(result.errors) == 2
+    assert all(item.pages == [] for item in result.items)
+    assert all(item.error.startswith("写入页面失败：") for item in result.items)
+    assert all("磁盘满" in item.error for item in result.items)
+    assert result.pages == []
+    assert _state(wiki) == {}
+    assert not (wiki / "log.md").exists()
+    assert not (wiki / "index.md").exists()
+    assert not (wiki / "map.md").exists()
+    assert not (wiki / "overview.md").exists()
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_cli_ingest_reports_write_failure_in_json_and_exits_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _kb(tmp_path)
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _output())
+
+    def fail_replace(source, destination):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(vault_mod.os, "replace", fail_replace)
+
+    args = cli.build_parser().parse_args(["ingest", "--json"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pages"] == []
+    item = payload["items"][0]
+    assert item["pages"] == []
+    assert item["error"].startswith("写入页面失败：")
+    assert "concepts/git-worktree.md" in item["error"]
+    assert "磁盘满" in item["error"]
+
+
+def test_cli_ingest_reports_write_failure_in_text_and_exits_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _kb(tmp_path)
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _output())
+
+    def fail_replace(source, destination):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(vault_mod.os, "replace", fail_replace)
+
+    args = cli.build_parser().parse_args(["ingest"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "失败：raw/articles/git.md" in out
+    assert "写入页面失败：" in out
+    assert "磁盘满" in out

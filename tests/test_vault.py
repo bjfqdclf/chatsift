@@ -1,5 +1,6 @@
 """vault 写入测试：把当日总结写入 Daily/。"""
 
+import stat
 from datetime import date
 
 import pytest
@@ -251,3 +252,184 @@ def test_write_digest_removes_new_files_when_second_replace_fails(tmp_path, monk
     assert not (tmp_path / "DailySiftWiki" / "2026-11-30.md").exists()
     assert not (tmp_path / "DailySiftTODO" / "2026-11-30.md").exists()
     assert not [path for path in tmp_path.rglob("*") if path.name.startswith(".")]
+
+
+def test_write_text_atomic_new_file_mode_and_existing_mode_preserved(tmp_path):
+    import chatsift.vault as vault
+
+    target = tmp_path / "wiki" / "concepts" / "new.md"
+    written = vault.write_text_atomic(target, "第一版\n")
+
+    assert written == target
+    assert target.read_text(encoding="utf-8") == "第一版\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    target.chmod(0o600)
+    vault.write_text_atomic(target, "第二版\n")
+
+    assert target.read_text(encoding="utf-8") == "第二版\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_write_texts_atomic_rolls_back_existing_on_second_replace_failure(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    first = tmp_path / "a.md"
+    second = tmp_path / "b.md"
+    first.write_text("旧一\n", encoding="utf-8")
+    first.chmod(0o640)
+    second.write_text("旧二\n", encoding="utf-8")
+    original_replace = vault.os.replace
+    calls = {"count": 0}
+
+    def flaky(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(vault.os, "replace", flaky)
+
+    with pytest.raises(OSError, match="模拟替换失败") as caught:
+        vault.write_texts_atomic({first: "新一\n", second: "新二\n"})
+
+    assert str(second) in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+    assert "模拟替换失败" in str(caught.value.__cause__)
+    assert first.read_text(encoding="utf-8") == "旧一\n"
+    assert second.read_text(encoding="utf-8") == "旧二\n"
+    assert stat.S_IMODE(first.stat().st_mode) == 0o640
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_write_texts_atomic_removes_new_files_on_second_replace_failure(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    first = tmp_path / "nested" / "a.md"
+    second = tmp_path / "nested" / "b.md"
+    original_replace = vault.os.replace
+    calls = {"count": 0}
+
+    def flaky(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(vault.os, "replace", flaky)
+
+    with pytest.raises(OSError, match="模拟替换失败"):
+        vault.write_texts_atomic({first: "A\n", second: "B\n"})
+
+    assert not first.exists()
+    assert not second.exists()
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_write_texts_atomic_cleans_staged_files_when_later_staging_fails(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    first = tmp_path / "a.md"
+    second = tmp_path / "b.md"
+    first.write_text("旧\n", encoding="utf-8")
+    original_staging = vault._write_staging
+    calls = {"count": 0}
+
+    def failing_staging(path, text):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟临时文件写入失败")
+        return original_staging(path, text)
+
+    monkeypatch.setattr(vault, "_write_staging", failing_staging)
+
+    with pytest.raises(OSError, match="模拟临时文件写入失败") as caught:
+        vault.write_texts_atomic({first: "新\n", second: "新二\n"})
+
+    assert str(second) in str(caught.value)
+    assert first.read_text(encoding="utf-8") == "旧\n"
+    assert not second.exists()
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_write_texts_atomic_reports_unrecovered_paths_when_rollback_fails(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    import chatsift.vault as vault
+
+    first = tmp_path / "a.md"
+    second = tmp_path / "b.md"
+    first.write_text("旧一\n", encoding="utf-8")
+    second.write_text("旧二\n", encoding="utf-8")
+    original_replace = vault.os.replace
+    calls = {"count": 0}
+
+    def flaky(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
+
+    original_write_bytes = Path.write_bytes
+
+    def failing_write_bytes(self, data):
+        if self == first:
+            raise OSError("模拟回滚失败")
+        return original_write_bytes(self, data)
+
+    monkeypatch.setattr(vault.os, "replace", flaky)
+    monkeypatch.setattr(Path, "write_bytes", failing_write_bytes)
+
+    with pytest.raises(OSError, match="模拟替换失败") as caught:
+        vault.write_texts_atomic({first: "新一\n", second: "新二\n"})
+
+    message = str(caught.value)
+    assert "回滚失败" in message
+    assert str(first) in message
+    assert first.read_text(encoding="utf-8") == "新一\n"
+    assert second.read_text(encoding="utf-8") == "旧二\n"
+
+
+def test_write_compiled_pages_normalizes_and_uses_atomic_write(tmp_path):
+    import chatsift.vault as vault
+
+    wiki = tmp_path / "wiki"
+    paths = vault.write_compiled_pages(
+        {"concepts/a.md": "正文\n\n", "entities/b.md": "无换行"},
+        wiki_root=wiki,
+    )
+
+    assert paths == [wiki / "concepts" / "a.md", wiki / "entities" / "b.md"]
+    assert paths[0].read_text(encoding="utf-8") == "正文\n"
+    assert paths[1].read_text(encoding="utf-8") == "无换行\n"
+    assert stat.S_IMODE(paths[1].stat().st_mode) == 0o644
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]

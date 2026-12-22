@@ -337,7 +337,14 @@ def ingest(
 
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         _backup(wiki, list(compiled), stamp)
-        item.pages = write_compiled_pages(compiled, wiki_root=wiki)
+        try:
+            item.pages = write_compiled_pages(compiled, wiki_root=wiki)
+        except OSError as exc:
+            item.pages = []
+            item.error = f"写入页面失败：{exc}"
+            result.items.append(item)
+            notify(on_stage, f"{relative}：写入页面失败")
+            continue
         item.log = log_line or "写入 " + "、".join(sorted(compiled))
         append_compiled_log(
             f"- {datetime.now():%Y-%m-%d %H:%M} · 摄入 {relative} · {item.log}",

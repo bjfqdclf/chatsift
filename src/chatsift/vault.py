@@ -10,7 +10,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -112,6 +114,84 @@ def _write_staging(path: Path, text: str) -> Path:
     return Path(staging)
 
 
+def _rollback_replaced(replaced: list[tuple[Path, bytes | None]]) -> list[str]:
+    """回滚已替换的页面：写回原始字节，原本不存在则删除；返回无法恢复的路径。"""
+    unrecovered: list[str] = []
+    for path, original in reversed(replaced):
+        try:
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(original)
+        except OSError:
+            unrecovered.append(str(path))
+    return unrecovered
+
+
+def write_texts_atomic(items: Mapping[Path, str]) -> list[Path]:
+    """批量原子写入：先备齐全部同目录临时文件，再逐页 ``os.replace``。
+
+    已有目标保留原权限位，新文件用 ``0o644``。任一页替换失败时，把已替换
+    页面恢复到写前字节（原本不存在则删除）、清理全部临时文件，并抛出包含
+    失败页路径与原始原因的 ``OSError``；回滚失败的路径附在异常消息里。
+    """
+    entries = [(Path(path), text) for path, text in items.items()]
+    paths = [path for path, _ in entries]
+    if not entries:
+        return []
+
+    staged: list[Path] = []
+    originals: list[bytes | None] = []
+    modes: list[int] = []
+    replaced: list[tuple[Path, bytes | None]] = []
+    try:
+        for path, text in entries:
+            try:
+                staged.append(_write_staging(path, text))
+            except OSError as exc:
+                raise OSError(f"写入临时文件失败：{path}：{exc}") from exc
+
+        for path in paths:
+            try:
+                if path.exists():
+                    original = path.read_bytes()
+                    mode = stat.S_IMODE(path.stat().st_mode)
+                else:
+                    original = None
+                    mode = 0o644
+            except OSError as exc:
+                raise OSError(f"读取目标失败：{path}：{exc}") from exc
+            originals.append(original)
+            modes.append(mode)
+
+        for index, (path, staging) in enumerate(zip(paths, staged, strict=True)):
+            try:
+                os.chmod(staging, modes[index])
+                os.replace(staging, path)
+            except BaseException as exc:
+                unrecovered = _rollback_replaced(replaced)
+                if isinstance(exc, OSError):
+                    detail = f"替换页面失败：{path}：{exc}"
+                    if unrecovered:
+                        detail += f"；回滚失败：{'、'.join(unrecovered)}"
+                    raise OSError(detail) from exc
+                if unrecovered:
+                    exc.add_note(f"回滚失败：{'、'.join(unrecovered)}")
+                raise
+            replaced.append((path, originals[index]))
+    finally:
+        for staging in staged:
+            staging.unlink(missing_ok=True)
+    return paths
+
+
+def write_text_atomic(path: Path, text: str) -> Path:
+    """原子写入单个文件：同目录临时文件 + ``os.replace``，失败清理。"""
+    target = Path(path)
+    write_texts_atomic({target: text})
+    return target
+
+
 def backup_digest(
     paths: list[Path] | tuple[Path, ...],
     *,
@@ -168,30 +248,7 @@ def write_digest(
         todo_summary_path(target, root=root),
     )
     texts = (wiki_markdown.rstrip() + "\n", todo_markdown.rstrip() + "\n")
-    staged: list[Path] = []
-    originals: list[bytes | None] = []
-    replaced: list[Path] = []
-    try:
-        for path, text in zip(paths, texts, strict=True):
-            staged.append(_write_staging(path, text))
-        for path in paths:
-            originals.append(path.read_bytes() if path.is_file() else None)
-        for path, staging in zip(paths, staged, strict=True):
-            os.replace(staging, path)
-            replaced.append(path)
-    except BaseException:
-        for path, original in zip(replaced, originals[: len(replaced)], strict=True):
-            try:
-                if original is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.write_bytes(original)
-            except OSError:
-                pass
-        raise
-    finally:
-        for staging in staged:
-            staging.unlink(missing_ok=True)
+    write_texts_atomic(dict(zip(paths, texts, strict=True)))
     return paths
 
 
@@ -241,13 +298,12 @@ def write_compiled_pages(
     ``wiki_root`` 直接指定编译层根目录（编译流程已经解析过一次，避免再猜一次）。
     """
     base = Path(wiki_root) if wiki_root is not None else compiled_dir(root=root)
-    written: list[Path] = []
-    for relative, text in pages.items():
-        path = base / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text.rstrip() + "\n", encoding="utf-8")
-        written.append(path)
-    return written
+    return write_texts_atomic(
+        {
+            base / relative: text.rstrip() + "\n"
+            for relative, text in pages.items()
+        }
+    )
 
 
 def append_compiled_log(

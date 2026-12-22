@@ -20,17 +20,14 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
-import stat
-import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from chatsift.vault import append_compiled_log
+from chatsift.vault import append_compiled_log, write_texts_atomic
 from chatsift.wiki_index import Page, WikiIndex, wikilinks
 
 RELATED_HEADING = "## 相关页面"
@@ -246,28 +243,6 @@ def _prune_backups(root: Path, keep: int = MAX_BACKUPS) -> None:
         shutil.rmtree(old, ignore_errors=True)
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    """同目录临时文件写完后原子替换，沿用原文件权限位并在失败时清理临时文件。"""
-    fd, staging_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
-    staging = Path(staging_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        try:
-            mode = stat.S_IMODE(path.stat().st_mode)
-        except FileNotFoundError:
-            mask = os.umask(0)
-            os.umask(mask)
-            mode = 0o666 & ~mask
-        os.chmod(staging, mode)
-        os.replace(staging, path)
-    except BaseException:
-        staging.unlink(missing_ok=True)
-        raise
-
-
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -348,8 +323,9 @@ def refresh(
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     _backup(base, [relative for relative, _ in final_changes], stamp)
-    for relative, new_text in final_changes:
-        _atomic_write(base / relative, new_text)
+    write_texts_atomic(
+        {base / relative: new_text for relative, new_text in final_changes}
+    )
     _prune_backups(base)
 
     action = "移除" if remove else "更新"

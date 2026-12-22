@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from chatsift import wiki_link
+from chatsift import vault, wiki_link
 from chatsift.wiki_index import Page, WikiIndex
 from chatsift.wiki_link import (
     BLOCK_END,
@@ -441,17 +441,25 @@ def test_refresh_atomic_write_failure_keeps_old_content_and_cleans_temp(
     tmp_path, monkeypatch
 ):
     root = _build(tmp_path)
-    target = root / "concepts" / "a-page.md"
-    before = target.read_text(encoding="utf-8")
+    pages = {
+        path: path.read_text(encoding="utf-8")
+        for path in root.rglob("*.md")
+    }
+    original_replace = vault.os.replace
+    calls = {"count": 0}
 
-    def fail_replace(source, destination):
-        raise OSError("模拟替换失败")
+    def flaky_replace(source, destination):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
 
-    monkeypatch.setattr(wiki_link.os, "replace", fail_replace)
-    with pytest.raises(OSError, match="模拟替换失败"):
+    monkeypatch.setattr(vault.os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="模拟替换失败") as caught:
         refresh(root)
 
-    assert target.read_text(encoding="utf-8") == before
+    assert "skills/b-page.md" in str(caught.value)
+    assert {path: path.read_text(encoding="utf-8") for path in pages} == pages
     assert _temp_files(root) == []
     assert not (root / "log.md").exists()
 
@@ -479,7 +487,7 @@ def test_refresh_atomic_staging_write_failure_cleans_temp(tmp_path, monkeypatch)
     def failing_fdopen(fd, *args, **kwargs):
         return FailingHandle(real_fdopen(fd, *args, **kwargs))
 
-    monkeypatch.setattr(wiki_link.os, "fdopen", failing_fdopen)
+    monkeypatch.setattr(vault.os, "fdopen", failing_fdopen)
     with pytest.raises(OSError, match="模拟写入失败"):
         refresh(root)
 

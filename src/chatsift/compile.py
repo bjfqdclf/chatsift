@@ -532,7 +532,10 @@ def compile_wiki(
     notify(on_stage, f"校验通过：{len(compiled)} 页，备份旧版本并写盘…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     _backup(root, list(compiled), stamp)
-    result.pages = write_compiled_pages(compiled, wiki_root=root)
+    try:
+        result.pages = write_compiled_pages(compiled, wiki_root=root)
+    except OSError as exc:
+        raise CompileError(f"写入页面失败：{exc}") from exc
     _prune_backups(root)
     write_index(today=target)
     result.linked = wiki_link.refresh(root=root).changed
