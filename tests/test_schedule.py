@@ -1,6 +1,7 @@
 """定时任务模块测试：日期解析、配置读写、系统调度命令生成、流水线执行与 CLI。"""
 
 import json
+import os
 import plistlib
 import subprocess
 import sys
@@ -28,6 +29,13 @@ def sched_env(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("SIFT_HOME", raising=False)
     monkeypatch.setattr(schedule, "default_sources", lambda: ("codex",))
+    # 预检会探测本机 agent 与模型配置；测试里固定为就绪，避免依赖运行环境。
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "https://example.test/v1", "api_key": "sk-test", "model": "m"},
+    )
     return tmp_path
 
 
@@ -3765,3 +3773,620 @@ def test_reusable_sources_edges(sched_env, monkeypatch):
 
     monkeypatch.setattr(schedule, "note_path", broken_note_path)
     assert schedule.reusable_sources(cfg, day, {"sources": {"claude": "ok"}}) == set()
+
+
+# ---------------------------------------------------------------- 移除后重建归档（IDEA-0016）
+
+
+def _patch_schedule_cli(monkeypatch, calls=None):
+    calls = calls if calls is not None else []
+    monkeypatch.setattr(schedule, "preflight", lambda cfg: [])
+    monkeypatch.setattr(
+        schedule,
+        "install",
+        lambda cfg, **kw: (
+            calls.append(("install", cfg))
+            or schedule.InstallResult("launchd", "/tmp/x.plist", True)
+        ),
+    )
+    monkeypatch.setattr(
+        schedule,
+        "uninstall",
+        lambda **kw: (calls.append(("uninstall",)) or True),
+    )
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(
+        schedule,
+        "next_run",
+        lambda cfg, now=None: datetime(2026, 12, 23, 23, 30, tzinfo=TZ),
+    )
+
+
+def _set_config_mtime(moment):
+    stamp = moment.timestamp()
+    os.utime(schedule.schedule_config_path(), (stamp, stamp))
+
+
+def _recent_manual_record(day=date(2026, 12, 22)):
+    started = datetime(day.year, day.month, day.day, 8, 0, tzinfo=TZ)
+    finished = datetime(day.year, day.month, day.day, 8, 1, tzinfo=TZ)
+    return schedule.build_manual_record(
+        schedule.RunResult(
+            day=day,
+            target=schedule.TARGET_TODAY,
+            sources={"claude": "ok"},
+            digest_status="ok",
+            compile_status="ok",
+            exit_code=0,
+            trigger=schedule.TRIGGER_NOW,
+        ),
+        started_at=started,
+        finished_at=finished,
+        record_id=f"now-{day:%Y%m%d}-080000",
+    )
+
+
+def test_archive_and_reset_planning_state_moves_targets_and_clears_planning(
+    sched_env,
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    day_failed = date(2026, 12, 19)
+    day_missed = date(2026, 12, 1)
+    failed = _failed_reuse_record(day_failed, sources={"claude": "failed"}, last_error="claude: 超时")
+    failed["state"] = "failed"
+    failed["history"][0].update(
+        {
+            "trigger": schedule.TRIGGER_RETRY,
+            "sources": {"claude": "reused", "codex": "ok"},
+            "reused_sources": ["claude"],
+            "errors": ["claude: 超时"],
+        }
+    )
+    missed = schedule._new_record(
+        datetime(2026, 12, 1, 23, 30, tzinfo=TZ), day_missed
+    )
+    missed.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    manual = _recent_manual_record()
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 12, 1, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    state["targets"] = {"2026-12-19": failed, "2026-12-01": missed}
+    state["last_success"] = {
+        "target": "2026-12-19",
+        "slot_at": schedule._iso(datetime(2026, 12, 19, 23, 30, tzinfo=TZ)),
+        "at": schedule._iso(datetime(2026, 12, 19, 23, 40, tzinfo=TZ)),
+    }
+    state["last_catchup"] = {
+        "at": schedule._iso(datetime(2026, 12, 19, 23, 40, tzinfo=TZ)),
+        "target": "2026-12-19",
+        "slot_at": schedule._iso(datetime(2026, 12, 19, 23, 30, tzinfo=TZ)),
+        "trigger": schedule.TRIGGER_RETRY,
+    }
+    state["manual_records"] = [manual]
+    schedule.save_state(state, now=datetime(2026, 12, 23, 10, 0, tzinfo=TZ))
+    before_manual = schedule.load_state()["manual_records"]
+    now = datetime(2026, 12, 23, 11, 0, tzinfo=TZ)
+
+    summary = schedule.archive_and_reset_planning_state(
+        now=now, reason="schedule_remove"
+    )
+
+    assert summary["changed"] is True
+    assert summary["archived_count"] == 2
+    assert summary["archived_total"] == 2
+    saved = schedule.load_state()
+    assert saved["targets"] == {}
+    assert saved["anchor"] == ""
+    assert saved["fingerprint"] == ""
+    assert saved["last_success"] is None
+    assert saved["last_catchup"] is None
+    assert saved["manual_records"] == before_manual
+    archived = saved["archived_targets"]
+    assert {item["target"] for item in archived} == {"2026-12-19", "2026-12-01"}
+    assert all(item["archived_at"] == schedule._iso(now) for item in archived)
+    assert all(item["archive_reason"] == "schedule_remove" for item in archived)
+    failed_archived = next(item for item in archived if item["target"] == "2026-12-19")
+    assert failed_archived["history"][0]["reused_sources"] == ["claude"]
+    assert failed_archived["last_error"] == "claude: 超时"
+
+    payload = schedule.history_payload(now=now)
+    assert payload["records"] == []
+    assert payload["archived_total"] == 2
+    assert [item["target"] for item in payload["archived_records"]] == [
+        "2026-12-19",
+        "2026-12-01",
+    ]
+    status_payload = schedule.status_payload(now=now)
+    assert [item["target"] for item in status_payload["archived_records"]] == [
+        "2026-12-19",
+        "2026-12-01",
+    ]
+
+    again = schedule.archive_and_reset_planning_state(now=now)
+    assert again["changed"] is False
+    assert again["archived_count"] == 0
+    assert len(schedule.load_state()["archived_targets"]) == 2
+
+
+def test_archive_and_reset_without_state_does_not_create_file(sched_env):
+    summary = schedule.archive_and_reset_planning_state()
+    assert summary["changed"] is False
+    assert not schedule.schedule_state_path().exists()
+
+
+def test_archive_and_reset_refuses_corrupt_state(sched_env, monkeypatch):
+    path = schedule.schedule_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad", encoding="utf-8")
+
+    with pytest.raises(schedule.ScheduleError, match="损坏"):
+        schedule.archive_and_reset_planning_state()
+    assert path.read_text(encoding="utf-8") == "{bad"
+
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    monkeypatch.setattr(schedule, "uninstall", lambda **kw: True)
+    args = _parse(["schedule", "remove"])
+    with pytest.raises(SystemExit, match="损坏"):
+        args.func(args)
+    assert path.read_text(encoding="utf-8") == "{bad"
+
+
+def test_archive_and_reset_write_failure_keeps_state(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    day = date(2026, 12, 19)
+    record = _failed_reuse_record(day, sources={"claude": "failed"})
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    path = schedule.schedule_state_path()
+    before = path.read_bytes()
+
+    def broken_save(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(schedule, "save_state", broken_save)
+    with pytest.raises(schedule.ScheduleError, match="重置规划状态失败"):
+        schedule.archive_and_reset_planning_state(
+            now=datetime(2026, 12, 23, 11, 0, tzinfo=TZ)
+        )
+    assert path.read_bytes() == before
+
+
+def test_cli_schedule_remove_archives_records_and_resets_planning(
+    sched_env, monkeypatch, capsys
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    failed = _failed_reuse_record(
+        date(2026, 12, 19), sources={"claude": "failed"}, last_error="claude: 超时"
+    )
+    missed = schedule._new_record(
+        datetime(2026, 12, 10, 23, 30, tzinfo=TZ), date(2026, 12, 10)
+    )
+    missed.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    manual = _recent_manual_record()
+    state = _empty_state_for_seed = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 12, 1, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    state["targets"] = {"2026-12-19": failed, "2026-12-10": missed}
+    state["manual_records"] = [manual]
+    schedule.save_state(state, now=datetime(2026, 12, 23, 10, 0, tzinfo=TZ))
+    before_manual = schedule.load_state()["manual_records"]
+    monkeypatch.setattr(schedule, "uninstall", lambda **kw: True)
+
+    args = _parse(["schedule", "remove"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已移除定时任务" in out
+    assert "旧执行记录已归档 2 条" in out
+    assert "规划起点已重置" in out
+    assert "立即运行记录保留" in out
+    assert schedule.load_schedule() is None
+    saved = schedule.load_state()
+    assert saved["targets"] == {}
+    assert saved["anchor"] == ""
+    assert saved["fingerprint"] == ""
+    assert len(saved["archived_targets"]) == 2
+    assert saved["manual_records"] == before_manual
+
+    args = _parse(["schedule", "history", "--json"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["records"] == []
+    assert payload["archived_total"] == 2
+    assert {item["target"] for item in payload["archived_records"]} == {
+        "2026-12-19",
+        "2026-12-10",
+    }
+    assert all(
+        item["archive_reason"] == "schedule_remove"
+        for item in payload["archived_records"]
+    )
+    assert payload["manual_total"] == 1
+
+    args = _parse(["schedule", "history"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已归档（移除前）" in out
+    assert "2026-12-19" in out
+    assert "只读" in out
+    assert "sift schedule retry" not in out
+
+    args = _parse(["schedule", "show"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已归档（移除前）执行记录 2 条" in out
+
+
+def test_cli_schedule_remove_resets_anchor_without_targets(
+    sched_env, monkeypatch, capsys
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ))
+    monkeypatch.setattr(schedule, "uninstall", lambda **kw: True)
+
+    args = _parse(["schedule", "remove"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已移除定时任务" in out
+    assert "规划起点已重置" in out
+    assert "没有可移除" not in out
+    saved = schedule.load_state()
+    assert saved["targets"] == {}
+    assert saved["anchor"] == ""
+    assert saved["archived_targets"] == []
+
+
+def test_cli_schedule_remove_resets_state_even_without_config(
+    sched_env, monkeypatch, capsys
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    record = _failed_reuse_record(date(2026, 12, 19), sources={"claude": "failed"})
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    monkeypatch.setattr(schedule, "uninstall", lambda **kw: False)
+
+    args = _parse(["schedule", "remove"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "旧执行记录已归档 1 条" in out
+    assert "没有可移除" not in out
+    saved = schedule.load_state()
+    assert saved["targets"] == {}
+    assert len(saved["archived_targets"]) == 1
+
+
+def test_remove_then_rebuild_same_config_resets_plan_window(
+    sched_env, monkeypatch, capsys
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    failed = _failed_reuse_record(
+        date(2026, 12, 18), sources={"claude": "failed"}, last_error="claude: 超时"
+    )
+    failed["auto_attempts"] = 2
+    missed = schedule._new_record(
+        datetime(2026, 12, 1, 23, 30, tzinfo=TZ), date(2026, 12, 1)
+    )
+    missed.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 12, 1, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    state["targets"] = {"2026-12-18": failed, "2026-12-01": missed}
+    schedule.save_state(state, now=datetime(2026, 12, 23, 9, 0, tzinfo=TZ))
+    _patch_schedule_cli(monkeypatch)
+
+    args = _parse(["schedule", "remove"])
+    args.func(args)
+    capsys.readouterr()
+    args = _parse(["schedule", "set", "--time", "23:30", "--target", "today", "--sources", "claude"])
+    args.func(args)
+    capsys.readouterr()
+    _set_config_mtime(datetime(2026, 12, 23, 9, 0, tzinfo=TZ))
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    rebuilt = schedule.load_schedule()
+
+    early = schedule.run_tick(
+        rebuilt, now=datetime(2026, 12, 23, 10, 0, tzinfo=TZ), emit=lambda _: None
+    )
+    assert early.due == []
+    assert calls == []
+    saved = schedule.load_state()
+    assert saved["targets"] == {}
+    assert not any(
+        item.get("state") == "missed_window" for item in saved["targets"].values()
+    )
+    assert {item["target"] for item in saved["archived_targets"]} == {
+        "2026-12-18",
+        "2026-12-01",
+    }
+
+    due = schedule.run_tick(
+        rebuilt, now=datetime(2026, 12, 23, 23, 35, tzinfo=TZ), emit=lambda _: None
+    )
+    assert due.exit_code == 0
+    assert [(call["day"], call["trigger"]) for call in calls] == [
+        (date(2026, 12, 23), schedule.TRIGGER_SCHEDULED)
+    ]
+    saved = schedule.load_state()
+    assert saved["targets"]["2026-12-23"]["state"] == "ok"
+    assert {item["target"] for item in saved["archived_targets"]} == {
+        "2026-12-18",
+        "2026-12-01",
+    }
+
+
+def test_rebuild_same_day_not_suppressed_by_archived_ok_record(
+    sched_env, monkeypatch, capsys
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    today = date(2026, 12, 23)
+    ok = schedule._new_record(datetime(2026, 12, 23, 23, 30, tzinfo=TZ), today)
+    ok.update(
+        {
+            "state": "ok",
+            "auto_attempts": 1,
+            "attempts_total": 1,
+            "updated_at": schedule._iso(datetime(2026, 12, 23, 23, 40, tzinfo=TZ)),
+        }
+    )
+    ok["history"] = [
+        {
+            "started_at": schedule._iso(datetime(2026, 12, 23, 23, 30, tzinfo=TZ)),
+            "finished_at": schedule._iso(datetime(2026, 12, 23, 23, 40, tzinfo=TZ)),
+            "trigger": schedule.TRIGGER_SCHEDULED,
+            "exit_code": 0,
+            "sources": {"claude": "ok"},
+            "reused_sources": [],
+            "digest_status": "ok",
+            "compile_status": "ok",
+            "errors": [],
+        }
+    ]
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ),
+        targets={"2026-12-23": ok},
+    )
+    _patch_schedule_cli(monkeypatch)
+
+    args = _parse(["schedule", "remove"])
+    args.func(args)
+    capsys.readouterr()
+    args = _parse(["schedule", "set", "--time", "23:30", "--target", "today", "--sources", "claude"])
+    args.func(args)
+    capsys.readouterr()
+    _set_config_mtime(datetime(2026, 12, 23, 9, 0, tzinfo=TZ))
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+
+    tick = schedule.run_tick(
+        schedule.load_schedule(),
+        now=datetime(2026, 12, 23, 23, 35, tzinfo=TZ),
+        emit=lambda _: None,
+    )
+
+    assert tick.exit_code == 0
+    assert [call["day"] for call in calls] == [date(2026, 12, 23)]
+    saved = schedule.load_state()
+    assert saved["targets"]["2026-12-23"]["state"] == "ok"
+    assert saved["archived_targets"][0]["target"] == "2026-12-23"
+    assert saved["archived_targets"][0]["state"] == "ok"
+
+
+def test_cli_schedule_set_fallback_resets_when_config_missing(
+    sched_env, monkeypatch, capsys
+):
+    old = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(old)
+    record = _failed_reuse_record(date(2026, 12, 19), sources={"claude": "failed"})
+    _seed_state(
+        old,
+        anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    schedule.delete_schedule_config()
+    _patch_schedule_cli(monkeypatch)
+
+    args = _parse(["schedule", "set", "--time", "23:30", "--target", "today", "--sources", "claude"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "旧执行记录已归档 1 条" in out
+    assert "规划起点已重置" in out
+    saved = schedule.load_state()
+    assert saved["targets"] == {}
+    assert saved["anchor"] == ""
+    assert len(saved["archived_targets"]) == 1
+    assert saved["archived_targets"][0]["archive_reason"] == "config_recreated"
+    assert schedule.load_schedule() is not None
+
+    _set_config_mtime(datetime(2026, 12, 23, 9, 0, tzinfo=TZ))
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    tick = schedule.run_tick(
+        schedule.load_schedule(),
+        now=datetime(2026, 12, 23, 10, 0, tzinfo=TZ),
+        emit=lambda _: None,
+    )
+    assert tick.due == []
+    assert calls == []
+    saved = schedule.load_state()
+    assert saved["targets"] == {}
+    assert len(saved["archived_targets"]) == 1
+
+
+def test_cli_schedule_set_dry_run_does_not_reset_old_state(
+    sched_env, monkeypatch, capsys
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    record = _failed_reuse_record(date(2026, 12, 19), sources={"claude": "failed"})
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    state_path = schedule.schedule_state_path()
+    before = state_path.read_bytes()
+    _patch_schedule_cli(monkeypatch)
+
+    args = _parse(
+        ["schedule", "set", "--time", "23:30", "--sources", "claude", "--dry-run"]
+    )
+    args.func(args)
+    capsys.readouterr()
+    assert state_path.read_bytes() == before
+    assert schedule.load_schedule() is None
+
+
+def test_cli_schedule_set_existing_config_does_not_archive(
+    sched_env, monkeypatch, capsys
+):
+    old = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(old)
+    record = _failed_reuse_record(date(2026, 12, 19), sources={"claude": "failed"})
+    record["auto_attempts"] = 2
+    _seed_state(
+        old,
+        anchor=datetime(2026, 12, 1, 0, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    before = schedule.load_state()
+    _patch_schedule_cli(monkeypatch)
+
+    args = _parse(["schedule", "set", "--time", "08:00"])
+    args.func(args)
+    capsys.readouterr()
+    saved = schedule.load_state()
+    assert saved["archived_targets"] == []
+    assert saved["targets"].keys() == {"2026-12-19"}
+    assert saved["anchor"] == before["anchor"]
+
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    now = datetime(2026, 12, 23, 10, 0, tzinfo=TZ)
+    tick = schedule.run_tick(schedule.load_schedule(), now=now, emit=lambda _: None)
+    assert tick.due == []
+    saved = schedule.load_state()
+    assert saved["archived_targets"] == []
+    assert saved["targets"].keys() == {"2026-12-19"}
+    assert saved["anchor"] == schedule._iso(now)
+
+
+def test_archived_targets_trim_retention_and_limit(sched_env):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    now = datetime(2026, 12, 23, 11, 0, tzinfo=TZ)
+    archived = []
+    for index in range(schedule.ARCHIVED_TARGETS_MAX):
+        record = schedule._new_record(
+            datetime(2026, 1, 1, 23, 30, tzinfo=TZ), date(2026, 1, 1)
+        )
+        record["target"] = f"2026-01-{index:04d}"
+        record["state"] = "ok"
+        record["archived_at"] = "2026-12-22T10:00:00+08:00"
+        record["archive_reason"] = "schedule_remove"
+        archived.append(record)
+    expired = schedule._new_record(
+        datetime(2026, 10, 1, 23, 30, tzinfo=TZ), date(2026, 10, 1)
+    )
+    expired.update(
+        {
+            "target": "2026-10-01",
+            "state": "failed",
+            "archived_at": "2026-10-02T10:00:00+08:00",
+            "archive_reason": "schedule_remove",
+        }
+    )
+    archived.append(expired)
+    active = schedule._new_record(
+        datetime(2026, 12, 23, 23, 30, tzinfo=TZ), date(2026, 12, 23)
+    )
+    raw_state = {
+        "version": schedule.STATE_VERSION,
+        "fingerprint": schedule.schedule_fingerprint(cfg),
+        "anchor": schedule._iso(datetime(2026, 12, 1, 0, 0, tzinfo=TZ)),
+        "targets": {"2026-12-23": active},
+        "archived_targets": archived,
+        "last_success": None,
+        "last_catchup": None,
+        "manual_records": [],
+    }
+    path = schedule.schedule_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(raw_state, ensure_ascii=False), encoding="utf-8")
+
+    summary = schedule.archive_and_reset_planning_state(now=now)
+
+    assert summary["changed"] is True
+    assert summary["archived_count"] == 1
+    saved = schedule.load_state()
+    records = saved["archived_targets"]
+    assert len(records) == schedule.ARCHIVED_TARGETS_MAX
+    assert summary["archived_total"] == schedule.ARCHIVED_TARGETS_MAX
+    targets = {item["target"] for item in records}
+    assert "2026-12-23" in targets
+    assert "2026-01-0000" not in targets
+    assert "2026-01-0001" in targets
+    assert "2026-10-01" not in targets
+
+
+def test_archived_records_skip_corrupt_entries_and_old_state_compat(sched_env):
+    valid = schedule._new_record(
+        datetime(2026, 12, 1, 23, 30, tzinfo=TZ), date(2026, 12, 1)
+    )
+    valid.update(
+        {
+            "target": "2026-12-01",
+            "state": "missed_window",
+            "last_error": "超出补跑窗口",
+            "archived_at": "2026-12-22T10:00:00+08:00",
+            "archive_reason": "schedule_remove",
+        }
+    )
+    raw_state = {
+        "version": schedule.STATE_VERSION,
+        "fingerprint": "",
+        "anchor": "",
+        "targets": {},
+        "archived_targets": [
+            "坏条目",
+            {"foo": "bar"},
+            valid,
+            {"target": "2026-12-02", "state": "failed", "archived_at": 123},
+        ],
+        "manual_records": [],
+    }
+    path = schedule.schedule_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(raw_state, ensure_ascii=False), encoding="utf-8")
+
+    state = schedule.load_state()
+    assert {item["target"] for item in state["archived_targets"]} == {
+        "2026-12-02",
+        "2026-12-01",
+    }
+    records = schedule.history_payload()["archived_records"]
+    assert [item["target"] for item in records] == ["2026-12-02", "2026-12-01"]
+    assert records[0]["archived_at"] == ""
+    assert records[1]["last_error"] == "超出补跑窗口"
+    assert schedule.status_payload()["archived_records"] == records
+
+    legacy = {
+        "version": schedule.STATE_VERSION,
+        "fingerprint": "",
+        "anchor": "",
+        "targets": {},
+        "manual_records": [],
+    }
+    path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    loaded = schedule.load_state()
+    assert loaded["archived_targets"] == []
+    assert schedule.history_payload()["archived_records"] == []

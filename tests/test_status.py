@@ -3,7 +3,22 @@
 import json
 from datetime import date, datetime
 
+import pytest
+
 from chatsift import status
+
+
+@pytest.fixture
+def preflight_ready(monkeypatch):
+    """让定时任务预检就绪，避免依赖本机安装的 agent 与模型配置。"""
+    from chatsift import schedule
+
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    monkeypatch.setattr(
+        schedule.api,
+        "current",
+        lambda: {"base_url": "https://example.test/v1", "api_key": "sk-test", "model": "m"},
+    )
 
 
 def test_check_vault_fails_when_missing(tmp_path):
@@ -512,7 +527,7 @@ def test_check_schedule_warns_when_not_installed(tmp_path, monkeypatch):
     assert "sift schedule enable" in check.detail
 
 
-def test_check_schedule_ok_when_installed(tmp_path, monkeypatch):
+def test_check_schedule_ok_when_installed(tmp_path, monkeypatch, preflight_ready):
     from chatsift import schedule
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -581,7 +596,7 @@ def test_check_schedule_warns_when_record_needs_retry(tmp_path, monkeypatch):
     assert "sift schedule history" in check.detail
 
 
-def test_check_schedule_hints_old_scheduler_without_heartbeat(tmp_path, monkeypatch):
+def test_check_schedule_hints_old_scheduler_without_heartbeat(tmp_path, monkeypatch, preflight_ready):
     from chatsift import schedule
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -629,7 +644,7 @@ def test_check_schedule_warns_when_only_last_run_failed(tmp_path, monkeypatch):
     assert "sift schedule retry 2026-12-22" in check.detail
 
 
-def test_check_schedule_ok_when_last_run_success_or_corrupt(tmp_path, monkeypatch):
+def test_check_schedule_ok_when_last_run_success_or_corrupt(tmp_path, monkeypatch, preflight_ready):
     from chatsift import schedule
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -1043,3 +1058,52 @@ def test_check_schedule_keeps_retryable_title_and_appends_manual_failure(
     assert "1 条失败或错过补跑窗口" in check.title
     assert "最近一次立即运行失败（2026-12-20）" in check.detail
     assert "claude: 模型不可用" in check.detail
+
+
+def test_check_schedule_ignores_archived_records(tmp_path, monkeypatch):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule, "preflight", lambda cfg: [])
+    monkeypatch.setattr(
+        schedule,
+        "next_run",
+        lambda cfg, now=None: datetime(2026, 12, 23, 23, 30, tzinfo=schedule.TZ),
+    )
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    missed = schedule._new_record(
+        datetime(2026, 12, 1, 23, 30, tzinfo=schedule.TZ), date(2026, 12, 1)
+    )
+    missed.update(
+        {
+            "target": "2026-12-01",
+            "state": "missed_window",
+            "last_error": "超出补跑窗口",
+            "archived_at": "2026-12-22T10:00:00+08:00",
+            "archive_reason": "schedule_remove",
+        }
+    )
+    failed = schedule._new_record(
+        datetime(2026, 12, 19, 23, 30, tzinfo=schedule.TZ), date(2026, 12, 19)
+    )
+    failed.update(
+        {
+            "target": "2026-12-19",
+            "state": "failed",
+            "auto_attempts": 2,
+            "last_error": "claude: 超时",
+            "archived_at": "2026-12-22T10:00:00+08:00",
+            "archive_reason": "schedule_remove",
+        }
+    )
+    state = schedule._empty_state()
+    state["archived_targets"] = [missed, failed]
+    schedule.save_state(state, now=datetime(2026, 12, 23, 10, 0, tzinfo=schedule.TZ))
+
+    check = status.check_schedule()
+
+    assert check.level == status.OK
+    assert "23:30" in check.title

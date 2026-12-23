@@ -17,7 +17,16 @@ struct ScheduleConfigTests {
           "next_run": "2026-12-16T08:05+08:00",
           "next_target": "2026-12-15",
           "platform": "launchd",
-          "log_path": "/tmp/schedule.log"
+          "log_path": "/tmp/schedule.log",
+          "archived_records": [
+            {
+              "target": "2026-12-01",
+              "state": "missed_window",
+              "archived_at": "2026-12-22T10:00:00+08:00",
+              "archive_reason": "schedule_remove",
+              "unknown": true
+            }
+          ]
         }
         """
         let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
