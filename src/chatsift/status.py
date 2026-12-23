@@ -439,20 +439,75 @@ def check_wiki_map(root: Path | None = None) -> Check:
     return Check(OK, f"图谱页可用：{target}", f"{len(pages)} 页已生成结构图")
 
 
+def _manual_failure(schedule_mod, last_run) -> tuple[str, str] | None:
+    """最新一条立即运行记录失败且未被同一次 last_run 覆盖时返回 (标题, 摘要)。"""
+    try:
+        records = schedule_mod.manual_records()
+    except Exception:  # noqa: BLE001 - 执行记录读取异常按无记录处理
+        return None
+    if not isinstance(records, list):
+        return None
+    latest = next((item for item in records if isinstance(item, dict)), None)
+    if latest is None:
+        return None
+    code = latest.get("exit_code")
+    if not isinstance(code, int) or isinstance(code, bool) or code == 0:
+        return None
+    target = str(latest.get("target") or "未知日期")
+    if isinstance(last_run, dict):
+        last_code = last_run.get("exit_code")
+        same_started = last_run.get("started_at") == latest.get("started_at")
+        same_date = (
+            not last_run.get("date")
+            or not target
+            or last_run.get("date") == target
+        )
+        if (
+            last_run.get("trigger") == "now"
+            and same_started
+            and last_code == code
+            and same_date
+        ):
+            return None
+    errors = [str(item) for item in latest.get("errors") or [] if item]
+    conflicts = [str(item) for item in latest.get("conflicts") or [] if item]
+    if errors:
+        reason = f"错误：{errors[0]}"
+    elif conflicts:
+        reason = f"冲突：{conflicts[0]}"
+    else:
+        reason = f"退出码 {code}"
+    title = f"最近一次立即运行失败（{target}）"
+    note = f"{title}：{reason}；运行 sift schedule history 查看"
+    return title, note
+
+
 def check_schedule() -> Check:
     """定时任务配置与系统调度是否就位（只读，不装、不改）。"""
     from chatsift import schedule as schedule_mod
 
     try:
+        last_run = schedule_mod.load_last_run()
+    except Exception:  # noqa: BLE001 - 摘要读取异常按缺失处理
+        last_run = None
+    manual_failure = _manual_failure(schedule_mod, last_run)
+    if manual_failure is not None:
+        manual_title, manual_note = manual_failure
+    else:
+        manual_title, manual_note = "", ""
+
+    def with_manual(detail: str) -> str:
+        return f"{detail}；{manual_note}" if manual_note else detail
+
+    try:
         config = schedule_mod.load_schedule()
     except schedule_mod.ScheduleError as exc:
-        return Check(WARN, "定时任务配置无效", str(exc))
+        return Check(WARN, "定时任务配置无效", with_manual(str(exc)))
     if config is None:
-        return Check(
-            OK,
-            "定时任务未配置",
-            "想每天自动总结：sift schedule set --time 23:30 --target today（或 --target yesterday）",
-        )
+        hint = "想每天自动总结：sift schedule set --time 23:30 --target today（或 --target yesterday）"
+        if manual_failure is not None:
+            return Check(WARN, manual_title, with_manual(hint))
+        return Check(OK, "定时任务未配置", hint)
 
     try:
         preflight_issues = schedule_mod.preflight(config)
@@ -474,6 +529,9 @@ def check_schedule() -> Check:
     def with_preflight(detail: str) -> str:
         return f"{detail}；{preflight_detail}" if detail else preflight_detail
 
+    def finalize(detail: str) -> str:
+        return with_manual(with_preflight(detail))
+
     summary = f"每天 {config.time} · {schedule_mod.TARGET_LABELS[config.target]}"
     try:
         installed = schedule_mod.is_installed()
@@ -485,12 +543,14 @@ def check_schedule() -> Check:
             if installed
             else "重新启用用 sift schedule enable"
         )
-        return Check(OK, f"定时任务已停用（{summary}）", with_preflight(tail))
+        if manual_failure is not None:
+            return Check(WARN, manual_title, finalize(tail))
+        return Check(OK, f"定时任务已停用（{summary}）", finalize(tail))
     if not installed:
         return Check(
             WARN,
             "定时任务已配置但未安装",
-            with_preflight("运行 sift schedule enable 重新注册系统调度（launchd / cron）"),
+            finalize("运行 sift schedule enable 重新注册系统调度（launchd / cron）"),
         )
     try:
         next_at = schedule_mod.next_run(config)
@@ -507,14 +567,10 @@ def check_schedule() -> Check:
         return Check(
             WARN,
             f"定时任务有 {len(retryable)} 条失败或错过补跑窗口",
-            with_preflight(
+            finalize(
                 "运行 sift schedule history 查看原因并重跑（sift schedule retry YYYY-MM-DD）"
             ),
         )
-    try:
-        last_run = schedule_mod.load_last_run()
-    except Exception:  # noqa: BLE001 - 摘要读取异常按缺失处理
-        last_run = None
     if isinstance(last_run, dict):
         code = last_run.get("exit_code")
         if isinstance(code, int) and not isinstance(code, bool) and code != 0:
@@ -532,7 +588,7 @@ def check_schedule() -> Check:
             return Check(
                 WARN,
                 f"最近一次定时任务执行失败（{day_text}）",
-                with_preflight(" · ".join(parts)),
+                finalize(" · ".join(parts)),
             )
     detail = (
         f"{next_text}来源：{'、'.join(config.sources)} · "
@@ -550,7 +606,9 @@ def check_schedule() -> Check:
             if len(preflight_issues) == 1
             else f"定时任务启用前检查未通过（{len(preflight_issues)} 项）：{head}"
         )
-        return Check(WARN, title, with_preflight(detail))
+        return Check(WARN, title, finalize(detail))
+    if manual_failure is not None:
+        return Check(WARN, manual_title, finalize(detail))
     return Check(OK, f"定时任务：{summary}", detail)
 
 

@@ -75,6 +75,7 @@ RECORD_RETENTION_DAYS = 30
 HEARTBEAT_MINUTES = 15
 HEARTBEAT_SECONDS = HEARTBEAT_MINUTES * 60
 ATTEMPT_HISTORY_MAX = 5
+MANUAL_RECORDS_MAX = 50
 STATE_VERSION = 1
 LAST_RUN_VERSION = 1
 LAST_RUN_ERRORS_MAX = 20
@@ -386,6 +387,7 @@ def _empty_state() -> dict:
         "targets": {},
         "last_success": None,
         "last_catchup": None,
+        "manual_records": [],
     }
 
 
@@ -438,6 +440,109 @@ def _normalize_record(raw: dict) -> dict:
     }
 
 
+def _normalize_manual_record(raw) -> dict | None:
+    """把一条立即运行记录归一化为固定结构；无法识别的条目返回 ``None``。"""
+    if not isinstance(raw, dict):
+        return None
+    known = {
+        "id",
+        "target",
+        "started_at",
+        "finished_at",
+        "trigger",
+        "exit_code",
+        "sources",
+        "digest_status",
+        "compile_status",
+        "errors",
+        "conflicts",
+        "dry_run",
+    }
+    if not any(key in raw for key in known):
+        return None
+
+    def text_value(key: str) -> str:
+        value = raw.get(key)
+        return value if isinstance(value, str) else ""
+
+    target = text_value("target")
+    started_at = text_value("started_at")
+    finished_at = text_value("finished_at")
+    exit_code = raw.get("exit_code")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        exit_code = 1
+    sources: dict[str, str] = {}
+    raw_sources = raw.get("sources")
+    if isinstance(raw_sources, dict):
+        for key, value in raw_sources.items():
+            if isinstance(key, str) and isinstance(value, str):
+                sources[key] = value
+    raw_errors = raw.get("errors")
+    errors = (
+        _limit_last_run_errors(item for item in raw_errors if isinstance(item, str))
+        if isinstance(raw_errors, list)
+        else []
+    )
+    raw_conflicts = raw.get("conflicts")
+    conflicts = (
+        _limit_last_run_conflicts(
+            item for item in raw_conflicts if isinstance(item, str)
+        )
+        if isinstance(raw_conflicts, list)
+        else []
+    )
+    record_id = text_value("id") or f"legacy-{target or 'unknown'}-{started_at or finished_at or '0'}"
+    return {
+        "id": record_id,
+        "target": target,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "trigger": text_value("trigger") or TRIGGER_NOW,
+        "exit_code": exit_code,
+        "sources": sources,
+        "digest_status": text_value("digest_status"),
+        "compile_status": text_value("compile_status"),
+        "errors": errors,
+        "conflicts": conflicts,
+        "dry_run": raw.get("dry_run") is True,
+    }
+
+
+def _prune_manual_records(
+    records: Iterable[object], *, now: datetime | None = None
+) -> list[dict]:
+    """归一化、去重、按 30 天保留窗口与条数上限裁剪立即运行记录。"""
+    moment = _shanghai(now)
+    cutoff = moment.date() - timedelta(days=RECORD_RETENTION_DAYS)
+    kept: list[dict] = []
+    seen: dict[str, int] = {}
+    for raw in records or []:
+        record = _normalize_manual_record(raw)
+        if record is None:
+            continue
+        started = _parse_iso(record.get("started_at")) or _parse_iso(
+            record.get("finished_at")
+        )
+        if started is not None and started.date() < cutoff:
+            continue
+        key = record["id"]
+        if key in seen:
+            kept[seen[key]] = record
+        else:
+            seen[key] = len(kept)
+            kept.append(record)
+    kept.sort(
+        key=lambda item: (
+            item.get("started_at") or "",
+            item.get("finished_at") or "",
+            item.get("id") or "",
+        )
+    )
+    if len(kept) > MANUAL_RECORDS_MAX:
+        kept = kept[-MANUAL_RECORDS_MAX:]
+    return kept
+
+
 def load_state(path: Path | None = None) -> dict:
     """读取执行记录；文件不存在或损坏时返回空状态（不让调度器因此卡死）。"""
     target = _state_path(path)
@@ -445,7 +550,7 @@ def load_state(path: Path | None = None) -> dict:
         return _empty_state()
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return _empty_state()
     if not isinstance(data, dict):
         return _empty_state()
@@ -467,13 +572,28 @@ def load_state(path: Path | None = None) -> dict:
             if not record["target"]:
                 record["target"] = str(key)
             state["targets"][str(key)] = record
+    raw_manual = data.get("manual_records")
+    if isinstance(raw_manual, list):
+        seen_manual: set[str] = set()
+        for raw in raw_manual:
+            record = _normalize_manual_record(raw)
+            if record is None or record["id"] in seen_manual:
+                continue
+            seen_manual.add(record["id"])
+            state["manual_records"].append(record)
     return state
 
 
-def save_state(state: dict, path: Path | None = None) -> Path:
+def save_state(
+    state: dict, path: Path | None = None, *, now: datetime | None = None
+) -> Path:
     """原子写入执行记录（临时文件 + ``os.replace``，权限 0600）。"""
     target = _state_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if "manual_records" in state:
+        state["manual_records"] = _prune_manual_records(
+            state.get("manual_records") or [], now=now
+        )
     payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     fd, staging = tempfile.mkstemp(
         dir=target.parent, prefix=".schedule-state.", suffix=".tmp"
@@ -1221,6 +1341,7 @@ def status_payload(now: datetime | None = None) -> dict:
         "last_run": load_last_run(),
         "timezone": TZ_NAME,
         "records": history_records(now=now),
+        "manual_records": manual_records(now=now),
         "preflight": [],
     }
     try:
@@ -1792,6 +1913,33 @@ def history_records(
     return views
 
 
+def manual_records(
+    now: datetime | None = None,
+    *,
+    state_path: Path | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """按开始时间倒序返回立即运行记录（与自动执行的 targets 记录隔离）。"""
+    del now  # 保留与 history_records 一致的调用接口，便于后续按时间过滤
+    state = load_state(state_path)
+    records = [
+        dict(item)
+        for item in state.get("manual_records", [])
+        if isinstance(item, dict)
+    ]
+    records.sort(
+        key=lambda item: (
+            str(item.get("started_at") or ""),
+            str(item.get("finished_at") or ""),
+            str(item.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    if limit is not None and limit >= 0:
+        records = records[:limit]
+    return records
+
+
 def history_payload(
     now: datetime | None = None,
     *,
@@ -1800,9 +1948,13 @@ def history_payload(
 ) -> dict:
     path = _state_path(state_path)
     records = history_records(now=now, state_path=state_path)
+    all_manual = manual_records(now=now, state_path=state_path)
+    manual = all_manual if limit is None or limit < 0 else all_manual[:limit]
     return {
         "records": records if limit is None or limit < 0 else records[:limit],
+        "manual_records": manual,
         "total": len(records),
+        "manual_total": len(all_manual),
         "state_path": str(path),
         "window_days": CATCH_UP_WINDOW_DAYS,
         "auto_attempts_max": AUTO_ATTEMPTS_MAX,
@@ -1861,6 +2013,160 @@ def run_scheduled(
                 finished_at=_shanghai(),
                 emit=out,
             )
+
+
+def build_manual_record(
+    result: RunResult,
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+    record_id: str,
+) -> dict:
+    """把一次立即运行结果组装成独立的 manual_records 记录。"""
+    return {
+        "id": record_id,
+        "target": result.day.isoformat(),
+        "started_at": _iso(started_at),
+        "finished_at": _iso(finished_at),
+        "trigger": result.trigger or TRIGGER_NOW,
+        "exit_code": int(result.exit_code),
+        "sources": {str(key): str(value) for key, value in result.sources.items()},
+        "digest_status": str(result.digest_status),
+        "compile_status": str(result.compile_status),
+        "errors": _limit_last_run_errors(result.errors),
+        "conflicts": _limit_last_run_conflicts(result.conflicts),
+        "dry_run": False,
+    }
+
+
+def _state_file_recordable(path: Path) -> tuple[bool, str]:
+    """写立即运行记录前确认已有状态文件可读且是对象，避免覆盖损坏文件里的 targets。"""
+    if not path.exists():
+        return True, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, f"执行记录文件损坏或不可读，已跳过写入立即运行记录：{path}（{exc}）"
+    if not isinstance(data, dict):
+        return False, f"执行记录文件格式异常，已跳过写入立即运行记录：{path}"
+    return True, ""
+
+
+def _record_manual_run(
+    result: RunResult,
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+    state_path: Path | None = None,
+    emit: Callable[[str], None],
+) -> None:
+    """追加一条立即运行记录；失败只提示，不改变本次执行结果或异常传播。"""
+    try:
+        path = _state_path(state_path)
+        ok, reason = _state_file_recordable(path)
+        if not ok:
+            emit(reason)
+            return
+        state = load_state(state_path)
+        existing = list(state.get("manual_records") or [])
+        used_ids = {
+            str(item.get("id"))
+            for item in existing
+            if isinstance(item, dict) and item.get("id")
+        }
+        base_id = f"now-{started_at:%Y%m%d-%H%M%S}"
+        record_id = base_id
+        sequence = 2
+        while record_id in used_ids:
+            record_id = f"{base_id}-{sequence}"
+            sequence += 1
+        existing.append(
+            build_manual_record(
+                result,
+                started_at=started_at,
+                finished_at=finished_at,
+                record_id=record_id,
+            )
+        )
+        state["manual_records"] = _prune_manual_records(existing, now=finished_at)
+        save_state(state, state_path, now=finished_at)
+    except Exception as exc:  # noqa: BLE001 - 记录失败不影响本次立即运行结果
+        try:
+            emit(f"立即运行记录写入失败：{exc}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def run_now(
+    schedule: Schedule,
+    *,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    emit: Callable[[str], None] | None = None,
+    state_path: Path | None = None,
+) -> RunResult:
+    """立即执行一次：与自动调度共用非阻塞执行锁，并写入独立的立即运行记录。
+
+    dry-run 不取锁、不写状态；锁被占用时抛出 ``ScheduleError``；执行失败或抛异常
+    仍尽力写入一条 exit_code=1 的记录后再按原样返回 / 抛出。
+    """
+    out = emit or print
+    fixed = _shanghai(now) if now is not None else None
+    if dry_run:
+        return run_scheduled(
+            schedule,
+            now=fixed,
+            dry_run=True,
+            emit=out,
+            trigger=TRIGGER_NOW,
+        )
+    try:
+        lock_ctx = schedule_lock(state_path=state_path, blocking=False)
+        acquired = lock_ctx.__enter__()
+    except OSError as exc:
+        raise ScheduleError(f"无法获取执行锁：{exc}") from exc
+    if not acquired:
+        lock_ctx.__exit__(None, None, None)
+        raise ScheduleError("已有定时任务正在运行，请稍后再试")
+    try:
+        started_at = fixed if fixed is not None else _shanghai()
+        result: RunResult | None = None
+        try:
+            result = run_scheduled(
+                schedule,
+                now=started_at,
+                dry_run=False,
+                emit=out,
+                trigger=TRIGGER_NOW,
+            )
+            return result
+        except BaseException as exc:
+            detail = f"{type(exc).__name__}: {_error_text(exc)}"
+            try:
+                day = resolve_target(schedule.target, started_at)
+            except Exception:  # noqa: BLE001 - 仅用于记录，无法解析时退回开始日期
+                day = started_at.date()
+            result = RunResult(
+                day=day,
+                target=schedule.target,
+                errors=[detail],
+                exit_code=1,
+                dry_run=False,
+                trigger=TRIGGER_NOW,
+            )
+            raise
+        finally:
+            finished_at = fixed if fixed is not None else _shanghai()
+            if result is not None:
+                _record_manual_run(
+                    result,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    state_path=state_path,
+                    emit=out,
+                )
+    finally:
+        lock_ctx.__exit__(None, None, None)
 
 
 def _run_scheduled_impl(

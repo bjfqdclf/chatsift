@@ -62,6 +62,49 @@ struct ScheduleRecord: Codable, Equatable, Identifiable {
     var id: String { target }
 }
 
+/// 立即运行（`schedule run --now`）的独立记录，不参与自动补跑 / 重试计划。
+struct ScheduleManualRecord: Codable, Equatable, Identifiable {
+    var id: String
+    var target: String
+    var started_at: String?
+    var finished_at: String?
+    var trigger: String?
+    var exit_code: Int?
+    var sources: [String: String]?
+    var digest_status: String?
+    var compile_status: String?
+    var errors: [String]?
+    var conflicts: [String]?
+    var dry_run: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, target, started_at, finished_at, trigger, exit_code
+        case sources, digest_status, compile_status, errors, conflicts, dry_run
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        target = try container.decodeIfPresent(String.self, forKey: .target) ?? ""
+        started_at = try container.decodeIfPresent(String.self, forKey: .started_at)
+        finished_at = try container.decodeIfPresent(String.self, forKey: .finished_at)
+        trigger = try container.decodeIfPresent(String.self, forKey: .trigger)
+        exit_code = try container.decodeIfPresent(Int.self, forKey: .exit_code)
+        sources = try container.decodeIfPresent([String: String].self, forKey: .sources)
+        digest_status = try container.decodeIfPresent(String.self, forKey: .digest_status)
+        compile_status = try container.decodeIfPresent(String.self, forKey: .compile_status)
+        errors = try container.decodeIfPresent([String].self, forKey: .errors)
+        conflicts = try container.decodeIfPresent([String].self, forKey: .conflicts)
+        dry_run = try container.decodeIfPresent(Bool.self, forKey: .dry_run)
+    }
+
+    var resolvedExitCode: Int { exit_code ?? 1 }
+    var isFailed: Bool { resolvedExitCode != 0 }
+    var statusLabel: String {
+        isFailed ? "失败（退出码 \(resolvedExitCode)）" : "成功"
+    }
+}
+
 /// 定时任务的状态与命令拼装。
 ///
 /// 真正的读写与系统调度都由 CLI（`sift schedule show --json` / `set` / `disable` / `remove`）
@@ -84,6 +127,7 @@ struct ScheduleState: Equatable {
     var lastRunPath: String?
     var lastRun: ScheduleLastRun?
     var records: [ScheduleRecord] = []
+    var manualRecords: [ScheduleManualRecord] = []
     var preflight: [SchedulePreflightIssue] = []
     var error: String?
 
@@ -130,6 +174,7 @@ enum ScheduleCLI {
         var last_run: ScheduleLastRun?
         var catch_up_installed: Bool?
         var records: [ScheduleRecord]?
+        var manual_records: [ScheduleManualRecord]?
         var preflight: [SchedulePreflightIssue]?
         var error: String?
     }
@@ -162,6 +207,15 @@ enum ScheduleCLI {
         state.lastRun = payload.last_run
         state.catchUpInstalled = payload.catch_up_installed ?? false
         state.records = payload.records ?? []
+        var seenManualIDs = Set<String>()
+        state.manualRecords = (payload.manual_records ?? []).enumerated().compactMap { index, record in
+            var item = record
+            if item.id.isEmpty {
+                item.id = "manual-\(index)-\(item.target)"
+            }
+            guard seenManualIDs.insert(item.id).inserted else { return nil }
+            return item
+        }
         state.preflight = payload.preflight ?? []
         state.error = payload.error
         return state

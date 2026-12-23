@@ -5,14 +5,14 @@ import Testing
 struct IntegrationTests {
     @Test func parsesSkillList() {
         let text = """
-        sift-daily-digest\tv1.0.0\t合并当天总结
-        sift-daily-summary\tv2.0.3\t总结今天
+        sift-daily-digest\tv2.0.6\t合并当天总结
+        sift-daily-summary\tv2.0.6\t总结今天
         broken line without tabs
         """
         let specs = IntegrationScanner.parseSkillList(text)
         #expect(specs.count == 2)
         #expect(specs[0].name == "sift-daily-digest")
-        #expect(specs[0].version == "1.0.0")
+        #expect(specs[0].version == "2.0.6")
         #expect(specs[1].name == "sift-daily-summary")
         #expect(specs[1].summary == "总结今天")
     }
@@ -21,13 +21,13 @@ struct IntegrationTests {
         let text = """
         ---
         name: sift-daily-summary
-        version: "2.0.3"
+        version: "2.0.6"
         description: x
         ---
 
         正文
         """
-        #expect(IntegrationScanner.frontmatterVersion(text) == "2.0.3")
+        #expect(IntegrationScanner.frontmatterVersion(text) == "2.0.6")
         #expect(IntegrationScanner.frontmatterVersion("没有 frontmatter") == nil)
         #expect(IntegrationScanner.frontmatterVersion("---\nname: x\n---\n") == nil)
     }

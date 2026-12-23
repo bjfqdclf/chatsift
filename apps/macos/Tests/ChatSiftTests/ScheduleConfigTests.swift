@@ -34,7 +34,83 @@ struct ScheduleConfigTests {
         #expect(state.nextTarget == "2026-12-15")
         #expect(state.platform == "launchd")
         #expect(state.logPath == "/tmp/schedule.log")
+        #expect(state.manualRecords.isEmpty)
         #expect(state.error == nil)
+    }
+
+    @Test func parseStatusReadsManualRecordsAndToleratesMissingOrDuplicates() throws {
+        let json = """
+        {
+          "configured": true,
+          "enabled": true,
+          "installed": true,
+          "manual_records": [
+            {
+              "id": "now-20261220-080000",
+              "target": "2026-12-20",
+              "started_at": "2026-12-20T08:00:00+08:00",
+              "finished_at": "2026-12-20T08:01:00+08:00",
+              "trigger": "now",
+              "exit_code": 0,
+              "sources": {"claude": "ok"},
+              "digest_status": "ok",
+              "compile_status": "ok",
+              "errors": [],
+              "conflicts": [],
+              "dry_run": false
+            },
+            {
+              "id": "now-20261221-080000",
+              "target": "2026-12-21",
+              "started_at": "2026-12-21T08:00:00+08:00",
+              "finished_at": "2026-12-21T08:01:00+08:00",
+              "trigger": "now",
+              "exit_code": 1,
+              "sources": {"claude": "failed"},
+              "digest_status": "failed",
+              "compile_status": "skipped",
+              "errors": ["claude: 模型不可用"],
+              "conflicts": ["compile: concepts/a.md（已修改）"],
+              "dry_run": false
+            },
+            {
+              "id": "now-20261221-080000",
+              "target": "2026-12-21",
+              "started_at": "2026-12-21T09:00:00+08:00",
+              "exit_code": 0
+            },
+            {
+              "target": "2026-12-22",
+              "started_at": "2026-12-22T08:00:00+08:00",
+              "exit_code": 0
+            }
+          ]
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        #expect(state.manualRecords.count == 3)
+        let success = state.manualRecords[0]
+        #expect(success.id == "now-20261220-080000")
+        #expect(success.target == "2026-12-20")
+        #expect(success.trigger == "now")
+        #expect(success.sources == ["claude": "ok"])
+        #expect(success.digest_status == "ok")
+        #expect(success.compile_status == "ok")
+        #expect(success.isFailed == false)
+        #expect(success.statusLabel == "成功")
+        let failed = state.manualRecords[1]
+        #expect(failed.id == "now-20261221-080000")
+        #expect(failed.resolvedExitCode == 1)
+        #expect(failed.isFailed == true)
+        #expect(failed.statusLabel == "失败（退出码 1）")
+        #expect(failed.errors == ["claude: 模型不可用"])
+        #expect(failed.conflicts == ["compile: concepts/a.md（已修改）"])
+        #expect(failed.started_at == "2026-12-21T08:00:00+08:00")
+        #expect(failed.finished_at == "2026-12-21T08:01:00+08:00")
+        let fallback = state.manualRecords[2]
+        #expect(fallback.id == "manual-3-2026-12-22")
+        #expect(fallback.target == "2026-12-22")
+        #expect(fallback.exit_code == 0)
     }
 
     @Test func parseStatusReadsExecutionRecords() throws {

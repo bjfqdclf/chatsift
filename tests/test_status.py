@@ -1,6 +1,7 @@
 """体检模块测试：只读检查，不修改任何文件。"""
 
 import json
+from datetime import date, datetime
 
 from chatsift import status
 
@@ -820,3 +821,225 @@ def test_check_schedule_preflight_probe_exception_is_warn_not_crash(
     assert check.level == status.WARN
     assert "启用前检查" in check.title
     assert "探测异常" in check.detail
+
+
+def _manual_record(schedule, *, day, started_at, exit_code=1, errors=None):
+    return schedule.build_manual_record(
+        schedule.RunResult(
+            day=day,
+            target=schedule.TARGET_TODAY,
+            sources={"claude": "failed" if exit_code else "ok"},
+            digest_status="failed" if exit_code else "ok",
+            compile_status="skipped",
+            errors=errors or [],
+            exit_code=exit_code,
+            trigger=schedule.TRIGGER_NOW,
+        ),
+        started_at=started_at,
+        finished_at=started_at.replace(minute=started_at.minute + 1),
+        record_id=f"now-{started_at:%Y%m%d-%H%M%S}",
+    )
+
+
+def _save_manual_records(schedule, records, *, targets=None):
+    state = schedule._empty_state()
+    state["manual_records"] = records
+    if targets:
+        state["targets"] = targets
+    schedule.save_state(
+        state,
+        now=datetime(2026, 12, 23, 12, 0, tzinfo=schedule.TZ),
+    )
+
+
+def test_check_schedule_warns_when_latest_manual_failure_not_in_last_run(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    )
+    _save_manual_records(
+        schedule,
+        [
+            _manual_record(
+                schedule,
+                day=date(2026, 12, 20),
+                started_at=datetime(2026, 12, 20, 8, 0, tzinfo=schedule.TZ),
+                errors=["claude: 模型不可用"],
+            )
+        ],
+    )
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "started_at": "2026-12-18T23:30:00+08:00",
+            "date": "2026-12-18",
+            "trigger": "scheduled",
+            "exit_code": 0,
+        }
+    )
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert check.title == "最近一次立即运行失败（2026-12-20）"
+    assert "claude: 模型不可用" in check.detail
+    assert "sift schedule history" in check.detail
+    assert "启用前检查" in check.detail
+
+
+def test_check_schedule_does_not_repeat_warning_for_same_manual_failure(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    )
+    started = datetime(2026, 12, 20, 8, 0, tzinfo=schedule.TZ)
+    _save_manual_records(
+        schedule,
+        [
+            _manual_record(
+                schedule,
+                day=date(2026, 12, 20),
+                started_at=started,
+                errors=["claude: 模型不可用"],
+            )
+        ],
+    )
+    schedule.save_last_run(
+        {
+            "version": 1,
+            "started_at": schedule._iso(started),
+            "finished_at": schedule._iso(started),
+            "date": "2026-12-20",
+            "trigger": "now",
+            "trigger_label": "立即运行",
+            "exit_code": 1,
+            "errors": ["claude: 模型不可用"],
+        }
+    )
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert check.title == "最近一次定时任务执行失败（2026-12-20）"
+    assert "最近一次立即运行失败" not in check.detail
+
+
+def test_check_schedule_ok_when_latest_manual_run_succeeded(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    )
+    _save_manual_records(
+        schedule,
+        [
+            _manual_record(
+                schedule,
+                day=date(2026, 12, 20),
+                started_at=datetime(2026, 12, 20, 8, 0, tzinfo=schedule.TZ),
+                errors=["claude: 旧失败"],
+            ),
+            _manual_record(
+                schedule,
+                day=date(2026, 12, 21),
+                started_at=datetime(2026, 12, 21, 8, 0, tzinfo=schedule.TZ),
+                exit_code=0,
+            ),
+        ],
+    )
+    check = status.check_schedule()
+    assert check.level == status.OK
+    assert "立即运行失败" not in check.title
+    assert "立即运行失败" not in check.detail
+
+
+def test_check_schedule_tolerates_corrupt_manual_records_and_keeps_other_warnings(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    )
+    record = schedule._new_record(
+        datetime(2026, 12, 19, 23, 30, tzinfo=schedule.TZ),
+        date(2026, 12, 19),
+    )
+    record.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    state = schedule._empty_state()
+    state["targets"] = {"2026-12-19": record}
+    state["manual_records"] = [
+        "bad",
+        None,
+        {"unknown": 1},
+    ]
+    path = schedule.schedule_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "1 条失败或错过补跑窗口" in check.title
+    assert "立即运行失败" not in check.detail
+    assert "sift schedule history" in check.detail
+
+
+def test_check_schedule_keeps_retryable_title_and_appends_manual_failure(
+    tmp_path, monkeypatch
+):
+    from chatsift import schedule
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    monkeypatch.setattr(schedule, "heartbeat_installed", lambda: True)
+    monkeypatch.setattr(schedule.summarize, "agent_available", lambda key: True)
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude",), pipeline=False)
+    )
+    record = schedule._new_record(
+        datetime(2026, 12, 19, 23, 30, tzinfo=schedule.TZ),
+        date(2026, 12, 19),
+    )
+    record.update({"state": "missed_window", "last_error": "超出补跑窗口"})
+    _save_manual_records(
+        schedule,
+        [
+            _manual_record(
+                schedule,
+                day=date(2026, 12, 20),
+                started_at=datetime(2026, 12, 20, 8, 0, tzinfo=schedule.TZ),
+                errors=["claude: 模型不可用"],
+            )
+        ],
+        targets={"2026-12-19": record},
+    )
+    check = status.check_schedule()
+    assert check.level == status.WARN
+    assert "1 条失败或错过补跑窗口" in check.title
+    assert "最近一次立即运行失败（2026-12-20）" in check.detail
+    assert "claude: 模型不可用" in check.detail

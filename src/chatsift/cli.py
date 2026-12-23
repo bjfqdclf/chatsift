@@ -5,7 +5,6 @@ import json
 import sys
 import traceback
 from datetime import date, datetime
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -15,6 +14,7 @@ from chatsift import (
     digest,
     ingest as wiki_ingest,
     lint as wiki_lint,
+    package_version,
     runlog,
     schedule as schedule_mod,
     setup as quickstart,
@@ -56,14 +56,6 @@ EMPTY_SOURCE_EXIT_CODE = 3
 # summarize 检测到等待期目标笔记被修改 / 新建 / 删除 / 不可读，暂停写入。
 # 与普通失败区分，桌面端据此不自动重试，避免覆盖用户修改。
 SUMMARY_CONFLICT_EXIT_CODE = 4
-
-
-def package_version() -> str:
-    """安装后的版本号；源码目录未安装时退回 pyproject 里的值。"""
-    try:
-        return version("chatsift")
-    except PackageNotFoundError:
-        return "0.0.0+dev"
 
 
 def today_shanghai() -> str:
@@ -674,6 +666,26 @@ def _print_schedule_status(info: dict) -> None:
                 f"有 {len(retryable)} 条失败或错过补跑窗口的记录，运行 sift schedule history 查看"
             )
         )
+    failed_manual = [
+        rec
+        for rec in info.get("manual_records") or []
+        if isinstance(rec.get("exit_code"), int) and rec.get("exit_code") != 0
+    ]
+    if failed_manual:
+        latest = failed_manual[0]
+        reason_text = ""
+        errors = [str(item) for item in latest.get("errors") or [] if item]
+        conflicts = [str(item) for item in latest.get("conflicts") or [] if item]
+        if errors:
+            reason_text = f"：{errors[0]}"
+        elif conflicts:
+            reason_text = f"：{conflicts[0]}"
+        print(
+            style.warn(
+                f"有 {len(failed_manual)} 条失败的立即运行记录（最近 {latest.get('target') or '未知日期'}）"
+                f"{reason_text}，运行 sift schedule history 查看"
+            )
+        )
 
 
 def _fmt_record_time(raw, *, seconds: bool = False) -> str:
@@ -690,6 +702,7 @@ def _fmt_record_time(raw, *, seconds: bool = False) -> str:
 
 def _print_schedule_history(payload: dict) -> None:
     records = payload.get("records") or []
+    manual_records = payload.get("manual_records") or []
     print(
         style.info(
             f"执行记录：{payload.get('total', len(records))} 条"
@@ -697,9 +710,15 @@ def _print_schedule_history(payload: dict) -> None:
             f"每个日期最多自动尝试 {payload.get('auto_attempts_max', '')} 次）"
         )
     )
-    if not records:
-        print(style.dim("还没有执行记录；到点触发、漏跑补跑或失败后这里会出现记录。"))
+    if not records and not manual_records:
+        print(
+            style.dim(
+                "还没有执行记录；到点触发、漏跑补跑、失败重试或立即运行后这里会出现记录。"
+            )
+        )
         return
+    if not records:
+        print(style.dim("还没有自动执行记录。"))
     for rec in records:
         status = rec.get("status")
         label = rec.get("status_label") or status or ""
@@ -731,6 +750,32 @@ def _print_schedule_history(payload: dict) -> None:
                 print(style.dim(f"    第 {index} 次 {when} ～ {finish}（{trigger}）：{errors}"))
         if rec.get("retryable"):
             print(style.dim(f"    重跑：sift schedule retry {target}"))
+    if manual_records:
+        print()
+        print(
+            style.info(
+                f"立即运行：{payload.get('manual_total', len(manual_records))} 条"
+                "（独立记录，不影响自动补跑 / 重试计划）"
+            )
+        )
+        for rec in manual_records:
+            code = rec.get("exit_code")
+            failed = not isinstance(code, int) or isinstance(code, bool) or code != 0
+            label = f"失败（退出码 {code if isinstance(code, int) else 1}）" if failed else "成功"
+            target = rec.get("target") or "—"
+            started_at = _fmt_record_time(rec.get("started_at"), seconds=True)
+            finished_at = _fmt_record_time(rec.get("finished_at"), seconds=True)
+            line = f"立即运行  {target}  {label}  开始 {started_at}  结束 {finished_at}"
+            if failed:
+                print(style.warn(line))
+                errors = rec.get("errors") or []
+                conflicts = rec.get("conflicts") or []
+                if errors:
+                    print(style.dim(f"    原因：{'；'.join(str(item) for item in errors)}"))
+                if conflicts:
+                    print(style.dim(f"    冲突：{'；'.join(str(item) for item in conflicts[:3])}"))
+            else:
+                print(style.ok(line))
 
 
 def cmd_schedule_history(args: argparse.Namespace) -> None:
@@ -1020,13 +1065,9 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
         except schedule_mod.ScheduleError as exc:
             raise SystemExit(str(exc)) from exc
     elif getattr(args, "now", False):
-        # --now：立即按当前时刻算目标日期执行一次，不写入执行记录、不影响后续自动计划
+        # --now：共用执行锁并写入独立 manual_records，不影响自动补跑 / 重试计划
         try:
-            result = schedule_mod.run_scheduled(
-                config,
-                dry_run=args.dry_run,
-                trigger=schedule_mod.TRIGGER_NOW,
-            )
+            result = schedule_mod.run_now(config, dry_run=args.dry_run)
         except schedule_mod.ScheduleError as exc:
             raise SystemExit(str(exc)) from exc
     else:

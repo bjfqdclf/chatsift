@@ -433,7 +433,9 @@ struct ScheduleView: View {
     // MARK: - 执行记录区（失败原因、补偿时间与一键重跑）
 
     private var historySection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.md) {
+        let records = model.scheduleState.records
+        let manual = model.scheduleState.manualRecords
+        return VStack(alignment: .leading, spacing: DS.Space.md) {
             CardHeader(
                 "执行记录",
                 symbol: "clock.badge.checkmark",
@@ -449,24 +451,103 @@ struct ScheduleView: View {
                 )
             )
 
-            if model.scheduleState.records.isEmpty {
+            if records.isEmpty && manual.isEmpty {
                 EmptyState(
                     title: "还没有执行记录",
-                    detail: "到点自动触发、睡醒后漏跑补跑或失败重试后，结果会记录在这里。"
+                    detail: "到点自动触发、漏跑补跑、失败重试或点击右上角「立即运行」后，结果会记录在这里。"
                 )
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(model.scheduleState.records.enumerated()), id: \.element.id) { index, record in
-                        if index > 0 {
-                            Divider().opacity(0.35)
+                VStack(alignment: .leading, spacing: DS.Space.md) {
+                    if !records.isEmpty {
+                        historyGroupHeader("自动执行", count: records.count)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
+                                if index > 0 {
+                                    Divider().opacity(0.35)
+                                }
+                                historyRow(record)
+                                    .padding(.vertical, DS.Space.sm)
+                            }
                         }
-                        historyRow(record)
-                            .padding(.vertical, DS.Space.sm)
+                    }
+                    if !manual.isEmpty {
+                        historyGroupHeader("立即运行", count: manual.count)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(manual.enumerated()), id: \.element.id) { index, record in
+                                if index > 0 {
+                                    Divider().opacity(0.35)
+                                }
+                                manualHistoryRow(record)
+                                    .padding(.vertical, DS.Space.sm)
+                            }
+                        }
                     }
                 }
             }
         }
         .cardSurface()
+    }
+
+    private func historyGroupHeader(_ title: String, count: Int) -> some View {
+        HStack(spacing: DS.Space.xs) {
+            Text(title)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            Text("\(count) 条")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+        }
+    }
+
+    private func manualHistoryRow(_ record: ScheduleManualRecord) -> some View {
+        let failed = record.isFailed
+        let color = failed ? DS.StatusColor.fail : DS.StatusColor.ok
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.sm) {
+                StatusDot(color: color, size: 6.5)
+                Text(record.target.isEmpty ? "—" : record.target)
+                    .font(DS.Typo.rowTitle)
+                    .monospacedDigit()
+                Text(record.statusLabel)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.12), in: Capsule())
+                Spacer(minLength: DS.Space.sm)
+            }
+
+            HStack(spacing: DS.Space.md) {
+                Text("开始 \(formatRecordTime(record.started_at, seconds: true))")
+                Text("结束 \(formatRecordTime(record.finished_at, seconds: true))")
+                if let sources = record.sources, !sources.isEmpty {
+                    Text(sources.keys.sorted().map { "\($0) \(sources[$0] ?? "")" }.joined(separator: " · "))
+                }
+                Spacer(minLength: 0)
+            }
+            .font(DS.Typo.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+            if failed {
+                if let first = (record.errors ?? []).first(where: { !$0.isEmpty }) {
+                    Text("失败原因：\(first)")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(color)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let conflicts = record.conflicts?.filter({ !$0.isEmpty }), !conflicts.isEmpty {
+                    Text("冲突：\(conflicts.prefix(3).joined(separator: "；"))")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(color)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func historyRow(_ record: ScheduleRecord) -> some View {

@@ -1609,15 +1609,397 @@ def test_cli_schedule_retry_runs_and_records(sched_env, monkeypatch, capsys):
     assert saved["history"][-1]["trigger"] == schedule.TRIGGER_MANUAL
 
 
-def test_cli_schedule_run_now_does_not_write_records(sched_env, monkeypatch):
+def test_cli_schedule_run_now_records_manual_run_without_touching_plan(
+    sched_env, monkeypatch
+):
     cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
     schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    before = schedule.load_state()
+    lock_path = schedule.schedule_state_path().with_name("schedule-state.lock")
+    lock_path.unlink(missing_ok=True)
     calls = []
-    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+
+    def fake(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
+        calls.append({"day": day, "trigger": trigger, "now": now})
+        resolved = day or schedule.resolve_target(cfg_arg.target, now)
+        return schedule.RunResult(
+            day=resolved,
+            target=cfg_arg.target,
+            sources={"claude": "ok"},
+            digest_status="ok",
+            compile_status="ok",
+            exit_code=0,
+            trigger=trigger,
+        )
+
+    monkeypatch.setattr(schedule, "run_scheduled", fake)
     args = _parse(["schedule", "run", "--now"])
     args.func(args)
     assert len(calls) == 1
-    assert schedule.load_state()["targets"] == {}
+    assert calls[0]["trigger"] == schedule.TRIGGER_NOW
+    after = schedule.load_state()
+    assert after["targets"] == {} == before["targets"]
+    for field in ("last_success", "last_catchup", "fingerprint", "anchor"):
+        assert after[field] == before[field]
+    assert len(after["manual_records"]) == 1
+    record = after["manual_records"][0]
+    assert record["id"].startswith("now-")
+    assert record["target"] == schedule.resolve_target(cfg.target).isoformat()
+    assert record["trigger"] == schedule.TRIGGER_NOW
+    assert record["exit_code"] == 0
+    assert record["sources"] == {"claude": "ok"}
+    assert record["digest_status"] == "ok"
+    assert record["compile_status"] == "ok"
+    assert record["errors"] == []
+    assert record["conflicts"] == []
+    assert record["dry_run"] is False
+    assert record["started_at"] and record["finished_at"]
+    assert schedule.schedule_state_path().stat().st_mode & 0o777 == 0o600
+    assert lock_path.exists()
+
+    # dry-run 不取锁、不改写状态与摘要
+    state_before = schedule.schedule_state_path().read_bytes()
+    lock_path.unlink()
+    summary_before = schedule.load_last_run()
+    args = _parse(["schedule", "run", "--now", "--dry-run"])
+    args.func(args)
+    assert schedule.load_state()["manual_records"] == after["manual_records"]
+    assert schedule.schedule_state_path().read_bytes() == state_before
+    assert schedule.load_last_run() == summary_before
+    assert not lock_path.exists()
+
+
+def test_run_now_busy_when_lock_held_does_not_execute_or_write(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    state_path = schedule.schedule_state_path()
+    before_state = state_path.read_bytes()
+    before_last_run = schedule.schedule_last_run_path()
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=TZ)
+    with schedule.schedule_lock() as acquired:
+        assert acquired is True
+        with pytest.raises(schedule.ScheduleError, match="已有定时任务正在运行"):
+            schedule.run_now(cfg, now=now, emit=lambda _: None)
+        args = _parse(["schedule", "run", "--now"])
+        with pytest.raises(SystemExit) as excinfo:
+            args.func(args)
+        assert excinfo.value.code and "已有定时任务正在运行" in str(excinfo.value.code)
+    assert calls == []
+    assert state_path.read_bytes() == before_state
+    assert not before_last_run.exists()
+
+    # 释放锁后可以正常执行并留下记录
+    def fake(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
+        calls.append({"trigger": trigger})
+        return schedule.RunResult(
+            day=day or schedule.resolve_target(cfg_arg.target, now),
+            target=cfg_arg.target,
+            exit_code=0,
+            trigger=trigger,
+        )
+
+    monkeypatch.setattr(schedule, "run_scheduled", fake)
+    args = _parse(["schedule", "run", "--now"])
+    args.func(args)
+    assert calls == [{"trigger": schedule.TRIGGER_NOW}]
+    assert len(schedule.load_state()["manual_records"]) == 1
+
+
+def test_run_now_converts_lock_error_to_schedule_error(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+
+    def broken_lock(**kwargs):
+        raise OSError("权限不足")
+
+    monkeypatch.setattr(schedule, "schedule_lock", broken_lock)
+    with pytest.raises(schedule.ScheduleError, match="无法获取执行锁"):
+        schedule.run_now(cfg, now=datetime(2026, 12, 23, 12, 0, tzinfo=TZ), emit=lambda _: None)
+
+
+def test_run_now_records_failure_and_exception_without_touching_plan(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    before = schedule.load_state()
+    now = datetime(2026, 12, 20, 23, 35, tzinfo=TZ)
+    calls = []
+
+    def failing(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
+        calls.append(trigger)
+        return schedule.RunResult(
+            day=day or schedule.resolve_target(cfg_arg.target, now),
+            target=cfg_arg.target,
+            sources={"claude": "failed"},
+            digest_status="failed",
+            compile_status="skipped",
+            errors=["claude: 模型不可用"],
+            conflicts=["compile: concepts/a.md（已修改）"],
+            exit_code=1,
+            trigger=trigger,
+        )
+
+    monkeypatch.setattr(schedule, "run_scheduled", failing)
+    result = schedule.run_now(cfg, now=now, emit=lambda _: None)
+    assert result.exit_code == 1
+    state = schedule.load_state()
+    assert len(state["manual_records"]) == 1
+    failed = state["manual_records"][0]
+    assert failed["target"] == "2026-12-20"
+    assert failed["exit_code"] == 1
+    assert failed["sources"] == {"claude": "failed"}
+    assert failed["digest_status"] == "failed"
+    assert failed["compile_status"] == "skipped"
+    assert failed["errors"] == ["claude: 模型不可用"]
+    assert failed["conflicts"] == ["compile: concepts/a.md（已修改）"]
+    for field in ("targets", "last_success", "last_catchup", "fingerprint", "anchor"):
+        assert state[field] == before[field]
+
+    def raising(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(schedule, "run_scheduled", raising)
+    with pytest.raises(RuntimeError, match="boom"):
+        schedule.run_now(cfg, now=now, emit=lambda _: None)
+    state = schedule.load_state()
+    assert len(state["manual_records"]) == 2
+    latest = schedule.manual_records()[0]
+    assert latest["exit_code"] == 1
+    assert latest["target"] == "2026-12-20"
+    assert any("RuntimeError: boom" in item for item in latest["errors"])
+    assert state["targets"] == before["targets"]
+
+    # 手动记录不会让 plan_due 把对应日期当作已执行
+    _monkey_cfg = schedule.Schedule(
+        time="23:30", target=schedule.TARGET_TODAY, sources=("claude",)
+    )
+    control = schedule._empty_state()
+    control["anchor"] = before["anchor"]
+    control["fingerprint"] = before["fingerprint"]
+    with_records = schedule.load_state()
+    due_control = schedule.plan_due(_monkey_cfg, control, datetime(2026, 12, 20, 23, 40, tzinfo=TZ))
+    due_manual = schedule.plan_due(
+        _monkey_cfg, with_records, datetime(2026, 12, 20, 23, 40, tzinfo=TZ)
+    )
+    assert [(d.slot_at, d.day, d.trigger) for d in due_manual] == [
+        (d.slot_at, d.day, d.trigger) for d in due_control
+    ]
+    assert any(d.day == date(2026, 12, 20) for d in due_manual)
+
+
+def test_run_now_generates_unique_ids_for_same_second(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=TZ)
+
+    def fake(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
+        return schedule.RunResult(
+            day=day or schedule.resolve_target(cfg_arg.target, now),
+            target=cfg_arg.target,
+            exit_code=0,
+            trigger=trigger,
+        )
+
+    monkeypatch.setattr(schedule, "run_scheduled", fake)
+    schedule.run_now(cfg, now=now, emit=lambda _: None)
+    schedule.run_now(cfg, now=now, emit=lambda _: None)
+    records = schedule.manual_records()
+    assert len(records) == 2
+    assert len({rec["id"] for rec in records}) == 2
+    assert records[0]["id"].endswith("-2")
+
+
+def test_manual_records_retention_dedup_and_compat(sched_env):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    target_record = schedule._new_record(
+        datetime(2026, 12, 19, 23, 30, tzinfo=TZ), date(2026, 12, 19)
+    )
+    target_record["state"] = "ok"
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 12, 1, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    state["targets"] = {"2026-12-19": target_record}
+    old = schedule.build_manual_record(
+        schedule.RunResult(
+            day=date(2026, 11, 1),
+            target=schedule.TARGET_TODAY,
+            exit_code=0,
+            trigger=schedule.TRIGGER_NOW,
+        ),
+        started_at=datetime(2026, 11, 1, 8, 0, tzinfo=TZ),
+        finished_at=datetime(2026, 11, 1, 8, 1, tzinfo=TZ),
+        record_id="old",
+    )
+    recent = schedule.build_manual_record(
+        schedule.RunResult(
+            day=date(2026, 12, 20),
+            target=schedule.TARGET_TODAY,
+            exit_code=1,
+            trigger=schedule.TRIGGER_NOW,
+        ),
+        started_at=datetime(2026, 12, 20, 8, 0, tzinfo=TZ),
+        finished_at=datetime(2026, 12, 20, 8, 1, tzinfo=TZ),
+        record_id="same",
+    )
+    newer_dup = dict(recent, id="same", exit_code=1, errors=["新错误"])
+    records = [old, recent]
+    for index in range(60):
+        day = 1 + (index % 19)
+        moment = datetime(2026, 12, day, 9, index // 60, index % 60, tzinfo=TZ)
+        records.append(
+            schedule.build_manual_record(
+                schedule.RunResult(
+                    day=date(2026, 12, day),
+                    target=schedule.TARGET_TODAY,
+                    exit_code=0,
+                    trigger=schedule.TRIGGER_NOW,
+                ),
+                started_at=moment,
+                finished_at=moment,
+                record_id=f"rec-{index}",
+            )
+        )
+    records.append(newer_dup)
+    state["manual_records"] = records
+    schedule.save_state(state, now=datetime(2026, 12, 20, 10, 0, tzinfo=TZ))
+    loaded = schedule.load_state()
+    assert len(loaded["manual_records"]) == schedule.MANUAL_RECORDS_MAX == 50
+    assert all(rec["id"] != "old" for rec in loaded["manual_records"])
+    assert [rec["id"] for rec in loaded["manual_records"]].count("same") == 1
+    assert next(rec for rec in loaded["manual_records"] if rec["id"] == "same")["errors"] == [
+        "新错误"
+    ]
+    assert loaded["targets"]["2026-12-19"]["state"] == "ok"
+
+    # 旧版 state（无 manual_records）读取为空列表，targets 保留
+    legacy_path = schedule.schedule_state_path()
+    legacy = {
+        "version": 0,
+        "fingerprint": state["fingerprint"],
+        "anchor": state["anchor"],
+        "targets": {"2026-12-19": target_record},
+    }
+    legacy_path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    old_state = schedule.load_state()
+    assert old_state["manual_records"] == []
+    assert old_state["targets"]["2026-12-19"]["state"] == "ok"
+    assert schedule.history_payload()["manual_records"] == []
+
+    # 坏条目跳过，不丢整批
+    legacy["manual_records"] = [
+        "bad",
+        {"id": "", "target": "2026-12-20", "exit_code": 1, "errors": ["坏了"]},
+        {"unknown": 1},
+    ]
+    legacy_path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    loaded = schedule.load_state()
+    assert len(loaded["manual_records"]) == 1
+    assert loaded["manual_records"][0]["id"].startswith("legacy-")
+    assert loaded["manual_records"][0]["errors"] == ["坏了"]
+
+
+def test_run_now_skips_record_when_state_file_corrupt(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    path = schedule.schedule_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad", encoding="utf-8")
+    lines = []
+
+    def fake(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
+        return schedule.RunResult(
+            day=day or schedule.resolve_target(cfg_arg.target, now),
+            target=cfg_arg.target,
+            exit_code=0,
+            trigger=trigger,
+        )
+
+    monkeypatch.setattr(schedule, "run_scheduled", fake)
+    result = schedule.run_now(
+        cfg,
+        now=datetime(2026, 12, 20, 8, 0, tzinfo=TZ),
+        emit=lambda text: lines.append(text),
+    )
+    assert result.exit_code == 0
+    assert any("损坏" in line for line in lines)
+    assert path.read_text(encoding="utf-8") == "{bad"
+
+
+def test_cli_schedule_history_and_show_include_manual_records(sched_env, monkeypatch, capsys):
+    monkeypatch.setattr(schedule, "is_installed", lambda: True)
+    schedule.save_schedule(schedule.Schedule(time="23:30", sources=("claude",)))
+    state = schedule._empty_state()
+    state["manual_records"] = [
+        schedule.build_manual_record(
+            schedule.RunResult(
+                day=date(2026, 12, 20),
+                target=schedule.TARGET_TODAY,
+                sources={"claude": "ok"},
+                digest_status="ok",
+                compile_status="ok",
+                exit_code=0,
+                trigger=schedule.TRIGGER_NOW,
+            ),
+            started_at=datetime(2026, 12, 20, 8, 0, tzinfo=TZ),
+            finished_at=datetime(2026, 12, 20, 8, 1, tzinfo=TZ),
+            record_id="now-20261220-080000",
+        ),
+        schedule.build_manual_record(
+            schedule.RunResult(
+                day=date(2026, 12, 21),
+                target=schedule.TARGET_TODAY,
+                sources={"claude": "failed"},
+                digest_status="failed",
+                errors=["claude: 模型不可用"],
+                conflicts=["compile: concepts/a.md（已修改）"],
+                exit_code=1,
+                trigger=schedule.TRIGGER_NOW,
+            ),
+            started_at=datetime(2026, 12, 21, 8, 0, tzinfo=TZ),
+            finished_at=datetime(2026, 12, 21, 8, 1, tzinfo=TZ),
+            record_id="now-20261221-080000",
+        ),
+    ]
+    schedule.save_state(state)
+
+    args = _parse(["schedule", "history", "--json"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["records"] == []
+    assert payload["total"] == 0
+    assert payload["manual_total"] == 2
+    assert [rec["target"] for rec in payload["manual_records"]] == [
+        "2026-12-21",
+        "2026-12-20",
+    ]
+    assert payload["manual_records"][0]["exit_code"] == 1
+
+    args = _parse(["schedule", "history", "--limit", "1"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "立即运行" in out
+    assert "2026-12-21" in out
+    assert "失败（退出码 1）" in out
+    assert "claude: 模型不可用" in out
+    assert "2026-12-20" not in out
+
+    args = _parse(["schedule", "show"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "有 1 条失败的立即运行记录" in out
+    assert "最近 2026-12-21" in out
+    assert "claude: 模型不可用" in out
+
+    args = _parse(["schedule", "show", "--json"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["manual_records"]) == 2
+    assert payload["manual_records"][0]["id"] == "now-20261221-080000"
 
 
 def test_cli_schedule_run_default_tick_exits_with_tick_failure(sched_env, monkeypatch):
@@ -1919,13 +2301,12 @@ def test_load_last_run_tolerates_missing_corrupt_and_partial(sched_env):
     assert summary["errors"] == []
 
 
-def test_cli_schedule_run_now_writes_summary_without_state_record(
+def test_cli_schedule_run_now_writes_summary_and_manual_record(
     sched_env, monkeypatch
 ):
     cfg = schedule.Schedule(time="23:30", sources=("claude",))
     schedule.save_schedule(cfg)
     _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
-    before_state = schedule.schedule_state_path().read_bytes()
     _install_fake_pipeline(sched_env, monkeypatch)
     args = _parse(["schedule", "run", "--now"])
     args.func(args)
@@ -1933,15 +2314,26 @@ def test_cli_schedule_run_now_writes_summary_without_state_record(
     assert summary["trigger"] == schedule.TRIGGER_NOW
     assert summary["trigger_label"] == "立即运行"
     assert summary["exit_code"] == 0
-    assert schedule.load_state()["targets"] == {}
-    assert schedule.schedule_state_path().read_bytes() == before_state
+    state = schedule.load_state()
+    assert state["targets"] == {}
+    assert len(state["manual_records"]) == 1
+    manual = state["manual_records"][0]
+    assert manual["exit_code"] == 0
+    assert manual["sources"] == {"claude": "ok"}
+    assert manual["digest_status"] == "ok"
+    assert manual["compile_status"] == "ok"
+    state_after_run = schedule.schedule_state_path().read_bytes()
 
-    # dry-run 不创建 / 改写摘要
+    # dry-run 不取锁、不创建 / 改写摘要与执行记录
     path = schedule.schedule_last_run_path()
     before = path.read_bytes()
+    lock_path = schedule.schedule_state_path().with_name("schedule-state.lock")
+    lock_path.unlink(missing_ok=True)
     args = _parse(["schedule", "run", "--now", "--dry-run"])
     args.func(args)
     assert path.read_bytes() == before
+    assert schedule.schedule_state_path().read_bytes() == state_after_run
+    assert not lock_path.exists()
 
 
 def test_cli_schedule_show_prints_last_run_failure_and_json(sched_env, monkeypatch, capsys):
@@ -2240,7 +2632,7 @@ def test_run_tick_catchup_retry_and_retry_target_write_summary(
     assert summary["exit_code"] == 0
 
 
-def test_cli_schedule_run_now_failure_writes_summary_without_state(
+def test_cli_schedule_run_now_failure_writes_summary_and_manual_record(
     sched_env, monkeypatch
 ):
     cfg = schedule.Schedule(time="23:30", sources=("claude",))
@@ -2260,8 +2652,17 @@ def test_cli_schedule_run_now_failure_writes_summary_without_state(
     assert summary["exit_code"] == 1
     assert summary["sources"] == {"claude": "failed"}
     assert summary["errors"] == ["claude: 模型挂了"]
-    assert schedule.load_state()["targets"] == {}
-    assert not schedule.schedule_state_path().exists()
+    state = schedule.load_state()
+    assert state["targets"] == {}
+    assert len(state["manual_records"]) == 1
+    record = state["manual_records"][0]
+    assert record["trigger"] == schedule.TRIGGER_NOW
+    assert record["exit_code"] == 1
+    assert record["sources"] == {"claude": "failed"}
+    assert record["digest_status"] == "skipped"
+    assert record["errors"] == ["claude: 模型挂了"]
+    assert record["dry_run"] is False
+    assert record["target"] == schedule.resolve_target(cfg.target).isoformat()
 
 
 def test_cli_schedule_show_tolerates_corrupt_last_run(sched_env, monkeypatch, capsys):
