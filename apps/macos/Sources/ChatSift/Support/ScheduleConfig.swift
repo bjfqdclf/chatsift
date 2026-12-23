@@ -91,11 +91,13 @@ struct ScheduleState: Equatable {
     var isActive: Bool { configured && enabled && installed }
 
     /// 对比草稿与已保存配置是否一致（时间按归一化结果比对）。
+    ///
+    /// 定时任务来源由 CLI 独立保存，只读展示、不在客户端草稿里编辑；
+    /// 来源与「常用设置默认来源」不同不算未保存修改。
     func matchesDraft(
         time: String,
         target: String,
-        pipeline: Bool,
-        sources: [AgentSource]
+        pipeline: Bool
     ) -> Bool {
         guard configured else { return false }
         let normalizedDraft = ScheduleCLI.normalizeTime(time)
@@ -103,7 +105,6 @@ struct ScheduleState: Equatable {
         return normalizedDraft == normalizedSaved
             && target == self.target
             && pipeline == self.pipeline
-            && sources == self.sources
     }
 }
 
@@ -131,6 +132,11 @@ enum ScheduleCLI {
         var records: [ScheduleRecord]?
         var preflight: [SchedulePreflightIssue]?
         var error: String?
+    }
+
+    /// 按 `AgentSource.allCases` 的稳定顺序归一化来源列表，避免仅顺序不同被误判为不同配置。
+    static func orderedSources(_ sources: [AgentSource]) -> [AgentSource] {
+        AgentSource.allCases.filter { sources.contains($0) }
     }
 
     /// 解析 `sift schedule show --json` 的输出；不是 JSON 时返回 nil。

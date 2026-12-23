@@ -181,7 +181,7 @@ struct ScheduleConfigTests {
         }
     }
 
-    @Test func matchesDraftDetectsAllFieldChanges() {
+    @Test func matchesDraftIgnoresSavedSources() {
         var state = ScheduleState()
         state.configured = true
         state.time = "10:30"
@@ -189,15 +189,20 @@ struct ScheduleConfigTests {
         state.pipeline = true
         state.sources = [.claude, .codex]
 
-        #expect(state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
-        #expect(state.matchesDraft(time: "10：30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:31", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.today, pipeline: true, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: false, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude]))
+        #expect(state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true))
+        #expect(state.matchesDraft(time: "10：30", target: ScheduleCLI.yesterday, pipeline: true))
+        #expect(!state.matchesDraft(time: "10:31", target: ScheduleCLI.yesterday, pipeline: true))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.today, pipeline: true))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: false))
 
         state.configured = false
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true))
+    }
+
+    @Test func orderedSourcesUsesStableCaseOrder() {
+        #expect(ScheduleCLI.orderedSources([.gemini, .codex, .claude]) == [.claude, .codex, .gemini])
+        #expect(ScheduleCLI.orderedSources([.codex, .codex]) == [.codex])
+        #expect(ScheduleCLI.orderedSources([]).isEmpty)
     }
 
     @Test func readRecentLogTrimsAndHandlesMissingFiles() throws {
