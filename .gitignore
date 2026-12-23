@@ -25,6 +25,7 @@ AGENTS.md
 .DS_Store
 .idea/
 .omx/
+.opencode/
 .codex-backups/
 dist/
 build/
