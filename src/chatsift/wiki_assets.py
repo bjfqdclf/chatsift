@@ -115,6 +115,13 @@ GRAPH_HTML = r"""<!doctype html>
     transition: all .2s ease; font-size: 12px;
   }
   #toast.show { opacity: 1; transform: translate(-50%, 0); }
+  #loading {
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(17, 26, 44, .92); border: 1px solid var(--line);
+    color: var(--text); padding: 6px 14px; border-radius: 999px; font-size: 12px;
+    pointer-events: none; z-index: 4; transition: opacity .15s ease;
+  }
+  #loading.hidden { opacity: 0; visibility: hidden; }
   .hint { color: var(--dim); font-size: 12px; }
 </style>
 </head>
@@ -130,6 +137,7 @@ GRAPH_HTML = r"""<!doctype html>
 </header>
 <main>
   <canvas id="canvas"></canvas>
+  <div id="loading" class="hidden">加载中…</div>
   <aside id="panel">
     <header>
       <div>
@@ -171,6 +179,20 @@ GRAPH_HTML = r"""<!doctype html>
   const EDGE_LABEL = { link: "双链", tag: "同标签", source: "同来源" };
   const TYPE_LABEL = { concept: "概念", skill: "技能", other: "其它" };
 
+  // ---------------------------------------------------------------- 可调降载参数
+  // 改动任一阈值需同步 tests/test_wiki_view.py 与 docs/devlog/v2.0.6.md。
+  const SMALL_GRAPH_MAX = 200;        // n <= 此值沿用全量两两斥力计算（小图保真）
+  const GRID_CELL_SIZE = 520;         // 大图均匀空间网格边长，与斥力截断半径一致
+  const GRID_KEY_SCALE = 2097152;     // 网格数值键倍数（2^21，格坐标 |cy| < 2^21 时 cx*scale+cy 唯一）
+  // 3×3 邻格固定遍历顺序：先本格，再上下左右相邻格，最后对角格（确定性，优先近邻）
+  const GRID_OFFSETS = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  const REPULSION_CUTOFF = 520;       // 斥力截断半径
+  const REPULSION_CUTOFF_SQ = REPULSION_CUTOFF * REPULSION_CUTOFF;
+  const MAX_NEIGHBORS = 20;           // 单节点候选上限：固定格顺序 + 格内索引升序取前 N 个候选（初值 60，Chrome 实测调为 20，见 devlog）
+  const MAX_ITERATIONS = 300;         // 单次布局最多物理迭代帧数
+  const STABLE_FRAMES = 30;           // 连续低能量帧数达到即判定稳定
+  const ENERGY_EPS = 0.05;            // 稳定阈值：参与布局节点的平均平方速度 (vx^2+vy^2) 均值低于此值
+
   const state = {
     nodes: [], edges: [], byId: {}, byStem: {},
     enabled: new Set(["link", "tag", "source"]),
@@ -187,39 +209,84 @@ GRAPH_HTML = r"""<!doctype html>
     interacted: false,
     fitted: false,
     frames: 0,
-    tagCounts: []
+    tagCounts: [],
+    running: false,
+    hasFrame: false,
+    iterations: 0,
+    stableFrames: 0,
+    energy: 0,
+    lastSimMs: 0,
+    simulateCalls: 0,
+    drawCalls: 0,
+    loading: false,
+    hasData: false,
+    layoutMode: "small",
+    activeNodes: 0,
+    grid: null
   };
 
   // ---------------------------------------------------------------- 数据
 
+  function setLoading(on) {
+    state.loading = on;
+    const el = document.getElementById("loading");
+    if (el) el.classList.toggle("hidden", !on);
+  }
+
   async function load() {
-    const res = await fetch("/api/graph", { cache: "no-store" });
-    const data = await res.json();
-    const n = Math.max(1, data.nodes.length);
-    const radius = 90 + 34 * Math.sqrt(n);
-    state.nodes = data.nodes.map((node, i) => Object.assign(node, {
-      x: Math.cos((i / n) * Math.PI * 2) * radius + (Math.random() - .5) * 30,
-      y: Math.sin((i / n) * Math.PI * 2) * radius + (Math.random() - .5) * 30,
-      vx: 0, vy: 0
-    }));
-    state.edges = data.edges;
-    state.byId = {};
-    state.byStem = {};
-    for (const node of state.nodes) {
-      state.byId[node.id] = node;
-      state.byStem[node.stem.toLowerCase()] = node;
+    setLoading(true);
+    state.running = false;
+    try {
+      const res = await fetch("/api/graph", { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data || !Array.isArray(data.nodes) || !Array.isArray(data.edges)) {
+        throw new Error("响应格式错误");
+      }
+      const n = Math.max(1, data.nodes.length);
+      const radius = 90 + 34 * Math.sqrt(n);
+      state.nodes = data.nodes.map((node, i) => Object.assign(node, {
+        x: Math.cos((i / n) * Math.PI * 2) * radius + (Math.random() - .5) * 30,
+        y: Math.sin((i / n) * Math.PI * 2) * radius + (Math.random() - .5) * 30,
+        vx: 0, vy: 0
+      }));
+      state.edges = data.edges;
+      state.byId = {};
+      state.byStem = {};
+      for (const node of state.nodes) {
+        state.byId[node.id] = node;
+        state.byStem[node.stem.toLowerCase()] = node;
+      }
+      const counts = {};
+      for (const node of state.nodes) for (const tag of node.tags) {
+        const key = tag.replace(/^#/, "").toLowerCase();
+        counts[key] = (counts[key] || 0) + 1;
+      }
+      state.tagCounts = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      state.selected = null;
+      state.hover = null;
+      state.drag = null;
+      state.panning = null;
+      state.moved = false;
+      closePanel();
+      renderStats(data);
+      renderKindChips();
+      renderTypeChips();
+      showOrphans(data);
+      state.fitted = false;
+      state.frames = 0;
+      state.iterations = 0;
+      state.stableFrames = 0;
+      state.energy = 0;
+      state.hasData = true;
+      resize();
+      wakeLayout(true);
+    } catch (exc) {
+      state.running = false;
+      state.hasData = false;
+      setLoading(false);
+      document.getElementById("doc").innerHTML = `<p class="hint">加载失败：${escapeHtml(String(exc))}</p>`;
     }
-    const counts = {};
-    for (const node of state.nodes) for (const tag of node.tags) {
-      const key = tag.replace(/^#/, "").toLowerCase();
-      counts[key] = (counts[key] || 0) + 1;
-    }
-    state.tagCounts = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    renderStats(data);
-    renderKindChips();
-    renderTypeChips();
-    showOrphans(data);
-    state.fitted = false;
   }
 
   function renderStats(data) {
@@ -240,6 +307,7 @@ GRAPH_HTML = r"""<!doctype html>
       b.onclick = () => {
         if (state.enabled.has(kind)) state.enabled.delete(kind); else state.enabled.add(kind);
         renderKindChips();
+        wakeLayout(true);
       };
       box.appendChild(b);
     }
@@ -253,14 +321,14 @@ GRAPH_HTML = r"""<!doctype html>
       const b = document.createElement("button");
       b.className = "chip" + (state.typeFilter === value ? " on" : "");
       b.textContent = label;
-      b.onclick = () => { state.typeFilter = value; state.tagFilter = ""; renderTypeChips(); };
+      b.onclick = () => { state.typeFilter = value; state.tagFilter = ""; renderTypeChips(); wakeLayout(true); };
       box.appendChild(b);
     }
     for (const [tag, count] of state.tagCounts.slice(0, 8)) {
       const b = document.createElement("button");
       b.className = "chip" + (state.tagFilter === tag ? " on" : "");
       b.textContent = `#${tag} ${count}`;
-      b.onclick = () => { state.tagFilter = state.tagFilter === tag ? "" : tag; renderTypeChips(); };
+      b.onclick = () => { state.tagFilter = state.tagFilter === tag ? "" : tag; renderTypeChips(); wakeLayout(true); };
       box.appendChild(b);
     }
   }
@@ -322,27 +390,114 @@ GRAPH_HTML = r"""<!doctype html>
   }
 
   function simulate() {
-    const nodes = state.nodes;
+    const all = state.nodes;
+    const large = all.length > SMALL_GRAPH_MAX;
+    const filtered = large && filtering();
+    state.layoutMode = large ? "grid" : "small";
+    const active = filtered ? all.filter(isShown) : all;
+    const activeSet = filtered ? new Set(active) : null;
+    state.activeNodes = active.length;
     const repulsion = 5200;
-    for (let i = 0; i < nodes.length; i++) {
-      const a = nodes[i];
-      for (let j = i + 1; j < nodes.length; j++) {
-        const b = nodes[j];
-        const dx = a.x - b.x, dy = a.y - b.y;
-        const d2 = dx * dx + dy * dy || 1;
-        const d = Math.sqrt(d2);
-        if (d > 520) continue;
-        const force = repulsion / d2;
-        const fx = (dx / d) * force, fy = (dy / d) * force;
-        a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
-      }
-      a.vx -= a.x * 0.0016;
-      a.vy -= a.y * 0.0016;
+
+    if (!active.length) {
+      // 无匹配筛选 / 空图：直接判定稳定，避免物理空转
+      state.energy = 0;
+      state.stableFrames = STABLE_FRAMES;
+      return;
     }
+
+    if (!large) {
+      // 小图：保持原有全量两两计算与全部力参数，仅把截断判断提前到 sqrt 之前
+      for (let i = 0; i < active.length; i++) {
+        const a = active[i];
+        if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) { a.vx = 0; a.vy = 0; continue; }
+        for (let j = i + 1; j < active.length; j++) {
+          const b = active[j];
+          if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
+          const dx = a.x - b.x, dy = a.y - b.y;
+          const d2 = dx * dx + dy * dy || 1;
+          if (d2 > REPULSION_CUTOFF_SQ) continue;
+          const d = Math.sqrt(d2);
+          const force = repulsion / d2;
+          const fx = (dx / d) * force, fy = (dy / d) * force;
+          a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+        }
+        a.vx -= a.x * 0.0016;
+        a.vy -= a.y * 0.0016;
+      }
+    } else {
+      // 大图：均匀空间网格，只索引本帧参与布局的有效节点；
+      // Math.floor(x / cell) 统一处理负坐标与格边界；每个节点只查所在格 + 3×3 邻格。
+      const grid = new Map();
+      const indexed = [];
+      const cellX = [];
+      const cellY = [];
+      for (const node of active) {
+        if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
+        const idx = indexed.length;
+        indexed.push(node);
+        const cx = Math.floor(node.x / GRID_CELL_SIZE);
+        const cy = Math.floor(node.y / GRID_CELL_SIZE);
+        cellX.push(cx);
+        cellY.push(cy);
+        const key = cx * GRID_KEY_SCALE + cy;
+        let bucket = grid.get(key);
+        if (!bucket) { bucket = []; grid.set(key, bucket); }
+        bucket.push(idx);
+      }
+      // 候选上限采样策略（固定、确定性）：按 GRID_OFFSETS 的 3×3 邻格遍历顺序（本格 → 边邻格
+      // → 对角格），格内按节点索引升序（二分跳过 j <= i），每个节点最多检查 MAX_NEIGHBORS 个
+      // 候选即停止。实测 Chrome 中「收集对象 + 按平方距离排序」的排序/分配开销使大图单帧比
+      // 优化前更慢，故按 PRD 允许的固定格/索引顺序上限替代按距离排序（见 devlog）。
+      for (let i = 0; i < indexed.length; i++) {
+        const a = indexed[i];
+        const cx = cellX[i];
+        const cy = cellY[i];
+        let visits = 0;
+        let full = false;
+        for (let o = 0; o < GRID_OFFSETS.length && !full; o++) {
+          const bucket = grid.get((cx + GRID_OFFSETS[o][0]) * GRID_KEY_SCALE + (cy + GRID_OFFSETS[o][1]));
+          if (!bucket) continue;
+          // bucket 按节点索引升序构建：二分跳过 j <= i 的项，减少无效扫描
+          let lo = 0, hi = bucket.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (bucket[mid] <= i) lo = mid + 1; else hi = mid;
+          }
+          for (let k = lo; k < bucket.length; k++) {
+            visits += 1;
+            if (visits > MAX_NEIGHBORS) { full = true; break; }
+            const b = indexed[bucket[k]];
+            const dx = a.x - b.x, dy = a.y - b.y;
+            const d2 = dx * dx + dy * dy || 1;
+            if (d2 > REPULSION_CUTOFF_SQ) continue;
+            const d = Math.sqrt(d2);
+            const force = repulsion / d2;
+            const fx = (dx / d) * force, fy = (dy / d) * force;
+            a.vx += fx; a.vy += fy;
+            b.vx -= fx; b.vy -= fy;
+          }
+        }
+        a.vx -= a.x * 0.0016;
+        a.vy -= a.y * 0.0016;
+      }
+      state.grid = grid;
+    }
+
+    const isFiltering = filtering();
+    const enabled = state.enabled;
     for (const edge of state.edges) {
-      if (!edgeVisible(edge)) continue;
+      // 等价快速路径：未筛选时只需判断边类型开启且两端节点存在，避免每边重复调用 edgeVisible
+      let edgeOn = false;
+      for (let ki = 0; ki < edge.kinds.length; ki++) {
+        if (enabled.has(edge.kinds[ki])) { edgeOn = true; break; }
+      }
+      if (!edgeOn) continue;
       const a = state.byId[edge.source], b = state.byId[edge.target];
       if (!a || !b) continue;
+      if (isFiltering && !edgeVisible(edge)) continue;
+      if (filtered && (!activeSet.has(a) || !activeSet.has(b))) continue;
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y) || !Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
       const dx = b.x - a.x, dy = b.y - a.y;
       const d = Math.hypot(dx, dy) || 1;
       const target = edge.kinds.includes("link") ? 120 : 150;
@@ -350,11 +505,24 @@ GRAPH_HTML = r"""<!doctype html>
       const fx = (dx / d) * force, fy = (dy / d) * force;
       a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
     }
-    for (const node of nodes) {
-      if (node === state.drag) { node.vx = 0; node.vy = 0; continue; }
+
+    // 只积分本帧参与布局的节点；大图筛选时隐藏节点坐标与速度保持不动
+    let totalEnergy = 0;
+    let counted = 0;
+    for (const node of active) {
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) { node.vx = 0; node.vy = 0; continue; }
+      if (node === state.drag) { node.vx = 0; node.vy = 0; counted += 1; continue; }
       node.vx *= 0.86; node.vy *= 0.86;
+      if (!Number.isFinite(node.vx) || !Number.isFinite(node.vy)) { node.vx = 0; node.vy = 0; }
       node.x += node.vx; node.y += node.vy;
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) { node.vx = 0; node.vy = 0; continue; }
+      totalEnergy += node.vx * node.vx + node.vy * node.vy;
+      counted += 1;
     }
+    // 能量指标固定为参与布局节点（含拖拽节点，速度置 0）的平均平方速度
+    state.energy = counted > 0 ? totalEnergy / counted : 0;
+    if (counted === 0 || state.energy < ENERGY_EPS) state.stableFrames += 1;
+    else state.stableFrames = 0;
   }
 
   // ---------------------------------------------------------------- 绘制
@@ -378,7 +546,7 @@ GRAPH_HTML = r"""<!doctype html>
   function onCanvasResize() {
     resize();
     if (!state.interacted) fitView();
-    draw();
+    if (state.hasData) wakeLayout(false); else requestDraw();
   }
 
   function nodeRadius(node) {
@@ -387,6 +555,7 @@ GRAPH_HTML = r"""<!doctype html>
   }
 
   function draw() {
+    state.drawCalls += 1;
     // 先在单位变换下清整块位图（而不是 clientWidth × clientHeight），
     // 这样任何遗留变换 / 尺寸不一致都不会留下未清区域。
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -461,15 +630,59 @@ GRAPH_HTML = r"""<!doctype html>
       ctx.globalAlpha = 1;
     }
     ctx.restore();
+    if (state.loading && state.hasData) setLoading(false);
+  }
+
+  // 统一单 rAF 令牌：任何入口都只能排入一个待执行帧，防止重复循环
+  function scheduleFrame() {
+    if (state.hasFrame) return;
+    state.hasFrame = true;
+    requestAnimationFrame(loop);
+  }
+
+  function requestDraw() {
+    draw();
+  }
+
+  function wakeLayout(reheat) {
+    if (reheat) {
+      state.iterations = 0;
+      state.stableFrames = 0;
+      state.energy = 0;
+      state.running = true;
+      scheduleFrame();
+      return;
+    }
+    // 未要求重新加热时：若此前已稳定停止，只需重绘，不重新跑物理
+    if (!state.running && (state.iterations >= MAX_ITERATIONS || state.stableFrames >= STABLE_FRAMES)) {
+      requestDraw();
+      return;
+    }
+    state.running = true;
+    scheduleFrame();
   }
 
   function loop() {
+    state.hasFrame = false;
+    if (!state.running) return;
     state.frames += 1;
+    state.iterations += 1;
     if ((window.devicePixelRatio || 1) !== state.dpr) resize();  // 拖到别的屏幕 / 缩放变化
+    const t0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
     simulate();
+    state.simulateCalls += 1;
+    state.lastSimMs = ((typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now()) - t0;
     if (!state.fitted && state.frames > 60) { fitView(); state.fitted = true; }
+    const stable = state.iterations >= MAX_ITERATIONS || state.stableFrames >= STABLE_FRAMES;
+    if (stable) {
+      // 若在 60 帧前或从未自动适配过，停止前先完成一次 fitView 再绘制最终帧
+      if (!state.fitted) { fitView(); state.fitted = true; }
+      state.running = false;
+      draw();
+      return;
+    }
     draw();
-    requestAnimationFrame(loop);
+    scheduleFrame();
   }
 
   // ---------------------------------------------------------------- 视图
@@ -521,9 +734,11 @@ GRAPH_HTML = r"""<!doctype html>
     if (node) {
       state.drag = node;
       node.vx = node.vy = 0;
+      wakeLayout(true);
     } else {
       state.panning = { x: event.clientX, y: event.clientY, tx: state.tx, ty: state.ty };
     }
+    requestDraw();
   });
 
   canvas.addEventListener("pointermove", (event) => {
@@ -533,6 +748,7 @@ GRAPH_HTML = r"""<!doctype html>
       state.drag.vx = state.drag.vy = 0;
       state.moved = true;
       canvas.classList.add("dragging");
+      wakeLayout(true);
       return;
     }
     if (state.panning) {
@@ -542,10 +758,12 @@ GRAPH_HTML = r"""<!doctype html>
       state.tx = state.panning.tx + dx;
       state.ty = state.panning.ty + dy;
       canvas.classList.add("dragging");
+      requestDraw();
       return;
     }
     state.hover = hitTest(event.clientX, event.clientY);
     canvas.style.cursor = state.hover ? "pointer" : "grab";
+    requestDraw();
   });
 
   canvas.addEventListener("pointerup", (event) => {
@@ -557,10 +775,16 @@ GRAPH_HTML = r"""<!doctype html>
     if (node && !wasMoved) openPage(node.id); else if (!node && !wasMoved) closePanel();
     state.moved = false;
     if (node) canvas.style.cursor = "pointer";
+    if (node && wasMoved) wakeLayout(true); else requestDraw();
   });
 
   canvas.addEventListener("pointercancel", () => {
-    state.drag = null; state.panning = null; canvas.classList.remove("dragging");
+    const hadDrag = Boolean(state.drag);
+    state.drag = null;
+    state.panning = null;
+    state.moved = false;
+    canvas.classList.remove("dragging");
+    if (hadDrag) wakeLayout(true); else requestDraw();
   });
 
   canvas.addEventListener("wheel", (event) => {
@@ -574,16 +798,21 @@ GRAPH_HTML = r"""<!doctype html>
     state.tx = mx - (mx - state.tx) * ratio;
     state.ty = my - (my - state.ty) * ratio;
     state.scale = next;
+    requestDraw();
   }, { passive: false });
 
   const search = document.getElementById("search");
-  search.addEventListener("input", () => { state.query = search.value.trim(); });
+  search.addEventListener("input", () => {
+    state.query = search.value.trim();
+    wakeLayout(true);
+  });
   search.addEventListener("keydown", (event) => {
     if (event.key !== "Enter") return;
     const first = state.nodes.find(passes);
-    if (first) { openPage(first.id); focusNode(first); }
+    if (first) { openPage(first.id); focusNode(first); requestDraw(); }
+    else requestDraw();
   });
-  document.getElementById("fit").addEventListener("click", fitView);
+  document.getElementById("fit").addEventListener("click", () => { fitView(); requestDraw(); });
   document.getElementById("pClose").addEventListener("click", closePanel);
   window.addEventListener("resize", onCanvasResize);
   // 页面内部重排（header 换行、统计文字变长、面板内容变化）不会触发 window.resize，
@@ -600,6 +829,7 @@ GRAPH_HTML = r"""<!doctype html>
     const cx = (canvas.clientWidth - (panel.classList.contains("open") ? aside : 0)) / 2;
     state.tx = cx - node.x * state.scale;
     state.ty = canvas.clientHeight / 2 - node.y * state.scale;
+    requestDraw();
   }
 
   // ---------------------------------------------------------------- 面板
@@ -607,6 +837,7 @@ GRAPH_HTML = r"""<!doctype html>
   function closePanel() {
     state.selected = null;
     panel.classList.remove("open");
+    requestDraw();
   }
 
   async function openPage(id) {
@@ -630,9 +861,11 @@ GRAPH_HTML = r"""<!doctype html>
         state.query = "";
         search.value = "";
         renderTypeChips();
+        wakeLayout(true);
       };
       tagbar.appendChild(chip);
     }
+    requestDraw();
     docEl.innerHTML = `<p class="hint">读取 ${escapeHtml(node.path)}…</p>`;
     const res = await fetch("/api/page?path=" + encodeURIComponent(node.path), { cache: "no-store" });
     if (!res.ok) { docEl.innerHTML = `<p class="hint">页面读取失败。</p>`; return; }
@@ -678,6 +911,7 @@ GRAPH_HTML = r"""<!doctype html>
       focusNode(state.byId[target]);
     } else {
       toast(`悬空链接：${link.dataset.missing}`);
+      requestDraw();
     }
   });
 
@@ -725,10 +959,52 @@ GRAPH_HTML = r"""<!doctype html>
 
   // ---------------------------------------------------------------- 启动
 
-  resize();
-  load().then(() => requestAnimationFrame(loop)).catch((exc) => {
-    document.getElementById("doc").innerHTML = `<p class="hint">加载失败：${escapeHtml(String(exc))}</p>`;
+  // 只读调试统计，供自动化验证；不提供任何修改状态的接口
+  Object.defineProperty(window, "__siftGraphDebug", {
+    configurable: true,
+    enumerable: false,
+    get() {
+      let nanCount = 0;
+      let visibleNodes = 0;
+      for (const node of state.nodes) {
+        if (isShown(node)) visibleNodes += 1;
+        if (!Number.isFinite(node.x) || !Number.isFinite(node.y) ||
+            !Number.isFinite(node.vx) || !Number.isFinite(node.vy)) nanCount += 1;
+      }
+      return Object.freeze({
+        nodes: state.nodes.length,
+        visibleNodes,
+        activeNodes: state.activeNodes,
+        running: state.running,
+        hasFrame: state.hasFrame,
+        iterations: state.iterations,
+        stableFrames: state.stableFrames,
+        energy: state.energy,
+        lastSimMs: state.lastSimMs,
+        simulateCalls: state.simulateCalls,
+        drawCalls: state.drawCalls,
+        frames: state.frames,
+        layoutMode: state.layoutMode,
+        filtering: filtering(),
+        loading: state.loading,
+        fitted: state.fitted,
+        nanCount,
+        selected: state.selected,
+        hover: state.hover ? state.hover.id : null,
+        drag: state.drag ? state.drag.id : null,
+        panelOpen: panel.classList.contains("open"),
+        scale: state.scale,
+        tx: state.tx,
+        ty: state.ty,
+        thresholds: Object.freeze({
+          SMALL_GRAPH_MAX, GRID_CELL_SIZE, MAX_NEIGHBORS, MAX_ITERATIONS, STABLE_FRAMES, ENERGY_EPS
+        })
+      });
+    }
   });
+
+  resize();
+  load();
 })();
 </script>
 </body>

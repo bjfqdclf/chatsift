@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -195,3 +196,198 @@ def test_start_background_serves_then_stops(tmp_path):
         handle.thread.join(timeout=5)
 
     assert handle.thread.is_alive() is False
+
+
+def _graph_html_script():
+    start = GRAPH_HTML.index("<script>") + len("<script>")
+    end = GRAPH_HTML.index("</script>", start)
+    return GRAPH_HTML[start:end]
+
+
+def test_graph_html_defines_cap_constants_and_keeps_small_forces():
+    script = _graph_html_script()
+
+    for declaration in (
+        "const SMALL_GRAPH_MAX = 200;",
+        "const GRID_CELL_SIZE = 520;",
+        "const REPULSION_CUTOFF = 520;",
+        "const REPULSION_CUTOFF_SQ = REPULSION_CUTOFF * REPULSION_CUTOFF;",
+        "const MAX_NEIGHBORS = 20;",
+        "const MAX_ITERATIONS = 300;",
+        "const STABLE_FRAMES = 30;",
+        "const ENERGY_EPS = 0.05;",
+    ):
+        assert declaration in script
+
+    # 小图力参数保持不变
+    assert "const repulsion = 5200;" in script
+    assert "a.vx -= a.x * 0.0016;" in script
+    assert "const force = (d - target) * 0.0035;" in script
+    assert "node.vx *= 0.86; node.vy *= 0.86;" in script
+    assert 'edge.kinds.includes("link") ? 120 : 150' in script
+
+    # 小图仍全量两两计算，但先做平方距离截断再 sqrt
+    assert "if (d2 > REPULSION_CUTOFF_SQ) continue;" in script
+    cutoff_pos = script.index("if (d2 > REPULSION_CUTOFF_SQ) continue;")
+    assert script.index("Math.sqrt(d2)", cutoff_pos) > cutoff_pos
+
+
+def test_graph_html_uses_spatial_grid_dedup_and_deterministic_sampling():
+    script = _graph_html_script()
+
+    assert "const large = all.length > SMALL_GRAPH_MAX;" in script
+    assert "Math.floor(node.x / GRID_CELL_SIZE)" in script
+    assert "Math.floor(node.y / GRID_CELL_SIZE)" in script
+    assert "for (let ox = -1; ox <= 1; ox++)" not in script  # 使用集中定义的固定格顺序
+    assert "const GRID_OFFSETS = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];" in script
+    assert "// bucket 按节点索引升序构建：二分跳过 j <= i 的项" in script
+    # 固定确定性采样：3×3 邻格固定顺序 + 格内索引升序，最多检查 MAX_NEIGHBORS 个候选
+    assert "visits += 1;" in script
+    assert "if (visits > MAX_NEIGHBORS) { full = true; break; }" in script
+
+
+def test_graph_html_stops_raf_when_stable_and_has_single_token():
+    script = _graph_html_script()
+
+    assert "state.iterations >= MAX_ITERATIONS || state.stableFrames >= STABLE_FRAMES" in script
+    assert "state.energy < ENERGY_EPS" in script
+    assert "state.running = false;" in script
+    assert "function scheduleFrame()" in script
+    assert "if (state.hasFrame) return;" in script
+    assert "state.hasFrame = true;" in script
+    assert "function wakeLayout(reheat)" in script
+    assert "function requestDraw()" in script
+    assert "if (!state.fitted) { fitView(); state.fitted = true; }" in script
+    assert "state.frames > 60" in script
+    # rAF 只通过统一令牌入口调度
+    assert script.count("requestAnimationFrame(loop)") == 1
+    assert "load().then(() => requestAnimationFrame(loop))" not in script
+
+
+def test_graph_html_large_filter_physics_and_interaction_redraw_entries():
+    script = _graph_html_script()
+
+    # 大图筛选：只布局 isShown 节点与可见边，隐藏节点不积分
+    assert "const filtered = large && filtering();" in script
+    assert "const active = filtered ? all.filter(isShown) : all;" in script
+    assert "const activeSet = filtered ? new Set(active) : null;" in script
+    assert "if (filtered && (!activeSet.has(a) || !activeSet.has(b))) continue;" in script
+    assert "for (const node of active) {" in script
+    assert "state.stableFrames = STABLE_FRAMES;" in script
+
+    # 所有交互 / 视图变化入口显式重绘或唤醒
+    assert 'search.addEventListener("input"' in script
+    assert "wakeLayout(true);" in script
+    assert 'canvas.addEventListener("wheel"' in script
+    assert "requestDraw();" in script
+    assert "function onCanvasResize()" in script
+    assert "wakeLayout(false);" in script
+    assert 'canvas.addEventListener("pointercancel"' in script
+
+
+def test_graph_html_loading_state_debug_hook_and_offline_constraints():
+    html = GRAPH_HTML
+    script = _graph_html_script()
+
+    assert 'id="loading"' in html
+    assert "加载中…" in html
+    assert "pointer-events: none;" in html
+    assert "function setLoading(on)" in script
+    assert "setLoading(true);" in script
+    assert "setLoading(false);" in script
+    assert "加载失败：" in script
+    assert 'if (!res.ok) throw new Error(`HTTP ${res.status}`);' in script
+    assert 'Object.defineProperty(window, "__siftGraphDebug"' in script
+    assert "Object.freeze({" in script
+    debug_block = script[script.index('Object.defineProperty(window, "__siftGraphDebug"'):]
+    debug_block = debug_block[: debug_block.index("});") + 3]
+    assert "get()" in debug_block
+    assert "set(" not in debug_block and "set:" not in debug_block
+
+    # 保留既有渲染约束，无 CDN / 外部脚本
+    assert "ResizeObserver" in html
+    assert "ctx.clearRect(0, 0, canvas.width, canvas.height)" in html
+    assert "cdn." not in html and "unpkg" not in html and "jsdelivr" not in html
+    assert "<script src" not in html and "<link" not in html
+
+
+def test_graph_payload_fields_compatible(tmp_path):
+    graph = wiki_view.build_graph(WikiIndex(_wiki(tmp_path)))
+
+    assert set(graph) == {
+        "generated",
+        "root",
+        "edgeKinds",
+        "stats",
+        "nodes",
+        "edges",
+        "orphans",
+        "missing",
+    }
+    assert set(graph["stats"]) == {
+        "total",
+        "concepts",
+        "entities",
+        "skills",
+        "syntheses",
+        "tags",
+        "edges",
+        "links",
+        "orphans",
+    }
+    assert set(graph["nodes"][0]) == {
+        "id",
+        "path",
+        "stem",
+        "title",
+        "kind",
+        "tags",
+        "sources",
+        "updated",
+        "degree",
+        "excerpt",
+    }
+    assert set(graph["edges"][0]) == {"source", "target", "kinds", "tags", "sources"}
+
+
+def test_http_graph_endpoint_fields_compatible(server):
+    status, body = _get(server + "/api/graph")
+    graph = json.loads(body)
+
+    assert status == 200
+    assert set(graph) == {
+        "generated",
+        "root",
+        "edgeKinds",
+        "stats",
+        "nodes",
+        "edges",
+        "orphans",
+        "missing",
+    }
+    assert graph["edgeKinds"] == ["link", "tag", "source"]
+    assert all(set(node) == {
+        "id", "path", "stem", "title", "kind", "tags", "sources", "updated", "degree", "excerpt"
+    } for node in graph["nodes"])
+    assert all(set(edge) == {"source", "target", "kinds", "tags", "sources"} for edge in graph["edges"])
+
+
+def test_build_graph_large_fixture_smoke(tmp_path):
+    root = tmp_path / "SiftWiki"
+    count = 500
+    for i in range(count):
+        kind = "concept" if i % 3 else "skill"
+        tags = f"g{i % 20}, shared{i % 5}"
+        source = f"DailySiftWiki/2026-12-{1 + (i % 10):02d}.md"
+        body = f"见 [[n{(i + 1) % count}]]。" if i % 4 == 0 else "正文。"
+        _write(root, f"concepts/n{i}.md", f"节点 {i}", kind=kind, tags=tags, source=source, body=body)
+
+    started = time.perf_counter()
+    graph = wiki_view.build_graph(WikiIndex(root))
+    elapsed = time.perf_counter() - started
+
+    assert len(graph["nodes"]) == count
+    assert graph["stats"]["total"] == count
+    assert graph["stats"]["edges"] > 0
+    assert graph["stats"]["links"] > 0
+    assert elapsed < 15.0
