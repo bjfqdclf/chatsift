@@ -78,6 +78,13 @@ enum PipelineExit {
     /// summarize 检测到生成期间目标每日笔记被修改 / 新建 / 删除 / 不可读：
     /// 已暂停写入，队列不得自动重试，以免覆盖用户刚改的内容。
     static let summaryConflict: Int32 = 4
+    /// 公共操作锁被其他任务占用（定时任务 / 终端 / 另一入口在运行）。
+    /// 预期互斥：不自动重试、不继续队列，只提示稍后再试。
+    static let operationBusy: Int32 = 5
+
+    static func isOperationBusy(_ code: Int32) -> Bool {
+        code == operationBusy
+    }
 }
 
 /// 把「步骤 + 日期 + 来源」翻译成真正要跑的命令。

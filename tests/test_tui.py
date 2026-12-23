@@ -1684,3 +1684,96 @@ def test_action_schedule_preflight_pass_keeps_default_confirm(tmp_path, monkeypa
     install_prompts = [default for prompt, default in confirm_defaults if "安装" in prompt]
     assert install_prompts == [True]
     assert len(installed) == 1
+
+
+# ---------------------------------------------------------------- IDEA-0024 公共操作锁
+
+
+def test_tui_actions_busy_print_message_and_do_nothing(monkeypatch, capsys):
+    from chatsift import locking
+
+    calls = []
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-12-23")
+    monkeypatch.setattr(
+        tui, "run_summary", lambda *a, **k: calls.append("summary") or "ok"
+    )
+    monkeypatch.setattr(tui, "_summarize_many", lambda *a, **k: calls.append("many") or ([], [], False))
+    monkeypatch.setattr(tui, "run_digest", lambda *a, **k: calls.append("digest") or "ok")
+    monkeypatch.setattr(tui, "run_compile", lambda *a, **k: calls.append("compile"))
+
+    with locking.operation_lock() as acquired:
+        assert acquired is True
+        for action in (
+            tui.action_summarize,
+            tui.action_summarize_date,
+            tui.action_digest,
+            tui.action_compile,
+            tui.action_summarize_all,
+        ):
+            action()
+            assert "已有任务正在运行，请稍后再试" in capsys.readouterr().out
+    assert calls == []
+
+
+def test_action_summarize_all_holds_lock_for_whole_chain_and_releases(monkeypatch):
+    from chatsift import locking
+
+    seen = []
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-12-23")
+    monkeypatch.setattr(
+        tui, "_summarize_many", lambda sources, day: (list(sources), [], False)
+    )
+
+    def fake_digest(day):
+        with locking.operation_lock() as ok:
+            seen.append(("digest", ok))
+        return "ok"
+
+    def fake_compile(day):
+        with locking.operation_lock() as ok:
+            seen.append(("compile", ok))
+
+    monkeypatch.setattr(tui, "run_digest", fake_digest)
+    monkeypatch.setattr(tui, "run_compile", fake_compile)
+
+    tui.action_summarize_all()
+    assert seen == [("digest", False), ("compile", False)]
+    with locking.operation_lock() as after:
+        assert after is True
+
+
+def test_action_summarize_all_releases_lock_on_interrupt(monkeypatch):
+    import pytest
+
+    from chatsift import locking
+
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "pick_date", lambda: "2026-12-23")
+
+    def interrupt(*args, **kwargs):
+        with locking.operation_lock() as ok:
+            assert ok is False
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tui, "_summarize_many", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        tui.action_summarize_all()
+    with locking.operation_lock() as after:
+        assert after is True
+
+
+def test_tui_lock_system_error_prints_and_returns(monkeypatch, tmp_path, capsys):
+    from chatsift import config
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    lock_path = config.operation_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.mkdir()
+    calls = []
+    monkeypatch.setattr(tui, "pick_summarize_sources", lambda: ["claude"])
+    monkeypatch.setattr(tui, "_summarize_many", lambda *a, **k: calls.append(1))
+    tui.action_summarize()
+    assert "无法获取操作锁" in capsys.readouterr().out
+    assert calls == []

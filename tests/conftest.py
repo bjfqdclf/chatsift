@@ -10,6 +10,8 @@ _ENV_KEYS = ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_VAULT", "SIFT_WIKI_DIR")
 
 
 @pytest.fixture(autouse=True)
-def _isolate_sift_env(monkeypatch):
+def _isolate_sift_env(monkeypatch, tmp_path):
     for key in _ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    # 公共操作锁位于用户配置目录：测试统一指到临时目录，避免碰真实配置锁。
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "chatsift-test-config"))

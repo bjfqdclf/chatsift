@@ -320,6 +320,14 @@ def schedule_last_run_path() -> Path:
     return user_config_path().parent / "schedule-last-run.json"
 
 
+def operation_lock_path() -> Path:
+    """公共数据操作锁：同一配置下所有调模型 / 写盘入口共用一把锁。
+
+    位于用户配置目录，不写知识库；锁文件只作 flock 载体，残留空文件无害。
+    """
+    return user_config_path().parent / "chatsift-operation.lock"
+
+
 def schedule_lock_path() -> Path:
-    """定时任务执行锁，避免系统触发与心跳同时跑同一批日期。"""
-    return user_config_path().parent / "schedule-state.lock"
+    """定时任务执行锁：兼容旧接口，统一指向公共操作锁。"""
+    return operation_lock_path()

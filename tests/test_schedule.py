@@ -210,7 +210,7 @@ def test_schedule_config_paths_follow_xdg(sched_env):
     assert schedule.schedule_log_path() == sched_env / "config" / "chatsift" / "logs" / "schedule.log"
     assert schedule.schedule_state_path() == sched_env / "config" / "chatsift" / "schedule-state.json"
     assert schedule.schedule_last_run_path() == sched_env / "config" / "chatsift" / "schedule-last-run.json"
-    assert schedule.schedule_lock_path() == sched_env / "config" / "chatsift" / "schedule-state.lock"
+    assert schedule.schedule_lock_path() == sched_env / "config" / "chatsift" / "chatsift-operation.lock"
 
 
 # ---------------------------------------------------------------- 系统调度渲染
@@ -1642,7 +1642,7 @@ def test_cli_schedule_run_now_records_manual_run_without_touching_plan(
     schedule.save_schedule(cfg)
     _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
     before = schedule.load_state()
-    lock_path = schedule.schedule_state_path().with_name("schedule-state.lock")
+    lock_path = schedule.schedule_lock_path()
     lock_path.unlink(missing_ok=True)
     calls = []
 
@@ -1696,7 +1696,9 @@ def test_cli_schedule_run_now_records_manual_run_without_touching_plan(
     assert not lock_path.exists()
 
 
-def test_run_now_busy_when_lock_held_does_not_execute_or_write(sched_env, monkeypatch):
+def test_run_now_busy_when_lock_held_does_not_execute_or_write(
+    sched_env, monkeypatch, capsys
+):
     cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
     schedule.save_schedule(cfg)
     _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
@@ -1708,12 +1710,13 @@ def test_run_now_busy_when_lock_held_does_not_execute_or_write(sched_env, monkey
     now = datetime(2026, 12, 23, 12, 0, tzinfo=TZ)
     with schedule.schedule_lock() as acquired:
         assert acquired is True
-        with pytest.raises(schedule.ScheduleError, match="已有定时任务正在运行"):
+        with pytest.raises(schedule.ScheduleBusyError, match="已有任务正在运行"):
             schedule.run_now(cfg, now=now, emit=lambda _: None)
         args = _parse(["schedule", "run", "--now"])
         with pytest.raises(SystemExit) as excinfo:
             args.func(args)
-        assert excinfo.value.code and "已有定时任务正在运行" in str(excinfo.value.code)
+        assert excinfo.value.code == 5
+        assert "已有任务正在运行，请稍后再试" in capsys.readouterr().err
     assert calls == []
     assert state_path.read_bytes() == before_state
     assert not before_last_run.exists()
@@ -2353,7 +2356,7 @@ def test_cli_schedule_run_now_writes_summary_and_manual_record(
     # dry-run 不取锁、不创建 / 改写摘要与执行记录
     path = schedule.schedule_last_run_path()
     before = path.read_bytes()
-    lock_path = schedule.schedule_state_path().with_name("schedule-state.lock")
+    lock_path = schedule.schedule_lock_path()
     lock_path.unlink(missing_ok=True)
     args = _parse(["schedule", "run", "--now", "--dry-run"])
     args.func(args)
@@ -3305,7 +3308,7 @@ def test_run_tick_retry_dry_run_shows_reuse_without_writing_state(
     )
     state_path = schedule.schedule_state_path()
     before = state_path.read_bytes()
-    lock_path = state_path.with_name("schedule-state.lock")
+    lock_path = schedule.schedule_lock_path()
     lines = []
 
     tick = schedule.run_tick(
@@ -3384,7 +3387,7 @@ def test_retry_target_dry_run_shows_reuse_and_does_not_write_state(
     )
     state_path = schedule.schedule_state_path()
     before = state_path.read_bytes()
-    lock_path = state_path.with_name("schedule-state.lock")
+    lock_path = schedule.schedule_lock_path()
     now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
 
     lines = []
@@ -3425,7 +3428,7 @@ def test_retry_target_dry_run_without_state_creates_nothing(sched_env):
     assert "summarize --source claude --date 2026-12-23" in out
     assert "summarize --source codex --date 2026-12-23" in out
     assert not schedule.schedule_state_path().exists()
-    assert not schedule.schedule_state_path().with_name("schedule-state.lock").exists()
+    assert not schedule.schedule_lock_path().exists()
 
 
 def test_cli_schedule_fresh_flag_parsing_and_passthrough(sched_env, monkeypatch):
@@ -4390,3 +4393,118 @@ def test_archived_records_skip_corrupt_entries_and_old_state_compat(sched_env):
     loaded = schedule.load_state()
     assert loaded["archived_targets"] == []
     assert schedule.history_payload()["archived_records"] == []
+
+
+# ---------------------------------------------------------------- IDEA-0024 公共操作锁
+
+
+def test_run_tick_busy_keeps_state_and_logs_timestamp(sched_env, monkeypatch, capsys):
+    import re
+
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    state_path = schedule.schedule_state_path()
+    before_state = state_path.read_bytes()
+    last_run_path = schedule.schedule_last_run_path()
+    calls = []
+    monkeypatch.setattr(schedule, "run_scheduled", _fake_ok(calls))
+    args = _parse(["schedule", "run"])
+
+    with schedule.schedule_lock() as acquired:
+        assert acquired is True
+        # 非 TTY（capsys）也必须把带时间戳的跳过日志打到 stdout，退出码 0
+        args.func(args)
+        out = capsys.readouterr().out
+        assert re.search(r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]", out)
+        assert "跳过本次触发" in out
+    assert state_path.read_bytes() == before_state
+    assert not last_run_path.exists()
+    assert calls == []
+
+    # 直接调用 run_tick 同样返回 busy=True / due=[]，不读写状态
+    with schedule.schedule_lock():
+        lines = []
+        tick = schedule.run_tick(
+            cfg, now=datetime(2026, 12, 19, 23, 35, tzinfo=TZ), emit=lines.append
+        )
+    assert tick.busy is True
+    assert tick.due == []
+    assert state_path.read_bytes() == before_state
+    assert any("跳过本次触发" in line for line in lines)
+    assert calls == []
+
+    # 释放后下一次 tick 正常执行并记录
+    tick = schedule.run_tick(cfg, now=datetime(2026, 12, 19, 23, 35, tzinfo=TZ), emit=lambda _: None)
+    assert tick.busy is False
+    assert tick.exit_code == 0
+    assert [item["day"] for item in calls] == [date(2026, 12, 19)]
+    assert state_path.read_bytes() != before_state
+
+
+def test_manual_schedule_entries_busy_exit_5_without_writes(sched_env, monkeypatch, capsys):
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+    _seed_state(cfg, anchor=datetime(2026, 12, 19, 0, 0, tzinfo=TZ))
+    state_path = schedule.schedule_state_path()
+    before_state = state_path.read_bytes()
+    calls = []
+    real_run_scheduled = schedule.run_scheduled
+    fake_run = _fake_ok(calls)
+    monkeypatch.setattr(schedule, "run_scheduled", fake_run)
+
+    with schedule.schedule_lock() as acquired:
+        assert acquired is True
+        for argv in [
+            ["schedule", "run", "--now"],
+            ["schedule", "run", "--date", "2026-12-23"],
+            ["schedule", "retry", "2026-12-23"],
+        ]:
+            args = _parse(argv)
+            with pytest.raises(SystemExit) as excinfo:
+                args.func(args)
+            assert excinfo.value.code == 5
+            assert "已有任务正在运行，请稍后再试" in capsys.readouterr().err
+            assert state_path.read_bytes() == before_state
+        assert calls == []
+
+        # 持锁期间 dry-run 不取锁，仍可正常预览
+        monkeypatch.setattr(schedule, "run_scheduled", real_run_scheduled)
+        args = _parse(["schedule", "run", "--date", "2026-12-23", "--dry-run"])
+        args.func(args)
+        preview = capsys.readouterr().out
+        assert "summarize --source claude" in preview
+        assert state_path.read_bytes() == before_state
+        monkeypatch.setattr(schedule, "run_scheduled", fake_run)
+
+    # 释放锁后 --now 成功并留下手动记录
+    def final_run(cfg_arg, *, day=None, **kwargs):
+        calls.append({"day": day or date(2026, 12, 23), "kwargs": kwargs})
+        return schedule.RunResult(
+            day=day or date(2026, 12, 23), target=cfg_arg.target, exit_code=0
+        )
+
+    monkeypatch.setattr(schedule, "run_scheduled", final_run)
+    args = _parse(["schedule", "run", "--now"])
+    args.func(args)
+    assert len(calls) == 1
+    assert len(schedule.load_state()["manual_records"]) == 1
+
+
+def test_schedule_lock_system_error_raises_schedule_error(sched_env, monkeypatch):
+    from chatsift import locking
+
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+
+    def broken_lock(**kwargs):
+        raise locking.OperationLockError("权限不足")
+
+    monkeypatch.setattr(schedule, "schedule_lock", broken_lock)
+    with pytest.raises(schedule.ScheduleError, match="无法获取执行锁"):
+        schedule.run_tick(cfg, now=datetime(2026, 12, 23, 12, 0, tzinfo=TZ), emit=lambda _: None)
+    with pytest.raises(schedule.ScheduleError, match="无法获取执行锁"):
+        schedule.retry_target(
+            cfg, date(2026, 12, 23), now=datetime(2026, 12, 23, 12, 0, tzinfo=TZ), emit=lambda _: None
+        )
+    with pytest.raises(schedule.ScheduleError, match="无法获取执行锁"):
+        schedule.run_now(cfg, now=datetime(2026, 12, 23, 12, 0, tzinfo=TZ), emit=lambda _: None)

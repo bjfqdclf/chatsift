@@ -16,6 +16,7 @@ import subprocess
 import sys
 import unicodedata
 import webbrowser
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -46,6 +47,7 @@ from chatsift.config import (
 )
 from chatsift.hook import today
 from chatsift.hook_setup import configure, resolve_sift_command
+from chatsift.locking import BUSY_MESSAGE, OperationLockError, operation_lock
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner, spin
 from chatsift.skills import (
@@ -746,6 +748,30 @@ def pick_agent() -> set[str] | None:
 # ---------------------------------------------------------------- 各个动作
 
 
+@contextmanager
+def _operation_guard():
+    """TUI 动作开始前非阻塞取公共锁；拿到 yield True，忙碌 / 系统错误 yield False。"""
+    ctx = operation_lock()
+    try:
+        acquired = ctx.__enter__()
+    except OperationLockError as exc:
+        print(style.error(f"\n无法获取操作锁：{exc}"))
+        yield False
+        return
+    exc_info = (None, None, None)
+    try:
+        if not acquired:
+            print(style.warn(f"\n{BUSY_MESSAGE}"))
+            yield False
+        else:
+            yield True
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        ctx.__exit__(*exc_info)
+
+
 def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> str:
     """调 agent 跑一次总结，全程打进度。返回 ok / failed / interrupted。"""
     spinner = Spinner()
@@ -809,7 +835,10 @@ def action_summarize() -> None:
     sources = pick_summarize_sources()
     if not sources:
         return
-    _summarize_many(sources, today().isoformat())
+    with _operation_guard() as acquired:
+        if not acquired:
+            return
+        _summarize_many(sources, today().isoformat())
 
 
 def action_summarize_date() -> None:
@@ -819,7 +848,10 @@ def action_summarize_date() -> None:
     day_iso = pick_date()
     if not day_iso:
         return
-    _summarize_many(sources, day_iso)
+    with _operation_guard() as acquired:
+        if not acquired:
+            return
+        _summarize_many(sources, day_iso)
 
 
 def action_summarize_all() -> None:
@@ -831,24 +863,27 @@ def action_summarize_all() -> None:
     if not day_iso:
         return
 
-    done, failed, interrupted = _summarize_many(sources, day_iso)
-    if interrupted:
-        print(style.warn("\n已中断：后面的汇总与编译不再执行。"))
-        return
-    if not done:
-        print(style.error("\n没有成功的总结，汇总与编译已取消。"))
-        return
-    if failed:
-        print(style.warn(f"\n没成功：{'、'.join(failed)}（继续用已完成的总结）。"))
+    with _operation_guard() as acquired:
+        if not acquired:
+            return
+        done, failed, interrupted = _summarize_many(sources, day_iso)
+        if interrupted:
+            print(style.warn("\n已中断：后面的汇总与编译不再执行。"))
+            return
+        if not done:
+            print(style.error("\n没有成功的总结，汇总与编译已取消。"))
+            return
+        if failed:
+            print(style.warn(f"\n没成功：{'、'.join(failed)}（继续用已完成的总结）。"))
 
-    print()
-    print(style.accent("── 自动汇总当天 ──"))
-    if run_digest(day_iso) == "failed":
-        print(style.error("\n汇总没成功，编译已取消。"))
-        return
-    print()
-    print(style.accent("── 自动编译 Wiki ──"))
-    run_compile(day_iso)
+        print()
+        print(style.accent("── 自动汇总当天 ──"))
+        if run_digest(day_iso) == "failed":
+            print(style.error("\n汇总没成功，编译已取消。"))
+            return
+        print()
+        print(style.accent("── 自动编译 Wiki ──"))
+        run_compile(day_iso)
 
 
 def run_compile(day_iso: str) -> None:
@@ -925,15 +960,21 @@ def action_digest() -> None:
     day_iso = pick_date()
     if not day_iso:
         return
-    if run_digest(day_iso) == "ok" and confirm("接着编译进 Wiki 吗？", default=True):
-        run_compile(day_iso)
+    with _operation_guard() as acquired:
+        if not acquired:
+            return
+        if run_digest(day_iso) == "ok" and confirm("接着编译进 Wiki 吗？", default=True):
+            run_compile(day_iso)
 
 
 def action_compile() -> None:
     day_iso = pick_date()
     if not day_iso:
         return
-    run_compile(day_iso)
+    with _operation_guard() as acquired:
+        if not acquired:
+            return
+        run_compile(day_iso)
 
 
 def action_prompt(preset_date: str | None = None) -> None:

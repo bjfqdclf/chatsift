@@ -1,9 +1,11 @@
 """sift 命令行入口：解析参数并分发到对应子命令。"""
 
 import argparse
+import functools
 import json
 import sys
 import traceback
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -42,6 +44,11 @@ from chatsift.hook import (
     today,
 )
 from chatsift.hook_setup import configure
+from chatsift.locking import (
+    BUSY_MESSAGE,
+    OperationLockError,
+    operation_lock,
+)
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner, spin
 from chatsift.skills import install, list_skills, render_body, render_skill_document
@@ -56,6 +63,47 @@ EMPTY_SOURCE_EXIT_CODE = 3
 # summarize 检测到等待期目标笔记被修改 / 新建 / 删除 / 不可读，暂停写入。
 # 与普通失败区分，桌面端据此不自动重试，避免覆盖用户修改。
 SUMMARY_CONFLICT_EXIT_CODE = 4
+# 公共操作锁被占用（已有任务在运行）：预期互斥，不记入知识库失败日志。
+OPERATION_BUSY_EXIT_CODE = 5
+
+
+def _exit_operation_busy() -> None:
+    print(style.warn(BUSY_MESSAGE, stream=sys.stderr), file=sys.stderr)
+    raise SystemExit(OPERATION_BUSY_EXIT_CODE)
+
+
+@contextmanager
+def _operation_lock_guard():
+    """非 dry-run 模型 / 写入命令：整次调用持有公共操作锁。"""
+    try:
+        ctx = operation_lock()
+        acquired = ctx.__enter__()
+    except OperationLockError as exc:
+        print(style.error(f"无法获取操作锁：{exc}", stream=sys.stderr), file=sys.stderr)
+        raise SystemExit(1) from exc
+    if not acquired:
+        ctx.__exit__(None, None, None)
+        _exit_operation_busy()
+    try:
+        yield
+    except BaseException:
+        ctx.__exit__(*sys.exc_info())
+        raise
+    else:
+        ctx.__exit__(None, None, None)
+
+
+def _locked_model_command(func):
+    """给会调模型 / 写盘的命令套公共锁；``--dry-run`` 直接绕过不取锁。"""
+
+    @functools.wraps(func)
+    def wrapper(args: argparse.Namespace):
+        if getattr(args, "dry_run", False):
+            return func(args)
+        with _operation_lock_guard():
+            return func(args)
+
+    return wrapper
 
 
 def today_shanghai() -> str:
@@ -337,6 +385,7 @@ def cmd_parse(args: argparse.Namespace) -> None:
             print(f"    [{mark}] {todo.text}")
 
 
+@_locked_model_command
 def cmd_summarize(args: argparse.Namespace) -> None:
     """立即总结：读当天会话 → 调 agent → 写笔记，全程打进度。"""
     spinner = Spinner()
@@ -390,6 +439,7 @@ def _run_staged(run, *, label: str, quiet: bool):
         spinner.done()
 
 
+@_locked_model_command
 def cmd_digest(args: argparse.Namespace) -> None:
     """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。"""
     target = date.fromisoformat(args.date)
@@ -442,6 +492,7 @@ def cmd_digest(args: argparse.Namespace) -> None:
     print(style.info(f"素材：{result.input_chars:,} 字符 · 输出 {result.output_chars:,} 字符"))
 
 
+@_locked_model_command
 def cmd_compile(args: argparse.Namespace) -> None:
     """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。"""
     target = date.fromisoformat(args.date)
@@ -503,6 +554,7 @@ def cmd_compile(args: argparse.Namespace) -> None:
         print(style.dim(f"日志：{result.log}"))
 
 
+@_locked_model_command
 def cmd_ingest(args: argparse.Namespace) -> None:
     """把 raw/ 里的 Markdown 摄入成 wiki 页面。"""
     paths = [Path(item).expanduser() for item in args.paths] or None
@@ -869,6 +921,8 @@ def cmd_schedule_retry(args: argparse.Namespace) -> None:
             dry_run=args.dry_run,
             fresh=getattr(args, "fresh", False),
         )
+    except schedule_mod.ScheduleBusyError:
+        _exit_operation_busy()
     except schedule_mod.ScheduleError as exc:
         raise SystemExit(str(exc)) from exc
     if result.exit_code:
@@ -1167,12 +1221,16 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
                     trigger=schedule_mod.TRIGGER_MANUAL,
                     fresh=getattr(args, "fresh", False),
                 )
+        except schedule_mod.ScheduleBusyError:
+            _exit_operation_busy()
         except schedule_mod.ScheduleError as exc:
             raise SystemExit(str(exc)) from exc
     elif getattr(args, "now", False):
         # --now：共用执行锁并写入独立 manual_records，不影响自动补跑 / 重试计划
         try:
             result = schedule_mod.run_now(config, dry_run=args.dry_run)
+        except schedule_mod.ScheduleBusyError:
+            _exit_operation_busy()
         except schedule_mod.ScheduleError as exc:
             raise SystemExit(str(exc)) from exc
     else:
@@ -1181,8 +1239,6 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
         except schedule_mod.ScheduleError as exc:
             raise SystemExit(str(exc)) from exc
         if tick.busy:
-            if sys.stdout.isatty():
-                print(style.dim("已有定时任务正在运行，跳过本次触发"))
             return
         if not tick.due:
             if args.dry_run or sys.stdout.isatty():
@@ -1200,6 +1256,7 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
         raise SystemExit(result.exit_code)
 
 
+@_locked_model_command
 def cmd_pipeline(args: argparse.Namespace) -> None:
     """一条龙：先汇总多来源，再把汇总编译成概念页。"""
     target = date.fromisoformat(args.date)
@@ -2190,6 +2247,8 @@ def _log_failure(
             return
         if exit_code == EMPTY_SOURCE_EXIT_CODE:
             return  # 「空来源」是约定，不是失败
+        if exit_code == OPERATION_BUSY_EXIT_CODE:
+            return  # 「已有任务在运行」是预期互斥，不记失败日志
         if isinstance(exit_code, str):
             message = exit_code
         else:

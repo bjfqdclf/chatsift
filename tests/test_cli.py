@@ -1009,3 +1009,206 @@ def test_mcp_status_human_output_lists_states(monkeypatch, tmp_path, capsys):
     assert "仍指向旧库" in out
     assert "/old/home" in out and "/new/home" in out
     assert "Claude Code" in out and "未注册" in out
+
+
+# ---------------------------------------------------------------- IDEA-0024 公共操作锁
+
+
+def _isolate_cli_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    return tmp_path
+
+
+def _summarize_result():
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        path=Path("/tmp/new.md"),
+        backup=None,
+        elapsed=0.1,
+        output_chars=10,
+        counts={},
+    )
+
+
+def test_cli_five_commands_busy_exit_5_no_model_no_log(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, locking, runlog
+
+    base = _isolate_cli_home(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_summarize(*args, **kwargs):
+        calls.append("summarize")
+        return _summarize_result()
+
+    def fake_digest(*args, **kwargs):
+        calls.append("digest")
+        raise AssertionError("busy 不应调用 digest")
+
+    def fake_compile(*args, **kwargs):
+        calls.append("compile")
+        raise AssertionError("busy 不应调用 compile")
+
+    def fake_ingest(*args, **kwargs):
+        calls.append("ingest")
+        raise AssertionError("busy 不应调用 ingest")
+
+    monkeypatch.setattr(cli.summarize, "summarize", fake_summarize)
+    monkeypatch.setattr(cli.digest, "digest", fake_digest)
+    monkeypatch.setattr(cli.wiki_compile, "compile_wiki", fake_compile)
+    monkeypatch.setattr(cli.wiki_ingest, "ingest", fake_ingest)
+
+    target = base / "home" / "chatsift-knowledge" / "raw" / "sessions" / "2026-12-23" / "claude.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("原内容", encoding="utf-8")
+    before = target.read_bytes()
+
+    commands = [
+        ["summarize", "--source", "claude", "--date", "2026-12-23"],
+        ["digest", "--date", "2026-12-23", "--force"],
+        ["compile", "--date", "2026-12-23", "--force"],
+        ["ingest"],
+        ["pipeline", "--date", "2026-12-23", "--force"],
+    ]
+    with locking.operation_lock() as acquired:
+        assert acquired is True
+        for argv in commands:
+            monkeypatch.setattr(cli.sys, "argv", ["sift", *argv])
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+            assert excinfo.value.code == cli.OPERATION_BUSY_EXIT_CODE == 5
+            captured = capsys.readouterr()
+            assert "已有任务正在运行，请稍后再试" in captured.err
+            assert "报错原文已写入" not in captured.err
+
+    assert calls == []
+    assert target.read_bytes() == before
+    assert not (base / "home" / "chatsift-knowledge" / ".codex-backups").exists()
+    assert not runlog.log_path().exists()
+
+    # 释放锁后同一命令（summarize）可正常成功并调用模型
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "summarize", "--source", "claude", "--date", "2026-12-23"])
+    cli.main()
+    assert calls == ["summarize"]
+
+
+def test_summarize_no_write_still_requires_lock(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, locking
+
+    _isolate_cli_home(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        cli.summarize,
+        "summarize",
+        lambda *a, **k: calls.append(k.get("write")) or _summarize_result(),
+    )
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-23", "--no-write"]
+    )
+    with locking.operation_lock() as acquired:
+        assert acquired is True
+        with pytest.raises(SystemExit) as excinfo:
+            args.func(args)
+        assert excinfo.value.code == 5
+        assert "已有任务正在运行，请稍后再试" in capsys.readouterr().err
+    assert calls == []
+
+    args.func(args)
+    assert calls == [False]
+
+
+def test_digest_compile_ingest_dry_run_bypass_lock(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from chatsift import cli, locking
+
+    _isolate_cli_home(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_digest(target, **kwargs):
+        calls.append(("digest", kwargs.get("dry_run")))
+        return SimpleNamespace(prompt="DIGEST PROMPT")
+
+    def fake_compile(target, **kwargs):
+        calls.append(("compile", kwargs.get("dry_run")))
+        return SimpleNamespace(prompt="COMPILE PROMPT")
+
+    def fake_ingest(paths, **kwargs):
+        calls.append(("ingest", kwargs.get("dry_run")))
+        return SimpleNamespace(items=[], dry_run=True, errors=[])
+
+    monkeypatch.setattr(cli.digest, "digest", fake_digest)
+    monkeypatch.setattr(cli.wiki_compile, "compile_wiki", fake_compile)
+    monkeypatch.setattr(cli.wiki_ingest, "ingest", fake_ingest)
+
+    with locking.operation_lock() as acquired:
+        assert acquired is True
+        for argv, expected in [
+            (["digest", "--date", "2026-12-23", "--dry-run"], "DIGEST PROMPT"),
+            (["compile", "--date", "2026-12-23", "--dry-run"], "COMPILE PROMPT"),
+            (["ingest", "--dry-run"], "将摄入"),
+        ]:
+            args = cli.build_parser().parse_args(argv)
+            args.func(args)
+            assert expected in capsys.readouterr().out
+    assert calls == [("digest", True), ("compile", True), ("ingest", True)]
+
+
+def test_pipeline_holds_same_lock_across_digest_and_compile(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from chatsift import cli, locking
+
+    _isolate_cli_home(tmp_path, monkeypatch)
+    seen = []
+
+    def fake_digest(target, **kwargs):
+        with locking.operation_lock() as acquired:
+            seen.append(("digest", acquired))
+        return SimpleNamespace(
+            wiki_path="/tmp/w.md", todo_path="/tmp/t.md", sources=["claude"], skipped=False
+        )
+
+    def fake_compile(target, **kwargs):
+        with locking.operation_lock() as acquired:
+            seen.append(("compile", acquired))
+        return SimpleNamespace(pages=[], skipped=False, log="", linked=[])
+
+    monkeypatch.setattr(cli.digest, "digest", fake_digest)
+    monkeypatch.setattr(cli.wiki_compile, "compile_wiki", fake_compile)
+    args = cli.build_parser().parse_args(["pipeline", "--date", "2026-12-23"])
+    args.func(args)
+    assert seen == [("digest", False), ("compile", False)]
+
+
+def test_cli_lock_system_error_exits_1_and_logs_failure(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, config, runlog
+
+    _isolate_cli_home(tmp_path, monkeypatch)
+    lock_path = config.operation_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.mkdir()  # 让 open 锁文件失败（IsADirectoryError）
+    calls = []
+    monkeypatch.setattr(
+        cli.summarize, "summarize", lambda *a, **k: calls.append(1) or _summarize_result()
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["sift", "summarize", "--source", "claude", "--date", "2026-12-23"],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 1
+    assert calls == []
+    captured = capsys.readouterr()
+    assert "无法获取操作锁" in captured.err
+    assert runlog.log_path().is_file()

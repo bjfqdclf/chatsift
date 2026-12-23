@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import plistlib
@@ -42,6 +41,11 @@ from chatsift.config import (
     schedule_lock_path,
     schedule_log_path,
     schedule_state_path,
+)
+from chatsift.locking import (
+    BUSY_MESSAGE,
+    OperationLockError,
+    operation_lock,
 )
 from chatsift.vault import day_dir, note_path
 
@@ -121,6 +125,10 @@ _ENV_PASSTHROUGH = (
 
 class ScheduleError(RuntimeError):
     """定时任务配置、安装或执行失败。"""
+
+
+class ScheduleBusyError(ScheduleError):
+    """公共操作锁被其他任务占用；不是业务失败，CLI 据此返回退出码 5。"""
 
 
 # 启用前预检问题类型
@@ -951,34 +959,34 @@ def schedule_lock(
 ) -> Iterator[bool]:
     """跨进程独占锁；yield 是否拿到锁。
 
-    默认非阻塞：拿不到说明已有实例在跑，调用方应跳过本次触发。
+    兼容旧接口：统一转发到公共操作锁（``config.operation_lock_path()``），
+    不再使用 ``schedule-state.lock``；``state_path`` 仅保留参数兼容。
+    默认非阻塞：拿不到说明已有任务在跑，调用方应跳过本次触发。
     进程被终止时内核自动释放锁，不会留下死锁。
     """
-    if path is not None:
-        lock_path = Path(path)
-    elif state_path is not None:
-        lock_path = Path(state_path).with_name("schedule-state.lock")
-    else:
-        lock_path = schedule_lock_path()
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(lock_path, "a+", encoding="utf-8")
-    locked = False
+    del state_path
+    lock_path = Path(path) if path is not None else schedule_lock_path()
+    with operation_lock(lock_path, blocking=blocking) as acquired:
+        yield acquired
+
+
+@contextmanager
+def _schedule_operation_lock(
+    *, state_path: Path | None = None
+) -> Iterator[bool]:
+    """调度入口包装：只把拿锁阶段的系统错误转成 ``ScheduleError``。"""
     try:
-        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
-        try:
-            fcntl.flock(handle.fileno(), flags)
-            locked = True
-        except BlockingIOError:
-            yield False
-            return
-        yield True
-    finally:
-        if locked:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        handle.close()
+        ctx = schedule_lock(state_path=state_path, blocking=False)
+        acquired = ctx.__enter__()
+    except (OperationLockError, OSError) as exc:
+        raise ScheduleError(f"无法获取执行锁：{exc}") from exc
+    try:
+        yield acquired
+    except BaseException:
+        ctx.__exit__(*sys.exc_info())
+        raise
+    else:
+        ctx.__exit__(None, None, None)
 
 
 # ---------------------------------------------------------------- 日期与下一次执行
@@ -1870,8 +1878,10 @@ def run_tick(
             results.append(result)
         return TickResult(due=due, results=results, exit_code=0, dry_run=True)
 
-    with schedule_lock(state_path=state_path, blocking=False) as acquired:
+    with _schedule_operation_lock(state_path=state_path) as acquired:
         if not acquired:
+            moment = clock()
+            out(f"[{moment:%Y-%m-%d %H:%M:%S}] 已有任务正在运行，跳过本次触发")
             return TickResult(busy=True)
         started = clock()
         state, legacy = _prepare_state(
@@ -1962,9 +1972,9 @@ def retry_target(
             emit=out,
             reuse_sources=reusable_sources(schedule, day, previous),
         )
-    with schedule_lock(state_path=state_path, blocking=False) as acquired:
+    with _schedule_operation_lock(state_path=state_path) as acquired:
         if not acquired:
-            raise ScheduleError("定时任务正在运行，请稍后再试")
+            raise ScheduleBusyError(BUSY_MESSAGE)
         started_at = fixed if fixed is not None else _shanghai()
         state, _ = _prepare_state(
             schedule, now=started_at, config_path=config_path, state_path=state_path
@@ -2412,11 +2422,11 @@ def run_now(
     try:
         lock_ctx = schedule_lock(state_path=state_path, blocking=False)
         acquired = lock_ctx.__enter__()
-    except OSError as exc:
+    except (OperationLockError, OSError) as exc:
         raise ScheduleError(f"无法获取执行锁：{exc}") from exc
     if not acquired:
         lock_ctx.__exit__(None, None, None)
-        raise ScheduleError("已有定时任务正在运行，请稍后再试")
+        raise ScheduleBusyError(BUSY_MESSAGE)
     try:
         started_at = fixed if fixed is not None else _shanghai()
         result: RunResult | None = None

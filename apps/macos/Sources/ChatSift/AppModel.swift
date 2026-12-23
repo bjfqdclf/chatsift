@@ -561,9 +561,10 @@ final class AppModel: ObservableObject {
         isCancelling = false
         lastExit = code
         append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
-        if code != 0, code != PipelineExit.emptySource, !cancelledRun,
+        let operationBusy = PipelineExit.isOperationBusy(code)
+        if code != 0, code != PipelineExit.emptySource, !operationBusy, !cancelledRun,
            let log = VaultScanner.runLogPath(env: envForChild) {
-            // 内存日志重启就没了，把 sift 落盘的完整报错指出来
+            // 内存日志重启就没了，把 sift 落盘的完整报错指出来；忙碌不是故障，不提示日志
             append("完整报错：\(log.path)", kind: .notice)
         }
         if runCommand == "model" { finishModel(code: code) }
@@ -587,6 +588,15 @@ final class AppModel: ObservableObject {
 
         if wasCancelled {
             abortQueue(reason: "已中断")
+            reload()
+            return
+        }
+
+        // 公共操作锁被占用：不自动重试、不继续队列，也不当成故障留完整报错提示。
+        if operationBusy {
+            append("已有任务正在运行，请稍后再试", kind: .notice)
+            pendingRuns.removeAll()
+            abortQueue(reason: "已有任务正在运行，请稍后再试")
             reload()
             return
         }
