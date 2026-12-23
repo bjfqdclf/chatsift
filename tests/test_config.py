@@ -270,3 +270,19 @@ def test_web_port_origin_reports_user_config(cfg):
     config.set_web_port(8899)
 
     assert config.web_port_origin() == str(cfg)
+
+
+def test_update_env_atomic_replace_failure_keeps_old_file(cfg, monkeypatch):
+    config.set_api_config("https://old/v1", "sk-old", "old")
+    before = cfg.read_bytes()
+
+    def boom(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(config.os, "replace", boom)
+    with pytest.raises(OSError, match="磁盘满"):
+        config.set_api_config("https://new/v1", "sk-new", "new")
+
+    assert cfg.read_bytes() == before
+    leftovers = [p.name for p in cfg.parent.iterdir() if p.name.startswith(".env.")]
+    assert leftovers == []

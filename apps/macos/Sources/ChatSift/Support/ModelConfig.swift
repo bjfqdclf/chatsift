@@ -43,13 +43,16 @@ enum ModelConfigStore {
 
     static var configFilePath: URL { SiftEnvironment.configFilePath }
 
-    /// 从 CLI 输出（`已写入` / `连接成功` / `连接失败` / `已清除`）推断状态。
+    /// 从 CLI 输出（`已写入` / `连接成功` / `连接失败` / `未保存` / `已跳过连接测试` / `已清除`）推断状态。
     static func note(for line: String) -> ModelStatusNote? {
         if line.contains("连接成功") {
             return ModelStatusNote(level: .ok, text: line)
         }
-        if line.contains("连接失败") {
+        if line.contains("连接失败") || line.contains("未保存") || line.contains("写入配置失败") {
             return ModelStatusNote(level: .fail, text: line)
+        }
+        if line.contains("已跳过连接测试") {
+            return ModelStatusNote(level: .warn, text: line)
         }
         if line.contains("已写入") {
             return ModelStatusNote(level: .ok, text: "已保存到 \(configFilePath.path)")

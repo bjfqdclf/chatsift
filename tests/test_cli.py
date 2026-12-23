@@ -224,7 +224,10 @@ def test_model_set_saves_with_explicit_model(tmp_path, monkeypatch, capsys):
     cfg = tmp_path / "config" / "chatsift" / ".env"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     _clear_api_env(monkeypatch)
-    monkeypatch.setattr(api, "test_connection", lambda *a, **k: 0.4)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        api, "test_connection", lambda base, key, model: calls.append((base, key, model)) or 0.4
+    )
 
     parser = cli.build_parser()
     args = parser.parse_args(
@@ -235,7 +238,12 @@ def test_model_set_saves_with_explicit_model(tmp_path, monkeypatch, capsys):
     text = cfg.read_text(encoding="utf-8")
     assert 'SIFT_API_MODEL="m1"' in text
     assert 'SIFT_API_BASE_URL="https://x/v1/chat/completions"' in text
-    assert "已写入" in capsys.readouterr().out
+    assert cfg.stat().st_mode & 0o777 == 0o600
+    assert calls == [("https://x/v1/chat/completions", "sk", "m1")]
+    out = capsys.readouterr().out
+    assert "已写入" in out
+    assert "连接成功" in out
+    assert out.index("已写入") < out.index("连接成功")
     assert api.current()["model"] == "m1"
 
 
@@ -300,10 +308,13 @@ def test_model_clear_removes_keys(tmp_path, monkeypatch, capsys):
 
 
 def test_model_set_reports_connection_success(tmp_path, monkeypatch, capsys):
-    from chatsift import api, cli
+    from chatsift import api, cli, config
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     _clear_api_env(monkeypatch)
+    cfg = tmp_path / "config" / "chatsift" / ".env"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('# 注释\nSIFT_API_BASE_URL="https://old/v1"\nSIFT_API_KEY="sk-old"\nSIFT_API_MODEL="old"\nOTHER="keep"\n', encoding="utf-8")
     monkeypatch.setattr(api, "test_connection", lambda *a, **k: 0.42)
 
     parser = cli.build_parser()
@@ -315,13 +326,31 @@ def test_model_set_reports_connection_success(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "连接成功" in out
     assert "m 可用" in out and "0.4 秒" in out
+    text = cfg.read_text(encoding="utf-8")
+    assert 'SIFT_API_MODEL="m"' in text
+    assert 'SIFT_API_KEY="sk"' in text
+    assert 'OTHER="keep"' in text
+    assert "# 注释" in text
+    backups = list((cfg.parent / ".codex-backups").glob(".env.*"))
+    assert len(backups) == 1
+    assert 'SIFT_API_MODEL="old"' in backups[0].read_text(encoding="utf-8")
+    assert cfg.stat().st_mode & 0o777 == 0o600
+    assert config.user_config_path() == cfg
 
 
 def test_model_set_keeps_config_when_connection_fails(tmp_path, monkeypatch, capsys):
+    import pytest
+
     from chatsift import api, cli
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     _clear_api_env(monkeypatch)
+    cfg = tmp_path / "config" / "chatsift" / ".env"
+    cfg.parent.mkdir(parents=True)
+    old_text = 'SIFT_API_BASE_URL="https://old/v1"\nSIFT_API_KEY="sk-old"\nSIFT_API_MODEL="old"\n'
+    cfg.write_text(old_text, encoding="utf-8")
+    before = cfg.read_bytes()
+    monkeypatch.setattr(api, "current", lambda: {"base_url": "https://old/v1", "api_key": "sk-old", "model": "old"})
 
     def boom(*args, **kwargs):
         raise api.ApiError("401 Unauthorized（Key 不对或没权限）", status=401)
@@ -332,13 +361,122 @@ def test_model_set_keeps_config_when_connection_fails(tmp_path, monkeypatch, cap
     args = parser.parse_args(
         ["model", "set", "--base-url", "https://x/v1", "--api-key", "bad", "--model", "m"]
     )
-    args.func(args)
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
 
-    config_file = tmp_path / "config" / "chatsift" / ".env"
-    assert 'SIFT_API_MODEL="m"' in config_file.read_text(encoding="utf-8")
+    assert cfg.read_bytes() == before
+    assert not (cfg.parent / ".codex-backups").exists()
+    assert api.current()["model"] == "old"
+    assert "SIFT_API_MODEL" not in __import__("os").environ
     out = capsys.readouterr().out
     assert "连接失败" in out
-    assert "配置已保存" in out
+    assert "未保存" in out
+    assert "原配置保持不变" in out
+    assert "--skip-test" in out
+    assert "已写入" not in out
+
+
+def test_model_set_failure_does_not_create_config_file(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import api, cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _clear_api_env(monkeypatch)
+
+    def boom(*args, **kwargs):
+        raise api.ApiError("连不上", status=None)
+
+    monkeypatch.setattr(api, "test_connection", boom)
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["model", "set", "--base-url", "https://x/v1", "--api-key", "bad", "--model", "m"]
+    )
+    with pytest.raises(SystemExit):
+        args.func(args)
+    assert not (tmp_path / "config" / "chatsift" / ".env").exists()
+    assert not (tmp_path / "config" / "chatsift" / ".codex-backups").exists()
+
+
+def test_model_set_skip_test_writes_without_connection(tmp_path, monkeypatch, capsys):
+    from chatsift import api, cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _clear_api_env(monkeypatch)
+    called = []
+    monkeypatch.setattr(api, "test_connection", lambda *a, **k: called.append(a))
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["model", "set", "--skip-test", "--base-url", "https://x/v1", "--api-key", "sk", "--model", "offline"]
+    )
+    assert args.skip_test is True
+    args.func(args)
+
+    cfg = tmp_path / "config" / "chatsift" / ".env"
+    assert 'SIFT_API_MODEL="offline"' in cfg.read_text(encoding="utf-8")
+    assert called == []
+    out = capsys.readouterr().out
+    assert "已写入" in out
+    assert "已跳过连接测试" in out
+    assert "连接成功" not in out
+
+    capsys.readouterr()
+    import pytest
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["model", "set", "--help"])
+    assert "--skip-test" in capsys.readouterr().out
+
+
+def test_model_set_prompt_then_failure_does_not_write(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import api, cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _clear_api_env(monkeypatch)
+    monkeypatch.setattr(api, "list_models", lambda base, key: ["a", "b"])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+
+    def boom(*args, **kwargs):
+        raise api.ApiError("模型不存在", status=404)
+
+    monkeypatch.setattr(api, "test_connection", boom)
+    parser = cli.build_parser()
+    args = parser.parse_args(["model", "set", "--base-url", "https://x/v1", "--api-key", "sk"])
+    with pytest.raises(SystemExit):
+        args.func(args)
+    assert not (tmp_path / "config" / "chatsift" / ".env").exists()
+    assert "连接失败" in capsys.readouterr().out
+
+
+def test_model_set_write_failure_exits_nonzero(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import api, cli
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _clear_api_env(monkeypatch)
+    monkeypatch.setattr(api, "test_connection", lambda *a, **k: 0.1)
+
+    def broken(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(cli, "set_api_config", broken)
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["model", "set", "--base-url", "https://x/v1", "--api-key", "sk", "--model", "m"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
+    out = capsys.readouterr().out
+    assert "写入配置失败" in out
+    assert "原配置保持不变" in out
+    assert "连接成功" not in out
 
 
 def test_model_test_uses_saved_config(monkeypatch, capsys):

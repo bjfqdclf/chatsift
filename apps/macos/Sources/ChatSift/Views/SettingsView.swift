@@ -175,7 +175,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.pressableProminent)
                     .disabled(unavailable || !model.modelConfigFilled)
-                    .help("先写入 .env，再测试连接")
+                    .help("先测试连接，通过后再写入 .env")
                 }
             }
             .font(DS.Typo.caption).foregroundStyle(.secondary)

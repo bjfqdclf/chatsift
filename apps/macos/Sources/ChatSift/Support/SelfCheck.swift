@@ -90,8 +90,8 @@ enum SelfCheck {
         }
 
         print("隔离目录：\(temp.path)")
-        print("model set：")
-        print(runModel(["model", "set", "--model", "selfcheck-model"]))
+        print("model set（跳过连接测试）：")
+        print(runModel(["model", "set", "--skip-test", "--model", "selfcheck-model"]))
         if let attrs = try? FileManager.default.attributesOfItem(atPath: envFile.path) {
             let box = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
             print("  写入权限：\(String(box, radix: 8))（期望 600）")

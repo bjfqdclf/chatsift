@@ -189,7 +189,27 @@ def update_env(values: dict[str, str] | None = None, *, remove: tuple[str, ...] 
             lines.append("")
         lines.extend(_render_env(key, value) for key, value in pending.items())
 
-    config_file.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+    rendered = "\n".join(lines).rstrip("\n") + "\n"
+    import os as _os
+    import tempfile
+
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{config_file.name}.", dir=config_file.parent
+        )
+        tmp_path = Path(tmp_name)
+        with _os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+        tmp_path.chmod(0o600)
+        _os.replace(tmp_path, config_file)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     try:
         config_file.chmod(0o600)
     except OSError:

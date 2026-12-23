@@ -62,6 +62,18 @@ enum IntegrationState: Equatable {
     case broken
 }
 
+/// Codex 对 sift hook 的信任判定结果。
+enum CodexHookTrust: Equatable {
+    case trusted([String])
+    case untrusted
+    case uncertain(String)
+
+    var isTrusted: Bool {
+        if case .trusted(_) = self { return true }
+        return false
+    }
+}
+
 /// Hook / MCP 这种「一项装没装」的配置。
 struct IntegrationItem: Equatable {
     var state: IntegrationState = .missing
@@ -132,6 +144,7 @@ struct AgentIntegration: Identifiable, Equatable {
     var state: IntegrationState {
         if hook.state == .broken || mcp.state == .broken { return .broken }
         if readyCount == 3 { return .installed }
+        if hook.state == .needsTrust { return .needsTrust }
         if readyCount == 0 && !skills.hasAny { return .missing }
         return .outdated
     }
@@ -191,8 +204,19 @@ enum IntegrationScanner {
                 guard let trust = readText(config) else {
                     return IntegrationItem(state: .needsTrust, detail: "未找到 \(config.path)，重启 codex 后在 /hooks 里信任")
                 }
-                guard codexTrusted(inTOML: trust) else {
-                    return IntegrationItem(state: .needsTrust, detail: "重启 codex 后在 /hooks 里信任 sift hook")
+                switch codexTrust(inTOML: trust, hooksJSON: text, hooksPath: path.path) {
+                case .trusted:
+                    break
+                case .untrusted:
+                    return IntegrationItem(
+                        state: .needsTrust,
+                        detail: "已写入，尚未信任：重启 codex 后在 /hooks 里信任 sift hook"
+                    )
+                case let .uncertain(reason):
+                    return IntegrationItem(
+                        state: .needsTrust,
+                        detail: "无法确认 sift hook 是否已信任（\(reason)），请在 codex 中运行 /hooks 确认"
+                    )
                 }
             }
             return IntegrationItem(state: .installed, detail: path.path)
@@ -213,11 +237,318 @@ enum IntegrationScanner {
         }
     }
 
-    /// Codex 的 hook 要人工信任，config.toml 里出现 `[hooks.state.*]` 才算信任过。
-    static func codexTrusted(inTOML text: String) -> Bool {
-        text.split(separator: "\n").contains { line in
-            line.trimmingCharacters(in: .whitespaces).hasPrefix("[hooks.state.")
+    /// Codex 的 hook 要人工在 /hooks 信任。`config.toml` 的
+    /// `[hooks.state."<hooks.json 路径>:<event>:<outer>:<inner>"]` 与 hooks.json 的
+    /// Stop 条目位置对应；只认 sift 条目自己的记录，字段异常或冲突时保守判待确认。
+    static func codexTrust(inTOML text: String, hooksJSON: String, hooksPath: String) -> CodexHookTrust {
+        guard let slots = codexSiftSlots(inHooksJSON: hooksJSON) else {
+            return .uncertain("hooks.json 无法解析")
         }
+        guard !slots.isEmpty else {
+            return .uncertain("hooks.json 里没有 sift Stop hook")
+        }
+        let state = parseCodexHookState(inTOML: text)
+        if state.globalMalformed {
+            return .uncertain("hooks.state 解析失败")
+        }
+        var paths: [String] = []
+        let expanded = (hooksPath as NSString).expandingTildeInPath
+        let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+        for candidate in [hooksPath, expanded, resolved] where !candidate.isEmpty && !paths.contains(candidate) {
+            paths.append(candidate)
+        }
+        let recognizedKey = state.tables.keys.contains { looksLikeCodexStateKey($0) }
+        var trustedKeys: [String] = []
+        var sawUntrusted = false
+        for slot in slots {
+            let keys = paths.map { "\($0):stop:\(slot.outer):\(slot.inner)" }
+            var values: [String: CodexStateTrust] = [:]
+            for key in keys {
+                if state.malformedTables.contains(key) {
+                    values[key] = .uncertain
+                } else if let fields = state.tables[key] {
+                    values[key] = trustValue(from: fields)
+                }
+            }
+            if values.isEmpty {
+                if !state.tables.isEmpty && !recognizedKey {
+                    return .uncertain("未识别到 sift hook 的信任记录")
+                }
+                sawUntrusted = true
+                continue
+            }
+            let all = Array(values.values)
+            if all.contains(.uncertain) || (all.contains(.trusted) && all.contains(.untrusted)) {
+                return .uncertain("hooks.state 中 sift hook 的信任记录异常或冲突")
+            }
+            if all.contains(.untrusted) {
+                sawUntrusted = true
+            } else {
+                trustedKeys.append(contentsOf: values.keys.sorted())
+            }
+        }
+        if sawUntrusted { return .untrusted }
+        return .trusted(trustedKeys.sorted())
+    }
+
+    static func codexTrusted(inTOML text: String, hooksJSON: String, hooksPath: String) -> Bool {
+        codexTrust(inTOML: text, hooksJSON: hooksJSON, hooksPath: hooksPath).isTrusted
+    }
+
+    static func codexSiftSlots(inHooksJSON text: String) -> [(outer: Int, inner: Int)]? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = object["hooks"] as? [String: Any],
+              let stop = hooks["Stop"] as? [[String: Any]] else { return nil }
+        var slots: [(outer: Int, inner: Int)] = []
+        for (outer, entry) in stop.enumerated() {
+            guard let items = entry["hooks"] as? [[String: Any]] else { continue }
+            for (inner, item) in items.enumerated() {
+                let command = item["command"] as? String ?? ""
+                if command.contains("sift") && command.contains("hook") {
+                    slots.append((outer: outer, inner: inner))
+                }
+            }
+        }
+        return slots
+    }
+
+    private enum CodexStateValue: Equatable {
+        case bool(Bool)
+        case string(String)
+    }
+
+    private enum CodexStateTrust: Equatable {
+        case trusted
+        case untrusted
+        case uncertain
+    }
+
+    private struct CodexStateParseResult {
+        var tables: [String: [String: CodexStateValue]] = [:]
+        var malformedTables: Set<String> = []
+        var globalMalformed = false
+    }
+
+    private static func trustValue(from fields: [String: CodexStateValue]) -> CodexStateTrust {
+        var values = Set<Bool>()
+        var sawAny = false
+        if let raw = fields["trusted"] {
+            guard case let .bool(value) = raw else { return .uncertain }
+            values.insert(value)
+            sawAny = true
+        }
+        if let raw = fields["trusted_hash"] {
+            guard case let .string(value) = raw,
+                  !value.trimmingCharacters(in: .whitespaces).isEmpty else { return .uncertain }
+            values.insert(true)
+            sawAny = true
+        }
+        guard sawAny else { return .uncertain }
+        if values.count > 1 { return .uncertain }
+        return values.first == true ? .trusted : .untrusted
+    }
+
+    private static func looksLikeCodexStateKey(_ key: String) -> Bool {
+        key.range(of: #":([a-z_]+):\d+:\d+$"#, options: .regularExpression) != nil
+    }
+
+    private static func stripTOMLLineComment(_ line: String) -> String {
+        var result = ""
+        var quote: Character?
+        var escaped = false
+        for character in line {
+            if let active = quote {
+                result.append(character)
+                if active == "\"" && escaped {
+                    escaped = false
+                } else if active == "\"" && character == "\\" {
+                    escaped = true
+                } else if character == active {
+                    quote = nil
+                }
+            } else {
+                if character == "#" { break }
+                if character == "\"" || character == "'" { quote = character }
+                result.append(character)
+            }
+        }
+        return result
+    }
+
+    private static func parseTOMLKey(_ raw: String) -> String? {
+        let chars = Array(raw)
+        var index = 0
+        var parts: [String] = []
+        func skipWhitespace() {
+            while index < chars.count, chars[index].isWhitespace { index += 1 }
+        }
+        while index < chars.count {
+            skipWhitespace()
+            guard index < chars.count else { return nil }
+            let first = chars[index]
+            if first == "\"" || first == "'" {
+                let quote = first
+                index += 1
+                var value = ""
+                var closed = false
+                while index < chars.count {
+                    let character = chars[index]
+                    if quote == "\"" && character == "\\" {
+                        index += 1
+                        guard index < chars.count else { return nil }
+                        switch chars[index] {
+                        case "\"": value.append("\"")
+                        case "\\": value.append("\\")
+                        case "n": value.append("\n")
+                        case "t": value.append("\t")
+                        case "r": value.append("\r")
+                        default: return nil
+                        }
+                        index += 1
+                        continue
+                    }
+                    if character == quote {
+                        index += 1
+                        closed = true
+                        break
+                    }
+                    value.append(character)
+                    index += 1
+                }
+                guard closed else { return nil }
+                parts.append(value)
+            } else {
+                var value = ""
+                while index < chars.count, chars[index] != ".", !chars[index].isWhitespace {
+                    let character = chars[index]
+                    guard character.isLetter || character.isNumber || character == "_" || character == "-" else {
+                        return nil
+                    }
+                    value.append(character)
+                    index += 1
+                }
+                guard !value.isEmpty else { return nil }
+                parts.append(value)
+            }
+            skipWhitespace()
+            if index < chars.count {
+                guard chars[index] == "." else { return nil }
+                index += 1
+                skipWhitespace()
+                guard index < chars.count else { return nil }
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: ".")
+    }
+
+    private static func parseTOMLStringValue(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2, let first = trimmed.first, let last = trimmed.last else { return nil }
+        if first == "'" && last == "'" {
+            return String(trimmed.dropFirst().dropLast())
+        }
+        guard first == "\"", last == "\"" else { return nil }
+        let inner = Array(trimmed.dropFirst().dropLast())
+        var index = 0
+        var value = ""
+        while index < inner.count {
+            let character = inner[index]
+            if character == "\\" {
+                index += 1
+                guard index < inner.count else { return nil }
+                switch inner[index] {
+                case "\"": value.append("\"")
+                case "\\": value.append("\\")
+                case "n": value.append("\n")
+                case "t": value.append("\t")
+                case "r": value.append("\r")
+                default: return nil
+                }
+            } else if character == "\"" {
+                return nil
+            } else {
+                value.append(character)
+            }
+            index += 1
+        }
+        return value
+    }
+
+    private static func parseCodexHookState(inTOML text: String) -> CodexStateParseResult {
+        var result = CodexStateParseResult()
+        var currentKey: String?
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = stripTOMLLineComment(String(rawLine))
+                .trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("[") {
+                currentKey = nil
+                if line.hasPrefix("[[") {
+                    if line.contains("hooks.state") { result.globalMalformed = true }
+                    continue
+                }
+                guard line.hasSuffix("]") else {
+                    if line.contains("hooks.state") { result.globalMalformed = true }
+                    continue
+                }
+                let inner = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                if inner == "hooks.state" { continue }
+                if inner.hasPrefix("hooks.state.") {
+                    let rawKey = String(inner.dropFirst("hooks.state.".count))
+                    guard let key = parseTOMLKey(rawKey), !key.isEmpty else {
+                        result.globalMalformed = true
+                        continue
+                    }
+                    if result.tables[key] != nil {
+                        result.malformedTables.insert(key)
+                    } else {
+                        result.tables[key] = [:]
+                    }
+                    currentKey = key
+                }
+                continue
+            }
+            guard let key = currentKey else { continue }
+            if line.contains("\"\"\"") || line.contains("'''") {
+                result.malformedTables.insert(key)
+                continue
+            }
+            guard let equal = line.firstIndex(of: "=") else {
+                result.malformedTables.insert(key)
+                continue
+            }
+            let rawName = String(line[..<equal]).trimmingCharacters(in: .whitespaces)
+            let rawValue = String(line[line.index(after: equal)...]).trimmingCharacters(in: .whitespaces)
+            guard let name = parseTOMLKey(rawName), !name.isEmpty else {
+                result.malformedTables.insert(key)
+                continue
+            }
+            if name == "trusted" {
+                guard result.tables[key]?["trusted"] == nil else {
+                    result.malformedTables.insert(key)
+                    continue
+                }
+                if rawValue == "true" {
+                    result.tables[key]?["trusted"] = .bool(true)
+                } else if rawValue == "false" {
+                    result.tables[key]?["trusted"] = .bool(false)
+                } else {
+                    result.malformedTables.insert(key)
+                }
+            } else if name == "trusted_hash" {
+                guard result.tables[key]?["trusted_hash"] == nil else {
+                    result.malformedTables.insert(key)
+                    continue
+                }
+                if let value = parseTOMLStringValue(rawValue) {
+                    result.tables[key]?["trusted_hash"] = .string(value)
+                } else {
+                    result.malformedTables.insert(key)
+                }
+            }
+        }
+        return result
     }
 
     // MARK: MCP

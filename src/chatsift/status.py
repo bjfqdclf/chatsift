@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 from chatsift.config import home_path, user_config_path, vault_path
 from chatsift.hook_setup import (
     CLAUDE_SETTINGS,
+    CODEX_HOOKS,
     GEMINI_SETTINGS,
     OPENCODE_PLUGIN,
     _entry_has_sift,
@@ -159,17 +161,175 @@ def check_opencode_hook(path: Path | None = None) -> Check:
     return Check(WARN, "OpenCode hook 未配置", "运行 sift setup-hooks 写入 plugin")
 
 
-def check_codex_trust(config: Path | None = None) -> Check:
-    """Codex 的 hook 需要人工在 /hooks 界面信任，这里只能粗略判断。"""
+def _camel_to_snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def _codex_sift_slots(hooks_path: Path) -> tuple[list[tuple[int, int]] | None, str]:
+    """读取 hooks.json 的 Stop 数组，返回 sift 条目的 (外层索引, 内层索引)。"""
+    try:
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except OSError:
+        return None, f"未找到或无法读取 {hooks_path}"
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, f"{hooks_path} 不是合法 JSON"
+    if not isinstance(data, dict):
+        return None, f"{hooks_path} 结构异常"
+    hooks = data.get("hooks")
+    stop = hooks.get("Stop") if isinstance(hooks, dict) else None
+    if not isinstance(stop, list):
+        return None, f"{hooks_path} 里没有 Stop hook"
+    slots: list[tuple[int, int]] = []
+    for outer, entry in enumerate(stop):
+        if not _entry_has_sift(entry):
+            continue
+        inner_hooks = entry.get("hooks") if isinstance(entry, dict) else None
+        if not isinstance(inner_hooks, list):
+            continue
+        for inner, hook in enumerate(inner_hooks):
+            command = hook.get("command") if isinstance(hook, dict) else None
+            if isinstance(command, str) and "sift" in command and "hook" in command:
+                slots.append((outer, inner))
+    if not slots:
+        return None, f"{hooks_path} 里没有 sift Stop hook"
+    return slots, ""
+
+
+def _codex_state_key_candidates(
+    hooks_path: Path, outer: int, inner: int
+) -> list[str]:
+    paths: list[str] = []
+    for candidate in (str(hooks_path), str(hooks_path.expanduser()), str(hooks_path.resolve())):
+        if candidate and candidate not in paths:
+            paths.append(candidate)
+    event = _camel_to_snake("Stop")
+    return [f"{path}:{event}:{outer}:{inner}" for path in paths]
+
+
+def _codex_state_trust(table: object) -> str:
+    """判断一条 hooks.state 表：trusted / untrusted / uncertain。
+
+    Codex 0.179 写的是 ``trusted_hash = "sha256:..."`` 而不是 ``trusted = true``；
+    两者都接受，任一字段异常或互相矛盾都保守按待确认处理。
+    """
+    if not isinstance(table, dict):
+        return "uncertain"
+    values: set[bool] = set()
+    if "trusted" in table:
+        trusted = table["trusted"]
+        if not isinstance(trusted, bool):
+            return "uncertain"
+        values.add(trusted)
+    if "trusted_hash" in table:
+        trusted_hash = table["trusted_hash"]
+        if not isinstance(trusted_hash, str) or not trusted_hash.strip():
+            return "uncertain"
+        values.add(True)
+    if not values:
+        return "uncertain"
+    if len(values) > 1:
+        return "uncertain"
+    return "trusted" if next(iter(values)) else "untrusted"
+
+
+def _codex_state_key_looks_valid(key: str) -> bool:
+    return bool(re.search(r":([a-z_]+):\d+:\d+$", key))
+
+
+def check_codex_trust(config: Path | None = None, hooks: Path | None = None) -> Check:
+    """精确判断 Codex 是否信任了 sift 的 Stop hook。
+
+    读取 ``hooks.json`` 定位 sift 条目的外层 / 内层索引，再按 Codex 的
+    ``[hooks.state."<hooks.json 路径>:<event>:<outer>:<inner>"]`` 规则匹配
+    ``config.toml``；只认 sift 条目自己的记录，无法确认时保守返回 WARN。
+    """
     config = config or CODEX_CONFIG
+    hooks = hooks or CODEX_HOOKS
+    guide = "重启 codex 后运行 /hooks，信任 sift hook 才会执行"
     try:
         text = config.read_text(encoding="utf-8")
     except OSError:
-        return Check(WARN, "Codex hook 信任状态未知", f"未找到 {config}")
+        return Check(WARN, "Codex hook 信任状态未知", f"未找到 {config}；{guide}")
+    try:
+        data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return Check(
+            WARN,
+            "Codex hook 信任状态待确认",
+            f"无法解析 {config} 中的 hooks.state；{guide}",
+        )
+    if not isinstance(data, dict):
+        return Check(
+            WARN,
+            "Codex hook 信任状态待确认",
+            f"{config} 结构异常；{guide}",
+        )
+    hooks_section = data.get("hooks")
+    state: dict = {}
+    if hooks_section is not None:
+        if not isinstance(hooks_section, dict):
+            return Check(
+                WARN,
+                "Codex hook 信任状态待确认",
+                f"{config} 中的 hooks 结构异常；{guide}",
+            )
+        raw_state = hooks_section.get("state")
+        if raw_state is not None:
+            if not isinstance(raw_state, dict):
+                return Check(
+                    WARN,
+                    "Codex hook 信任状态待确认",
+                    f"{config} 中的 hooks.state 结构异常；{guide}",
+                )
+            state = raw_state
 
-    if not re.search(r"^\[hooks\.state\.", text, re.MULTILINE):
-        return Check(WARN, "Codex hook 尚未信任", "重启 codex 后运行 /hooks，信任 sift hook 才会执行")
-    return Check(OK, "Codex hook 已信任", "config.toml 里有 hooks.state 记录")
+    slots, error = _codex_sift_slots(hooks)
+    if slots is None:
+        return Check(
+            WARN,
+            "Codex hook 信任状态待确认",
+            f"{error}；{guide}",
+        )
+
+    matched_keys: list[str] = []
+    outcome = "trusted"
+    unknown_key_rule = bool(state) and not any(
+        _codex_state_key_looks_valid(str(key)) for key in state
+    )
+    for outer, inner in slots:
+        candidates = _codex_state_key_candidates(hooks, outer, inner)
+        found = [(key, _codex_state_trust(state[key])) for key in candidates if key in state]
+        if not found:
+            if unknown_key_rule:
+                return Check(
+                    WARN,
+                    "Codex hook 信任状态待确认",
+                    f"未识别到 sift hook 的信任记录；{guide}",
+                )
+            if outcome == "trusted":
+                outcome = "untrusted"
+            continue
+        values = {value for _, value in found}
+        if "uncertain" in values or len(values) > 1:
+            return Check(
+                WARN,
+                "Codex hook 信任状态待确认",
+                f"hooks.state 中 sift hook 的信任记录异常或冲突；{guide}",
+            )
+        if values == {"untrusted"}:
+            if outcome == "trusted":
+                outcome = "untrusted"
+            continue
+        matched_keys.extend(key for key, _ in found)
+
+    if outcome == "untrusted":
+        return Check(WARN, "Codex hook 尚未信任", guide)
+    keys_text = "、".join(matched_keys)
+    return Check(
+        OK,
+        "Codex hook 已信任",
+        f"已确认 {len(slots)} 个 sift hook 条目的 hooks.state 记录（{keys_text}）",
+    )
 
 
 def check_skill(agent: str, base: Path, name: str = DEFAULT_SKILL) -> Check:

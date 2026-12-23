@@ -1463,18 +1463,6 @@ def cmd_model_list(args: argparse.Namespace) -> None:
         print(name)
 
 
-def _report_connection(base_url: str, api_key: str, model: str) -> bool:
-    """配置保存后测一次真实对话，只打印结果，不让失败影响退出码。"""
-    try:
-        elapsed = api.test_connection(base_url, api_key, model)
-    except api.ApiError as exc:
-        print(style.error(f"连接失败：{exc}"))
-        print(style.dim("配置已保存，可检查地址 / Key / 模型名，再用 sift model test 重试。"))
-        return False
-    print(style.ok(f"连接成功：{model} 可用（{elapsed:.1f} 秒）"))
-    return True
-
-
 def cmd_model_set(args: argparse.Namespace) -> None:
     """保存接口配置；没给 --model 时拉列表让用户选一个。"""
     info = api.current()
@@ -1508,11 +1496,34 @@ def cmd_model_set(args: argparse.Namespace) -> None:
         else:
             model = raw
 
-    config_file = set_api_config(base_url, api_key, model)
+    skip_test = bool(getattr(args, "skip_test", False))
+    elapsed: float | None = None
+    if not skip_test:
+        try:
+            elapsed = api.test_connection(base_url, api_key, model)
+        except api.ApiError as exc:
+            print(style.error(f"连接失败：{exc}"))
+            print(
+                style.dim(
+                    "未保存：原配置保持不变，可检查地址 / Key / 模型名后重试，"
+                    "或加 --skip-test 离线保存"
+                )
+            )
+            raise SystemExit(1) from exc
+
+    try:
+        config_file = set_api_config(base_url, api_key, model)
+    except OSError as exc:
+        print(style.error(f"写入配置失败：{exc}"))
+        print(style.dim("原配置保持不变，请检查磁盘权限或路径后重试"))
+        raise SystemExit(1) from exc
     print(style.ok(f"已写入 {config_file}"))
     print(style.info(f"地址：{api.normalize_base(base_url)}"))
     print(style.info(f"模型：{model}"))
-    _report_connection(base_url, api_key, model)
+    if skip_test:
+        print(style.dim("已跳过连接测试（可稍后运行 sift model test）"))
+    else:
+        print(style.ok(f"连接成功：{model} 可用（{elapsed or 0.0:.1f} 秒）"))
 
 
 def cmd_model_test(args: argparse.Namespace) -> None:
@@ -2020,10 +2031,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_model_list.add_argument("--api-key", help="API Key，缺省用已保存的")
     p_model_list.set_defaults(func=cmd_model_list)
 
-    p_model_set = model_sub.add_parser("set", help="保存地址 / Key / 模型，并测试连接")
+    p_model_set = model_sub.add_parser("set", help="先测试连接，通过后保存地址 / Key / 模型")
     p_model_set.add_argument("--base-url", help="接口地址，如 https://api.openai.com/v1")
     p_model_set.add_argument("--api-key", help="API Key")
     p_model_set.add_argument("--model", help="模型名；省略则拉列表交互选择")
+    p_model_set.add_argument(
+        "--skip-test",
+        action="store_true",
+        help="跳过连接测试直接保存（离线或脚本用）",
+    )
     p_model_set.set_defaults(func=cmd_model_set)
 
     p_model_test = model_sub.add_parser("test", help="用已保存的配置测试连接")

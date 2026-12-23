@@ -200,7 +200,7 @@ struct IntegrationView: View {
         return row(
             "Hook",
             state: item.hook.state,
-            text: hookText(item.hook.state),
+            text: hookText(item),
             detail: item.hook.detail,
             help: item.hook.detail
         ) {
@@ -421,8 +421,11 @@ struct IntegrationView: View {
         .cardSurface()
     }
 
-    private func hookText(_ state: IntegrationState) -> String {
-        switch state {
+    private func hookText(_ item: AgentIntegration) -> String {
+        if item.hook.state == .needsTrust, item.hook.detail.contains("无法确认") {
+            return "已写入，信任待确认"
+        }
+        return switch item.hook.state {
         case .installed: "已配置"
         case .needsTrust: "已写入，尚未信任"
         case .outdated: "待更新"

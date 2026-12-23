@@ -669,10 +669,13 @@ final class AppModel: ObservableObject {
             && !modelName.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    /// 测试可替换模型配置读取器；默认读取 `.env`。
+    var modelConfigLoader: () -> ModelConfig = { ModelConfigStore.load() }
+
     /// 从 `.env` 重新读一遍；保存或清除之后调用，保证界面显示的是文件里的真值。
     func reloadModelConfig() {
         modelStatus = nil
-        let config = ModelConfigStore.load()
+        let config = modelConfigLoader()
         savedModel = config
         modelBaseURL = config.baseURL
         modelAPIKey = config.apiKey
@@ -691,7 +694,7 @@ final class AppModel: ObservableObject {
         return overrides
     }
 
-    /// 交给 `sift model set`：它会先备份 `.env`、写完设 0600，再真调一次对话接口。
+    /// 交给 `sift model set`：它先测一次最小对话，通过后再备份并写入 `.env`（0600）。
     func saveModelConfig() {
         guard modelConfigFilled else {
             modelStatus = ModelStatusNote(level: .warn, text: "接口地址、API Key、模型名都要填才能保存")
@@ -726,16 +729,26 @@ final class AppModel: ObservableObject {
         if let note = ModelConfigStore.note(for: line) { modelStatus = note }
     }
 
-    private func finishModel(code: Int32) {
-        let sub = runArguments.dropFirst().first ?? ""
+    func finishModel(code: Int32, arguments: [String]? = nil) {
+        let args = arguments ?? runArguments
+        let sub = args.dropFirst().first ?? ""
         switch (sub, code) {
         case ("list", 0):
             modelList = modelListBuffer
             modelStatus = ModelStatusNote(level: .ok, text: "拉到 \(modelList.count) 个模型")
-        case ("set", 0), ("clear", 0):
+        case ("set", 0):
             let result = modelStatus
             reloadModelConfig()
             modelStatus = result
+        case ("clear", 0):
+            reloadModelConfig()
+        case ("set", _):
+            if modelStatus?.level != .fail {
+                modelStatus = ModelStatusNote(
+                    level: .fail,
+                    text: "保存失败，原配置仍生效；请检查地址 / Key / 模型名后重试，或查看日志"
+                )
+            }
         case ("list", _):
             if modelList.isEmpty {
                 modelStatus = ModelStatusNote(level: .fail, text: "拉取失败，看一眼日志里的接口报错")

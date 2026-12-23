@@ -32,13 +32,13 @@
 - 中断作用于**整棵进程树**：`sift` 会再拉起 agent 子进程，所以先对父进程和所有子孙发 SIGINT，2.5 秒未退出升级 SIGTERM，再 5 秒 SIGKILL；中断后该次运行在历史里标记为「已中断」。
 - 流水线（总结页）：步骤摊平成命令后**串行入队**，总结一步按「每个来源一条」展开；某一步退出码非 0 或被中断，剩余步骤直接跳过并在日志里说明原因，不会静默继续。多选来源的顺序按 `AgentSource.allCases`，不随 Set 哈希漂移。
 - 定时任务（独立页）：`ScheduleCLI` 只读 `sift schedule show --json` 并拼 `sift schedule set --time … --target … --sources …` / `disable` / `remove` 参数，launchd / cron 的注册与时间语义全在 CLI 的 `schedule.py`；时间按 `Asia/Shanghai` 的 `HH:MM` 原样传给 CLI，不在客户端做时区换算。来源区区分「定时任务来源」（已保存 `sources`，按 `AgentSource.allCases` 归一化比较）与「常用设置默认来源」；保存与启用前预检使用已保存来源（未配置或来源为空时回退默认来源），与默认来源不同不算未保存修改，只有确认「同步为默认来源」才显式保存覆盖。
-- 接入模型（设置页）：地址 / Key / 模型名三项直接编辑，保存交给 `sift model set`（先备份 `.env`、写 0600、再真调一次对话接口）；Key 通过**子进程环境变量**传入，不出现在命令行参数里，界面上默认打码。
+- 接入模型（设置页）：地址 / Key / 模型名三项直接编辑，保存交给 `sift model set`（先测试连接，通过后再备份 `.env`、写 0600）；Key 通过**子进程环境变量**传入，不出现在命令行参数里，界面上默认打码。
 - 快捷键：`⌘.` 中断当前任务，`⌘1`–`⌘8` 切换页面（`⌘8` 定时任务），`⌘?` 打开新手指引，`Esc` 关闭指引。
 - CLI 管理（CLI 页）：安装 / 更新 / 卸载都交给 `uv tool`（`uv tool install --force` / `upgrade` / `uninstall`），app 不搬文件、不改 PATH；装完自动重新探测 `sift` 路径与版本。`uv` 找不到时页面给出 `brew install uv` 与官方脚本，可复制。
 - 「是不是最新」只看 GitHub 最新 Release 的 tag 与 `sift --version` 的比较结果（`1.10.0` > `1.9.0` 这类逐段数字比较），**不要求客户端与 CLI 同号**：两边可以各自发版，客户端 2.0.0 配 CLI 1.1.1 也可能是最新。查不到时显示「未能检查更新」并把原因挂在 tooltip 上，不冒充「已是最新」。
 - 更新（客户端 + CLI）：启动 8 秒后自动查一次最新 Release，之后每 30 分钟醒一次、距上次检查满 6 小时才真查；正在跑任务、正在装 CLI、新手指引开着时都顺延。同一版本自动提醒一次，点「跳过这个版本」后不再自动弹，菜单栏与「设置 → 关于 → 更新」里始终能看到状态。发现新版会弹一张独立窗口（主窗口关掉、只剩菜单栏也能弹出），客户端与 CLI 分两行各给一个按钮：客户端「一键更新」下载 Release 里的 `ChatSift-<版本>.dmg` → 等本进程退出 → 校验 `Info.plist` 版本 → 替换 bundle → 去隔离属性 → 自动重启；安装位置不可写或 Release 没挂 DMG 时退回官网下载页，绝不把旧版本删了再失败。CLI 走 `uv tool upgrade`，日志留在 CLI 页。
 - 查版本先走 GitHub API（能拿到真实附件地址），403/429 时自动改用网页 `/releases/latest` 的 302 跳转取 tag，再按发版约定拼 DMG 地址 —— 匿名接口每个出口 IP 只有 60 次/小时，共享出口（公司、移动网络）很容易撞上。两条都失败才报错，手动检查的失败弹窗直接给「打开下载页」，设置页也会多一个「下载页」按钮。CLI 页与设置页的失败原因都放在 tooltip 里，不冒充「已是最新」。
-- 集成页（Hook / Skill / MCP）：写盘全部交给 `sift setup-hooks` / `setup-skills` / `mcp install`，app 只读配置文件判断状态（hook 看 JSON 里有没有 `sift … hook`，Codex 另看 `config.toml` 的 `[hooks.state.` 是否信任，skill 比对 `SKILL.md` frontmatter 的 `version:` 与 `sift skills list`，MCP 看有没有 `chatsift-wiki`）。「全部安装 / 全部移除」按 Hook → Skill → MCP 串行执行，前一条失败或中断就停在那里，不会继续写。
+- 集成页（Hook / Skill / MCP）：写盘全部交给 `sift setup-hooks` / `setup-skills` / `mcp install`，app 只读配置文件判断状态（hook 看 JSON 里有没有 `sift … hook`，Codex 另按 `hooks.json` 的 Stop 条目位置匹配 `config.toml` 中 `[hooks.state."<路径>:stop:<outer>:<inner>"]` 的 `trusted = true` / `trusted_hash`，只认 sift 自己的记录，无法确认时显示待确认并提示 `/hooks`，skill 比对 `SKILL.md` frontmatter 的 `version:` 与 `sift skills list`，MCP 看有没有 `chatsift-wiki`）。「全部安装 / 全部移除」按 Hook → Skill → MCP 串行执行，前一条失败或中断就停在那里，不会继续写。
 - 新手指引不拦路：任何一步都能跳过或按 Esc 关闭；装 CLI、填模型、接 Agent、选知识库都在弹窗里直接做，进度条和最后一行输出留在弹窗底部。从指引跳到某页处理时只关弹窗、不写「已看过」，下次启动继续提醒，直到走完或主动跳过。
 
 ## 构建与运行

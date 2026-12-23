@@ -416,7 +416,7 @@ struct GuideView: View {
                 }
                 .buttonStyle(.pressableProminent)
                 .disabled(modelUnavailable || !model.modelConfigFilled)
-                .help("先写入 .env（0600），再真调一次对话接口")
+                .help("先真调一次对话接口，通过后再写入 .env（0600）")
             }
         }
         .controlSize(.small)

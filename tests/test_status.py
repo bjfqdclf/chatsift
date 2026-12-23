@@ -79,22 +79,205 @@ def test_check_hook_tolerates_broken_json(tmp_path):
     assert status.check_hook("claude", path).level == status.WARN
 
 
-def test_check_codex_trust_warns_without_state(tmp_path):
+def _write_codex_hooks(path, commands):
+    stop = [
+        {"hooks": [{"type": "command", "command": command}]} for command in commands
+    ]
+    path.write_text(json.dumps({"hooks": {"Stop": stop}}), encoding="utf-8")
+
+
+def _codex_state_key(hooks_path, event="stop", outer=0, inner=0):
+    return f"{hooks_path}:{event}:{outer}:{inner}"
+
+
+def test_check_codex_trust_without_state(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
     config = tmp_path / "config.toml"
     config.write_text('model = "gpt-5.6-sol"\n', encoding="utf-8")
-    check = status.check_codex_trust(config)
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "尚未信任" in check.title
+    assert "/hooks" in check.detail
+
+
+def test_check_codex_trust_ok_with_sift_state(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    config = tmp_path / "config.toml"
+    key = _codex_state_key(hooks)
+    config.write_text(f'[hooks.state."{key}"]\ntrusted = true\n', encoding="utf-8")
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.OK
+    assert "已信任" in check.title
+    assert key in check.detail
+
+
+def test_check_codex_trust_accepts_real_trusted_hash(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(
+        hooks,
+        [
+            "/Users/me/.local/share/uv/tools/chatsift/bin/sift hook --source codex",
+        ],
+    )
+    config = tmp_path / "config.toml"
+    key = _codex_state_key(hooks)
+    config.write_text(
+        f"""
+[hooks.state."/Users/me/.codex/hooks.json:permission_request:0:0"]
+trusted_hash = "sha256:aaa"
+
+[hooks.state."{key}"]
+trusted_hash = "sha256:feadd04e557739c1d40e0ce0aac43f97efaa5d65915944110a5d1d7afb47c4a9"
+""",
+        encoding="utf-8",
+    )
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.OK
+    assert key in check.detail
+
+
+def test_check_codex_trust_ignores_other_hook_state(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[hooks.state."/other/hooks.json:stop:0:0"]\ntrusted = true\n', encoding="utf-8"
+    )
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "/hooks" in check.detail
+    assert check.title != "Codex hook 已信任"
+
+
+def test_check_codex_trust_other_trusted_but_sift_false(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    config = tmp_path / "config.toml"
+    key = _codex_state_key(hooks)
+    config.write_text(
+        f'[hooks.state."other-tool"]\ntrusted = true\n\n'
+        f'[hooks.state."{key}"]\ntrusted = false\n',
+        encoding="utf-8",
+    )
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "尚未信任" in check.title
+    assert "/hooks" in check.detail
+
+
+def test_check_codex_trust_other_trusted_but_sift_missing(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '[hooks.state."/other/hooks.json:stop:1:0"]\ntrusted = true\n',
+        encoding="utf-8",
+    )
+    check = status.check_codex_trust(config, hooks)
     assert check.level == status.WARN
     assert "/hooks" in check.detail
 
 
-def test_check_codex_trust_ok_with_state(tmp_path):
-    config = tmp_path / "config.toml"
-    config.write_text('[hooks.state."/x/hooks.json:stop:2:0"]\ntrusted = true\n', encoding="utf-8")
-    assert status.check_codex_trust(config).level == status.OK
-
-
 def test_check_codex_trust_warns_when_config_missing(tmp_path):
-    assert status.check_codex_trust(tmp_path / "config.toml").level == status.WARN
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    check = status.check_codex_trust(tmp_path / "config.toml", hooks)
+    assert check.level == status.WARN
+    assert "/hooks" in check.detail
+
+
+def test_check_codex_trust_handles_bad_toml(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    config = tmp_path / "config.toml"
+    config.write_text("[hooks.state.\nbroken = ", encoding="utf-8")
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "待确认" in check.title
+    assert "/hooks" in check.detail
+
+
+def test_check_codex_trust_handles_missing_or_bad_hooks_json(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text('[hooks.state."abc"]\ntrusted = true\n', encoding="utf-8")
+    missing = status.check_codex_trust(config, tmp_path / "hooks.json")
+    assert missing.level == status.WARN
+    assert "/hooks" in missing.detail
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{bad", encoding="utf-8")
+    check = status.check_codex_trust(config, bad)
+    assert check.level == status.WARN
+    assert "待确认" in check.title
+
+    other = tmp_path / "other.json"
+    _write_codex_hooks(other, ["/usr/bin/other-tool"])
+    check = status.check_codex_trust(config, other)
+    assert check.level == status.WARN
+    assert "/hooks" in check.detail
+
+
+def test_check_codex_trust_non_bool_or_missing_trusted_is_uncertain(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    config = tmp_path / "config.toml"
+    key = _codex_state_key(hooks)
+    config.write_text(f'[hooks.state."{key}"]\ntrusted = "yes"\n', encoding="utf-8")
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "待确认" in check.title
+
+    config.write_text(f'[hooks.state."{key}"]\ntrusted_hash = ""\n', encoding="utf-8")
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "待确认" in check.title
+
+    config.write_text(f'[hooks.state."{key}"]\nfoo = true\n', encoding="utf-8")
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "待确认" in check.title
+
+
+def test_check_codex_trust_unknown_legacy_key_is_not_ok(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    _write_codex_hooks(hooks, ["/usr/local/bin/sift hook --source codex"])
+    config = tmp_path / "config.toml"
+    config.write_text('[hooks.state."abc"]\ntrusted = true\n', encoding="utf-8")
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert check.title != "Codex hook 已信任"
+
+
+def test_check_codex_trust_multiple_sift_entries_partial(tmp_path):
+    hooks = tmp_path / "hooks.json"
+    stop = [
+        {"hooks": [{"type": "command", "command": "/usr/bin/sift hook --source codex"}]},
+        {"hooks": [{"type": "command", "command": "/usr/bin/other-tool"}]},
+        {"hooks": [{"type": "command", "command": "/usr/bin/sift hook --source codex"}]},
+    ]
+    hooks.write_text(json.dumps({"hooks": {"Stop": stop}}), encoding="utf-8")
+    config = tmp_path / "config.toml"
+    key0 = _codex_state_key(hooks, outer=0, inner=0)
+    key2 = _codex_state_key(hooks, outer=2, inner=0)
+    config.write_text(
+        f'[hooks.state."{key0}"]\ntrusted = true\n\n'
+        f'[hooks.state."{key2}"]\ntrusted = false\n',
+        encoding="utf-8",
+    )
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.WARN
+    assert "尚未信任" in check.title
+
+    config.write_text(
+        f'[hooks.state."{key0}"]\ntrusted = true\n\n'
+        f'[hooks.state."{key2}"]\ntrusted_hash = "sha256:ok"\n',
+        encoding="utf-8",
+    )
+    check = status.check_codex_trust(config, hooks)
+    assert check.level == status.OK
+    assert key0 in check.detail and key2 in check.detail
 
 
 def test_check_skill_warns_when_not_installed(tmp_path):
