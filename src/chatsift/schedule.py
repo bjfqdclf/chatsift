@@ -41,6 +41,7 @@ from chatsift.config import (
     schedule_lock_path,
     schedule_log_path,
     schedule_state_path,
+    user_config_path,
 )
 from chatsift.locking import (
     BUSY_MESSAGE,
@@ -54,6 +55,13 @@ TZ = ZoneInfo(TZ_NAME)
 
 # launchd 的 Label，同时用作 plist 文件名；与 app bundle id 保持同一前缀
 LABEL = "ai.flkj.chatsift.schedule"
+
+# macOS 应用未运行时的通知旁路唤醒：固定 URL、无业务数据、fail-closed。
+MACOS_NOTIFY_WAKE_BIN = "/usr/bin/open"
+MACOS_NOTIFY_WAKE_URL = "chatsift://schedule/result"
+MACOS_NOTIFY_WAKE_TIMEOUT_SECONDS = 1.5
+MACOS_NOTIFY_WAKE_DISABLE_ENV = "CHATSIFT_NO_MACOS_NOTIFY_WAKE"
+NOTIFICATIONS_FILE_NAME = "notifications.json"
 
 # crontab 托管块标记：只改自己这一段，不碰用户其他定时任务
 CRON_BEGIN = "# >>> chatsift-schedule >>>"
@@ -871,14 +879,100 @@ def load_last_run(path: Path | None = None) -> dict | None:
     return _normalize_last_run(data)
 
 
+def notifications_preference_path() -> Path:
+    """应用偏好的共享文件：与 ``schedule.json`` 同目录，仅含布尔开关。"""
+    return user_config_path().parent / NOTIFICATIONS_FILE_NAME
+
+
+def _macos_notifications_enabled(path: Path | None = None) -> bool:
+    """CLI 侧 fail-closed：文件缺失、损坏或 ``enabled`` 不是布尔 true 一律视为关闭。"""
+    target = path if path is not None else notifications_preference_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    except Exception:  # noqa: BLE001 - 任何读取异常都按关闭处理
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("enabled") is True
+
+
+def _macos_notify_wake_platform() -> str:
+    return sys.platform
+
+
+def _macos_notify_wake_stdout_is_tty() -> bool:
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:  # noqa: BLE001 - 无法判断是否交互时保守不唤醒
+        return True
+
+
+def _maybe_macos_notify_wake(
+    *,
+    platform: str | None = None,
+    disabled_by_env: bool | None = None,
+    stdout_is_tty: bool | None = None,
+    preference_path: Path | None = None,
+    open_bin: str | None = None,
+    url: str | None = None,
+    runner: Callable[[Sequence[str]], object] | None = None,
+) -> bool:
+    """macOS 后台通知的旁路唤醒；所有失败都静默吞掉，不改变调用方行为。
+
+    条件：darwin、共享偏好明确 enabled、非 App 子进程、非交互 TTY。
+    只执行固定 ``/usr/bin/open -g -j chatsift://schedule/result``，不带任何业务数据。
+    """
+    try:
+        current_platform = platform if platform is not None else _macos_notify_wake_platform()
+        if current_platform != "darwin":
+            return False
+        if disabled_by_env is not None:
+            disabled = disabled_by_env
+        else:
+            disabled = bool(os.environ.get(MACOS_NOTIFY_WAKE_DISABLE_ENV))
+        if disabled:
+            return False
+        is_tty = stdout_is_tty if stdout_is_tty is not None else _macos_notify_wake_stdout_is_tty()
+        if is_tty:
+            return False
+        if not _macos_notifications_enabled(preference_path):
+            return False
+        argv = [
+            open_bin if open_bin is not None else MACOS_NOTIFY_WAKE_BIN,
+            "-g",
+            "-j",
+            url if url is not None else MACOS_NOTIFY_WAKE_URL,
+        ]
+        if runner is not None:
+            runner(argv)
+            return True
+        subprocess.run(
+            argv,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=MACOS_NOTIFY_WAKE_TIMEOUT_SECONDS,
+            close_fds=True,
+        )
+        return True
+    except Exception:  # noqa: BLE001 - 通知旁路不能影响任务结果与输出
+        return False
+
+
 def _record_last_run(
     result: RunResult,
     *,
     started_at: datetime,
     finished_at: datetime,
     emit: Callable[[str], None],
-) -> None:
-    """写摘要失败只警告，不影响本次执行结果与退出码。"""
+) -> bool:
+    """写摘要失败只警告，不影响本次执行结果与退出码。
+
+    摘要成功落盘后才触发 macOS 后台通知唤醒；唤醒失败静默忽略。
+    """
     try:
         payload = build_last_run(result, started_at=started_at, finished_at=finished_at)
         save_last_run(payload)
@@ -887,6 +981,12 @@ def _record_last_run(
             emit(f"最近执行摘要写入失败：{exc}")
         except Exception:  # noqa: BLE001
             pass
+        return False
+    try:
+        _maybe_macos_notify_wake()
+    except Exception:  # noqa: BLE001
+        pass
+    return True
 
 
 def schedule_fingerprint(schedule: Schedule) -> str:

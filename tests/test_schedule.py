@@ -4508,3 +4508,237 @@ def test_schedule_lock_system_error_raises_schedule_error(sched_env, monkeypatch
         )
     with pytest.raises(schedule.ScheduleError, match="无法获取执行锁"):
         schedule.run_now(cfg, now=datetime(2026, 12, 23, 12, 0, tzinfo=TZ), emit=lambda _: None)
+
+
+# ---------------------------------------------------------------- macOS 后台通知唤醒旁路
+
+
+def _write_notifications_pref(enabled, *, sched_env, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sched_env / "config"))
+    path = schedule.notifications_preference_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if enabled is None:
+        path.write_text("{}", encoding="utf-8")
+    elif enabled == "corrupt":
+        path.write_text("{not-json", encoding="utf-8")
+    elif enabled == "string":
+        path.write_text('{"version": 1, "enabled": "true"}', encoding="utf-8")
+    else:
+        path.write_text(json.dumps({"version": 1, "enabled": enabled}), encoding="utf-8")
+    return path
+
+
+def _arm_macos_wake(monkeypatch):
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(schedule, "_macos_notify_wake_platform", lambda: "darwin")
+    monkeypatch.setattr(schedule, "_macos_notify_wake_stdout_is_tty", lambda: False)
+    monkeypatch.delenv("CHATSIFT_NO_MACOS_NOTIFY_WAKE", raising=False)
+    monkeypatch.setattr(schedule.subprocess, "run", runner)
+    return calls
+
+
+def test_macos_notify_wake_runs_fixed_open_command_when_enabled(sched_env, monkeypatch):
+    _write_notifications_pref(True, sched_env=sched_env, monkeypatch=monkeypatch)
+    calls = _arm_macos_wake(monkeypatch)
+    assert schedule._maybe_macos_notify_wake() is True
+    assert calls == [["/usr/bin/open", "-g", "-j", "chatsift://schedule/result"]]
+
+
+@pytest.mark.parametrize("pref", [False, None, "corrupt", "string"])
+def test_macos_notify_wake_fails_closed_for_missing_or_disabled_preference(
+    sched_env, monkeypatch, pref
+):
+    _write_notifications_pref(pref, sched_env=sched_env, monkeypatch=monkeypatch)
+    calls = _arm_macos_wake(monkeypatch)
+    assert schedule._maybe_macos_notify_wake() is False
+    assert calls == []
+
+
+def test_macos_notify_wake_preference_missing_file_is_disabled(sched_env, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(sched_env / "config"))
+    calls = _arm_macos_wake(monkeypatch)
+    assert not schedule.notifications_preference_path().exists()
+    assert schedule._maybe_macos_notify_wake() is False
+    assert calls == []
+
+
+def test_macos_notify_wake_skips_app_child_env_tty_and_other_platform(sched_env, monkeypatch):
+    _write_notifications_pref(True, sched_env=sched_env, monkeypatch=monkeypatch)
+    calls = _arm_macos_wake(monkeypatch)
+    monkeypatch.setenv("CHATSIFT_NO_MACOS_NOTIFY_WAKE", "1")
+    assert schedule._maybe_macos_notify_wake() is False
+    assert calls == []
+
+    monkeypatch.delenv("CHATSIFT_NO_MACOS_NOTIFY_WAKE", raising=False)
+    monkeypatch.setattr(schedule, "_macos_notify_wake_platform", lambda: "linux")
+    assert schedule._maybe_macos_notify_wake() is False
+    assert calls == []
+
+    monkeypatch.setattr(schedule, "_macos_notify_wake_platform", lambda: "darwin")
+    monkeypatch.setattr(schedule, "_macos_notify_wake_stdout_is_tty", lambda: True)
+    assert schedule._maybe_macos_notify_wake() is False
+    assert calls == []
+
+
+def test_macos_notify_wake_swallows_runner_errors_and_timeouts(sched_env, monkeypatch):
+    _write_notifications_pref(True, sched_env=sched_env, monkeypatch=monkeypatch)
+    _arm_macos_wake(monkeypatch)
+
+    def timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 1.5)
+
+    monkeypatch.setattr(schedule.subprocess, "run", timeout)
+    assert schedule._maybe_macos_notify_wake() is False
+
+    def broken(argv, **kwargs):
+        raise OSError("open missing")
+
+    monkeypatch.setattr(schedule.subprocess, "run", broken)
+    assert schedule._maybe_macos_notify_wake() is False
+
+
+def test_record_last_run_wakes_only_after_successful_save(sched_env, monkeypatch):
+    _write_notifications_pref(True, sched_env=sched_env, monkeypatch=monkeypatch)
+    calls = _arm_macos_wake(monkeypatch)
+    result = schedule.RunResult(day=date(2026, 12, 23), target="today", exit_code=0)
+    emitted = []
+    ok = schedule._record_last_run(
+        result,
+        started_at=datetime(2026, 12, 23, 23, 30, tzinfo=TZ),
+        finished_at=datetime(2026, 12, 23, 23, 31, tzinfo=TZ),
+        emit=emitted.append,
+    )
+    assert ok is True
+    assert calls == [["/usr/bin/open", "-g", "-j", "chatsift://schedule/result"]]
+    assert emitted == []
+
+    calls.clear()
+
+    def fail_save(payload):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(schedule, "save_last_run", fail_save)
+    ok = schedule._record_last_run(
+        result,
+        started_at=datetime(2026, 12, 23, 23, 30, tzinfo=TZ),
+        finished_at=datetime(2026, 12, 23, 23, 31, tzinfo=TZ),
+        emit=emitted.append,
+    )
+    assert ok is False
+    assert calls == []
+    assert any("最近执行摘要写入失败" in line for line in emitted)
+
+
+def test_run_scheduled_wakes_after_summary_but_not_dry_run(sched_env, monkeypatch):
+    _write_notifications_pref(True, sched_env=sched_env, monkeypatch=monkeypatch)
+    calls = _arm_macos_wake(monkeypatch)
+    monkeypatch.setattr(
+        schedule,
+        "_run_scheduled_impl",
+        lambda cfg, *, result, **kwargs: result,
+    )
+
+    cfg = schedule.Schedule(
+        time="23:30", target=schedule.TARGET_TODAY, sources=("claude",), pipeline=False
+    )
+    schedule.run_scheduled(
+        cfg,
+        day=date(2026, 12, 23),
+        now=datetime(2026, 12, 23, 23, 30, tzinfo=TZ),
+        dry_run=True,
+        emit=lambda _: None,
+    )
+    assert calls == []
+    assert not schedule.schedule_last_run_path().exists()
+
+    schedule.run_scheduled(
+        cfg,
+        day=date(2026, 12, 23),
+        now=datetime(2026, 12, 23, 23, 30, tzinfo=TZ),
+        dry_run=False,
+        emit=lambda _: None,
+    )
+    assert calls == [["/usr/bin/open", "-g", "-j", "chatsift://schedule/result"]]
+    assert schedule.schedule_last_run_path().exists()
+
+
+def test_macos_notify_wake_failure_does_not_change_output_or_exit_code(sched_env, monkeypatch, capsys):
+    _write_notifications_pref(True, sched_env=sched_env, monkeypatch=monkeypatch)
+    _arm_macos_wake(monkeypatch)
+
+    def broken(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 1.5)
+
+    monkeypatch.setattr(schedule.subprocess, "run", broken)
+    monkeypatch.setattr(schedule, "plan_commands", lambda cfg, day, skip_sources=None: [])
+    monkeypatch.setattr(schedule, "_run_scheduled_impl", lambda *a, **k: schedule.RunResult(
+        day=date(2026, 12, 23), target=schedule.TARGET_TODAY, exit_code=0
+    ))
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    result = schedule.run_scheduled(
+        cfg,
+        day=date(2026, 12, 23),
+        now=datetime(2026, 12, 23, 23, 30, tzinfo=TZ),
+        emit=lambda _: None,
+    )
+    captured = capsys.readouterr()
+    assert result.exit_code == 0
+    assert captured.out == ""
+    assert captured.err == ""
+    assert schedule.schedule_last_run_path().exists()
+
+
+def test_cli_schedule_run_now_wakes_and_busy_or_no_due_does_not(
+    sched_env, monkeypatch, capsys
+):
+    _write_notifications_pref(True, sched_env=sched_env, monkeypatch=monkeypatch)
+    calls = _arm_macos_wake(monkeypatch)
+    monkeypatch.setattr(
+        schedule,
+        "plan_commands",
+        lambda cfg, day, skip_sources=None: [],
+    )
+    monkeypatch.setattr(schedule, "_run_scheduled_impl", lambda *a, **k: schedule.RunResult(
+        day=date(2026, 12, 23), target=schedule.TARGET_TODAY, exit_code=0
+    ))
+    cfg = schedule.Schedule(time="23:30", target=schedule.TARGET_TODAY, sources=("claude",))
+    schedule.save_schedule(cfg)
+
+    args = _parse(["schedule", "run", "--now"])
+    args.func(args)
+    capsys.readouterr()
+    assert calls == [["/usr/bin/open", "-g", "-j", "chatsift://schedule/result"]]
+
+    # 无 due 的心跳 tick 不写摘要，因此也不唤醒。
+    calls.clear()
+    _seed_state(cfg, anchor=datetime(2026, 12, 23, 0, 0, tzinfo=TZ))
+    tick = schedule.run_tick(
+        cfg,
+        now=datetime(2026, 12, 23, 12, 0, tzinfo=TZ),
+        emit=lambda _: None,
+    )
+    assert tick.due == []
+    assert calls == []
+
+    # 忙碌同样不执行、不写摘要、不唤醒。
+    with schedule.schedule_lock() as acquired:
+        assert acquired is True
+        args = _parse(["schedule", "run", "--now"])
+        with pytest.raises(SystemExit) as excinfo:
+            args.func(args)
+        assert excinfo.value.code == 5
+        capsys.readouterr()
+    assert calls == []
+
+    # dry-run 不写摘要、不唤醒。
+    before = schedule.schedule_last_run_path().read_bytes()
+    args = _parse(["schedule", "run", "--date", "2026-12-23", "--dry-run"])
+    args.func(args)
+    capsys.readouterr()
+    assert calls == []
+    assert schedule.schedule_last_run_path().read_bytes() == before

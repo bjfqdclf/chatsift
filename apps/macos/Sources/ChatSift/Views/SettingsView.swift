@@ -52,6 +52,10 @@ struct SettingsView: View {
         .onAppear {
             // 设置页打开时若检查缺失或知识库环境已变化，补一次只读检查。
             model.refreshMCPPathStatusIfNeeded()
+            model.refreshNotificationAuthorization()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshNotificationAuthorization()
         }
         .onChange(of: editingPath) { _, focused in if focused == nil { model.reload() } }
         .onDisappear {
@@ -279,8 +283,32 @@ struct SettingsView: View {
                     .accessibilityLabel("显示 Dock 图标")
                     .help("关掉后只在菜单栏常驻，Dock 与 ⌘Tab 里都不再出现；退出请用菜单栏的「退出 ChatSift」")
             }
+            Divider()
+            row("任务通知") {
+                VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                    Text("定时任务与长任务完成 / 失败时发送系统通知；权限由系统控制。")
+                        .font(DS.Typo.caption).foregroundStyle(.secondary)
+                    if model.notificationsEnabled && model.notificationAuthorizationStatus == .denied {
+                        Text("系统通知未授权，可在系统设置中开启；任务仍会正常执行。")
+                            .font(DS.Typo.caption).foregroundStyle(.tertiary)
+                    }
+                }
+                Spacer()
+                Toggle("", isOn: notificationsBinding)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .accessibilityLabel("任务通知")
+                    .help("关闭后长任务与定时任务都不再发送系统通知")
+            }
         }
         .cardSurface()
+    }
+
+    private var notificationsBinding: Binding<Bool> {
+        Binding(
+            get: { model.notificationsEnabled },
+            set: { model.setNotificationsEnabled($0) }
+        )
     }
 
     private var advancedSettings: some View {

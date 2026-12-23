@@ -285,6 +285,24 @@ final class AppModel: ObservableObject {
     private let runner = SiftRunner()
     private let wikiRunner = SiftRunner()
     private let cliRunner = SiftRunner()
+    let notifications: NotificationCoordinator
+    @Published private(set) var notificationsEnabled = true
+    @Published private(set) var notificationAuthorizationStatus: NotificationAuthorizationStatus = .notDetermined
+    /// 测试可替换子进程执行器；默认走 SiftRunner。
+    var runProcessLauncher: ((URL, [String], [String: String], @escaping (String) -> Void, @escaping (Int32) -> Void) throws -> Void)?
+    private var taskBatch: TaskNotificationBatch?
+    private var scheduleTriggeredByApp = false
+    private var scheduleBaselineFingerprint: String?
+    private var notificationWatcherStarted = false
+    private var scheduleMonitor: ScheduleFileMonitor?
+    private var watchedScheduleLastRunPath: String?
+    private var lastObservedScheduleData: Data?
+    private var isCheckingScheduleResult = false
+    private var isHandlingBackgroundNotification = false
+    /// 测试可替换后台 URL 处理完成后的退出动作，避免测试进程真的 exit。
+    var backgroundExitHandler: (() -> Void)?
+    /// 测试观察 watcher 是否已完成启动水位初始化。
+    var hasStartedScheduleWatcher: Bool { watchedScheduleLastRunPath != nil && scheduleMonitor != nil }
     private var cliBuffer = ""
     private var lineBuffer = ""
     private var outputTail: [String] = []
@@ -332,6 +350,7 @@ final class AppModel: ObservableObject {
         static let skippedVersion = "skippedUpdateVersion"
         static let promptedVersion = "promptedUpdateVersion"
         static let lastUpdateCheck = "lastUpdateCheckAt"
+        static let notificationsEnabled = "notificationsEnabled"
     }
 
     /// 单个来源一轮总结的结局。
@@ -339,10 +358,37 @@ final class AppModel: ObservableObject {
         case ok
         case empty
         case failed
+        case conflict
     }
 
-    init(defaults: UserDefaults = .standard) {
+    private struct TaskNotificationBatch {
+        let id: UUID
+        let displayTitle: String
+        let day: String?
+        var conflictDetected = false
+        var conflictCount = 0
+        var errorLine: String?
+        var ended = false
+    }
+
+    private enum TaskBatchAbortOutcome {
+        case cancelled
+        case busy
+        case allEmpty
+        case allFailed
+        case completed
+        case stepFailed(exitCode: Int32, conflict: Bool, errorLine: String?)
+    }
+
+    init(
+        defaults: UserDefaults = .standard,
+        notificationCoordinator: NotificationCoordinator? = nil
+    ) {
         self.defaults = defaults
+        let enabled = (defaults.object(forKey: Keys.notificationsEnabled) as? Bool) ?? true
+        notificationsEnabled = enabled
+        notifications = notificationCoordinator
+            ?? NotificationEnvironment.makeCoordinator(defaults: defaults, enabled: enabled)
         let stored = defaults.stringArray(forKey: Keys.sources) ?? []
         let sources = Set(stored.compactMap(AgentSource.init(rawValue:)))
         let legacy = defaults.string(forKey: Keys.legacySource).flatMap(AgentSource.init(rawValue:))
@@ -361,6 +407,10 @@ final class AppModel: ObservableObject {
         modelName = loadedModel.model
         lastUpdateCheckAt = defaults.object(forKey: Keys.lastUpdateCheck) as? Date
         hidesDockIcon = DockIcon.isHidden(in: defaults)
+        notifications.onAuthorizationChanged = { [weak self] status in
+            self?.notificationAuthorizationStatus = status
+        }
+        notifications.mirrorPreference()
         reload()
         refreshCLI()
     }
@@ -388,6 +438,8 @@ final class AppModel: ObservableObject {
         env["PATH"] = dirs.joined(separator: ":")
         env["TERM"] = "dumb"
         env["NO_COLOR"] = "1"
+        // App 发起的子进程由客户端自己负责通知，CLI 不再后台唤醒。
+        env["CHATSIFT_NO_MACOS_NOTIFY_WAKE"] = "1"
         return env
     }
 
@@ -510,6 +562,9 @@ final class AppModel: ObservableObject {
         runArguments = arguments
         let command = arguments.first ?? ""
         runCommand = command
+        if taskBatch == nil, let implicit = Self.implicitTaskBatch(arguments: arguments) {
+            taskBatch = implicit
+        }
         if command == "doctor" { doctorChecks.removeAll() }
         if command == "model" {
             modelStatus = nil
@@ -526,18 +581,58 @@ final class AppModel: ObservableObject {
         var env = envForChild
         for (key, value) in envOverrides { env[key] = value }
         do {
-            try runner.start(
-                binary: binary,
-                arguments: arguments,
-                environment: env,
-                workingDirectory: workingDirectory,
-                onOutput: { [weak self] chunk in self?.consume(chunk) },
-                onExit: { [weak self] code in self?.finish(code) }
-            )
+            let onOutput: (String) -> Void = { [weak self] chunk in self?.consume(chunk) }
+            let onExit: (Int32) -> Void = { [weak self] code in self?.finish(code) }
+            if let launcher = runProcessLauncher {
+                try launcher(binary, arguments, env, onOutput, onExit)
+            } else {
+                try runner.start(
+                    binary: binary,
+                    arguments: arguments,
+                    environment: env,
+                    workingDirectory: workingDirectory,
+                    onOutput: onOutput,
+                    onExit: onExit
+                )
+            }
         } catch {
             runningTask = nil
             append("启动失败：\(error.localizedDescription)", kind: .failure)
+            if taskBatch != nil {
+                abortQueue(
+                    reason: "启动失败",
+                    outcome: .stepFailed(
+                        exitCode: 1,
+                        conflict: false,
+                        errorLine: "启动失败：\(error.localizedDescription)"
+                    )
+                )
+            }
         }
+    }
+
+    private static func implicitTaskBatch(arguments: [String]) -> TaskNotificationBatch? {
+        let command = arguments.first ?? ""
+        let titles = [
+            "summarize": "总结来源",
+            "digest": "合并汇总",
+            "compile": "编译 Wiki",
+            "ingest": "摄入原文",
+            "pipeline": "流水线",
+        ]
+        guard let title = titles[command] else { return nil }
+        let rest = Array(arguments.dropFirst())
+        var day: String?
+        if let index = rest.firstIndex(of: "--date"), rest.indices.contains(index + 1) {
+            day = rest[index + 1]
+        } else if command == "summarize" || command == "digest" {
+            day = SiftDate.today
+        }
+        return TaskNotificationBatch(
+            id: UUID(),
+            displayTitle: title,
+            day: day
+        )
     }
 
     private func finish(_ code: Int32) {
@@ -587,7 +682,7 @@ final class AppModel: ObservableObject {
         cancelledRun = false
 
         if wasCancelled {
-            abortQueue(reason: "已中断")
+            abortQueue(reason: "已中断", outcome: .cancelled)
             reload()
             return
         }
@@ -596,9 +691,15 @@ final class AppModel: ObservableObject {
         if operationBusy {
             append("已有任务正在运行，请稍后再试", kind: .notice)
             pendingRuns.removeAll()
-            abortQueue(reason: "已有任务正在运行，请稍后再试")
+            abortQueue(reason: "已有任务正在运行，请稍后再试", outcome: .busy)
             reload()
             return
+        }
+
+        if runCommand == "schedule", scheduleTriggeredByApp,
+           let sub = runArguments.dropFirst().first, sub == "run" || sub == "retry" {
+            scheduleTriggeredByApp = false
+            notifyScheduleCommandFinished(exitCode: code)
         }
 
         // 串联动作（全部安装 / 全部移除）：成功才继续，失败或中断就停在原地。
@@ -625,13 +726,22 @@ final class AppModel: ObservableObject {
                 startNextInQueue()
                 return
             } else if code == PipelineExit.summaryConflict {
-                summarizeOutcomes[source] = .failed
+                summarizeOutcomes[source] = .conflict
+                if var batch = taskBatch {
+                    batch.conflictDetected = true
+                    batch.conflictCount += 1
+                    if batch.errorLine == nil {
+                        batch.errorLine = "\(source.title)：生成期间笔记被修改，已暂停写入"
+                    }
+                    taskBatch = batch
+                }
                 append("\(source.title)：生成期间笔记被修改，已暂停写入，未自动重试。", kind: .failure)
                 reload()
                 startNextInQueue()
                 return
             } else if attempts < Self.maxAttemptsPerCommand, let command {
                 attempts += 1
+                currentCommand = command
                 append(
                     "\(source.title) 失败（exit \(code)），第 \(attempts)/\(Self.maxAttemptsPerCommand) 次尝试…",
                     kind: .failure
@@ -640,6 +750,13 @@ final class AppModel: ObservableObject {
                 return
             } else {
                 summarizeOutcomes[source] = .failed
+                if var batch = taskBatch {
+                    if batch.errorLine == nil {
+                        batch.errorLine = TaskOutcomeClassifier.firstErrorLine(in: outputTail)
+                            ?? "\(source.title) 已尝试 \(attempts) 次仍失败"
+                    }
+                    taskBatch = batch
+                }
                 append(
                     "\(source.title) 已尝试 \(attempts) 次仍失败，标记为错误并继续后续步骤。",
                     kind: .failure
@@ -650,7 +767,13 @@ final class AppModel: ObservableObject {
             }
         } else if code != 0 {
             // 合并 / 编译等步骤失败就停下：后面没有意义了。
-            abortQueue(reason: "上一步退出码 \(code)")
+            let conflict = TaskOutcomeClassifier.isConflict(exitCode: code, outputLines: outputTail)
+            let errorLine = TaskOutcomeClassifier.firstErrorLine(in: outputTail)
+                ?? "上一步退出码 \(code)"
+            abortQueue(
+                reason: "上一步退出码 \(code)",
+                outcome: .stepFailed(exitCode: code, conflict: conflict, errorLine: errorLine)
+            )
             reload()
             return
         }
@@ -944,6 +1067,7 @@ final class AppModel: ObservableObject {
     /// 已配置任务保留其已保存来源（只读展示、原样传回）；未配置或来源为空时才使用默认来源。
     /// 写入前先只读预检当前草稿，有缺失项时等待用户确认后再追加 `--yes` 执行。
     func saveSchedule() {
+        notifications.prepareForegroundAuthorizationIfNeeded()
         guard let normalized = ScheduleCLI.normalizeTime(scheduleTime) else {
             append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
             return
@@ -1013,6 +1137,7 @@ final class AppModel: ObservableObject {
 
     /// 重新启用已保存的定时任务（注册系统调度）；同样先做启用前预检。
     func enableSchedule() {
+        notifications.prepareForegroundAuthorizationIfNeeded()
         let sources = scheduleEffectiveSources
         beginSchedulePreflight(
             action: .enable,
@@ -1116,12 +1241,22 @@ final class AppModel: ObservableObject {
 
     /// 按当前已保存的定时任务规则立即执行一次（不等待到点，不写自动执行记录）。
     func runScheduleNow() {
+        notifications.prepareForegroundAuthorizationIfNeeded()
+        scheduleTriggeredByApp = true
+        scheduleBaselineFingerprint = currentScheduleBaselineFingerprint()
         run("立即运行定时任务", arguments: ["schedule", "run", "--now"])
     }
 
     /// 重跑指定目标日期（失败 / 错过补跑窗口后的一键重跑，绕过窗口与自动重试上限）。
     func runScheduleRetry(_ target: String) {
+        notifications.prepareForegroundAuthorizationIfNeeded()
+        scheduleTriggeredByApp = true
+        scheduleBaselineFingerprint = currentScheduleBaselineFingerprint()
         run("重跑定时任务 \(target)", arguments: ScheduleCLI.retryArguments(target: target))
+    }
+
+    private func currentScheduleBaselineFingerprint() -> String? {
+        scheduleState.lastRun.flatMap(ScheduleFingerprint.make) ?? notifications.deduper.latest
     }
 
     /// 用默认应用打开定时任务日志文件。
@@ -1193,6 +1328,7 @@ final class AppModel: ObservableObject {
             append("先选至少一个来源，再跑这一步。", kind: .notice)
             return
         }
+        notifications.prepareForegroundAuthorizationIfNeeded()
         enqueue(commands)
         // 运行后直接看进度与日志：总结页只负责配置，活动页才是执行现场。
         section = .activity
@@ -1207,6 +1343,20 @@ final class AppModel: ObservableObject {
         queueHasSummarize = commands.contains { $0.step == .summarize }
         queueDay = commands.first?.day
         summarizeOutcomes.removeAll()
+        let steps = Set(commands.compactMap(\.step))
+        let batchTitle: String
+        if steps.count > 1 {
+            batchTitle = "运行全部"
+        } else if let step = steps.first {
+            batchTitle = step.title
+        } else {
+            batchTitle = commands.first?.title ?? "长任务"
+        }
+        taskBatch = TaskNotificationBatch(
+            id: UUID(),
+            displayTitle: batchTitle,
+            day: commands.first?.day
+        )
         append("排入 \(commands.count) 个步骤：\(commands.map(\.title).joined(separator: " → "))", kind: .notice)
         startNextInQueue()
     }
@@ -1218,6 +1368,8 @@ final class AppModel: ObservableObject {
             queueStatus = nil
             queueHasSummarize = false
             queueDay = nil
+            settleTaskBatch(outcome: .completed)
+            summarizeOutcomes.removeAll()
             return
         }
         if skipDownstreamIfNothingSummarized() { return }
@@ -1245,15 +1397,18 @@ final class AppModel: ObservableObject {
             append("当天已有其他来源的总结，继续合并与编译。", kind: .notice)
             return false
         }
-        let reason = summarizeOutcomes.values.contains(.empty)
+        let allEmpty = summarizeOutcomes.values.contains(.empty)
+            && !summarizeOutcomes.values.contains(.failed)
+            && !summarizeOutcomes.values.contains(.conflict)
+        let reason = allEmpty
             ? "当天没有任何可用的来源总结"
             : "所有来源都执行失败且当天没有可用总结"
-        abortQueue(reason: "\(reason)，跳过合并与编译")
+        abortQueue(reason: "\(reason)，跳过合并与编译", outcome: allEmpty ? .allEmpty : .allFailed)
         return true
     }
 
-    private func abortQueue(reason: String) {
-        guard !queue.isEmpty || queueStatus != nil else { return }
+    private func abortQueue(reason: String, outcome: TaskBatchAbortOutcome = .allFailed) {
+        guard !queue.isEmpty || queueStatus != nil || taskBatch != nil else { return }
         if !queue.isEmpty {
             append("跳过剩余 \(queue.count) 个步骤：\(reason)", kind: .notice)
         }
@@ -1264,7 +1419,68 @@ final class AppModel: ObservableObject {
         queueStatus = nil
         queueHasSummarize = false
         queueDay = nil
+        settleTaskBatch(outcome: outcome)
         summarizeOutcomes.removeAll()
+    }
+
+    private func settleTaskBatch(outcome: TaskBatchAbortOutcome) {
+        guard let batch = taskBatch, !batch.ended else { return }
+        taskBatch = nil
+        let failedSources = AgentSource.allCases.filter {
+            let value = summarizeOutcomes[$0]
+            return value == .failed || value == .conflict
+        }.map(\.title)
+        let emptySources = AgentSource.allCases.filter { summarizeOutcomes[$0] == .empty }.map(\.title)
+        let okCount = summarizeOutcomes.values.filter { $0 == .ok }.count
+        let conflictOutcome = batch.conflictDetected || summarizeOutcomes.values.contains(.conflict)
+        let status: TaskNotificationStatus
+        var exitCode: Int32?
+        var errorLine = batch.errorLine
+        switch outcome {
+        case .cancelled:
+            status = .cancelled
+        case .busy:
+            status = .busy
+        case .allEmpty:
+            status = .allEmpty
+        case .allFailed:
+            status = conflictOutcome ? .conflict : .failure
+        case let .stepFailed(code, conflict, error):
+            exitCode = code
+            if conflict || conflictOutcome {
+                status = .conflict
+                if errorLine == nil { errorLine = error }
+            } else if code == PipelineExit.emptySource {
+                status = .allEmpty
+            } else if code == PipelineExit.operationBusy {
+                status = .busy
+            } else {
+                status = .failure
+                if errorLine == nil { errorLine = error }
+            }
+        case .completed:
+            if conflictOutcome {
+                status = .conflict
+            } else if !failedSources.isEmpty {
+                status = okCount > 0 ? .partialFailure : .failure
+            } else if okCount == 0, !emptySources.isEmpty {
+                status = .allEmpty
+            } else {
+                status = .success
+            }
+        }
+        let summary = TaskNotificationSummary(
+            batchID: batch.id,
+            title: batch.displayTitle,
+            day: batch.day,
+            status: status,
+            exitCode: exitCode,
+            errorLine: errorLine,
+            failedSources: failedSources,
+            emptySources: emptySources,
+            conflictCount: max(batch.conflictCount, status == .conflict ? 1 : 0)
+        )
+        notifications.sendLongTask(summary)
     }
 
     // MARK: - CLI 管理
@@ -1953,10 +2169,212 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - 通知服务、监听与点击路由
+
+    func setNotificationsEnabled(_ enabled: Bool) {
+        notificationsEnabled = enabled
+        notifications.setEnabled(enabled)
+        if enabled {
+            notifications.prepareForegroundAuthorizationIfNeeded()
+        }
+        refreshNotificationAuthorization()
+    }
+
+    func refreshNotificationAuthorization() {
+        notifications.refreshAuthorizationStatus { [weak self] in
+            guard let self else { return }
+            self.notificationAuthorizationStatus = self.notifications.authorizationStatus
+        }
+    }
+
+    /// 点击通知：schedule 切到定时任务页并刷新状态，activity 切到活动页；非法值忽略。
+    func handleNotificationDestination(_ destination: NotificationDestination?) {
+        guard let destination else { return }
+        switch destination {
+        case .schedule:
+            openSection(.schedule)
+            refreshSchedule()
+        case .activity:
+            openSection(.activity)
+        }
+    }
+
+    /// 前台正常启动：登记当前已有摘要为水位（不补发），并开始监听 last_run 变化。
+    func startNotificationServices() {
+        refreshNotificationAuthorization()
+        guard !notificationWatcherStarted else { return }
+        notificationWatcherStarted = true
+        let binary = binaryURL
+        let env = envForChild
+        let provider = scheduleStatusProvider
+        Task.detached(priority: .utility) {
+            let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
+            let defaultPath = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".config/chatsift/schedule-last-run.json").path
+            let path = (state.lastRunPath?.isEmpty == false ? state.lastRunPath! : defaultPath)
+            let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            let decoded = data.flatMap { try? JSONDecoder().decode(ScheduleLastRun.self, from: $0) }
+            let lastRun = (data != nil ? decoded : nil) ?? state.lastRun
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.watchedScheduleLastRunPath = path
+                self.lastObservedScheduleData = data
+                self.notifications.initializeScheduleWatermark(lastRun: lastRun, rawData: data)
+                self.startScheduleMonitor(path: path)
+            }
+        }
+    }
+
+    private func startScheduleMonitor(path: String) {
+        scheduleMonitor?.stop()
+        let monitor = ScheduleFileMonitor(path: path) { [weak self] in
+            self?.checkScheduleFileChange()
+        }
+        scheduleMonitor = monitor
+        monitor.start()
+    }
+
+    /// 监听事件 / 低频轮询 / 激活兜底共用：只有摘要文件内容变化才处理，缺失文件不补造通知。
+    func checkScheduleFileChange() {
+        guard let path = watchedScheduleLastRunPath, !isCheckingScheduleResult else { return }
+        let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+        guard let data, !data.isEmpty else {
+            lastObservedScheduleData = nil
+            return
+        }
+        guard data != lastObservedScheduleData else { return }
+        lastObservedScheduleData = data
+        isCheckingScheduleResult = true
+        let binary = binaryURL
+        let env = envForChild
+        let provider = scheduleStatusProvider
+        Task.detached(priority: .utility) {
+            let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
+            let decoded = try? JSONDecoder().decode(ScheduleLastRun.self, from: data)
+            let lastRun = decoded
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isCheckingScheduleResult = false
+                guard self.watchedScheduleLastRunPath == path else { return }
+                self.notifications.processScheduleResult(
+                    lastRun: lastRun,
+                    rawData: data,
+                    exitCode: nil,
+                    origin: .watcher,
+                    retryPendingCheck: { last in
+                        ScheduleRetryPolicy.isRetryPending(lastRun: last, state: state)
+                    }
+                )
+            }
+        }
+    }
+
+    /// 应用已运行时收到 `chatsift://schedule/result`：只读取最新摘要去重发通知，不切页不激活。
+    func handleNotificationURL(_ url: URL) {
+        guard ScheduleWakeURL.matches(url) else { return }
+        loadLatestScheduleResult { [weak self] lastRun, data, state in
+            self?.notifications.processScheduleResult(
+                lastRun: lastRun,
+                rawData: data,
+                exitCode: nil,
+                origin: .urlSignal,
+                retryPendingCheck: { last in
+                    ScheduleRetryPolicy.isRetryPending(lastRun: last, state: state)
+                }
+            )
+        }
+    }
+
+    /// 应用未运行时被 URL 后台拉起：不弹窗、不激活、不请求权限；发完或未授权直接退出。
+    func handleBackgroundNotificationURL(_ url: URL) {
+        guard ScheduleWakeURL.matches(url), !isHandlingBackgroundNotification else { return }
+        isHandlingBackgroundNotification = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            self?.exitBackgroundLaunch()
+        }
+        loadLatestScheduleResult { [weak self] lastRun, data, state in
+            guard let self else { return }
+            self.notifications.processScheduleResult(
+                lastRun: lastRun,
+                rawData: data,
+                exitCode: nil,
+                origin: .backgroundLaunch,
+                retryPendingCheck: { last in
+                    ScheduleRetryPolicy.isRetryPending(lastRun: last, state: state)
+                },
+                completion: { _ in
+                    self.exitBackgroundLaunch()
+                }
+            )
+        }
+    }
+
+    private func exitBackgroundLaunch() {
+        if let handler = backgroundExitHandler {
+            handler()
+        } else {
+            exit(0)
+        }
+    }
+
+    private func loadLatestScheduleResult(
+        _ completion: @escaping (ScheduleLastRun?, Data?, ScheduleState?) -> Void
+    ) {
+        let binary = binaryURL
+        let env = envForChild
+        let provider = scheduleStatusProvider
+        Task.detached(priority: .utility) {
+            let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
+            let defaultPath = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".config/chatsift/schedule-last-run.json").path
+            let path = (state.lastRunPath?.isEmpty == false ? state.lastRunPath! : defaultPath)
+            let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            let decoded = data.flatMap { try? JSONDecoder().decode(ScheduleLastRun.self, from: $0) }
+            let lastRun = (data != nil ? decoded : nil) ?? state.lastRun
+            await MainActor.run {
+                completion(lastRun, data, state)
+            }
+        }
+    }
+
+    /// 应用内「立即运行 / 重跑」结束：读取最新 last_run，沿用同一指纹去重。
+    private func notifyScheduleCommandFinished(exitCode: Int32) {
+        guard exitCode != PipelineExit.operationBusy else { return }
+        let baseline = scheduleBaselineFingerprint
+        scheduleBaselineFingerprint = nil
+        let binary = binaryURL
+        let env = envForChild
+        let provider = scheduleStatusProvider
+        Task.detached(priority: .utility) {
+            let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
+            let defaultPath = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".config/chatsift/schedule-last-run.json").path
+            let path = (state.lastRunPath?.isEmpty == false ? state.lastRunPath! : defaultPath)
+            let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            let decoded = data.flatMap { try? JSONDecoder().decode(ScheduleLastRun.self, from: $0) }
+            let lastRun = (data != nil ? decoded : nil) ?? state.lastRun
+            let fingerprint = lastRun.flatMap(ScheduleFingerprint.make)
+            let isNew = fingerprint != nil && fingerprint != baseline
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.notifications.processScheduleResult(
+                    lastRun: isNew ? lastRun : nil,
+                    rawData: isNew ? data : nil,
+                    exitCode: Int(exitCode),
+                    origin: .appTrigger,
+                    fallbackFingerprint: isNew ? nil : "app-\(UUID().uuidString)"
+                )
+                self.scheduleState = state
+                self.applyScheduleState(state)
+            }
+        }
+    }
+
     // MARK: - 常用动作
 
     func summarizeToday() {
         guard !isRunning, binaryURL != nil else { return }
+        notifications.prepareForegroundAuthorizationIfNeeded()
         enqueue(PipelinePlan.commands(
             steps: [.summarize], date: Date(), sources: orderedDefaults, model: summarizeModel
         ))
@@ -1967,10 +2385,12 @@ final class AppModel: ObservableObject {
     }
 
     func digestToday() {
+        notifications.prepareForegroundAuthorizationIfNeeded()
         run("合并今日汇总", arguments: ["digest", "--date", SiftDate.today])
     }
 
     func compileWiki() {
+        notifications.prepareForegroundAuthorizationIfNeeded()
         run("编译 Wiki", arguments: ["compile"])
     }
 

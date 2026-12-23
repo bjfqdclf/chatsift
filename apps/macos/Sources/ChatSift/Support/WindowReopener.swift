@@ -42,18 +42,70 @@ enum WindowReopener {
     }
 }
 
-/// 只干一件事：点 Dock 图标 / 重新激活时，把主窗口捞回来。
+/// 只干一件事：点 Dock 图标 / 重新激活时，把主窗口捞回来；同时接收通知点击与后台 URL 唤醒。
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// 后台 URL 唤醒（未运行被 `open -g -j chatsift://...` 拉起）时不显示窗口、不抢焦点。
+    static var isBackgroundNotificationLaunch = false
+    private var hasBeenActive = false
+    private var didFinishLaunching = false
+
     /// 启动时就按偏好决定要不要 Dock 图标，别等窗口出来再跳一下。
     func applicationWillFinishLaunching(_ notification: Notification) {
-        DockIcon.apply(hidden: DockIcon.isHidden())
+        Self.isBackgroundNotificationLaunch = Self.launchEventIsURL()
+        if Self.isBackgroundNotificationLaunch {
+            NSApplication.shared.setActivationPolicy(.accessory)
+        } else {
+            DockIcon.apply(hidden: DockIcon.isHidden())
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        didFinishLaunching = true
+        if Self.isBackgroundNotificationLaunch {
+            // SwiftUI 可能已经建好窗口：后台唤醒模式立即隐藏，处理完通知后退出。
+            for window in NSApplication.shared.windows {
+                window.orderOut(nil)
+            }
+            NSApplication.shared.setActivationPolicy(.accessory)
+            // 兜底：URL 回调缺失 / 模型未就绪时也绝不留在后台或菜单栏。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                if Self.isBackgroundNotificationLaunch { exit(0) }
+            }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        hasBeenActive = true
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if Self.isBackgroundNotificationLaunch { return false }
         guard !flag else { return true }
         WindowReopener.reopenMain()
         return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let valid = urls.filter { ScheduleWakeURL.matches($0) }
+        guard !valid.isEmpty else { return }
+        if !didFinishLaunching || (!hasBeenActive && !application.isActive) {
+            Self.isBackgroundNotificationLaunch = true
+            application.setActivationPolicy(.accessory)
+            for window in application.windows {
+                window.orderOut(nil)
+            }
+        }
+        for url in valid {
+            NotificationRouting.handleURL(url)
+        }
+    }
+
+    /// 启动 AppleEvent 本身就是 URL 打开：提前识别，避免先弹主窗再隐藏。
+    private static func launchEventIsURL() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
+        return event.eventClass == AEEventClass(kInternetEventClass)
+            && event.eventID == AEEventID(kAEGetURL)
     }
 }
 

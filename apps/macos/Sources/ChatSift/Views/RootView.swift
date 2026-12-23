@@ -144,13 +144,21 @@ struct RootView: View {
                 }
             }
             .task {
+                NotificationRouting.bind(model)
+                guard !AppDelegate.isBackgroundNotificationLaunch else { return }
                 // 把 openWindow 交给 WindowReopener：窗口关掉后点 Dock 图标要靠它重建。
                 WindowReopener.openMain = { openWindow(id: "main") }
+                model.startNotificationServices()
                 model.presentGuideIfNeeded()
                 model.startUpdateWatcher()
                 // split view 是异步建出来的，等它建好再装分隔条把手。
                 try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !AppDelegate.isBackgroundNotificationLaunch else { return }
                 SidebarDividerHandle.installIfNeeded { snapSidebarAfterDrag() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                guard !AppDelegate.isBackgroundNotificationLaunch else { return }
+                model.refreshNotificationAuthorization()
             }
 
             if model.showsGuide { GuideOverlay().transition(.opacity) }
