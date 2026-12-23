@@ -612,6 +612,14 @@ def _print_schedule_status(info: dict) -> None:
         if info.get("installed"):
             print(style.warn("系统调度里还残留着定时任务条目，运行 sift schedule remove 清理。"))
         _print_last_run(info.get("last_run"))
+        archived_records = info.get("archived_records") or []
+        if archived_records:
+            print(
+                style.dim(
+                    f"已归档（移除前）执行记录 {len(archived_records)} 条，"
+                    "运行 sift schedule history 查看（只读，不参与补跑）"
+                )
+            )
         return
 
     enabled = bool(info.get("enabled"))
@@ -686,6 +694,14 @@ def _print_schedule_status(info: dict) -> None:
                 f"{reason_text}，运行 sift schedule history 查看"
             )
         )
+    archived_records = info.get("archived_records") or []
+    if archived_records:
+        print(
+            style.dim(
+                f"已归档（移除前）执行记录 {len(archived_records)} 条，"
+                "运行 sift schedule history 查看（只读，不参与补跑）"
+            )
+        )
 
 
 def _fmt_record_time(raw, *, seconds: bool = False) -> str:
@@ -703,6 +719,9 @@ def _fmt_record_time(raw, *, seconds: bool = False) -> str:
 def _print_schedule_history(payload: dict) -> None:
     records = payload.get("records") or []
     manual_records = payload.get("manual_records") or []
+    archived_records = [
+        rec for rec in payload.get("archived_records") or [] if isinstance(rec, dict)
+    ]
     print(
         style.info(
             f"执行记录：{payload.get('total', len(records))} 条"
@@ -710,15 +729,17 @@ def _print_schedule_history(payload: dict) -> None:
             f"每个日期最多自动尝试 {payload.get('auto_attempts_max', '')} 次）"
         )
     )
-    if not records and not manual_records:
+    if not records and not manual_records and not archived_records:
         print(
             style.dim(
                 "还没有执行记录；到点触发、漏跑补跑、失败重试或立即运行后这里会出现记录。"
             )
         )
         return
-    if not records:
+    if not records and not archived_records:
         print(style.dim("还没有自动执行记录。"))
+    elif not records and archived_records:
+        print(style.dim("当前没有活跃的自动执行记录。"))
     for rec in records:
         status = rec.get("status")
         label = rec.get("status_label") or status or ""
@@ -791,6 +812,34 @@ def _print_schedule_history(payload: dict) -> None:
                     print(style.dim(f"    冲突：{'；'.join(str(item) for item in conflicts[:3])}"))
             else:
                 print(style.ok(line))
+    if archived_records:
+        print()
+        archived_total = payload.get("archived_total", len(archived_records))
+        print(
+            style.info(
+                f"已归档（移除前）：{archived_total} 条"
+                "（只读，不参与自动补跑 / 重试与告警）"
+            )
+        )
+        state_labels = {
+            "ok": "成功",
+            "failed": "失败",
+            "running": "执行中断",
+            "missed_window": "错过补跑窗口",
+            "preexisting": "已有记录",
+        }
+        for rec in archived_records:
+            target = rec.get("target") or "—"
+            state = rec.get("state") or ""
+            label = state_labels.get(state, state or "未知状态")
+            archived_at = _fmt_record_time(rec.get("archived_at"), seconds=True)
+            attempts = rec.get("attempts_total")
+            if not isinstance(attempts, int) or isinstance(attempts, bool):
+                attempts = len(rec.get("history") or [])
+            print(style.dim(f"    {target}  {label}  归档 {archived_at}  尝试 {attempts} 次"))
+            if rec.get("last_error"):
+                print(style.dim(f"    原因：{rec['last_error']}"))
+            print(style.dim("    只读：已归档记录不参与重试，也不会生成重跑建议"))
 
 
 def cmd_schedule_history(args: argparse.Namespace) -> None:
@@ -953,6 +1002,14 @@ def cmd_schedule_set(args: argparse.Namespace) -> None:
         command="set",
     ):
         return
+    reset_summary = None
+    if not args.dry_run and existing is None:
+        try:
+            reset_summary = schedule_mod.archive_and_reset_planning_state(
+                reason="config_recreated"
+            )
+        except schedule_mod.ScheduleError as exc:
+            raise SystemExit(str(exc)) from exc
     try:
         result = schedule_mod.install(config, dry_run=args.dry_run)
     except schedule_mod.ScheduleError as exc:
@@ -975,6 +1032,17 @@ def cmd_schedule_set(args: argparse.Namespace) -> None:
         return
 
     print(style.ok(f"已保存：{config_file}"))
+    if reset_summary and reset_summary.get("changed"):
+        archived_count = reset_summary.get("archived_count", 0)
+        if archived_count:
+            print(
+                style.info(
+                    f"旧执行记录已归档 {archived_count} 条，规划起点已重置"
+                    "（立即运行记录保留）"
+                )
+            )
+        else:
+            print(style.info("旧规划状态已重置，规划起点从本次重建开始"))
     for line in schedule_mod.format_schedule(config):
         print(style.info(line))
     if result.backend == "launchd":
@@ -1042,15 +1110,32 @@ def cmd_schedule_disable(args: argparse.Namespace) -> None:
 
 
 def cmd_schedule_remove(args: argparse.Namespace) -> None:
-    """移除定时任务：删系统调度条目和 schedule.json。"""
+    """移除定时任务：删系统调度条目和 schedule.json，并归档旧执行记录、重置规划起点。"""
     try:
         changed = schedule_mod.uninstall()
         removed_config = schedule_mod.delete_schedule_config()
     except schedule_mod.ScheduleError as exc:
         raise SystemExit(str(exc)) from exc
+    try:
+        reset_summary = schedule_mod.archive_and_reset_planning_state(
+            reason="schedule_remove"
+        )
+    except schedule_mod.ScheduleError as exc:
+        raise SystemExit(str(exc)) from exc
     if changed or removed_config:
         print(style.ok("已移除定时任务"))
-    else:
+    if reset_summary.get("changed"):
+        archived_count = reset_summary.get("archived_count", 0)
+        if archived_count:
+            print(
+                style.info(
+                    f"旧执行记录已归档 {archived_count} 条，规划起点已重置"
+                    "（立即运行记录保留）"
+                )
+            )
+        else:
+            print(style.info("规划起点已重置（立即运行记录保留）"))
+    elif not changed and not removed_config:
         print(style.dim("没有可移除的定时任务"))
 
 

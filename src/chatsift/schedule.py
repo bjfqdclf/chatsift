@@ -76,6 +76,7 @@ HEARTBEAT_MINUTES = 15
 HEARTBEAT_SECONDS = HEARTBEAT_MINUTES * 60
 ATTEMPT_HISTORY_MAX = 5
 MANUAL_RECORDS_MAX = 50
+ARCHIVED_TARGETS_MAX = 500
 STATE_VERSION = 1
 LAST_RUN_VERSION = 1
 LAST_RUN_ERRORS_MAX = 20
@@ -385,6 +386,7 @@ def _empty_state() -> dict:
         "fingerprint": "",
         "anchor": "",
         "targets": {},
+        "archived_targets": [],
         "last_success": None,
         "last_catchup": None,
         "manual_records": [],
@@ -422,12 +424,16 @@ def _normalize_reused_sources(raw) -> list[str]:
 
 def _normalize_record(raw: dict) -> dict:
     history: list[dict] = []
-    for item in raw.get("history", []):
-        if not isinstance(item, dict):
-            continue
-        attempt = dict(item)
-        attempt["reused_sources"] = _normalize_reused_sources(item.get("reused_sources"))
-        history.append(attempt)
+    raw_history = raw.get("history")
+    if isinstance(raw_history, list):
+        for item in raw_history:
+            if not isinstance(item, dict):
+                continue
+            attempt = dict(item)
+            attempt["reused_sources"] = _normalize_reused_sources(
+                item.get("reused_sources")
+            )
+            history.append(attempt)
     slot_at = raw.get("slot_at") if isinstance(raw.get("slot_at"), str) else None
     state = raw.get("state") if isinstance(raw.get("state"), str) else "failed"
     if state not in (
@@ -555,17 +561,53 @@ def _prune_manual_records(
     return kept
 
 
-def load_state(path: Path | None = None) -> dict:
-    """读取执行记录；文件不存在或损坏时返回空状态（不让调度器因此卡死）。"""
-    target = _state_path(path)
-    if not target.is_file():
-        return _empty_state()
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return _empty_state()
-    if not isinstance(data, dict):
-        return _empty_state()
+def _normalize_archived_record(raw) -> dict | None:
+    """归一化一条归档记录；损坏到无法识别目标日期的条目返回 ``None``。"""
+    if not isinstance(raw, dict):
+        return None
+    raw_archived_at = raw.get("archived_at")
+    archived_at = raw_archived_at if isinstance(raw_archived_at, str) else ""
+    raw_reason = raw.get("archive_reason")
+    reason = raw_reason if isinstance(raw_reason, str) else ""
+    if not archived_at and not any(
+        key in raw for key in ("target", "slot_at", "state", "history")
+    ):
+        return None
+    record = _normalize_record(raw)
+    if not record["target"] and not archived_at:
+        return None
+    record["archived_at"] = archived_at
+    record["archive_reason"] = reason
+    return record
+
+
+def _prune_archived_targets(
+    records: Iterable[object], *, now: datetime | None = None
+) -> list[dict]:
+    """归一化归档记录并按 30 天保留窗口与条数上限裁剪最旧记录。"""
+    moment = _shanghai(now)
+    cutoff = moment.date() - timedelta(days=RECORD_RETENTION_DAYS)
+    kept: list[dict] = []
+    for raw in records or []:
+        record = _normalize_archived_record(raw)
+        if record is None:
+            continue
+        archived_at = _parse_iso(record.get("archived_at"))
+        if archived_at is not None and archived_at.date() < cutoff:
+            continue
+        kept.append(record)
+    kept.sort(
+        key=lambda item: (
+            str(item.get("archived_at") or ""),
+            str(item.get("target") or ""),
+        )
+    )
+    if len(kept) > ARCHIVED_TARGETS_MAX:
+        kept = kept[-ARCHIVED_TARGETS_MAX:]
+    return kept
+
+
+def _state_from_data(data: dict) -> dict:
     state = _empty_state()
     state["version"] = _as_int(data.get("version"), STATE_VERSION)
     if isinstance(data.get("fingerprint"), str):
@@ -584,6 +626,13 @@ def load_state(path: Path | None = None) -> dict:
             if not record["target"]:
                 record["target"] = str(key)
             state["targets"][str(key)] = record
+    raw_archived = data.get("archived_targets")
+    if isinstance(raw_archived, list):
+        for raw in raw_archived:
+            record = _normalize_archived_record(raw)
+            if record is None:
+                continue
+            state["archived_targets"].append(record)
     raw_manual = data.get("manual_records")
     if isinstance(raw_manual, list):
         seen_manual: set[str] = set()
@@ -596,15 +645,52 @@ def load_state(path: Path | None = None) -> dict:
     return state
 
 
+def load_state(path: Path | None = None) -> dict:
+    """读取执行记录；文件不存在或损坏时返回空状态（不让调度器因此卡死）。"""
+    target = _state_path(path)
+    if not target.is_file():
+        return _empty_state()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return _empty_state()
+    if not isinstance(data, dict):
+        return _empty_state()
+    return _state_from_data(data)
+
+
+def _load_state_strict(path: Path) -> dict:
+    """读取执行记录；文件损坏时抛 ``ScheduleError``，用于重置前避免覆盖数据。"""
+    if not path.is_file():
+        return _empty_state()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ScheduleError(
+            f"执行记录文件损坏或不可读，未重置规划状态：{path}（{exc}）"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ScheduleError(f"执行记录文件格式异常，未重置规划状态：{path}")
+    return _state_from_data(data)
+
+
 def save_state(
-    state: dict, path: Path | None = None, *, now: datetime | None = None
+    state: dict,
+    path: Path | None = None,
+    *,
+    now: datetime | None = None,
+    prune_manual: bool = True,
 ) -> Path:
     """原子写入执行记录（临时文件 + ``os.replace``，权限 0600）。"""
     target = _state_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if "manual_records" in state:
+    if prune_manual and "manual_records" in state:
         state["manual_records"] = _prune_manual_records(
             state.get("manual_records") or [], now=now
+        )
+    if "archived_targets" in state:
+        state["archived_targets"] = _prune_archived_targets(
+            state.get("archived_targets") or [], now=now
         )
     payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     fd, staging = tempfile.mkstemp(
@@ -1354,6 +1440,7 @@ def status_payload(now: datetime | None = None) -> dict:
         "timezone": TZ_NAME,
         "records": history_records(now=now),
         "manual_records": manual_records(now=now),
+        "archived_records": archived_records(now=now),
         "preflight": [],
     }
     try:
@@ -1945,6 +2032,110 @@ def _display_state(record: dict, now: datetime) -> str:
     return "failed_window_expired"
 
 
+def archive_and_reset_planning_state(
+    *,
+    now: datetime | None = None,
+    state_path: Path | None = None,
+    reason: str = "schedule_remove",
+) -> dict:
+    """归档当前活跃 targets 并重置补跑规划字段，保留 manual_records。
+
+    state 文件不存在或没有可重置的规划数据时不创建 / 不写入文件；state 损坏或
+    写入失败抛 ``ScheduleError``，不静默丢弃活跃 targets。
+    """
+    moment = _shanghai(now)
+    path = _state_path(state_path)
+    state = _load_state_strict(path)
+    has_targets = bool(state.get("targets"))
+    has_planning = bool(
+        has_targets
+        or state.get("anchor")
+        or state.get("fingerprint")
+        or state.get("last_success")
+        or state.get("last_catchup")
+    )
+    if not has_planning:
+        return {
+            "changed": False,
+            "archived_count": 0,
+            "archived_total": len(state.get("archived_targets") or []),
+            "state_path": str(path),
+        }
+
+    archived = list(state.get("archived_targets") or [])
+    archived_at = _iso(moment)
+    archived_count = 0
+    for key, raw in (state.get("targets") or {}).items():
+        if not isinstance(raw, dict):
+            continue
+        record = _normalize_record(raw)
+        if not record["target"]:
+            record["target"] = str(key)
+        record["archived_at"] = archived_at
+        record["archive_reason"] = str(reason)
+        archived.append(record)
+        archived_count += 1
+    state["archived_targets"] = _prune_archived_targets(archived, now=moment)
+    state["targets"] = {}
+    state["last_success"] = None
+    state["last_catchup"] = None
+    state["anchor"] = ""
+    state["fingerprint"] = ""
+    state["version"] = STATE_VERSION
+    try:
+        save_state(state, path, now=moment, prune_manual=False)
+    except Exception as exc:  # noqa: BLE001 - 包装成 ScheduleError 供调用方明确报错
+        raise ScheduleError(f"重置规划状态失败：{path}（{exc}）") from exc
+    return {
+        "changed": True,
+        "archived_count": archived_count,
+        "archived_total": len(state["archived_targets"]),
+        "state_path": str(path),
+    }
+
+
+def archive_and_reset_state(
+    *,
+    now: datetime | None = None,
+    state_path: Path | None = None,
+    reason: str = "schedule_remove",
+) -> dict:
+    """``archive_and_reset_planning_state`` 的别名。"""
+    return archive_and_reset_planning_state(
+        now=now, state_path=state_path, reason=reason
+    )
+
+
+reset_planning_state = archive_and_reset_planning_state
+
+
+def archived_records(
+    now: datetime | None = None,
+    *,
+    state_path: Path | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """按目标日期倒序返回移除前归档的只读执行记录。"""
+    del now  # 保留与 history_records 一致的调用接口
+    state = load_state(state_path)
+    records: list[dict] = []
+    for raw in state.get("archived_targets") or []:
+        record = _normalize_archived_record(raw)
+        if record is None:
+            continue
+        records.append(record)
+    records.sort(
+        key=lambda item: (
+            str(item.get("target") or ""),
+            str(item.get("archived_at") or ""),
+        ),
+        reverse=True,
+    )
+    if limit is not None and limit >= 0:
+        records = records[:limit]
+    return records
+
+
 def _record_view(target: str, record: dict, now: datetime) -> dict:
     display = _display_state(record, now)
     history: list[dict] = []
@@ -2038,11 +2229,15 @@ def history_payload(
     records = history_records(now=now, state_path=state_path)
     all_manual = manual_records(now=now, state_path=state_path)
     manual = all_manual if limit is None or limit < 0 else all_manual[:limit]
+    all_archived = archived_records(now=now, state_path=state_path)
+    archived = all_archived if limit is None or limit < 0 else all_archived[:limit]
     return {
         "records": records if limit is None or limit < 0 else records[:limit],
         "manual_records": manual,
+        "archived_records": archived,
         "total": len(records),
         "manual_total": len(all_manual),
+        "archived_total": len(all_archived),
         "state_path": str(path),
         "window_days": CATCH_UP_WINDOW_DAYS,
         "auto_attempts_max": AUTO_ATTEMPTS_MAX,
