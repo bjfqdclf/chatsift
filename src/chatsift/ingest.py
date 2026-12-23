@@ -20,7 +20,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, wiki_link, wiki_map
+from chatsift import api, wiki_link
 from chatsift.compile import (
     RELATED_CHARS,
     CompileError,
@@ -29,11 +29,10 @@ from chatsift.compile import (
     _detect_conflicts,
     _load_state,
     _prune_backups,
+    _refresh_metadata,
     _save_state,
     _scan_pages,
     parse_output,
-    write_index,
-    write_meta,
 )
 from chatsift.parse import parse_frontmatter
 from chatsift.progress import StageFn, notify
@@ -255,6 +254,7 @@ def ingest(
         )
 
     state = _load_state(wiki)
+    state_changed = False
     pages_index = _scan_pages(wiki)
     target = date.today()
     result = IngestResult(root=wiki, dry_run=dry_run)
@@ -323,7 +323,7 @@ def ingest(
         if not compiled:
             item.log = log_line or "无值得沉淀的内容"
             state[key] = digest
-            _save_state(wiki, state)
+            state_changed = True
             result.items.append(item)
             notify(on_stage, f"{relative}：没有需要沉淀的页面")
             continue
@@ -346,22 +346,41 @@ def ingest(
             notify(on_stage, f"{relative}：写入页面失败")
             continue
         item.log = log_line or "写入 " + "、".join(sorted(compiled))
-        append_compiled_log(
-            f"- {datetime.now():%Y-%m-%d %H:%M} · 摄入 {relative} · {item.log}",
-            wiki_root=wiki,
-        )
+        try:
+            append_compiled_log(
+                f"- {datetime.now():%Y-%m-%d %H:%M} · 摄入 {relative} · {item.log}",
+                wiki_root=wiki,
+            )
+        except OSError as exc:
+            item.error = f"写入日志失败：{wiki / 'log.md'}：{exc}"
+            result.items.append(item)
+            notify(on_stage, f"{relative}：写入日志失败")
+            continue
         state[key] = digest
-        _save_state(wiki, state)
+        state_changed = True
 
         result.items.append(item)
         notify(on_stage, f"{relative}：写入 {len(item.pages)} 页")
 
     if not dry_run and result.pages:
-        _prune_backups(wiki)
-        write_index(today=target)
-        wiki_link.refresh(root=wiki)
-        wiki_map.write_map(root=wiki)
-        write_meta(wiki, target)
+        try:
+            _prune_backups(wiki)
+        except OSError as exc:
+            raise IngestError(f"清理旧备份失败：{exc}") from exc
+        try:
+            wiki_link.refresh(root=wiki)
+        except OSError as exc:
+            raise IngestError(f"刷新关系页面失败：{exc}") from exc
+        try:
+            _refresh_metadata(wiki, target, include_index=True)
+        except OSError as exc:
+            raise IngestError(f"写入元数据失败：{exc}") from exc
+
+    if not dry_run and state_changed:
+        try:
+            _save_state(wiki, state)
+        except OSError as exc:
+            raise IngestError(f"保存状态失败：{exc}") from exc
 
     return result
 

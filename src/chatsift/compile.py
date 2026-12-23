@@ -41,8 +41,10 @@ from chatsift.vault import (
     todo_summary_path,
     wiki_summary_path,
     write_compiled_pages,
+    write_text_atomic,
+    write_texts_atomic,
 )
-from chatsift.wiki_index import ALLOWED_PREFIXES, KIND_LABELS, KIND_ORDER
+from chatsift.wiki_index import ALLOWED_PREFIXES, KIND_LABELS, KIND_ORDER, WikiIndex
 
 SKILL_NAME = "sift-wiki-compile"
 MAX_PAGE_CHARS = 20000
@@ -339,10 +341,11 @@ def _load_state(root: Path) -> dict:
 
 
 def _save_state(root: Path, state: dict) -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    _state_path(root).write_text(
-        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    text = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    try:
+        write_text_atomic(_state_path(root), text)
+    except OSError as exc:
+        raise OSError(f"保存状态失败：{_state_path(root)}：{exc}") from exc
 
 
 def _detect_conflicts(
@@ -401,9 +404,8 @@ def _prune_backups(root: Path, keep: int = 20) -> None:
 # ---------------------------------------------------------------------------
 
 
-def write_index(*, today: date | None = None, root: Path | None = None) -> Path:
-    """重新生成 ``SiftWiki/index.md``：按类型列出全部页面，纯本地、不调模型。"""
-    base = compiled_dir(root=root)
+def _render_index(base: Path, *, today: date | None = None) -> str:
+    """渲染 ``index.md`` 文本（不写盘）。"""
     pages = _scan_pages(base)
 
     groups: dict[str, list[PageInfo]] = {kind: [] for kind in KIND_ORDER}
@@ -430,11 +432,37 @@ def write_index(*, today: date | None = None, root: Path | None = None) -> Path:
         lines.extend(["", f"## {label}", ""])
         for page in items:
             lines.append(f"- [[{Path(page.relative).stem}]] — {page.title}")
+    return "\n".join(lines).rstrip() + "\n"
 
+
+def write_index(*, today: date | None = None, root: Path | None = None) -> Path:
+    """重新生成 ``SiftWiki/index.md``：按类型列出全部页面，纯本地、不调模型。"""
+    base = compiled_dir(root=root)
     path = base / "index.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-    return path
+    text = _render_index(base, today=today)
+    try:
+        return write_text_atomic(path, text)
+    except OSError as exc:
+        raise OSError(f"写入索引失败：{path}：{exc}") from exc
+
+
+def _refresh_metadata(
+    root: Path, target: date, *, include_index: bool = True
+) -> list[Path]:
+    """按批渲染并原子替换派生元数据（``root`` 为编译层目录）。
+
+    正常 ``compile`` / ``ingest`` 刷新 ``index/map/overview/QUESTIONS``；
+    ``compile`` skipped 分支只刷新 ``map/overview/QUESTIONS``，不写 ``index``。
+    全部文本渲染完成后再调用 ``write_texts_atomic``；任一目标失败整批恢复写前内容。
+    """
+    todo = todo_summary_path(target).parent
+    items: dict[Path, str] = {}
+    if include_index:
+        items[root / "index.md"] = _render_index(root, today=target)
+    items[root / "map.md"] = wiki_map.render_map(WikiIndex(root))
+    items[root / "overview.md"] = kb.render_overview(root)
+    items[root / "QUESTIONS.md"] = kb.render_questions(todo)
+    return write_texts_atomic(items)
 
 
 def write_meta(wiki: Path, target: date) -> list[Path]:
@@ -488,9 +516,14 @@ def compile_wiki(
         result.skipped = True
         # 输入没变，但其它页面或手工编辑可能变过，关系块仍要跟得上
         if not dry_run:
-            result.linked = wiki_link.refresh(root=root).changed
-            wiki_map.write_map(root=root)
-            write_meta(root, target)
+            try:
+                result.linked = wiki_link.refresh(root=root).changed
+            except OSError as exc:
+                raise CompileError(f"刷新关系页面失败：{exc}") from exc
+            try:
+                _refresh_metadata(root, target, include_index=False)
+            except OSError as exc:
+                raise CompileError(f"写入元数据失败：{exc}") from exc
         return result
 
     prompt = _build_prompt(target, entries, related, catalog)
@@ -521,7 +554,10 @@ def compile_wiki(
     if not compiled:
         notify(on_stage, "没有需要沉淀的页面")
         state[target.isoformat()] = digest_hash
-        _save_state(root, state)
+        try:
+            _save_state(root, state)
+        except OSError as exc:
+            raise CompileError(f"保存状态失败：{exc}") from exc
         return result
 
     conflicts = _detect_conflicts(root, snapshot, list(compiled))
@@ -536,19 +572,32 @@ def compile_wiki(
         result.pages = write_compiled_pages(compiled, wiki_root=root)
     except OSError as exc:
         raise CompileError(f"写入页面失败：{exc}") from exc
-    _prune_backups(root)
-    write_index(today=target)
-    result.linked = wiki_link.refresh(root=root).changed
-    wiki_map.write_map(root=root)
-    write_meta(root, target)
+    try:
+        _prune_backups(root)
+    except OSError as exc:
+        raise CompileError(f"清理旧备份失败：{exc}") from exc
+    try:
+        result.linked = wiki_link.refresh(root=root).changed
+    except OSError as exc:
+        raise CompileError(f"刷新关系页面失败：{exc}") from exc
+    try:
+        _refresh_metadata(root, target, include_index=True)
+    except OSError as exc:
+        raise CompileError(f"写入元数据失败：{exc}") from exc
 
     log_text = log_line or "更新 " + "、".join(sorted(compiled))
-    append_compiled_log(
-        f"- {datetime.now():%Y-%m-%d %H:%M} · {target.isoformat()} · {log_text}",
-        wiki_root=root,
-    )
+    try:
+        append_compiled_log(
+            f"- {datetime.now():%Y-%m-%d %H:%M} · {target.isoformat()} · {log_text}",
+            wiki_root=root,
+        )
+    except OSError as exc:
+        raise CompileError(f"追加编译日志失败：{exc}") from exc
 
     state[target.isoformat()] = digest_hash
-    _save_state(root, state)
+    try:
+        _save_state(root, state)
+    except OSError as exc:
+        raise CompileError(f"保存状态失败：{exc}") from exc
     notify(on_stage, f"已写入 {len(result.pages)} 页，索引已刷新")
     return result

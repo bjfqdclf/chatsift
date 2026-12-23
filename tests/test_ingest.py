@@ -616,3 +616,266 @@ def test_cli_ingest_reports_write_failure_in_text_and_exits_nonzero(
     assert "失败：raw/articles/git.md" in out
     assert "写入页面失败：" in out
     assert "磁盘满" in out
+
+
+# ---------------------------------------------------------------- 日志隔离与延迟 state（IDEA-0025）
+
+
+def _tmp_files(root):
+    return [
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def _fail_replace_for(vault_mod, failed_target):
+    from pathlib import Path
+
+    original = vault_mod.os.replace
+
+    def flaky(source, destination):
+        if Path(destination) == Path(failed_target):
+            raise OSError("模拟替换失败")
+        return original(source, destination)
+
+    return original, flaky
+
+
+def _seed_old_metadata(wiki):
+    old = {}
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md"):
+        data = f"旧 {name} 内容\n".encode("utf-8")
+        (wiki / name).write_bytes(data)
+        old[name] = data
+    return old
+
+
+def test_ingest_single_log_failure_marks_item_and_continues_then_retries(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    from chatsift import vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC,
+            "b.md": DOC.replace("Git worktree", "Other topic"),
+        },
+    )
+    wiki, target = _seed_target(tmp_path)
+    log = wiki / "log.md"
+    old_log = "# 编译日志\n\n- 历史行\n"
+    log.write_text(old_log, encoding="utf-8")
+
+    def fake_chat(*args, **kwargs):
+        prompt = args[0][0]["content"]
+        if "raw/articles/a.md" in prompt:
+            return _output(
+                [{"path": "concepts/git-worktree.md", "content": PAGE}],
+                log="A 专属日志",
+            )
+        return _output(
+            [{"path": "concepts/other.md", "content": OTHER_PAGE}],
+            log="B 专属日志",
+        )
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+    original = vault_mod.os.replace
+    calls = {"count": 0}
+
+    def flaky(source, destination):
+        if Path(destination) == log and calls["count"] == 0:
+            calls["count"] += 1
+            raise OSError("模拟日志失败")
+        return original(source, destination)
+
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    result = wiki_ingest.ingest()
+
+    assert [item.relative for item in result.errors] == ["raw/articles/a.md"]
+    failed = result.errors[0]
+    assert failed.error.startswith("写入日志失败：")
+    assert str(log) in failed.error
+    assert "模拟日志失败" in failed.error
+    assert failed.pages == [target]
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+    backups = {
+        path.read_text(encoding="utf-8")
+        for path in (wiki / ".backups").rglob("*.md")
+    }
+    assert MANUAL_PAGE in backups
+    other = wiki / "concepts" / "other.md"
+    assert other.is_file()
+    assert result.items[1].error == ""
+    state = _state(wiki)
+    assert "raw:raw/articles/a.md" not in state
+    assert state["raw:raw/articles/b.md"].startswith("sha256:")
+    log_text = log.read_text(encoding="utf-8")
+    assert log_text.startswith(old_log)
+    assert "raw/articles/a.md" not in log_text
+    assert "raw/articles/b.md" in log_text
+    assert not _tmp_files(tmp_path)
+
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    retried = wiki_ingest.ingest()
+
+    assert retried.errors == []
+    assert [item.relative for item in retried.skipped] == ["raw/articles/b.md"]
+    state = _state(wiki)
+    assert state["raw:raw/articles/a.md"].startswith("sha256:")
+    assert state["raw:raw/articles/b.md"].startswith("sha256:")
+    log_text = log.read_text(encoding="utf-8")
+    assert log_text.startswith(old_log)
+    assert "raw/articles/a.md" in log_text
+    assert not _tmp_files(tmp_path)
+
+
+def test_ingest_final_metadata_failure_keeps_old_metadata_state_and_retries(
+    tmp_path, monkeypatch
+):
+    from chatsift import vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+    wiki, target = _seed_target(tmp_path)
+    old_meta = _seed_old_metadata(wiki)
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    log = wiki / "log.md"
+    old_log = "# 编译日志\n\n- 历史行\n"
+    log.write_text(old_log, encoding="utf-8")
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: _output(log="本次摄入专属日志"),
+    )
+    original, flaky = _fail_replace_for(vault_mod, wiki / "map.md")
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(wiki_ingest.IngestError, match="模拟替换失败") as caught:
+        wiki_ingest.ingest()
+
+    message = str(caught.value)
+    assert str(wiki / "map.md") in message
+    for name, data in old_meta.items():
+        assert (wiki / name).read_bytes() == data
+    assert state.read_bytes() == old_state
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+    backups = {
+        path.read_text(encoding="utf-8")
+        for path in (wiki / ".backups").rglob("*.md")
+    }
+    assert MANUAL_PAGE in backups
+    assert log.read_text(encoding="utf-8").startswith(old_log)
+    assert not _tmp_files(tmp_path)
+
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    retried = wiki_ingest.ingest()
+
+    assert retried.errors == []
+    saved = _state(wiki)
+    assert saved["old"] == "keep"
+    assert saved["raw:raw/articles/git.md"].startswith("sha256:")
+    for name in old_meta:
+        assert (wiki / name).read_bytes() != old_meta[name]
+    assert "本次摄入专属日志" in log.read_text(encoding="utf-8")
+    assert not _tmp_files(tmp_path)
+
+
+def test_ingest_state_failure_keeps_old_state_and_retries(tmp_path, monkeypatch):
+    from chatsift import vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: _output(log="本次摄入专属日志"),
+    )
+    original, flaky = _fail_replace_for(vault_mod, state)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(wiki_ingest.IngestError, match="模拟替换失败") as caught:
+        wiki_ingest.ingest()
+
+    assert str(state) in str(caught.value)
+    assert state.read_bytes() == old_state
+    assert (wiki / "index.md").is_file()
+    assert "本次摄入专属日志" in (wiki / "log.md").read_text(encoding="utf-8")
+    assert not _tmp_files(tmp_path)
+
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    retried = wiki_ingest.ingest()
+
+    assert retried.errors == []
+    saved = _state(wiki)
+    assert saved["old"] == "keep"
+    assert saved["raw:raw/articles/git.md"].startswith("sha256:")
+    assert not _tmp_files(tmp_path)
+
+
+def test_ingest_no_pages_updates_state_atomically_without_metadata(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: _output(pages=[], log="无值得沉淀的内容"),
+    )
+
+    result = wiki_ingest.ingest()
+
+    wiki = tmp_path / "wiki"
+    assert result.pages == []
+    assert _state(wiki)["raw:raw/articles/git.md"].startswith("sha256:")
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+        assert not (wiki / name).exists()
+    assert not _tmp_files(tmp_path)
+
+
+def test_ingest_no_pages_state_failure_keeps_old_state(tmp_path, monkeypatch):
+    from chatsift import vault as vault_mod
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: _output(pages=[], log="无值得沉淀的内容"),
+    )
+    original, flaky = _fail_replace_for(vault_mod, state)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(wiki_ingest.IngestError, match="模拟替换失败") as caught:
+        wiki_ingest.ingest()
+
+    assert str(state) in str(caught.value)
+    assert state.read_bytes() == old_state
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+        assert not (wiki / name).exists()
+    assert not _tmp_files(tmp_path)
+
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    retried = wiki_ingest.ingest()
+
+    assert retried.errors == []
+    saved = _state(wiki)
+    assert saved["old"] == "keep"
+    assert saved["raw:raw/articles/git.md"].startswith("sha256:")
+    assert not _tmp_files(tmp_path)

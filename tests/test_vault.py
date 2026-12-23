@@ -623,3 +623,104 @@ def test_save_daily_summary_replace_failure_keeps_original_and_cleans_tmp(
         for path in tmp_path.rglob("*")
         if path.is_file() and path.name.endswith(".tmp")
     ]
+
+
+# ---------------------------------------------------------------- 编译日志原子追加（IDEA-0025）
+
+
+def _tmp_files(root):
+    return [
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def test_append_compiled_log_creates_with_header(tmp_path):
+    import chatsift.vault as vault
+
+    root = tmp_path / "SiftWiki"
+    path = vault.append_compiled_log("- 第一行\n", wiki_root=root)
+
+    assert path == root / "log.md"
+    assert path.read_text(encoding="utf-8") == "# 编译日志\n\n- 第一行\n"
+    assert not _tmp_files(tmp_path)
+
+
+def test_append_compiled_log_preserves_history_crlf_and_missing_trailing_newline(
+    tmp_path,
+):
+    import chatsift.vault as vault
+
+    root = tmp_path / "SiftWiki"
+    root.mkdir()
+    log = root / "log.md"
+    old = "# 编译日志\r\n\r\n- 旧行  保留空格\r\n特殊 | 历史"
+    log.write_bytes(old.encode("utf-8"))
+    log.chmod(0o600)
+
+    path = vault.append_compiled_log("- 新行  \n\n", wiki_root=root)
+
+    assert path == log
+    assert log.read_bytes() == (old + "- 新行\n").encode("utf-8")
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert not _tmp_files(tmp_path)
+
+
+def test_append_compiled_log_replace_failure_keeps_old_and_cleans_tmp(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    root = tmp_path / "SiftWiki"
+    root.mkdir()
+    log = root / "log.md"
+    old = b"# \xe7\xbc\x96\xe8\xaf\x91\xe6\x97\xa5\xe5\xbf\x97\n\n\xe6\x97\xa7\xe8\xa1\x8c"
+    log.write_bytes(old)
+
+    def fail_replace(source, destination):
+        raise OSError("模拟替换失败")
+
+    monkeypatch.setattr(vault.os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="模拟替换失败") as caught:
+        vault.append_compiled_log("- 新行", wiki_root=root)
+
+    assert str(log) in str(caught.value)
+    assert log.read_bytes() == old
+    assert not _tmp_files(tmp_path)
+
+    log.unlink()
+    with pytest.raises(OSError, match="模拟替换失败"):
+        vault.append_compiled_log("- 新行", wiki_root=root)
+    assert not log.exists()
+    assert not _tmp_files(tmp_path)
+
+
+def test_append_compiled_log_read_failure_keeps_old_and_cleans_tmp(
+    tmp_path, monkeypatch
+):
+    import chatsift.vault as vault
+
+    root = tmp_path / "SiftWiki"
+    root.mkdir()
+    log = root / "log.md"
+    log.write_text("# 编译日志\n\n旧行\n", encoding="utf-8")
+    old = log.read_bytes()
+
+    def fail_open(self, *args, **kwargs):
+        if self == log:
+            raise OSError("模拟读取失败")
+        return Path.open(self, *args, **kwargs)
+
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "open", fail_open)
+
+    with pytest.raises(OSError, match="模拟读取失败") as caught:
+        vault.append_compiled_log("- 新行", wiki_root=root)
+
+    monkeypatch.undo()
+    assert str(log) in str(caught.value)
+    assert log.read_bytes() == old
+    assert not _tmp_files(tmp_path)

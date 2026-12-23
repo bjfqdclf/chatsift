@@ -701,3 +701,390 @@ def test_compile_write_failure_rolls_back_and_keeps_metadata_then_retries(
     assert (wiki / "log.md").is_file()
     assert (wiki / "index.md").is_file()
     assert (wiki / "map.md").is_file()
+
+
+# ---------------------------------------------------------------- 原子写与失败隔离（IDEA-0025）
+
+
+def _tmp_files(root):
+    return [
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.name.endswith(".tmp")
+    ]
+
+
+def _fail_replace_for(vault_mod, failed_target):
+    from pathlib import Path
+
+    original = vault_mod.os.replace
+
+    def flaky(source, destination):
+        if Path(destination) == Path(failed_target):
+            raise OSError("模拟替换失败")
+        return original(source, destination)
+
+    return original, flaky
+
+
+def _seed_old_metadata(wiki):
+    old = {}
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md"):
+        data = f"旧 {name} 内容\n".encode("utf-8")
+        (wiki / name).write_bytes(data)
+        old[name] = data
+    return old
+
+
+def test_write_index_replace_failure_keeps_old_and_cleans_tmp(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift import vault as vault_mod
+
+    wiki = vault / "SiftWiki"
+    (wiki / "concepts").mkdir(parents=True)
+    (wiki / "concepts" / "git.md").write_text(
+        "---\ntitle: Git\ntype: concept\nupdated: 2026-11-30\n---\n\n内容。\n",
+        encoding="utf-8",
+    )
+    index = wiki / "index.md"
+    old = "旧索引\n".encode("utf-8")
+    index.write_bytes(old)
+    _, flaky = _fail_replace_for(vault_mod, index)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(OSError, match="模拟替换失败") as caught:
+        wiki_compile.write_index(today=date(2026, 11, 30))
+
+    assert str(index) in str(caught.value)
+    assert index.read_bytes() == old
+    assert not _tmp_files(vault)
+
+
+def test_save_state_replace_failure_keeps_old_and_cleans_tmp(vault, monkeypatch):
+    from chatsift import vault as vault_mod
+
+    wiki = vault / "SiftWiki"
+    wiki.mkdir(parents=True)
+    state = wiki / ".state.json"
+    old = b'{"old": true}\n'
+    state.write_bytes(old)
+    _, flaky = _fail_replace_for(vault_mod, state)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(OSError, match="模拟替换失败") as caught:
+        wiki_compile._save_state(wiki, {"2026-11-30": "sha256:x"})
+
+    assert str(state) in str(caught.value)
+    assert state.read_bytes() == old
+    assert not _tmp_files(vault)
+
+
+@pytest.mark.parametrize("failed_name", ["map.md", "overview.md", "QUESTIONS.md"])
+def test_compile_normal_metadata_batch_failure_rolls_back_all_and_retries(
+    vault, monkeypatch, failed_name
+):
+    from datetime import date
+
+    from chatsift import vault as vault_mod
+
+    target, sibling = _seed_compile_target(vault)
+    old_sibling = sibling.read_text(encoding="utf-8")
+    wiki = vault / "SiftWiki"
+    old_meta = _seed_old_metadata(wiki)
+    log = wiki / "log.md"
+    old_log = "# 编译日志\n\n- 历史行\n"
+    log.write_text(old_log, encoding="utf-8")
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output(log="本次编译专属日志")
+    )
+    original, flaky = _fail_replace_for(vault_mod, wiki / failed_name)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟替换失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    message = str(caught.value)
+    assert str(wiki / failed_name) in message
+    for name, data in old_meta.items():
+        assert (wiki / name).read_bytes() == data
+    assert state.read_bytes() == old_state
+    log_text = log.read_text(encoding="utf-8")
+    assert log_text.startswith(old_log)
+    assert "本次编译专属日志" not in log_text
+    assert not _tmp_files(vault)
+    backups = {
+        path.read_text(encoding="utf-8")
+        for path in (wiki / ".backups").rglob("*.md")
+    }
+    assert backups
+    assert old_sibling in backups
+
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert not result.skipped
+    assert len(result.pages) == 1
+    for name in old_meta:
+        assert (wiki / name).read_text(encoding="utf-8") != old_meta[
+            name
+        ].decode("utf-8")
+    assert _manual_state(vault)["2026-11-30"].startswith("sha256:")
+    assert "本次编译专属日志" in log.read_text(encoding="utf-8")
+    assert not _tmp_files(vault)
+
+
+def test_compile_normal_refresh_failure_wraps_error_and_retries(vault, monkeypatch):
+    from datetime import date
+
+    target, sibling = _seed_compile_target(vault)
+    wiki = vault / "SiftWiki"
+    old_meta = _seed_old_metadata(wiki)
+    log = wiki / "log.md"
+    old_log = "# 编译日志\n\n- 历史行\n"
+    log.write_text(old_log, encoding="utf-8")
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output(log="本次编译专属日志")
+    )
+    original_refresh = wiki_compile.wiki_link.refresh
+    failed_path = wiki / "concepts" / "git-worktree.md"
+
+    def fail_refresh(*args, **kwargs):
+        raise OSError(f"{failed_path}：模拟关系刷新失败")
+
+    monkeypatch.setattr(wiki_compile.wiki_link, "refresh", fail_refresh)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟关系刷新失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert str(failed_path) in str(caught.value)
+    for name, data in old_meta.items():
+        assert (wiki / name).read_bytes() == data
+    assert log.read_text(encoding="utf-8") == old_log
+    assert state.read_bytes() == old_state
+    assert not _tmp_files(vault)
+    backups = {
+        path.read_text(encoding="utf-8")
+        for path in (wiki / ".backups").rglob("*.md")
+    }
+    assert backups
+    assert "Git worktree" in target.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(wiki_compile.wiki_link, "refresh", original_refresh)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert len(result.pages) == 1
+    assert "sift:related:start" in target.read_text(encoding="utf-8")
+    assert "sift:related:start" in sibling.read_text(encoding="utf-8")
+    assert _manual_state(vault)["2026-11-30"].startswith("sha256:")
+    assert not _tmp_files(vault)
+
+
+def test_compile_normal_log_failure_keeps_old_log_state_and_retries(
+    vault, monkeypatch
+):
+    from datetime import date
+
+    _target, _sibling = _seed_compile_target(vault)
+    wiki = vault / "SiftWiki"
+    old_meta = _seed_old_metadata(wiki)
+    log = wiki / "log.md"
+    old_log = "# 编译日志\n\n- 历史行\n"
+    log.write_text(old_log, encoding="utf-8")
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output(log="本次编译专属日志")
+    )
+    original_append = wiki_compile.append_compiled_log
+
+    def fail_append(line, **kwargs):
+        if "本次编译专属日志" in line:
+            raise OSError(f"{wiki / 'log.md'}：模拟日志追加失败")
+        return original_append(line, **kwargs)
+
+    monkeypatch.setattr(wiki_compile, "append_compiled_log", fail_append)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟日志追加失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert str(wiki / "log.md") in str(caught.value)
+    assert log.read_text(encoding="utf-8").startswith(old_log)
+    assert "本次编译专属日志" not in log.read_text(encoding="utf-8")
+    assert state.read_bytes() == old_state
+    for name in old_meta:
+        assert (wiki / name).read_text(encoding="utf-8") != old_meta[
+            name
+        ].decode("utf-8")
+    assert not _tmp_files(vault)
+
+    monkeypatch.setattr(wiki_compile, "append_compiled_log", original_append)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert len(result.pages) == 1
+    assert "本次编译专属日志" in log.read_text(encoding="utf-8")
+    assert _manual_state(vault)["2026-11-30"].startswith("sha256:")
+    assert not _tmp_files(vault)
+
+
+def test_compile_normal_state_failure_keeps_old_state_and_retries(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift import vault as vault_mod
+
+    _seed_compile_target(vault)
+    wiki = vault / "SiftWiki"
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output(log="本次编译专属日志")
+    )
+    original, flaky = _fail_replace_for(vault_mod, state)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟替换失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert str(state) in str(caught.value)
+    assert state.read_bytes() == old_state
+    assert (wiki / "index.md").is_file()
+    assert "本次编译专属日志" in (wiki / "log.md").read_text(encoding="utf-8")
+    assert not _tmp_files(vault)
+
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert len(result.pages) == 1
+    saved = _manual_state(vault)
+    assert saved["old"] == "keep"
+    assert saved["2026-11-30"].startswith("sha256:")
+    assert not _tmp_files(vault)
+
+
+@pytest.mark.parametrize("failed_name", ["map.md", "overview.md", "QUESTIONS.md"])
+def test_compile_skipped_metadata_batch_failure_rolls_back_and_retries(
+    vault, monkeypatch, failed_name
+):
+    from datetime import date
+
+    from chatsift import vault as vault_mod
+
+    _seed_other_page(vault)
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+    wiki = vault / "SiftWiki"
+    old_meta = _seed_old_metadata(wiki)
+    old_index = old_meta["index.md"]
+    state = wiki / ".state.json"
+    old_state = state.read_bytes()
+    marker = wiki / ".backups" / "marker" / "keep.md"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("历史备份\n", encoding="utf-8")
+    original, flaky = _fail_replace_for(vault_mod, wiki / failed_name)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟替换失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert str(wiki / failed_name) in str(caught.value)
+    for name, data in old_meta.items():
+        assert (wiki / name).read_bytes() == data
+    assert state.read_bytes() == old_state
+    assert marker.read_text(encoding="utf-8") == "历史备份\n"
+    assert not _tmp_files(vault)
+
+    # 解除故障后重跑走 skipped：只刷新 map/overview/QUESTIONS，不写 index
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert result.skipped
+    assert (wiki / "index.md").read_bytes() == old_index
+    for name in ("map.md", "overview.md", "QUESTIONS.md"):
+        assert (wiki / name).read_bytes() != old_meta[name]
+    assert state.read_bytes() == old_state
+    assert marker.read_text(encoding="utf-8") == "历史备份\n"
+    assert not _tmp_files(vault)
+
+
+def test_compile_skipped_refresh_failure_wraps_and_retries(vault, monkeypatch):
+    from datetime import date
+
+    _seed_other_page(vault)
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+    wiki = vault / "SiftWiki"
+    old_meta = _seed_old_metadata(wiki)
+    state = wiki / ".state.json"
+    old_state = state.read_bytes()
+    original_refresh = wiki_compile.wiki_link.refresh
+    failed_path = wiki / "concepts" / "git-worktree.md"
+
+    def fail_refresh(*args, **kwargs):
+        raise OSError(f"{failed_path}：模拟关系刷新失败")
+
+    monkeypatch.setattr(wiki_compile.wiki_link, "refresh", fail_refresh)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟关系刷新失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert str(failed_path) in str(caught.value)
+    for name, data in old_meta.items():
+        assert (wiki / name).read_bytes() == data
+    assert state.read_bytes() == old_state
+    assert not _tmp_files(vault)
+
+    monkeypatch.setattr(wiki_compile.wiki_link, "refresh", original_refresh)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert result.skipped
+    assert (wiki / "index.md").read_bytes() == old_meta["index.md"]
+    for name in ("map.md", "overview.md", "QUESTIONS.md"):
+        assert (wiki / name).read_bytes() != old_meta[name]
+    assert not _tmp_files(vault)
+
+
+def test_compile_empty_pages_state_failure_keeps_old_and_retries(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift import vault as vault_mod
+
+    wiki = vault / "SiftWiki"
+    wiki.mkdir(parents=True)
+    state = wiki / ".state.json"
+    old_state = b'{"old": "keep"}\n'
+    state.write_bytes(old_state)
+    monkeypatch.setattr(
+        wiki_compile.api,
+        "chat",
+        lambda *a, **k: _output(pages=[], log="无新增页面"),
+    )
+    original, flaky = _fail_replace_for(vault_mod, state)
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+
+    with pytest.raises(wiki_compile.CompileError, match="模拟替换失败") as caught:
+        wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert str(state) in str(caught.value)
+    assert state.read_bytes() == old_state
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+        assert not (wiki / name).exists()
+    assert not _tmp_files(vault)
+
+    monkeypatch.setattr(vault_mod.os, "replace", original)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    assert result.pages == []
+    saved = _manual_state(vault)
+    assert saved["old"] == "keep"
+    assert saved["2026-11-30"].startswith("sha256:")
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+        assert not (wiki / name).exists()
+    assert not _tmp_files(vault)

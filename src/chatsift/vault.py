@@ -418,15 +418,27 @@ def write_compiled_pages(
 def append_compiled_log(
     line: str, *, root: Path | None = None, wiki_root: Path | None = None
 ) -> Path:
-    """往编译层的 ``log.md`` 追加一行变更记录。"""
+    """往编译层的 ``log.md`` 追加一行变更记录。
+
+    存在旧日志时原样读取全部内容后追加一行，再整文件原子替换；首次创建使用
+    ``# 编译日志\n\n`` 表头。读取或替换失败保留旧日志（原本不存在则不创建），
+    异常包含日志路径与原始原因。
+    """
     base = Path(wiki_root) if wiki_root is not None else compiled_dir(root=root)
     path = base / "log.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file():
-        path.write_text("# 编译日志\n\n", encoding="utf-8")
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(line.rstrip() + "\n")
-    return path
+    if path.is_file():
+        try:
+            with path.open("r", encoding="utf-8", newline="") as handle:
+                existing = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise OSError(f"读取编译日志失败：{path}：{exc}") from exc
+    else:
+        existing = "# 编译日志\n\n"
+    text = existing + line.rstrip() + "\n"
+    try:
+        return write_text_atomic(path, text)
+    except OSError as exc:
+        raise OSError(f"写入编译日志失败：{path}：{exc}") from exc
 
 
 def note_day(path: Path) -> date | None:

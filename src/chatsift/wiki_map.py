@@ -16,6 +16,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from chatsift.vault import write_text_atomic
 from chatsift.wiki_index import WikiIndex, wiki_root
 from chatsift.wiki_view import EDGE_LINK, EDGE_SOURCE, EDGE_TAG, build_graph
 
@@ -168,7 +169,15 @@ def write_map(
     text = render_map(WikiIndex(root))
     if dry_run:
         return target, text
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not target.is_file() or target.read_text(encoding="utf-8") != text:
-        target.write_text(text, encoding="utf-8")
+    if target.is_file():
+        try:
+            existing = target.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise OSError(f"读取图谱失败：{target}：{exc}") from exc
+        if existing == text:
+            return target, text
+    try:
+        write_text_atomic(target, text)
+    except OSError as exc:
+        raise OSError(f"写入图谱失败：{target}：{exc}") from exc
     return target, text

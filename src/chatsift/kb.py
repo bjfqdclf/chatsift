@@ -19,7 +19,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from chatsift.config import KB_DIRNAME, home_path, set_home_path, update_env
-from chatsift.vault import Move, compiled_dir, layout
+from chatsift.vault import Move, compiled_dir, layout, write_texts_atomic
 
 RAW_DIRS = ("articles", "clippings", "images", "pdfs", "notes", "personal", "sessions", "todo")
 WIKI_DIRS = ("concepts", "entities", "skills", "synthesis", "sources", "templates")
@@ -586,17 +586,18 @@ def render_overview(wiki: Path) -> str:
 
 
 def write_meta(wiki: Path, todo: Path) -> list[Path]:
-    """重写 ``overview.md`` / ``QUESTIONS.md``（只读统计，不碰页面）。"""
-    written: list[Path] = []
-    for name, text in (
-        ("overview.md", render_overview(wiki)),
-        ("QUESTIONS.md", render_questions(todo)),
-    ):
-        path = Path(wiki) / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        written.append(path)
-    return written
+    """重写 ``overview.md`` / ``QUESTIONS.md``（只读统计，不碰页面）。
+
+    先渲染两份文本，再批量原子替换；任一项失败整批回滚（恢复旧字节或删除新建
+    文件），渲染失败不触碰磁盘。
+    """
+    overview = Path(wiki) / "overview.md"
+    questions = Path(wiki) / "QUESTIONS.md"
+    overview_text = render_overview(wiki)
+    questions_text = render_questions(todo)
+    return write_texts_atomic(
+        {overview: overview_text, questions: questions_text}
+    )
 
 
 def write_generated(root: Path) -> list[Path]:
