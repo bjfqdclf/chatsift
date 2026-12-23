@@ -17,7 +17,16 @@ struct ScheduleConfigTests {
           "next_run": "2026-12-16T08:05+08:00",
           "next_target": "2026-12-15",
           "platform": "launchd",
-          "log_path": "/tmp/schedule.log"
+          "log_path": "/tmp/schedule.log",
+          "archived_records": [
+            {
+              "target": "2026-12-01",
+              "state": "missed_window",
+              "archived_at": "2026-12-22T10:00:00+08:00",
+              "archive_reason": "schedule_remove",
+              "unknown": true
+            }
+          ]
         }
         """
         let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
@@ -34,7 +43,83 @@ struct ScheduleConfigTests {
         #expect(state.nextTarget == "2026-12-15")
         #expect(state.platform == "launchd")
         #expect(state.logPath == "/tmp/schedule.log")
+        #expect(state.manualRecords.isEmpty)
         #expect(state.error == nil)
+    }
+
+    @Test func parseStatusReadsManualRecordsAndToleratesMissingOrDuplicates() throws {
+        let json = """
+        {
+          "configured": true,
+          "enabled": true,
+          "installed": true,
+          "manual_records": [
+            {
+              "id": "now-20261220-080000",
+              "target": "2026-12-20",
+              "started_at": "2026-12-20T08:00:00+08:00",
+              "finished_at": "2026-12-20T08:01:00+08:00",
+              "trigger": "now",
+              "exit_code": 0,
+              "sources": {"claude": "ok"},
+              "digest_status": "ok",
+              "compile_status": "ok",
+              "errors": [],
+              "conflicts": [],
+              "dry_run": false
+            },
+            {
+              "id": "now-20261221-080000",
+              "target": "2026-12-21",
+              "started_at": "2026-12-21T08:00:00+08:00",
+              "finished_at": "2026-12-21T08:01:00+08:00",
+              "trigger": "now",
+              "exit_code": 1,
+              "sources": {"claude": "failed"},
+              "digest_status": "failed",
+              "compile_status": "skipped",
+              "errors": ["claude: 模型不可用"],
+              "conflicts": ["compile: concepts/a.md（已修改）"],
+              "dry_run": false
+            },
+            {
+              "id": "now-20261221-080000",
+              "target": "2026-12-21",
+              "started_at": "2026-12-21T09:00:00+08:00",
+              "exit_code": 0
+            },
+            {
+              "target": "2026-12-22",
+              "started_at": "2026-12-22T08:00:00+08:00",
+              "exit_code": 0
+            }
+          ]
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        #expect(state.manualRecords.count == 3)
+        let success = state.manualRecords[0]
+        #expect(success.id == "now-20261220-080000")
+        #expect(success.target == "2026-12-20")
+        #expect(success.trigger == "now")
+        #expect(success.sources == ["claude": "ok"])
+        #expect(success.digest_status == "ok")
+        #expect(success.compile_status == "ok")
+        #expect(success.isFailed == false)
+        #expect(success.statusLabel == "成功")
+        let failed = state.manualRecords[1]
+        #expect(failed.id == "now-20261221-080000")
+        #expect(failed.resolvedExitCode == 1)
+        #expect(failed.isFailed == true)
+        #expect(failed.statusLabel == "失败（退出码 1）")
+        #expect(failed.errors == ["claude: 模型不可用"])
+        #expect(failed.conflicts == ["compile: concepts/a.md（已修改）"])
+        #expect(failed.started_at == "2026-12-21T08:00:00+08:00")
+        #expect(failed.finished_at == "2026-12-21T08:01:00+08:00")
+        let fallback = state.manualRecords[2]
+        #expect(fallback.id == "manual-3-2026-12-22")
+        #expect(fallback.target == "2026-12-22")
+        #expect(fallback.exit_code == 0)
     }
 
     @Test func parseStatusReadsExecutionRecords() throws {
@@ -66,6 +151,15 @@ struct ScheduleConfigTests {
                   "trigger": "catchup",
                   "exit_code": 1,
                   "errors": ["digest: 模型不可用"]
+                },
+                {
+                  "started_at": "2026-12-20T08:15:00+08:00",
+                  "finished_at": "2026-12-20T08:16:00+08:00",
+                  "trigger": "retry",
+                  "exit_code": 1,
+                  "sources": {"claude": "reused", "codex": "failed"},
+                  "reused_sources": ["claude"],
+                  "errors": ["codex: 超时"]
                 }
               ]
             }
@@ -84,6 +178,9 @@ struct ScheduleConfigTests {
         #expect(record.last_error == "digest: 模型不可用")
         #expect(record.delay_seconds == 31500)
         #expect(record.history?.first?.exit_code == 1)
+        #expect(record.history?.count == 2)
+        #expect(record.history?.last?.trigger == "retry")
+        #expect(record.history?.last?.exit_code == 1)
         #expect(ScheduleCLI.retryArguments(target: "2026-12-19") == ["schedule", "retry", "2026-12-19"])
     }
 
@@ -181,7 +278,7 @@ struct ScheduleConfigTests {
         }
     }
 
-    @Test func matchesDraftDetectsAllFieldChanges() {
+    @Test func matchesDraftIgnoresSavedSources() {
         var state = ScheduleState()
         state.configured = true
         state.time = "10:30"
@@ -189,15 +286,20 @@ struct ScheduleConfigTests {
         state.pipeline = true
         state.sources = [.claude, .codex]
 
-        #expect(state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
-        #expect(state.matchesDraft(time: "10：30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:31", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.today, pipeline: true, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: false, sources: [.claude, .codex]))
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude]))
+        #expect(state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true))
+        #expect(state.matchesDraft(time: "10：30", target: ScheduleCLI.yesterday, pipeline: true))
+        #expect(!state.matchesDraft(time: "10:31", target: ScheduleCLI.yesterday, pipeline: true))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.today, pipeline: true))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: false))
 
         state.configured = false
-        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true, sources: [.claude, .codex]))
+        #expect(!state.matchesDraft(time: "10:30", target: ScheduleCLI.yesterday, pipeline: true))
+    }
+
+    @Test func orderedSourcesUsesStableCaseOrder() {
+        #expect(ScheduleCLI.orderedSources([.gemini, .codex, .claude]) == [.claude, .codex, .gemini])
+        #expect(ScheduleCLI.orderedSources([.codex, .codex]) == [.codex])
+        #expect(ScheduleCLI.orderedSources([]).isEmpty)
     }
 
     @Test func readRecentLogTrimsAndHandlesMissingFiles() throws {

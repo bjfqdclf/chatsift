@@ -433,7 +433,9 @@ struct ScheduleView: View {
     // MARK: - 执行记录区（失败原因、补偿时间与一键重跑）
 
     private var historySection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.md) {
+        let records = model.scheduleState.records
+        let manual = model.scheduleState.manualRecords
+        return VStack(alignment: .leading, spacing: DS.Space.md) {
             CardHeader(
                 "执行记录",
                 symbol: "clock.badge.checkmark",
@@ -449,24 +451,103 @@ struct ScheduleView: View {
                 )
             )
 
-            if model.scheduleState.records.isEmpty {
+            if records.isEmpty && manual.isEmpty {
                 EmptyState(
                     title: "还没有执行记录",
-                    detail: "到点自动触发、睡醒后漏跑补跑或失败重试后，结果会记录在这里。"
+                    detail: "到点自动触发、漏跑补跑、失败重试或点击右上角「立即运行」后，结果会记录在这里。"
                 )
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(model.scheduleState.records.enumerated()), id: \.element.id) { index, record in
-                        if index > 0 {
-                            Divider().opacity(0.35)
+                VStack(alignment: .leading, spacing: DS.Space.md) {
+                    if !records.isEmpty {
+                        historyGroupHeader("自动执行", count: records.count)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
+                                if index > 0 {
+                                    Divider().opacity(0.35)
+                                }
+                                historyRow(record)
+                                    .padding(.vertical, DS.Space.sm)
+                            }
                         }
-                        historyRow(record)
-                            .padding(.vertical, DS.Space.sm)
+                    }
+                    if !manual.isEmpty {
+                        historyGroupHeader("立即运行", count: manual.count)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(manual.enumerated()), id: \.element.id) { index, record in
+                                if index > 0 {
+                                    Divider().opacity(0.35)
+                                }
+                                manualHistoryRow(record)
+                                    .padding(.vertical, DS.Space.sm)
+                            }
+                        }
                     }
                 }
             }
         }
         .cardSurface()
+    }
+
+    private func historyGroupHeader(_ title: String, count: Int) -> some View {
+        HStack(spacing: DS.Space.xs) {
+            Text(title)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            Text("\(count) 条")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+        }
+    }
+
+    private func manualHistoryRow(_ record: ScheduleManualRecord) -> some View {
+        let failed = record.isFailed
+        let color = failed ? DS.StatusColor.fail : DS.StatusColor.ok
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.sm) {
+                StatusDot(color: color, size: 6.5)
+                Text(record.target.isEmpty ? "—" : record.target)
+                    .font(DS.Typo.rowTitle)
+                    .monospacedDigit()
+                Text(record.statusLabel)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.12), in: Capsule())
+                Spacer(minLength: DS.Space.sm)
+            }
+
+            HStack(spacing: DS.Space.md) {
+                Text("开始 \(formatRecordTime(record.started_at, seconds: true))")
+                Text("结束 \(formatRecordTime(record.finished_at, seconds: true))")
+                if let sources = record.sources, !sources.isEmpty {
+                    Text(sources.keys.sorted().map { "\($0) \(sources[$0] ?? "")" }.joined(separator: " · "))
+                }
+                Spacer(minLength: 0)
+            }
+            .font(DS.Typo.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+            if failed {
+                if let first = (record.errors ?? []).first(where: { !$0.isEmpty }) {
+                    Text("失败原因：\(first)")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(color)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let conflicts = record.conflicts?.filter({ !$0.isEmpty }), !conflicts.isEmpty {
+                    Text("冲突：\(conflicts.prefix(3).joined(separator: "；"))")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(color)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func historyRow(_ record: ScheduleRecord) -> some View {
@@ -916,41 +997,128 @@ struct ScheduleCard: View {
     // MARK: - 总结来源
 
     private var sourcesSection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
+        let state = model.scheduleState
+        let configured = state.configured
+        let saved = model.scheduleSavedSources
+        let defaults = model.orderedDefaults
+        let usesSaved = configured && !saved.isEmpty
+        let drifted = model.scheduleSourcesDrifted
+        let syncDisabled = model.isRunning || model.binaryURL == nil
+            || model.isCheckingSchedulePreflight || defaults.isEmpty
+
+        return VStack(alignment: .leading, spacing: DS.Space.sm) {
             HStack(spacing: DS.Space.sm) {
                 Text("总结来源")
                     .font(DS.Typo.rowTitle)
-                Text("沿用「常用设置」的默认来源，空来源自动跳过")
+                Text(usesSaved
+                     ? "定时任务实际保存的来源，空来源自动跳过"
+                     : "首次保存将使用「常用设置」的默认来源，空来源自动跳过")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                Button("调整来源") { model.section = .settings }
+                Button("调整默认来源") { model.section = .settings }
                     .buttonStyle(.pressable)
                     .help("前往「设置 → 常用设置」修改默认来源")
             }
 
-            HStack(spacing: DS.Space.xs) {
-                ForEach(model.orderedDefaults) { source in
-                    Text(source.title)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background {
-                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                                .fill(Color.primary.opacity(0.055))
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.07))
-                        }
+            if usesSaved {
+                HStack(alignment: .firstTextBaseline, spacing: DS.Space.sm) {
+                    Text("定时任务来源")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 100, alignment: .leading)
+                    sourceChips(saved)
                 }
-            }
-
-            if model.scheduleSourcesDrifted {
-                Label("默认来源已变更，保存后同步到定时任务。", systemImage: "exclamationmark.circle")
+                HStack(alignment: .firstTextBaseline, spacing: DS.Space.sm) {
+                    Text("常用设置默认来源")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 100, alignment: .leading)
+                    if defaults.isEmpty {
+                        Text("未选择（可在「设置 → 常用设置」选择）")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(DS.StatusColor.warn)
+                    } else {
+                        Text(defaults.map(\.title).joined(separator: "、"))
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if configured {
+                VStack(alignment: .leading, spacing: DS.Space.sm) {
+                    Label("已保存的定时任务来源为空（配置异常），保存时将回退为「常用设置」的默认来源。",
+                          systemImage: "exclamationmark.triangle")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(DS.StatusColor.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if defaults.isEmpty {
+                        Text("常用设置尚未选择默认来源，请先在「设置 → 常用设置」选择至少一个来源。")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(DS.StatusColor.warn)
+                    } else {
+                        sourceChips(defaults)
+                    }
+                }
+            } else if defaults.isEmpty {
+                Text("常用设置尚未选择默认来源，请先在「设置 → 常用设置」选择至少一个来源。")
                     .font(DS.Typo.caption)
                     .foregroundStyle(DS.StatusColor.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                sourceChips(defaults)
+            }
+
+            if drifted {
+                HStack(alignment: .center, spacing: DS.Space.sm) {
+                    Label("独立来源（与常用设置默认来源不同）", systemImage: "arrow.triangle.branch")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(DS.StatusColor.warn)
+                    Spacer(minLength: DS.Space.sm)
+                    Button("同步为默认来源") {
+                        model.syncScheduleSourcesToDefaults()
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(syncDisabled)
+                    .help(defaults.isEmpty
+                          ? "先在「设置 → 常用设置」选择默认来源"
+                          : "确认后把定时任务来源更新为当前默认来源并立即保存")
+                }
+            }
+        }
+        .alert(
+            model.scheduleSyncConfirmation?.alertTitle ?? "同步为默认来源？",
+            isPresented: Binding(
+                get: { model.scheduleSyncConfirmation != nil },
+                set: { presented in
+                    if !presented { model.cancelScheduleSourcesSyncToDefaults() }
+                }
+            )
+        ) {
+            Button("取消", role: .cancel) { model.cancelScheduleSourcesSyncToDefaults() }
+            Button(model.scheduleSyncConfirmation?.confirmLabel ?? "同步并保存") {
+                model.confirmScheduleSourcesSyncToDefaults()
+            }
+        } message: {
+            Text(model.scheduleSyncConfirmation?.message ?? "")
+        }
+    }
+
+    private func sourceChips(_ sources: [AgentSource]) -> some View {
+        HStack(spacing: DS.Space.xs) {
+            ForEach(sources) { source in
+                Text(source.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background {
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .fill(Color.primary.opacity(0.055))
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.07))
+                    }
             }
         }
     }

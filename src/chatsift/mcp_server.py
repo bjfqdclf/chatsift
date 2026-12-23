@@ -21,10 +21,11 @@ from pathlib import Path
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
+from chatsift import package_version
 from chatsift.wiki_index import Page, SearchHit, WikiIndex, wiki_root
 
 SERVER_NAME = "chatsift-wiki"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = package_version()
 
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8765

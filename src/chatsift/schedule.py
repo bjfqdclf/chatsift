@@ -43,7 +43,7 @@ from chatsift.config import (
     schedule_log_path,
     schedule_state_path,
 )
-from chatsift.vault import day_dir
+from chatsift.vault import day_dir, note_path
 
 TZ_NAME = "Asia/Shanghai"
 TZ = ZoneInfo(TZ_NAME)
@@ -75,6 +75,8 @@ RECORD_RETENTION_DAYS = 30
 HEARTBEAT_MINUTES = 15
 HEARTBEAT_SECONDS = HEARTBEAT_MINUTES * 60
 ATTEMPT_HISTORY_MAX = 5
+MANUAL_RECORDS_MAX = 50
+ARCHIVED_TARGETS_MAX = 500
 STATE_VERSION = 1
 LAST_RUN_VERSION = 1
 LAST_RUN_ERRORS_MAX = 20
@@ -384,8 +386,10 @@ def _empty_state() -> dict:
         "fingerprint": "",
         "anchor": "",
         "targets": {},
+        "archived_targets": [],
         "last_success": None,
         "last_catchup": None,
+        "manual_records": [],
     }
 
 
@@ -412,8 +416,24 @@ def _parse_iso(raw) -> datetime | None:
     return parsed.astimezone(TZ)
 
 
+def _normalize_reused_sources(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str)]
+
+
 def _normalize_record(raw: dict) -> dict:
-    history = [item for item in raw.get("history", []) if isinstance(item, dict)]
+    history: list[dict] = []
+    raw_history = raw.get("history")
+    if isinstance(raw_history, list):
+        for item in raw_history:
+            if not isinstance(item, dict):
+                continue
+            attempt = dict(item)
+            attempt["reused_sources"] = _normalize_reused_sources(
+                item.get("reused_sources")
+            )
+            history.append(attempt)
     slot_at = raw.get("slot_at") if isinstance(raw.get("slot_at"), str) else None
     state = raw.get("state") if isinstance(raw.get("state"), str) else "failed"
     if state not in (
@@ -438,17 +458,156 @@ def _normalize_record(raw: dict) -> dict:
     }
 
 
-def load_state(path: Path | None = None) -> dict:
-    """读取执行记录；文件不存在或损坏时返回空状态（不让调度器因此卡死）。"""
-    target = _state_path(path)
-    if not target.is_file():
-        return _empty_state()
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return _empty_state()
-    if not isinstance(data, dict):
-        return _empty_state()
+def _normalize_manual_record(raw) -> dict | None:
+    """把一条立即运行记录归一化为固定结构；无法识别的条目返回 ``None``。"""
+    if not isinstance(raw, dict):
+        return None
+    known = {
+        "id",
+        "target",
+        "started_at",
+        "finished_at",
+        "trigger",
+        "exit_code",
+        "sources",
+        "digest_status",
+        "compile_status",
+        "errors",
+        "conflicts",
+        "dry_run",
+    }
+    if not any(key in raw for key in known):
+        return None
+
+    def text_value(key: str) -> str:
+        value = raw.get(key)
+        return value if isinstance(value, str) else ""
+
+    target = text_value("target")
+    started_at = text_value("started_at")
+    finished_at = text_value("finished_at")
+    exit_code = raw.get("exit_code")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        exit_code = 1
+    sources: dict[str, str] = {}
+    raw_sources = raw.get("sources")
+    if isinstance(raw_sources, dict):
+        for key, value in raw_sources.items():
+            if isinstance(key, str) and isinstance(value, str):
+                sources[key] = value
+    raw_errors = raw.get("errors")
+    errors = (
+        _limit_last_run_errors(item for item in raw_errors if isinstance(item, str))
+        if isinstance(raw_errors, list)
+        else []
+    )
+    raw_conflicts = raw.get("conflicts")
+    conflicts = (
+        _limit_last_run_conflicts(
+            item for item in raw_conflicts if isinstance(item, str)
+        )
+        if isinstance(raw_conflicts, list)
+        else []
+    )
+    record_id = text_value("id") or f"legacy-{target or 'unknown'}-{started_at or finished_at or '0'}"
+    return {
+        "id": record_id,
+        "target": target,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "trigger": text_value("trigger") or TRIGGER_NOW,
+        "exit_code": exit_code,
+        "sources": sources,
+        "digest_status": text_value("digest_status"),
+        "compile_status": text_value("compile_status"),
+        "errors": errors,
+        "conflicts": conflicts,
+        "dry_run": raw.get("dry_run") is True,
+    }
+
+
+def _prune_manual_records(
+    records: Iterable[object], *, now: datetime | None = None
+) -> list[dict]:
+    """归一化、去重、按 30 天保留窗口与条数上限裁剪立即运行记录。"""
+    moment = _shanghai(now)
+    cutoff = moment.date() - timedelta(days=RECORD_RETENTION_DAYS)
+    kept: list[dict] = []
+    seen: dict[str, int] = {}
+    for raw in records or []:
+        record = _normalize_manual_record(raw)
+        if record is None:
+            continue
+        started = _parse_iso(record.get("started_at")) or _parse_iso(
+            record.get("finished_at")
+        )
+        if started is not None and started.date() < cutoff:
+            continue
+        key = record["id"]
+        if key in seen:
+            kept[seen[key]] = record
+        else:
+            seen[key] = len(kept)
+            kept.append(record)
+    kept.sort(
+        key=lambda item: (
+            item.get("started_at") or "",
+            item.get("finished_at") or "",
+            item.get("id") or "",
+        )
+    )
+    if len(kept) > MANUAL_RECORDS_MAX:
+        kept = kept[-MANUAL_RECORDS_MAX:]
+    return kept
+
+
+def _normalize_archived_record(raw) -> dict | None:
+    """归一化一条归档记录；损坏到无法识别目标日期的条目返回 ``None``。"""
+    if not isinstance(raw, dict):
+        return None
+    raw_archived_at = raw.get("archived_at")
+    archived_at = raw_archived_at if isinstance(raw_archived_at, str) else ""
+    raw_reason = raw.get("archive_reason")
+    reason = raw_reason if isinstance(raw_reason, str) else ""
+    if not archived_at and not any(
+        key in raw for key in ("target", "slot_at", "state", "history")
+    ):
+        return None
+    record = _normalize_record(raw)
+    if not record["target"] and not archived_at:
+        return None
+    record["archived_at"] = archived_at
+    record["archive_reason"] = reason
+    return record
+
+
+def _prune_archived_targets(
+    records: Iterable[object], *, now: datetime | None = None
+) -> list[dict]:
+    """归一化归档记录并按 30 天保留窗口与条数上限裁剪最旧记录。"""
+    moment = _shanghai(now)
+    cutoff = moment.date() - timedelta(days=RECORD_RETENTION_DAYS)
+    kept: list[dict] = []
+    for raw in records or []:
+        record = _normalize_archived_record(raw)
+        if record is None:
+            continue
+        archived_at = _parse_iso(record.get("archived_at"))
+        if archived_at is not None and archived_at.date() < cutoff:
+            continue
+        kept.append(record)
+    kept.sort(
+        key=lambda item: (
+            str(item.get("archived_at") or ""),
+            str(item.get("target") or ""),
+        )
+    )
+    if len(kept) > ARCHIVED_TARGETS_MAX:
+        kept = kept[-ARCHIVED_TARGETS_MAX:]
+    return kept
+
+
+def _state_from_data(data: dict) -> dict:
     state = _empty_state()
     state["version"] = _as_int(data.get("version"), STATE_VERSION)
     if isinstance(data.get("fingerprint"), str):
@@ -467,13 +626,72 @@ def load_state(path: Path | None = None) -> dict:
             if not record["target"]:
                 record["target"] = str(key)
             state["targets"][str(key)] = record
+    raw_archived = data.get("archived_targets")
+    if isinstance(raw_archived, list):
+        for raw in raw_archived:
+            record = _normalize_archived_record(raw)
+            if record is None:
+                continue
+            state["archived_targets"].append(record)
+    raw_manual = data.get("manual_records")
+    if isinstance(raw_manual, list):
+        seen_manual: set[str] = set()
+        for raw in raw_manual:
+            record = _normalize_manual_record(raw)
+            if record is None or record["id"] in seen_manual:
+                continue
+            seen_manual.add(record["id"])
+            state["manual_records"].append(record)
     return state
 
 
-def save_state(state: dict, path: Path | None = None) -> Path:
+def load_state(path: Path | None = None) -> dict:
+    """读取执行记录；文件不存在或损坏时返回空状态（不让调度器因此卡死）。"""
+    target = _state_path(path)
+    if not target.is_file():
+        return _empty_state()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return _empty_state()
+    if not isinstance(data, dict):
+        return _empty_state()
+    return _state_from_data(data)
+
+
+def _load_state_strict(path: Path) -> dict:
+    """读取执行记录；文件损坏时抛 ``ScheduleError``，用于重置前避免覆盖数据。"""
+    if not path.is_file():
+        return _empty_state()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ScheduleError(
+            f"执行记录文件损坏或不可读，未重置规划状态：{path}（{exc}）"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ScheduleError(f"执行记录文件格式异常，未重置规划状态：{path}")
+    return _state_from_data(data)
+
+
+def save_state(
+    state: dict,
+    path: Path | None = None,
+    *,
+    now: datetime | None = None,
+    prune_manual: bool = True,
+) -> Path:
     """原子写入执行记录（临时文件 + ``os.replace``，权限 0600）。"""
     target = _state_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if prune_manual and "manual_records" in state:
+        state["manual_records"] = _prune_manual_records(
+            state.get("manual_records") or [], now=now
+        )
+    if "archived_targets" in state:
+        state["archived_targets"] = _prune_archived_targets(
+            state.get("archived_targets") or [], now=now
+        )
     payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     fd, staging = tempfile.mkstemp(
         dir=target.parent, prefix=".schedule-state.", suffix=".tmp"
@@ -1221,6 +1439,8 @@ def status_payload(now: datetime | None = None) -> dict:
         "last_run": load_last_run(),
         "timezone": TZ_NAME,
         "records": history_records(now=now),
+        "manual_records": manual_records(now=now),
+        "archived_records": archived_records(now=now),
         "preflight": [],
     }
     try:
@@ -1270,11 +1490,55 @@ def status_payload(now: datetime | None = None) -> dict:
     return payload
 
 
-def plan_commands(schedule: Schedule, day: date) -> list[list[str]]:
+def _last_attempt(record: dict | None) -> dict | None:
+    if not isinstance(record, dict):
+        return None
+    history = record.get("history")
+    if not isinstance(history, list) or not history:
+        return None
+    last = history[-1]
+    return last if isinstance(last, dict) else None
+
+
+def reusable_sources(
+    schedule: Schedule, target: date, previous_attempt: dict | None
+) -> set[str]:
+    """上次已成功且每日笔记仍存在、可读、非空的来源可复用。"""
+    if not isinstance(previous_attempt, dict):
+        return set()
+    raw_sources = previous_attempt.get("sources")
+    if not isinstance(raw_sources, dict):
+        return set()
+    reusable: set[str] = set()
+    for source in schedule.sources:
+        if raw_sources.get(source) not in ("ok", "reused"):
+            continue
+        try:
+            path = note_path(target, source)
+            with path.open("rb") as handle:
+                non_empty = bool(handle.read(1))
+        except (OSError, SystemExit):
+            continue
+        except Exception:  # noqa: BLE001 - 路径 / 元数据异常按不可复用处理
+            continue
+        if non_empty:
+            reusable.add(source)
+    return reusable
+
+
+def plan_commands(
+    schedule: Schedule,
+    day: date,
+    *,
+    skip_sources: Iterable[str] | None = None,
+) -> list[list[str]]:
     """这次定时任务会依次执行的等价 sift 命令（展示 / dry-run 用）。"""
     iso = day.isoformat()
+    skipped = set(skip_sources or ())
     commands: list[list[str]] = []
     for source in schedule.sources:
+        if source in skipped:
+            continue
         cmd = ["sift", "summarize", "--source", source, "--date", iso]
         if schedule.model:
             cmd += ["--model", schedule.model]
@@ -1299,6 +1563,7 @@ class RunResult:
     compile_status: str = "skipped"
     errors: list[str] = field(default_factory=list)
     planned: list[list[str]] = field(default_factory=list)
+    reused_sources: list[str] = field(default_factory=list)
     exit_code: int = 0
     dry_run: bool = False
     trigger: str = ""
@@ -1484,6 +1749,7 @@ def _begin_attempt(
         "trigger": trigger,
         "exit_code": None,
         "sources": {},
+        "reused_sources": [],
         "digest_status": "",
         "compile_status": "",
         "errors": [],
@@ -1507,6 +1773,7 @@ def _finish_attempt(
     attempt["finished_at"] = _iso(finished_at)
     attempt["exit_code"] = result.exit_code
     attempt["sources"] = dict(result.sources)
+    attempt["reused_sources"] = list(result.reused_sources)
     attempt["digest_status"] = result.digest_status
     attempt["compile_status"] = result.compile_status
     attempt["errors"] = list(result.errors)
@@ -1529,6 +1796,7 @@ def _safe_run(
     slot_at: datetime | None,
     dry_run: bool,
     emit: Callable[[str], None],
+    reuse_sources: Iterable[str] | None = None,
 ) -> RunResult:
     try:
         return run_scheduled(
@@ -1539,6 +1807,7 @@ def _safe_run(
             emit=emit,
             trigger=trigger,
             slot_at=slot_at,
+            reuse_sources=reuse_sources,
         )
     except Exception as exc:  # noqa: BLE001 - 记录失败原因后继续执行后面的日期
         detail = f"{type(exc).__name__}: {_error_text(exc)}"
@@ -1582,6 +1851,12 @@ def run_tick(
         due = plan_due(schedule, state, clock(), legacy_bootstrap=legacy)
         results: list[RunResult] = []
         for item in due:
+            previous = (
+                _last_attempt(state.get("targets", {}).get(item.day.isoformat()))
+                if item.trigger == TRIGGER_RETRY
+                else None
+            )
+            reuse_sources = reusable_sources(schedule, item.day, previous)
             result = _safe_run(
                 schedule,
                 day=item.day,
@@ -1590,6 +1865,7 @@ def run_tick(
                 slot_at=item.slot_at,
                 dry_run=True,
                 emit=out,
+                reuse_sources=reuse_sources,
             )
             results.append(result)
         return TickResult(due=due, results=results, exit_code=0, dry_run=True)
@@ -1606,6 +1882,12 @@ def run_tick(
         results = []
         for item in due:
             started_at = clock()
+            previous = (
+                _last_attempt(state.get("targets", {}).get(item.day.isoformat()))
+                if item.trigger == TRIGGER_RETRY
+                else None
+            )
+            reuse_sources = reusable_sources(schedule, item.day, previous)
             attempt = _begin_attempt(
                 state,
                 slot_at=item.slot_at,
@@ -1622,6 +1904,7 @@ def run_tick(
                 slot_at=item.slot_at,
                 dry_run=False,
                 emit=out,
+                reuse_sources=reuse_sources,
             )
             finished_at = clock()
             _finish_attempt(
@@ -1660,11 +1943,15 @@ def retry_target(
     emit: Callable[[str], None] | None = None,
     state_path: Path | None = None,
     config_path: Path | None = None,
+    fresh: bool = False,
 ) -> RunResult:
     """强制重跑指定目标日期：绕过补跑窗口与自动重试上限，记一次手动尝试。"""
     out = emit or print
     fixed = _shanghai(now) if now is not None else None
+    key = day.isoformat()
     if dry_run:
+        existing = load_state(state_path).get("targets", {}).get(key)
+        previous = None if fresh else _last_attempt(existing)
         return _safe_run(
             schedule,
             day=day,
@@ -1673,6 +1960,7 @@ def retry_target(
             slot_at=None,
             dry_run=True,
             emit=out,
+            reuse_sources=reusable_sources(schedule, day, previous),
         )
     with schedule_lock(state_path=state_path, blocking=False) as acquired:
         if not acquired:
@@ -1681,8 +1969,9 @@ def retry_target(
         state, _ = _prepare_state(
             schedule, now=started_at, config_path=config_path, state_path=state_path
         )
-        key = day.isoformat()
         existing = state.setdefault("targets", {}).get(key)
+        previous = None if fresh else _last_attempt(existing)
+        reuse_sources = reusable_sources(schedule, day, previous)
         slot_at = _parse_iso(existing.get("slot_at")) if existing else None
         attempt = _begin_attempt(
             state,
@@ -1700,6 +1989,7 @@ def retry_target(
             slot_at=slot_at,
             dry_run=False,
             emit=out,
+            reuse_sources=reuse_sources,
         )
         finished_at = fixed if fixed is not None else _shanghai()
         _finish_attempt(
@@ -1742,9 +2032,119 @@ def _display_state(record: dict, now: datetime) -> str:
     return "failed_window_expired"
 
 
+def archive_and_reset_planning_state(
+    *,
+    now: datetime | None = None,
+    state_path: Path | None = None,
+    reason: str = "schedule_remove",
+) -> dict:
+    """归档当前活跃 targets 并重置补跑规划字段，保留 manual_records。
+
+    state 文件不存在或没有可重置的规划数据时不创建 / 不写入文件；state 损坏或
+    写入失败抛 ``ScheduleError``，不静默丢弃活跃 targets。
+    """
+    moment = _shanghai(now)
+    path = _state_path(state_path)
+    state = _load_state_strict(path)
+    has_targets = bool(state.get("targets"))
+    has_planning = bool(
+        has_targets
+        or state.get("anchor")
+        or state.get("fingerprint")
+        or state.get("last_success")
+        or state.get("last_catchup")
+    )
+    if not has_planning:
+        return {
+            "changed": False,
+            "archived_count": 0,
+            "archived_total": len(state.get("archived_targets") or []),
+            "state_path": str(path),
+        }
+
+    archived = list(state.get("archived_targets") or [])
+    archived_at = _iso(moment)
+    archived_count = 0
+    for key, raw in (state.get("targets") or {}).items():
+        if not isinstance(raw, dict):
+            continue
+        record = _normalize_record(raw)
+        if not record["target"]:
+            record["target"] = str(key)
+        record["archived_at"] = archived_at
+        record["archive_reason"] = str(reason)
+        archived.append(record)
+        archived_count += 1
+    state["archived_targets"] = _prune_archived_targets(archived, now=moment)
+    state["targets"] = {}
+    state["last_success"] = None
+    state["last_catchup"] = None
+    state["anchor"] = ""
+    state["fingerprint"] = ""
+    state["version"] = STATE_VERSION
+    try:
+        save_state(state, path, now=moment, prune_manual=False)
+    except Exception as exc:  # noqa: BLE001 - 包装成 ScheduleError 供调用方明确报错
+        raise ScheduleError(f"重置规划状态失败：{path}（{exc}）") from exc
+    return {
+        "changed": True,
+        "archived_count": archived_count,
+        "archived_total": len(state["archived_targets"]),
+        "state_path": str(path),
+    }
+
+
+def archive_and_reset_state(
+    *,
+    now: datetime | None = None,
+    state_path: Path | None = None,
+    reason: str = "schedule_remove",
+) -> dict:
+    """``archive_and_reset_planning_state`` 的别名。"""
+    return archive_and_reset_planning_state(
+        now=now, state_path=state_path, reason=reason
+    )
+
+
+reset_planning_state = archive_and_reset_planning_state
+
+
+def archived_records(
+    now: datetime | None = None,
+    *,
+    state_path: Path | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """按目标日期倒序返回移除前归档的只读执行记录。"""
+    del now  # 保留与 history_records 一致的调用接口
+    state = load_state(state_path)
+    records: list[dict] = []
+    for raw in state.get("archived_targets") or []:
+        record = _normalize_archived_record(raw)
+        if record is None:
+            continue
+        records.append(record)
+    records.sort(
+        key=lambda item: (
+            str(item.get("target") or ""),
+            str(item.get("archived_at") or ""),
+        ),
+        reverse=True,
+    )
+    if limit is not None and limit >= 0:
+        records = records[:limit]
+    return records
+
+
 def _record_view(target: str, record: dict, now: datetime) -> dict:
     display = _display_state(record, now)
-    history = [dict(item) for item in record.get("history") or []]
+    history: list[dict] = []
+    for item in record.get("history") or []:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        entry["reused_sources"] = _normalize_reused_sources(item.get("reused_sources"))
+        history.append(entry)
     latest = history[-1] if history else {}
     slot_at = record.get("slot_at")
     slot_dt = _parse_iso(slot_at)
@@ -1792,6 +2192,33 @@ def history_records(
     return views
 
 
+def manual_records(
+    now: datetime | None = None,
+    *,
+    state_path: Path | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """按开始时间倒序返回立即运行记录（与自动执行的 targets 记录隔离）。"""
+    del now  # 保留与 history_records 一致的调用接口，便于后续按时间过滤
+    state = load_state(state_path)
+    records = [
+        dict(item)
+        for item in state.get("manual_records", [])
+        if isinstance(item, dict)
+    ]
+    records.sort(
+        key=lambda item: (
+            str(item.get("started_at") or ""),
+            str(item.get("finished_at") or ""),
+            str(item.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    if limit is not None and limit >= 0:
+        records = records[:limit]
+    return records
+
+
 def history_payload(
     now: datetime | None = None,
     *,
@@ -1800,9 +2227,17 @@ def history_payload(
 ) -> dict:
     path = _state_path(state_path)
     records = history_records(now=now, state_path=state_path)
+    all_manual = manual_records(now=now, state_path=state_path)
+    manual = all_manual if limit is None or limit < 0 else all_manual[:limit]
+    all_archived = archived_records(now=now, state_path=state_path)
+    archived = all_archived if limit is None or limit < 0 else all_archived[:limit]
     return {
         "records": records if limit is None or limit < 0 else records[:limit],
+        "manual_records": manual,
+        "archived_records": archived,
         "total": len(records),
+        "manual_total": len(all_manual),
+        "archived_total": len(all_archived),
         "state_path": str(path),
         "window_days": CATCH_UP_WINDOW_DAYS,
         "auto_attempts_max": AUTO_ATTEMPTS_MAX,
@@ -1819,16 +2254,19 @@ def run_scheduled(
     emit: Callable[[str], None] | None = None,
     trigger: str = "",
     slot_at: datetime | None = None,
+    reuse_sources: Iterable[str] | None = None,
 ) -> RunResult:
     """按配置执行一次：逐个来源总结，再（可选）汇总、编译。
 
     ``day`` 显式给定时忽略 ``now`` / ``target`` 规则（调试或手动补跑用）。
+    ``reuse_sources`` 中的来源直接复用已有每日笔记，不再调用 agent。
     单个来源为空或失败不会中断其他来源；汇总或编译失败则以非零退出码结束。
     每次非 dry-run 结束（含未预期异常）都会尽力写一份最近执行摘要。
     """
     out = emit or print
     effective_trigger = trigger or TRIGGER_NOW
     started_at = _shanghai(now)
+    reuse_set = set(reuse_sources or ())
     result = RunResult(
         day=day if day is not None else started_at.date(),
         target=schedule.target,
@@ -1838,7 +2276,9 @@ def run_scheduled(
     try:
         target = day if day is not None else resolve_target(schedule.target, started_at)
         result.day = target
-        result.planned = plan_commands(schedule, target)
+        result.planned = plan_commands(schedule, target, skip_sources=reuse_set)
+        if dry_run:
+            result.reused_sources = [s for s in schedule.sources if s in reuse_set]
         return _run_scheduled_impl(
             schedule,
             result=result,
@@ -1847,6 +2287,7 @@ def run_scheduled(
             emit=out,
             trigger=effective_trigger,
             slot_at=slot_at,
+            reuse_sources=reuse_set,
         )
     except Exception as exc:  # noqa: BLE001 - 失败也要留摘要后原样抛出
         detail = f"{type(exc).__name__}: {_error_text(exc)}"
@@ -1863,6 +2304,160 @@ def run_scheduled(
             )
 
 
+def build_manual_record(
+    result: RunResult,
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+    record_id: str,
+) -> dict:
+    """把一次立即运行结果组装成独立的 manual_records 记录。"""
+    return {
+        "id": record_id,
+        "target": result.day.isoformat(),
+        "started_at": _iso(started_at),
+        "finished_at": _iso(finished_at),
+        "trigger": result.trigger or TRIGGER_NOW,
+        "exit_code": int(result.exit_code),
+        "sources": {str(key): str(value) for key, value in result.sources.items()},
+        "digest_status": str(result.digest_status),
+        "compile_status": str(result.compile_status),
+        "errors": _limit_last_run_errors(result.errors),
+        "conflicts": _limit_last_run_conflicts(result.conflicts),
+        "dry_run": False,
+    }
+
+
+def _state_file_recordable(path: Path) -> tuple[bool, str]:
+    """写立即运行记录前确认已有状态文件可读且是对象，避免覆盖损坏文件里的 targets。"""
+    if not path.exists():
+        return True, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, f"执行记录文件损坏或不可读，已跳过写入立即运行记录：{path}（{exc}）"
+    if not isinstance(data, dict):
+        return False, f"执行记录文件格式异常，已跳过写入立即运行记录：{path}"
+    return True, ""
+
+
+def _record_manual_run(
+    result: RunResult,
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+    state_path: Path | None = None,
+    emit: Callable[[str], None],
+) -> None:
+    """追加一条立即运行记录；失败只提示，不改变本次执行结果或异常传播。"""
+    try:
+        path = _state_path(state_path)
+        ok, reason = _state_file_recordable(path)
+        if not ok:
+            emit(reason)
+            return
+        state = load_state(state_path)
+        existing = list(state.get("manual_records") or [])
+        used_ids = {
+            str(item.get("id"))
+            for item in existing
+            if isinstance(item, dict) and item.get("id")
+        }
+        base_id = f"now-{started_at:%Y%m%d-%H%M%S}"
+        record_id = base_id
+        sequence = 2
+        while record_id in used_ids:
+            record_id = f"{base_id}-{sequence}"
+            sequence += 1
+        existing.append(
+            build_manual_record(
+                result,
+                started_at=started_at,
+                finished_at=finished_at,
+                record_id=record_id,
+            )
+        )
+        state["manual_records"] = _prune_manual_records(existing, now=finished_at)
+        save_state(state, state_path, now=finished_at)
+    except Exception as exc:  # noqa: BLE001 - 记录失败不影响本次立即运行结果
+        try:
+            emit(f"立即运行记录写入失败：{exc}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def run_now(
+    schedule: Schedule,
+    *,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    emit: Callable[[str], None] | None = None,
+    state_path: Path | None = None,
+) -> RunResult:
+    """立即执行一次：与自动调度共用非阻塞执行锁，并写入独立的立即运行记录。
+
+    dry-run 不取锁、不写状态；锁被占用时抛出 ``ScheduleError``；执行失败或抛异常
+    仍尽力写入一条 exit_code=1 的记录后再按原样返回 / 抛出。
+    """
+    out = emit or print
+    fixed = _shanghai(now) if now is not None else None
+    if dry_run:
+        return run_scheduled(
+            schedule,
+            now=fixed,
+            dry_run=True,
+            emit=out,
+            trigger=TRIGGER_NOW,
+        )
+    try:
+        lock_ctx = schedule_lock(state_path=state_path, blocking=False)
+        acquired = lock_ctx.__enter__()
+    except OSError as exc:
+        raise ScheduleError(f"无法获取执行锁：{exc}") from exc
+    if not acquired:
+        lock_ctx.__exit__(None, None, None)
+        raise ScheduleError("已有定时任务正在运行，请稍后再试")
+    try:
+        started_at = fixed if fixed is not None else _shanghai()
+        result: RunResult | None = None
+        try:
+            result = run_scheduled(
+                schedule,
+                now=started_at,
+                dry_run=False,
+                emit=out,
+                trigger=TRIGGER_NOW,
+            )
+            return result
+        except BaseException as exc:
+            detail = f"{type(exc).__name__}: {_error_text(exc)}"
+            try:
+                day = resolve_target(schedule.target, started_at)
+            except Exception:  # noqa: BLE001 - 仅用于记录，无法解析时退回开始日期
+                day = started_at.date()
+            result = RunResult(
+                day=day,
+                target=schedule.target,
+                errors=[detail],
+                exit_code=1,
+                dry_run=False,
+                trigger=TRIGGER_NOW,
+            )
+            raise
+        finally:
+            finished_at = fixed if fixed is not None else _shanghai()
+            if result is not None:
+                _record_manual_run(
+                    result,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    state_path=state_path,
+                    emit=out,
+                )
+    finally:
+        lock_ctx.__exit__(None, None, None)
+
+
 def _run_scheduled_impl(
     schedule: Schedule,
     *,
@@ -1872,11 +2467,13 @@ def _run_scheduled_impl(
     emit: Callable[[str], None] | None = None,
     trigger: str = "",
     slot_at: datetime | None = None,
+    reuse_sources: Iterable[str] | None = None,
 ) -> RunResult:
     """执行主体：日志与各分支返回；异常交给 ``run_scheduled`` 记录摘要后重抛。"""
     out = emit or print
     target = result.day
     moment = _shanghai(now)
+    reuse_set = set(reuse_sources or ())
     if trigger in (TRIGGER_CATCHUP, TRIGGER_RETRY, TRIGGER_MANUAL):
         label = {TRIGGER_CATCHUP: "补跑", TRIGGER_RETRY: "自动重试", TRIGGER_MANUAL: "手动重跑"}[trigger]
         if slot_at is not None:
@@ -1897,11 +2494,19 @@ def _run_scheduled_impl(
             f"（{TARGET_LABELS[schedule.target]}）"
         )
     if dry_run:
+        for source in schedule.sources:
+            if source in reuse_set:
+                out(f"  复用已有总结 {source} · {target.isoformat()}")
         for command in result.planned:
             out("  " + shlex.join(command))
         return result
 
     for source in schedule.sources:
+        if source in reuse_set:
+            result.sources[source] = "reused"
+            result.reused_sources.append(source)
+            out(f"→ 复用已有总结 {source} · {target.isoformat()}")
+            continue
         out(f"→ 总结 {source} · {target.isoformat()}")
         try:
             summary = summarize.summarize(
@@ -1932,7 +2537,7 @@ def _run_scheduled_impl(
         out("完成（仅总结）" if result.exit_code == 0 else "结束：有来源失败")
         return result
 
-    usable = any(v == "ok" for v in result.sources.values()) or _has_notes(target)
+    usable = any(v in ("ok", "reused") for v in result.sources.values()) or _has_notes(target)
     if not usable:
         out("跳过汇总与编译：没有可用的来源总结。")
         result.exit_code = (

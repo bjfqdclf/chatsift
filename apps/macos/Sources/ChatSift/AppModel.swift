@@ -84,6 +84,26 @@ struct SchedulePreflightConfirmation: Equatable {
     }
 }
 
+/// 点击「同步为默认来源」后等待用户确认的动作。
+struct ScheduleSyncConfirmation: Equatable {
+    var currentSources: [AgentSource]
+    var defaultSources: [AgentSource]
+
+    var alertTitle: String { "同步为默认来源？" }
+    var confirmLabel: String { "同步并保存" }
+
+    var message: String {
+        let current = currentSources.isEmpty ? "（空）" : currentSources.map(\.title).joined(separator: "、")
+        let defaults = defaultSources.map(\.title).joined(separator: "、")
+        return """
+        定时任务当前来源：\(current)
+        常用设置默认来源：\(defaults)
+
+        同步后会把定时任务来源更新为默认来源，并立即保存、更新系统调度。
+        """
+    }
+}
+
 /// 一键更新的现场状态：下载安装包 → 准备替换 → 退出重启。
 enum AppUpdatePhase: Equatable {
     case idle
@@ -215,10 +235,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var scheduleLogPreview: String?
     /// 保存 / 启用前预检发现缺失项时，等待用户确认的待执行命令。
     @Published private(set) var schedulePendingConfirmation: SchedulePreflightConfirmation?
+    /// 点击「同步为默认来源」后等待用户确认的现场。
+    @Published private(set) var scheduleSyncConfirmation: ScheduleSyncConfirmation?
     /// 正在后台运行 `sift schedule preflight`；用于禁用重复点击。
     @Published private(set) var isCheckingSchedulePreflight = false
     /// 测试可替换预检执行器；默认调用真实 CLI。
     var schedulePreflightProvider: ((URL, [String], [String: String]) -> Result<SchedulePreflightResult, SchedulePreflightFailure>)?
+    /// 测试可替换定时任务状态读取器；默认调用 `sift schedule show --json`。
+    var scheduleStatusProvider: ((URL?, [String: String]) -> ScheduleState)?
     /// 测试可替换命令启动器，避免真的起子进程。
     var scheduleCommandLauncher: ((String, [String]) -> Void)?
     private var snapshotSession = UUID()
@@ -723,20 +747,39 @@ final class AppModel: ObservableObject {
 
     // MARK: - 定时任务
 
-    /// 当前是否有未保存到定时任务的修改（包括默认来源变更）。
+    /// 已保存的定时任务来源（按稳定顺序归一化）。
+    ///
+    /// 定时任务来源由 CLI 的 `schedule.json` 独立保存，客户端只读展示并原样传回；
+    /// 与「常用设置 → 默认来源」不同不算未保存修改，也不应被保存动作静默覆盖。
+    var scheduleSavedSources: [AgentSource] {
+        ScheduleCLI.orderedSources(scheduleState.sources)
+    }
+
+    /// 保存 / 预检 / 启用时实际使用的来源：已配置且来源非空时保留已保存来源，
+    /// 未配置或来源为空（异常数据）时回退「常用设置」的默认来源。
+    var scheduleEffectiveSources: [AgentSource] {
+        if scheduleState.configured, !scheduleSavedSources.isEmpty {
+            return scheduleSavedSources
+        }
+        return orderedDefaults
+    }
+
+    /// 当前是否有未保存到定时任务的修改（只比较可编辑草稿字段：时间 / 日期 / 流水线）。
     var scheduleHasUnsavedChanges: Bool {
         guard scheduleState.configured else { return false }
         return !scheduleState.matchesDraft(
             time: scheduleTime,
             target: scheduleTarget,
-            pipeline: schedulePipeline,
-            sources: orderedDefaults
+            pipeline: schedulePipeline
         )
     }
 
-    /// 常用设置里的默认来源是否已与已保存的定时任务配置不同步。
+    /// 已保存的定时任务来源是否与常用设置默认来源不同（独立来源）。
     var scheduleSourcesDrifted: Bool {
-        scheduleState.configured && scheduleState.sources != orderedDefaults
+        guard scheduleState.configured else { return false }
+        let saved = scheduleSavedSources
+        guard !saved.isEmpty else { return false }
+        return saved != orderedDefaults
     }
 
     /// 当前是否有定时任务命令正在执行。
@@ -748,14 +791,16 @@ final class AppModel: ObservableObject {
     func refreshSchedule() {
         let session = UUID()
         scheduleSession = session
-        guard let binary = binaryURL else {
+        let binary = binaryURL
+        let provider = scheduleStatusProvider
+        guard provider != nil || binary != nil else {
             scheduleState = ScheduleState(error: "找不到 sift 可执行文件")
             scheduleLogPreview = nil
             return
         }
         let env = envForChild
         Task.detached(priority: .utility) {
-            let state = ScheduleCLI.load(binary: binary, environment: env)
+            let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
             let logText = ScheduleCLI.readRecentLog(path: state.logPath)
             await MainActor.run { [weak self] in
                 guard let self, self.scheduleSession == session else { return }
@@ -802,12 +847,30 @@ final class AppModel: ObservableObject {
         let sub = runArguments.dropFirst().first ?? ""
         var state = scheduleState
         switch sub {
-        case "enable", "set":
+        case "enable":
             state.configured = true
             state.enabled = true
             state.installed = true
             state.catchUpInstalled = true
             state.error = nil
+        case "set":
+            state.configured = true
+            state.enabled = true
+            state.installed = true
+            state.catchUpInstalled = true
+            state.error = nil
+            if let time = scheduleArgumentValue("--time") {
+                state.time = ScheduleCLI.normalizeTime(time) ?? time
+            }
+            if let target = scheduleArgumentValue("--target"),
+               target == ScheduleCLI.today || target == ScheduleCLI.yesterday {
+                state.target = target
+            }
+            state.pipeline = !runArguments.contains("--only-summary")
+            if let raw = scheduleArgumentValue("--sources") {
+                let parsed = raw.split(separator: ",").compactMap { AgentSource(rawValue: String($0)) }
+                if !parsed.isEmpty { state.sources = ScheduleCLI.orderedSources(parsed) }
+            }
         case "disable":
             state.enabled = false
             state.installed = false
@@ -819,20 +882,33 @@ final class AppModel: ObservableObject {
         scheduleState = state
     }
 
-    /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron；来源固定沿用「常用设置」的默认来源。
+    private func scheduleArgumentValue(_ flag: String) -> String? {
+        guard let index = runArguments.firstIndex(of: flag),
+              runArguments.indices.contains(index + 1)
+        else { return nil }
+        return runArguments[index + 1]
+    }
+
+    /// 交给 `sift schedule set`：保存配置并注册到 launchd / cron。
+    ///
+    /// 已配置任务保留其已保存来源（只读展示、原样传回）；未配置或来源为空时才使用默认来源。
     /// 写入前先只读预检当前草稿，有缺失项时等待用户确认后再追加 `--yes` 执行。
     func saveSchedule() {
         guard let normalized = ScheduleCLI.normalizeTime(scheduleTime) else {
             append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
             return
         }
-        let ordered = orderedDefaults
+        beginScheduleSave(sources: scheduleEffectiveSources, time: normalized)
+    }
+
+    private func beginScheduleSave(sources: [AgentSource], time: String) {
+        let ordered = ScheduleCLI.orderedSources(sources)
         guard !ordered.isEmpty else {
             append("定时任务至少要保留一个默认总结来源", kind: .notice)
             return
         }
         let arguments = ScheduleCLI.setArguments(
-            time: normalized,
+            time: time,
             target: scheduleTarget == ScheduleCLI.yesterday ? ScheduleCLI.yesterday : ScheduleCLI.today,
             sources: ordered,
             pipeline: schedulePipeline,
@@ -846,9 +922,48 @@ final class AppModel: ObservableObject {
         )
     }
 
+    /// 用户点击「同步为默认来源」：只进入确认状态，不写盘；确认后才走保存流程。
+    func syncScheduleSourcesToDefaults() {
+        guard scheduleState.configured else { return }
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        guard !isCheckingSchedulePreflight else { return }
+        let defaults = orderedDefaults
+        guard !defaults.isEmpty else {
+            append("常用设置尚未选择默认来源，请先在「设置 → 常用设置」选择至少一个来源。", kind: .notice)
+            return
+        }
+        let current = scheduleSavedSources
+        guard current != defaults else { return }
+        scheduleSyncConfirmation = ScheduleSyncConfirmation(
+            currentSources: current,
+            defaultSources: defaults
+        )
+    }
+
+    /// 确认同步为默认来源：按当前草稿时间 / 日期 / 流水线立即走既有预检与保存流程。
+    func confirmScheduleSourcesSyncToDefaults() {
+        guard let pending = scheduleSyncConfirmation else { return }
+        scheduleSyncConfirmation = nil
+        guard let normalized = ScheduleCLI.normalizeTime(scheduleTime) else {
+            append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
+            return
+        }
+        beginScheduleSave(sources: pending.defaultSources, time: normalized)
+    }
+
+    /// 取消同步：不执行写命令，原有来源保持不变。
+    func cancelScheduleSourcesSyncToDefaults() {
+        guard scheduleSyncConfirmation != nil else { return }
+        scheduleSyncConfirmation = nil
+        append("已取消同步，定时任务来源保持不变。", kind: .notice)
+    }
+
     /// 重新启用已保存的定时任务（注册系统调度）；同样先做启用前预检。
     func enableSchedule() {
-        let sources = orderedDefaults.isEmpty ? scheduleState.sources : orderedDefaults
+        let sources = scheduleEffectiveSources
         beginSchedulePreflight(
             action: .enable,
             baseArguments: ScheduleCLI.enableArguments(),
