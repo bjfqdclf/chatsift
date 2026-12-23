@@ -142,6 +142,15 @@ struct ScheduleConfigTests {
                   "trigger": "catchup",
                   "exit_code": 1,
                   "errors": ["digest: 模型不可用"]
+                },
+                {
+                  "started_at": "2026-12-20T08:15:00+08:00",
+                  "finished_at": "2026-12-20T08:16:00+08:00",
+                  "trigger": "retry",
+                  "exit_code": 1,
+                  "sources": {"claude": "reused", "codex": "failed"},
+                  "reused_sources": ["claude"],
+                  "errors": ["codex: 超时"]
                 }
               ]
             }
@@ -160,6 +169,9 @@ struct ScheduleConfigTests {
         #expect(record.last_error == "digest: 模型不可用")
         #expect(record.delay_seconds == 31500)
         #expect(record.history?.first?.exit_code == 1)
+        #expect(record.history?.count == 2)
+        #expect(record.history?.last?.trigger == "retry")
+        #expect(record.history?.last?.exit_code == 1)
         #expect(ScheduleCLI.retryArguments(target: "2026-12-19") == ["schedule", "retry", "2026-12-19"])
     }
 

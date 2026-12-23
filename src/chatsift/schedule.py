@@ -43,7 +43,7 @@ from chatsift.config import (
     schedule_log_path,
     schedule_state_path,
 )
-from chatsift.vault import day_dir
+from chatsift.vault import day_dir, note_path
 
 TZ_NAME = "Asia/Shanghai"
 TZ = ZoneInfo(TZ_NAME)
@@ -414,8 +414,20 @@ def _parse_iso(raw) -> datetime | None:
     return parsed.astimezone(TZ)
 
 
+def _normalize_reused_sources(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str)]
+
+
 def _normalize_record(raw: dict) -> dict:
-    history = [item for item in raw.get("history", []) if isinstance(item, dict)]
+    history: list[dict] = []
+    for item in raw.get("history", []):
+        if not isinstance(item, dict):
+            continue
+        attempt = dict(item)
+        attempt["reused_sources"] = _normalize_reused_sources(item.get("reused_sources"))
+        history.append(attempt)
     slot_at = raw.get("slot_at") if isinstance(raw.get("slot_at"), str) else None
     state = raw.get("state") if isinstance(raw.get("state"), str) else "failed"
     if state not in (
@@ -1391,11 +1403,55 @@ def status_payload(now: datetime | None = None) -> dict:
     return payload
 
 
-def plan_commands(schedule: Schedule, day: date) -> list[list[str]]:
+def _last_attempt(record: dict | None) -> dict | None:
+    if not isinstance(record, dict):
+        return None
+    history = record.get("history")
+    if not isinstance(history, list) or not history:
+        return None
+    last = history[-1]
+    return last if isinstance(last, dict) else None
+
+
+def reusable_sources(
+    schedule: Schedule, target: date, previous_attempt: dict | None
+) -> set[str]:
+    """上次已成功且每日笔记仍存在、可读、非空的来源可复用。"""
+    if not isinstance(previous_attempt, dict):
+        return set()
+    raw_sources = previous_attempt.get("sources")
+    if not isinstance(raw_sources, dict):
+        return set()
+    reusable: set[str] = set()
+    for source in schedule.sources:
+        if raw_sources.get(source) not in ("ok", "reused"):
+            continue
+        try:
+            path = note_path(target, source)
+            with path.open("rb") as handle:
+                non_empty = bool(handle.read(1))
+        except (OSError, SystemExit):
+            continue
+        except Exception:  # noqa: BLE001 - 路径 / 元数据异常按不可复用处理
+            continue
+        if non_empty:
+            reusable.add(source)
+    return reusable
+
+
+def plan_commands(
+    schedule: Schedule,
+    day: date,
+    *,
+    skip_sources: Iterable[str] | None = None,
+) -> list[list[str]]:
     """这次定时任务会依次执行的等价 sift 命令（展示 / dry-run 用）。"""
     iso = day.isoformat()
+    skipped = set(skip_sources or ())
     commands: list[list[str]] = []
     for source in schedule.sources:
+        if source in skipped:
+            continue
         cmd = ["sift", "summarize", "--source", source, "--date", iso]
         if schedule.model:
             cmd += ["--model", schedule.model]
@@ -1420,6 +1476,7 @@ class RunResult:
     compile_status: str = "skipped"
     errors: list[str] = field(default_factory=list)
     planned: list[list[str]] = field(default_factory=list)
+    reused_sources: list[str] = field(default_factory=list)
     exit_code: int = 0
     dry_run: bool = False
     trigger: str = ""
@@ -1605,6 +1662,7 @@ def _begin_attempt(
         "trigger": trigger,
         "exit_code": None,
         "sources": {},
+        "reused_sources": [],
         "digest_status": "",
         "compile_status": "",
         "errors": [],
@@ -1628,6 +1686,7 @@ def _finish_attempt(
     attempt["finished_at"] = _iso(finished_at)
     attempt["exit_code"] = result.exit_code
     attempt["sources"] = dict(result.sources)
+    attempt["reused_sources"] = list(result.reused_sources)
     attempt["digest_status"] = result.digest_status
     attempt["compile_status"] = result.compile_status
     attempt["errors"] = list(result.errors)
@@ -1650,6 +1709,7 @@ def _safe_run(
     slot_at: datetime | None,
     dry_run: bool,
     emit: Callable[[str], None],
+    reuse_sources: Iterable[str] | None = None,
 ) -> RunResult:
     try:
         return run_scheduled(
@@ -1660,6 +1720,7 @@ def _safe_run(
             emit=emit,
             trigger=trigger,
             slot_at=slot_at,
+            reuse_sources=reuse_sources,
         )
     except Exception as exc:  # noqa: BLE001 - 记录失败原因后继续执行后面的日期
         detail = f"{type(exc).__name__}: {_error_text(exc)}"
@@ -1703,6 +1764,12 @@ def run_tick(
         due = plan_due(schedule, state, clock(), legacy_bootstrap=legacy)
         results: list[RunResult] = []
         for item in due:
+            previous = (
+                _last_attempt(state.get("targets", {}).get(item.day.isoformat()))
+                if item.trigger == TRIGGER_RETRY
+                else None
+            )
+            reuse_sources = reusable_sources(schedule, item.day, previous)
             result = _safe_run(
                 schedule,
                 day=item.day,
@@ -1711,6 +1778,7 @@ def run_tick(
                 slot_at=item.slot_at,
                 dry_run=True,
                 emit=out,
+                reuse_sources=reuse_sources,
             )
             results.append(result)
         return TickResult(due=due, results=results, exit_code=0, dry_run=True)
@@ -1727,6 +1795,12 @@ def run_tick(
         results = []
         for item in due:
             started_at = clock()
+            previous = (
+                _last_attempt(state.get("targets", {}).get(item.day.isoformat()))
+                if item.trigger == TRIGGER_RETRY
+                else None
+            )
+            reuse_sources = reusable_sources(schedule, item.day, previous)
             attempt = _begin_attempt(
                 state,
                 slot_at=item.slot_at,
@@ -1743,6 +1817,7 @@ def run_tick(
                 slot_at=item.slot_at,
                 dry_run=False,
                 emit=out,
+                reuse_sources=reuse_sources,
             )
             finished_at = clock()
             _finish_attempt(
@@ -1781,11 +1856,15 @@ def retry_target(
     emit: Callable[[str], None] | None = None,
     state_path: Path | None = None,
     config_path: Path | None = None,
+    fresh: bool = False,
 ) -> RunResult:
     """强制重跑指定目标日期：绕过补跑窗口与自动重试上限，记一次手动尝试。"""
     out = emit or print
     fixed = _shanghai(now) if now is not None else None
+    key = day.isoformat()
     if dry_run:
+        existing = load_state(state_path).get("targets", {}).get(key)
+        previous = None if fresh else _last_attempt(existing)
         return _safe_run(
             schedule,
             day=day,
@@ -1794,6 +1873,7 @@ def retry_target(
             slot_at=None,
             dry_run=True,
             emit=out,
+            reuse_sources=reusable_sources(schedule, day, previous),
         )
     with schedule_lock(state_path=state_path, blocking=False) as acquired:
         if not acquired:
@@ -1802,8 +1882,9 @@ def retry_target(
         state, _ = _prepare_state(
             schedule, now=started_at, config_path=config_path, state_path=state_path
         )
-        key = day.isoformat()
         existing = state.setdefault("targets", {}).get(key)
+        previous = None if fresh else _last_attempt(existing)
+        reuse_sources = reusable_sources(schedule, day, previous)
         slot_at = _parse_iso(existing.get("slot_at")) if existing else None
         attempt = _begin_attempt(
             state,
@@ -1821,6 +1902,7 @@ def retry_target(
             slot_at=slot_at,
             dry_run=False,
             emit=out,
+            reuse_sources=reuse_sources,
         )
         finished_at = fixed if fixed is not None else _shanghai()
         _finish_attempt(
@@ -1865,7 +1947,13 @@ def _display_state(record: dict, now: datetime) -> str:
 
 def _record_view(target: str, record: dict, now: datetime) -> dict:
     display = _display_state(record, now)
-    history = [dict(item) for item in record.get("history") or []]
+    history: list[dict] = []
+    for item in record.get("history") or []:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        entry["reused_sources"] = _normalize_reused_sources(item.get("reused_sources"))
+        history.append(entry)
     latest = history[-1] if history else {}
     slot_at = record.get("slot_at")
     slot_dt = _parse_iso(slot_at)
@@ -1971,16 +2059,19 @@ def run_scheduled(
     emit: Callable[[str], None] | None = None,
     trigger: str = "",
     slot_at: datetime | None = None,
+    reuse_sources: Iterable[str] | None = None,
 ) -> RunResult:
     """按配置执行一次：逐个来源总结，再（可选）汇总、编译。
 
     ``day`` 显式给定时忽略 ``now`` / ``target`` 规则（调试或手动补跑用）。
+    ``reuse_sources`` 中的来源直接复用已有每日笔记，不再调用 agent。
     单个来源为空或失败不会中断其他来源；汇总或编译失败则以非零退出码结束。
     每次非 dry-run 结束（含未预期异常）都会尽力写一份最近执行摘要。
     """
     out = emit or print
     effective_trigger = trigger or TRIGGER_NOW
     started_at = _shanghai(now)
+    reuse_set = set(reuse_sources or ())
     result = RunResult(
         day=day if day is not None else started_at.date(),
         target=schedule.target,
@@ -1990,7 +2081,9 @@ def run_scheduled(
     try:
         target = day if day is not None else resolve_target(schedule.target, started_at)
         result.day = target
-        result.planned = plan_commands(schedule, target)
+        result.planned = plan_commands(schedule, target, skip_sources=reuse_set)
+        if dry_run:
+            result.reused_sources = [s for s in schedule.sources if s in reuse_set]
         return _run_scheduled_impl(
             schedule,
             result=result,
@@ -1999,6 +2092,7 @@ def run_scheduled(
             emit=out,
             trigger=effective_trigger,
             slot_at=slot_at,
+            reuse_sources=reuse_set,
         )
     except Exception as exc:  # noqa: BLE001 - 失败也要留摘要后原样抛出
         detail = f"{type(exc).__name__}: {_error_text(exc)}"
@@ -2178,11 +2272,13 @@ def _run_scheduled_impl(
     emit: Callable[[str], None] | None = None,
     trigger: str = "",
     slot_at: datetime | None = None,
+    reuse_sources: Iterable[str] | None = None,
 ) -> RunResult:
     """执行主体：日志与各分支返回；异常交给 ``run_scheduled`` 记录摘要后重抛。"""
     out = emit or print
     target = result.day
     moment = _shanghai(now)
+    reuse_set = set(reuse_sources or ())
     if trigger in (TRIGGER_CATCHUP, TRIGGER_RETRY, TRIGGER_MANUAL):
         label = {TRIGGER_CATCHUP: "补跑", TRIGGER_RETRY: "自动重试", TRIGGER_MANUAL: "手动重跑"}[trigger]
         if slot_at is not None:
@@ -2203,11 +2299,19 @@ def _run_scheduled_impl(
             f"（{TARGET_LABELS[schedule.target]}）"
         )
     if dry_run:
+        for source in schedule.sources:
+            if source in reuse_set:
+                out(f"  复用已有总结 {source} · {target.isoformat()}")
         for command in result.planned:
             out("  " + shlex.join(command))
         return result
 
     for source in schedule.sources:
+        if source in reuse_set:
+            result.sources[source] = "reused"
+            result.reused_sources.append(source)
+            out(f"→ 复用已有总结 {source} · {target.isoformat()}")
+            continue
         out(f"→ 总结 {source} · {target.isoformat()}")
         try:
             summary = summarize.summarize(
@@ -2238,7 +2342,7 @@ def _run_scheduled_impl(
         out("完成（仅总结）" if result.exit_code == 0 else "结束：有来源失败")
         return result
 
-    usable = any(v == "ok" for v in result.sources.values()) or _has_notes(target)
+    usable = any(v in ("ok", "reused") for v in result.sources.values()) or _has_notes(target)
     if not usable:
         out("跳过汇总与编译：没有可用的来源总结。")
         result.exit_code = (

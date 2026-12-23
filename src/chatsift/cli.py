@@ -739,15 +739,30 @@ def _print_schedule_history(payload: dict) -> None:
         if rec.get("last_error"):
             print(style.dim(f"    原因：{rec['last_error']}"))
         failed = status not in ("ok", "preexisting", "running", "missed_window")
-        if failed:
-            for index, attempt in enumerate(rec.get("history") or [], 1):
+        history = [attempt for attempt in rec.get("history") or [] if isinstance(attempt, dict)]
+        has_reuse = any(attempt.get("reused_sources") for attempt in history)
+        if failed or has_reuse:
+            for index, attempt in enumerate(history, 1):
                 when = _fmt_record_time(attempt.get("started_at"), seconds=True)
                 finish = _fmt_record_time(attempt.get("finished_at"), seconds=True)
                 trigger = schedule_mod.TRIGGER_LABELS.get(
                     attempt.get("trigger") or "", attempt.get("trigger") or ""
                 )
-                errors = "；".join(attempt.get("errors") or []) or "执行失败"
-                print(style.dim(f"    第 {index} 次 {when} ～ {finish}（{trigger}）：{errors}"))
+                reused = [
+                    str(item)
+                    for item in (attempt.get("reused_sources") or [])
+                    if isinstance(item, str) and item
+                ]
+                reuse_note = f"；复用 {'、'.join(reused)}" if reused else ""
+                errors = "；".join(attempt.get("errors") or [])
+                if not errors:
+                    errors = "成功" if attempt.get("exit_code") == 0 else "执行失败"
+                print(
+                    style.dim(
+                        f"    第 {index} 次 {when} ～ {finish}"
+                        f"（{trigger}{reuse_note}）：{errors}"
+                    )
+                )
         if rec.get("retryable"):
             print(style.dim(f"    重跑：sift schedule retry {target}"))
     if manual_records:
@@ -803,6 +818,7 @@ def cmd_schedule_retry(args: argparse.Namespace) -> None:
             day,
             trigger=schedule_mod.TRIGGER_MANUAL,
             dry_run=args.dry_run,
+            fresh=getattr(args, "fresh", False),
         )
     except schedule_mod.ScheduleError as exc:
         raise SystemExit(str(exc)) from exc
@@ -1052,15 +1068,19 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
         # --date：显式指定目标日期，强制补跑并记为手动记录（方便之后自动补跑去重）
         try:
             if args.dry_run:
-                result = schedule_mod.run_scheduled(
+                result = schedule_mod.retry_target(
                     config,
-                    day=day,
-                    dry_run=True,
+                    day,
                     trigger=schedule_mod.TRIGGER_MANUAL,
+                    dry_run=True,
+                    fresh=getattr(args, "fresh", False),
                 )
             else:
                 result = schedule_mod.retry_target(
-                    config, day, trigger=schedule_mod.TRIGGER_MANUAL
+                    config,
+                    day,
+                    trigger=schedule_mod.TRIGGER_MANUAL,
+                    fresh=getattr(args, "fresh", False),
                 )
         except schedule_mod.ScheduleError as exc:
             raise SystemExit(str(exc)) from exc
@@ -1875,6 +1895,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sched_retry.add_argument("date", type=valid_date, help="目标日期 YYYY-MM-DD")
     p_sched_retry.add_argument("--dry-run", action="store_true", help="只打印将执行的步骤")
+    p_sched_retry.add_argument(
+        "--fresh",
+        action="store_true",
+        help="强制重新生成所有来源总结，不复用上次结果",
+    )
     p_sched_retry.set_defaults(func=cmd_schedule_retry)
 
     p_sched_run = sched_sub.add_parser(
@@ -1890,6 +1915,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="立即执行一次（按当前时刻算目标日期，不写执行记录）",
     )
     p_sched_run.add_argument("--dry-run", action="store_true", help="只打印将执行的步骤")
+    p_sched_run.add_argument(
+        "--fresh",
+        action="store_true",
+        help="与 --date 配合：强制重新生成所有来源总结，不复用上次结果",
+    )
     p_sched_run.set_defaults(func=cmd_schedule_run)
 
     p_model = subparsers.add_parser(

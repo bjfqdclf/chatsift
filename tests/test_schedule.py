@@ -1122,8 +1122,26 @@ def _seed_state(cfg, *, anchor, targets=None, fingerprint=None):
 def _fake_ok(calls, *, fail_days=None):
     fail_days = fail_days or set()
 
-    def fake(cfg_arg, *, day=None, now=None, dry_run=False, emit=None, trigger="", slot_at=None):
-        calls.append({"day": day, "trigger": trigger, "slot_at": slot_at, "now": now})
+    def fake(
+        cfg_arg,
+        *,
+        day=None,
+        now=None,
+        dry_run=False,
+        emit=None,
+        trigger="",
+        slot_at=None,
+        reuse_sources=None,
+    ):
+        calls.append(
+            {
+                "day": day,
+                "trigger": trigger,
+                "slot_at": slot_at,
+                "now": now,
+                "reuse_sources": set(reuse_sources or ()),
+            }
+        )
         if day in fail_days:
             return schedule.RunResult(
                 day=day, target=cfg_arg.target, errors=["claude: 超时"], exit_code=1
@@ -3108,3 +3126,642 @@ def test_cli_schedule_parser_preflight_and_yes_flags():
     assert _parse(["schedule", "set", "--time", "23:30", "--yes"]).yes is True
     assert _parse(["schedule", "enable", "--yes"]).yes is True
     assert _parse(["schedule", "enable"]).yes is False
+
+
+# ---------------------------------------------------------------- 重试复用来源（IDEA-0015）
+
+
+def _write_reuse_note(tmp_path, monkeypatch, day, source, content="已有总结"):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path / "kb"))
+    path = schedule.note_path(day, source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _failed_reuse_record(
+    day,
+    *,
+    sources,
+    last_error="compile: 没素材",
+    digest_status="ok",
+    compile_status="failed",
+):
+    slot_at = datetime(day.year, day.month, day.day, 23, 30, tzinfo=TZ)
+    record = schedule._new_record(slot_at, day)
+    ended = datetime(day.year, day.month, day.day, 23, 40, tzinfo=TZ)
+    record.update(
+        {
+            "state": "failed",
+            "auto_attempts": 1,
+            "attempts_total": 1,
+            "last_error": last_error,
+            "updated_at": schedule._iso(ended),
+        }
+    )
+    record["history"] = [
+        {
+            "started_at": schedule._iso(slot_at),
+            "finished_at": schedule._iso(ended),
+            "trigger": schedule.TRIGGER_SCHEDULED,
+            "exit_code": 1,
+            "sources": dict(sources),
+            "reused_sources": [],
+            "digest_status": digest_status,
+            "compile_status": compile_status,
+            "errors": [last_error],
+        }
+    ]
+    return record
+
+
+def _install_reuse_fakes(
+    tmp_path,
+    monkeypatch,
+    calls,
+    *,
+    digest_skip=False,
+    compile_fail=False,
+    summarize_fail=(),
+):
+    def fake_summarize(source, day, **kwargs):
+        calls.append(("summarize", source))
+        if source in summarize_fail:
+            raise schedule.summarize.SummarizeError("失败")
+        return type("R", (), {"path": tmp_path / f"{source}.md"})()
+
+    def fake_digest(day, **kwargs):
+        calls.append(("digest", day))
+        return type(
+            "R", (), {"skipped": digest_skip, "wiki_path": tmp_path / "wiki.md"}
+        )()
+
+    def fake_compile(day, **kwargs):
+        calls.append(("compile", day))
+        if compile_fail:
+            raise schedule.wiki_compile.CompileError("没素材")
+        return type("R", (), {"skipped": False, "pages": [tmp_path / "page.md"]})()
+
+    monkeypatch.setattr(schedule.summarize, "summarize", fake_summarize)
+    monkeypatch.setattr(schedule.digest, "digest", fake_digest)
+    monkeypatch.setattr(schedule.wiki_compile, "compile_wiki", fake_compile)
+
+
+def test_run_tick_retry_reuses_ok_source_and_reruns_failed(sched_env, monkeypatch):
+    cfg = schedule.Schedule(
+        time="23:30", target=schedule.TARGET_TODAY, sources=("claude", "codex")
+    )
+    day = date(2026, 12, 19)
+    note = _write_reuse_note(sched_env, monkeypatch, day, "claude", "claude 旧总结")
+    before_bytes = note.read_bytes()
+    before_mtime = note.stat().st_mtime_ns
+    record = _failed_reuse_record(
+        day, sources={"claude": "ok", "codex": "failed"}, last_error="codex: 超时"
+    )
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 19, 12, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    calls = []
+    lines = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls)
+
+    tick = schedule.run_tick(
+        cfg, now=datetime(2026, 12, 20, 0, 5, tzinfo=TZ), emit=lines.append
+    )
+
+    assert tick.exit_code == 0
+    assert calls == [("summarize", "codex"), ("digest", day), ("compile", day)]
+    result = tick.results[0]
+    assert result.sources == {"claude": "reused", "codex": "ok"}
+    assert result.reused_sources == ["claude"]
+    assert note.read_bytes() == before_bytes
+    assert note.stat().st_mtime_ns == before_mtime
+    assert any("复用已有总结 claude" in line for line in lines)
+
+    saved = schedule.load_state()["targets"]["2026-12-19"]
+    assert saved["state"] == "ok"
+    attempt = saved["history"][-1]
+    assert attempt["trigger"] == schedule.TRIGGER_RETRY
+    assert attempt["sources"] == {"claude": "reused", "codex": "ok"}
+    assert attempt["reused_sources"] == ["claude"]
+
+
+def test_run_tick_retry_after_compile_failure_skips_summarize(sched_env, monkeypatch):
+    cfg = schedule.Schedule(
+        time="23:30", target=schedule.TARGET_TODAY, sources=("claude",)
+    )
+    day = date(2026, 12, 19)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(day, sources={"claude": "ok"})
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 19, 12, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    calls = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls, digest_skip=True)
+
+    tick = schedule.run_tick(
+        cfg, now=datetime(2026, 12, 20, 0, 5, tzinfo=TZ), emit=lambda _: None
+    )
+
+    assert tick.exit_code == 0
+    assert calls == [("digest", day), ("compile", day)]
+    result = tick.results[0]
+    assert result.sources == {"claude": "reused"}
+    assert result.reused_sources == ["claude"]
+    assert result.digest_status == "skipped"
+    assert result.compile_status == "ok"
+    assert schedule.load_state()["targets"]["2026-12-19"]["history"][-1][
+        "reused_sources"
+    ] == ["claude"]
+
+
+def test_run_tick_retry_dry_run_shows_reuse_without_writing_state(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(
+        time="23:30", target=schedule.TARGET_TODAY, sources=("claude", "codex")
+    )
+    day = date(2026, 12, 19)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(
+        day, sources={"claude": "ok", "codex": "failed"}, last_error="codex: 超时"
+    )
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 19, 12, 0, tzinfo=TZ),
+        targets={"2026-12-19": record},
+    )
+    state_path = schedule.schedule_state_path()
+    before = state_path.read_bytes()
+    lock_path = state_path.with_name("schedule-state.lock")
+    lines = []
+
+    tick = schedule.run_tick(
+        cfg,
+        now=datetime(2026, 12, 20, 0, 5, tzinfo=TZ),
+        dry_run=True,
+        emit=lines.append,
+    )
+
+    out = "\n".join(lines)
+    assert tick.dry_run is True
+    assert any(item.trigger == schedule.TRIGGER_RETRY for item in tick.due)
+    assert "复用已有总结 claude" in out
+    assert "summarize --source codex --date 2026-12-19" in out
+    assert "summarize --source claude" not in out
+    assert state_path.read_bytes() == before
+    assert not lock_path.exists()
+
+
+def test_retry_target_reuses_by_default_and_fresh_reruns_all(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(
+        day, sources={"claude": "ok", "codex": "failed"}, last_error="codex: 超时"
+    )
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ),
+        targets={"2026-12-01": record},
+    )
+    calls = []
+    lines = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls)
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+
+    result = schedule.retry_target(cfg, day, now=now, emit=lines.append)
+    assert result.exit_code == 0
+    assert calls == [("summarize", "codex"), ("digest", day), ("compile", day)]
+    assert result.sources == {"claude": "reused", "codex": "ok"}
+    assert result.reused_sources == ["claude"]
+    assert any("复用已有总结 claude" in line for line in lines)
+    saved = schedule.load_state()["targets"]["2026-12-01"]
+    assert saved["history"][-1]["reused_sources"] == ["claude"]
+
+    calls.clear()
+    lines.clear()
+    fresh = schedule.retry_target(cfg, day, now=now, fresh=True, emit=lines.append)
+    assert fresh.exit_code == 0
+    assert calls == [
+        ("summarize", "claude"),
+        ("summarize", "codex"),
+        ("digest", day),
+        ("compile", day),
+    ]
+    assert fresh.sources == {"claude": "ok", "codex": "ok"}
+    assert fresh.reused_sources == []
+    assert not any("复用已有总结" in line for line in lines)
+    saved = schedule.load_state()["targets"]["2026-12-01"]
+    assert saved["history"][-1]["reused_sources"] == []
+
+
+def test_retry_target_dry_run_shows_reuse_and_does_not_write_state(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(
+        day, sources={"claude": "ok", "codex": "failed"}, last_error="codex: 超时"
+    )
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ),
+        targets={"2026-12-01": record},
+    )
+    state_path = schedule.schedule_state_path()
+    before = state_path.read_bytes()
+    lock_path = state_path.with_name("schedule-state.lock")
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+
+    lines = []
+    result = schedule.retry_target(cfg, day, now=now, dry_run=True, emit=lines.append)
+    out = "\n".join(lines)
+    assert result.dry_run is True
+    assert result.reused_sources == ["claude"]
+    assert "复用已有总结 claude" in out
+    assert "summarize --source codex --date 2026-12-01" in out
+    assert "summarize --source claude" not in out
+    assert "digest --date 2026-12-01" in out
+    assert "compile --date 2026-12-01" in out
+    assert state_path.read_bytes() == before
+    assert not lock_path.exists()
+
+    lines.clear()
+    fresh = schedule.retry_target(
+        cfg, day, now=now, dry_run=True, fresh=True, emit=lines.append
+    )
+    out = "\n".join(lines)
+    assert fresh.reused_sources == []
+    assert "复用已有总结" not in out
+    assert "summarize --source claude --date 2026-12-01" in out
+    assert "summarize --source codex --date 2026-12-01" in out
+    assert state_path.read_bytes() == before
+    assert not lock_path.exists()
+
+
+def test_retry_target_dry_run_without_state_creates_nothing(sched_env):
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    lines = []
+    result = schedule.retry_target(
+        cfg, date(2026, 12, 23), dry_run=True, emit=lines.append
+    )
+    out = "\n".join(lines)
+    assert result.exit_code == 0
+    assert "复用已有总结" not in out
+    assert "summarize --source claude --date 2026-12-23" in out
+    assert "summarize --source codex --date 2026-12-23" in out
+    assert not schedule.schedule_state_path().exists()
+    assert not schedule.schedule_state_path().with_name("schedule-state.lock").exists()
+
+
+def test_cli_schedule_fresh_flag_parsing_and_passthrough(sched_env, monkeypatch):
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    )
+
+    retry_fresh = _parse(["schedule", "retry", "2026-12-23", "--fresh"])
+    assert retry_fresh.fresh is True
+    assert _parse(["schedule", "retry", "2026-12-23"]).fresh is False
+    run_fresh = _parse(["schedule", "run", "--date", "2026-12-23", "--fresh"])
+    assert run_fresh.fresh is True
+    assert _parse(["schedule", "run", "--date", "2026-12-23"]).fresh is False
+
+    seen = []
+
+    def fake_retry(cfg, day, **kwargs):
+        seen.append((day, kwargs))
+        return schedule.RunResult(day=day, target=cfg.target)
+
+    monkeypatch.setattr(schedule, "retry_target", fake_retry)
+
+    args = _parse(["schedule", "retry", "2026-12-23", "--fresh", "--dry-run"])
+    args.func(args)
+    args = _parse(["schedule", "run", "--date", "2026-12-23", "--fresh"])
+    args.func(args)
+    args = _parse(["schedule", "retry", "2026-12-23"])
+    args.func(args)
+    args = _parse(["schedule", "run", "--date", "2026-12-23", "--dry-run"])
+    args.func(args)
+
+    assert seen[0][0] == date(2026, 12, 23)
+    assert seen[0][1]["fresh"] is True
+    assert seen[0][1]["dry_run"] is True
+    assert seen[1][0] == date(2026, 12, 23)
+    assert seen[1][1]["fresh"] is True
+    assert seen[2][1]["fresh"] is False
+    assert seen[3][1]["fresh"] is False
+    assert seen[3][1]["dry_run"] is True
+
+
+def test_cli_schedule_retry_dry_run_shows_reuse_and_fresh(
+    sched_env, monkeypatch, capsys
+):
+    schedule.save_schedule(
+        schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    )
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(
+        day, sources={"claude": "ok", "codex": "failed"}, last_error="codex: 超时"
+    )
+    _seed_state(
+        schedule.load_schedule(),
+        anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ),
+        targets={"2026-12-01": record},
+    )
+    state_path = schedule.schedule_state_path()
+    before = state_path.read_bytes()
+
+    args = _parse(["schedule", "retry", "2026-12-01", "--dry-run"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "复用已有总结 claude" in out
+    assert "summarize --source codex --date 2026-12-01" in out
+    assert "summarize --source claude" not in out
+    assert state_path.read_bytes() == before
+
+    args = _parse(["schedule", "retry", "2026-12-01", "--dry-run", "--fresh"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "复用已有总结" not in out
+    assert "summarize --source claude --date 2026-12-01" in out
+    assert "summarize --source codex --date 2026-12-01" in out
+    assert state_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("content", [None, ""])
+def test_retry_reruns_source_when_note_missing_or_empty(
+    sched_env, monkeypatch, content
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    day = date(2026, 12, 1)
+    if content is None:
+        monkeypatch.setenv("SIFT_KB_DIR", str(sched_env / "kb"))
+    else:
+        _write_reuse_note(sched_env, monkeypatch, day, "claude", content)
+    record = _failed_reuse_record(day, sources={"claude": "ok"})
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ),
+        targets={"2026-12-01": record},
+    )
+    calls = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls)
+
+    result = schedule.retry_target(
+        cfg, day, now=datetime(2026, 12, 20, 9, 0, tzinfo=TZ), emit=lambda _: None
+    )
+
+    assert calls == [("summarize", "claude"), ("digest", day), ("compile", day)]
+    assert result.sources == {"claude": "ok"}
+    assert result.reused_sources == []
+
+
+def test_retry_does_not_reuse_source_removed_from_config(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("codex",))
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(
+        day, sources={"claude": "ok", "codex": "failed"}, last_error="codex: 超时"
+    )
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ),
+        targets={"2026-12-01": record},
+    )
+    calls = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls)
+
+    result = schedule.retry_target(
+        cfg, day, now=datetime(2026, 12, 20, 9, 0, tzinfo=TZ), emit=lambda _: None
+    )
+
+    assert calls == [("summarize", "codex"), ("digest", day), ("compile", day)]
+    assert result.sources == {"codex": "ok"}
+    assert result.reused_sources == []
+
+
+def test_consecutive_retries_keep_reusing_reused_source(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(day, sources={"claude": "ok"})
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ),
+        targets={"2026-12-01": record},
+    )
+    calls = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls, digest_skip=True, compile_fail=True)
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+
+    first = schedule.retry_target(cfg, day, now=now, emit=lambda _: None)
+    assert first.exit_code == 1
+    assert calls == [("digest", day), ("compile", day)]
+    assert first.sources == {"claude": "reused"}
+    assert first.reused_sources == ["claude"]
+    saved = schedule.load_state()["targets"]["2026-12-01"]
+    assert saved["history"][-1]["sources"] == {"claude": "reused"}
+    assert saved["history"][-1]["reused_sources"] == ["claude"]
+
+    calls.clear()
+
+    def ok_compile(day_arg, **kwargs):
+        calls.append(("compile", day_arg))
+        return type("R", (), {"skipped": False, "pages": [sched_env / "page.md"]})()
+
+    monkeypatch.setattr(schedule.wiki_compile, "compile_wiki", ok_compile)
+    second = schedule.retry_target(cfg, day, now=now, emit=lambda _: None)
+    assert second.exit_code == 0
+    assert calls == [("digest", day), ("compile", day)]
+    assert second.sources == {"claude": "reused"}
+    assert second.reused_sources == ["claude"]
+    assert second.digest_status == "skipped"
+    saved = schedule.load_state()["targets"]["2026-12-01"]
+    assert saved["history"][-1]["reused_sources"] == ["claude"]
+
+
+def test_run_now_does_not_reuse_previous_source_summary(sched_env, monkeypatch):
+    cfg = schedule.Schedule(
+        time="23:30", target=schedule.TARGET_TODAY, sources=("claude",)
+    )
+    day = date(2026, 12, 23)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    record = _failed_reuse_record(day, sources={"claude": "ok"})
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 22, 0, 0, tzinfo=TZ),
+        targets={"2026-12-23": record},
+    )
+    calls = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls)
+
+    result = schedule.run_now(
+        cfg, now=datetime(2026, 12, 23, 8, 0, tzinfo=TZ), emit=lambda _: None
+    )
+
+    assert calls == [("summarize", "claude"), ("digest", day), ("compile", day)]
+    assert result.sources == {"claude": "ok"}
+    assert result.reused_sources == []
+    manual = schedule.load_state()["manual_records"][-1]
+    assert "reused_sources" not in manual
+
+
+def test_history_payload_and_cli_mark_reused_sources(
+    sched_env, monkeypatch, capsys
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    schedule.save_schedule(cfg)
+    failed = _failed_reuse_record(
+        date(2026, 12, 19),
+        sources={"claude": "reused", "codex": "ok"},
+        last_error="compile: 没素材",
+    )
+    failed["history"][0]["reused_sources"] = ["claude"]
+    ok = _failed_reuse_record(
+        date(2026, 12, 18),
+        sources={"claude": "reused", "codex": "reused"},
+        last_error="",
+    )
+    ok.update({"state": "ok", "last_error": "", "auto_attempts": 2, "attempts_total": 2})
+    ok["history"][0].update(
+        {
+            "trigger": schedule.TRIGGER_RETRY,
+            "exit_code": 0,
+            "reused_sources": ["claude", "codex"],
+            "errors": [],
+            "compile_status": "ok",
+        }
+    )
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 12, 18, 0, 0, tzinfo=TZ),
+        targets={"2026-12-18": ok, "2026-12-19": failed},
+    )
+
+    payload = schedule.history_payload()
+    by_target = {item["target"]: item for item in payload["records"]}
+    assert by_target["2026-12-19"]["history"][-1]["reused_sources"] == ["claude"]
+    assert by_target["2026-12-18"]["history"][-1]["reused_sources"] == [
+        "claude",
+        "codex",
+    ]
+    status = schedule.status_payload()
+    status_by_target = {item["target"]: item for item in status["records"]}
+    assert status_by_target["2026-12-19"]["history"][-1]["reused_sources"] == [
+        "claude"
+    ]
+
+    args = _parse(["schedule", "history", "--json"])
+    args.func(args)
+    data = json.loads(capsys.readouterr().out)
+    json_by_target = {item["target"]: item for item in data["records"]}
+    assert json_by_target["2026-12-19"]["history"][-1]["reused_sources"] == [
+        "claude"
+    ]
+
+    args = _parse(["schedule", "history"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "复用 claude" in out
+    assert "复用 claude、codex" in out
+    assert "成功" in out
+
+
+def test_old_state_without_reused_sources_or_sources_still_runs(
+    sched_env, monkeypatch
+):
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    state = schedule._empty_state()
+    state["anchor"] = schedule._iso(datetime(2026, 11, 30, 0, 0, tzinfo=TZ))
+    state["fingerprint"] = schedule.schedule_fingerprint(cfg)
+    slot_at = datetime(2026, 12, 1, 23, 30, tzinfo=TZ)
+    state["targets"] = {
+        "2026-12-01": {
+            "slot_at": schedule._iso(slot_at),
+            "target": "2026-12-01",
+            "state": "failed",
+            "auto_attempts": 2,
+            "attempts_total": 1,
+            "history": [
+                {
+                    "started_at": schedule._iso(slot_at),
+                    "finished_at": schedule._iso(slot_at),
+                    "trigger": schedule.TRIGGER_SCHEDULED,
+                    "exit_code": 1,
+                    "sources": {"claude": "ok"},
+                    "errors": ["旧错误"],
+                }
+            ],
+            "last_error": "旧错误",
+            "updated_at": schedule._iso(slot_at),
+        },
+        "2026-12-02": {
+            "slot_at": schedule._iso(datetime(2026, 12, 2, 23, 30, tzinfo=TZ)),
+            "target": "2026-12-02",
+            "state": "missed_window",
+            "auto_attempts": 0,
+            "attempts_total": 0,
+            "history": [],
+            "last_error": "超出窗口",
+            "updated_at": schedule._iso(datetime(2026, 12, 3, 0, 0, tzinfo=TZ)),
+        },
+    }
+    state_path = schedule.schedule_state_path()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    payload = schedule.history_payload()
+    by_target = {item["target"]: item for item in payload["records"]}
+    assert by_target["2026-12-01"]["history"][0]["reused_sources"] == []
+    assert by_target["2026-12-02"]["history"] == []
+
+    calls = []
+    _install_reuse_fakes(sched_env, monkeypatch, calls)
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+
+    first = schedule.retry_target(cfg, day, now=now, emit=lambda _: None)
+    assert calls == [("summarize", "codex"), ("digest", day), ("compile", day)]
+    assert first.sources == {"claude": "reused", "codex": "ok"}
+    assert first.reused_sources == ["claude"]
+
+    calls.clear()
+    second = schedule.retry_target(cfg, date(2026, 12, 2), now=now, emit=lambda _: None)
+    assert calls == [
+        ("summarize", "claude"),
+        ("summarize", "codex"),
+        ("digest", date(2026, 12, 2)),
+        ("compile", date(2026, 12, 2)),
+    ]
+    assert second.reused_sources == []
+
+
+def test_reusable_sources_edges(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude",))
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+
+    assert schedule.reusable_sources(cfg, day, None) == set()
+    assert schedule.reusable_sources(cfg, day, {}) == set()
+    assert schedule.reusable_sources(cfg, day, {"sources": "坏数据"}) == set()
+    assert schedule.reusable_sources(cfg, day, {"sources": {"claude": 1}}) == set()
+    assert schedule.reusable_sources(cfg, day, {"sources": {"claude": "failed"}}) == set()
+    assert schedule.reusable_sources(cfg, day, {"sources": {"claude": "empty"}}) == set()
+    assert schedule.reusable_sources(cfg, day, {"sources": {"claude": "ok"}}) == {"claude"}
+    assert schedule.reusable_sources(cfg, day, {"sources": {"claude": "reused"}}) == {
+        "claude"
+    }
+
+    def broken_note_path(*args, **kwargs):
+        raise OSError("无权限")
+
+    monkeypatch.setattr(schedule, "note_path", broken_note_path)
+    assert schedule.reusable_sources(cfg, day, {"sources": {"claude": "ok"}}) == set()
