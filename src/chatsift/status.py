@@ -25,8 +25,8 @@ from chatsift.mcp_install import (
     AGENTS as MCP_AGENTS,
     SERVER_NAME as MCP_SERVER_NAME,
     config_path as mcp_config_path,
-    configured_env,
     inherited_env,
+    path_status,
 )
 from chatsift.skills import (
     CLAUDE_SKILLS,
@@ -538,16 +538,12 @@ def check_mcp_paths(paths: dict[str, Path] | None = None) -> Check:
             "当前进程没有 SIFT_HOME / SIFT_VAULT，无法确认 agent 读到哪个库",
         )
 
-    stale: list[str] = []
-    for agent in MCP_AGENTS:
-        path = paths.get(agent) if paths is not None else mcp_config_path(agent)
-        if path is None:
-            continue
-        env = configured_env(agent, path)
-        if env is None:
-            continue
-        if any(env.get(key) != value for key, value in expected.items()):
-            stale.append(MCP_LABELS[agent])
+    result = path_status(expected=expected, paths=paths)
+    stale = [
+        MCP_LABELS[item["agent"]]
+        for item in result["agents"]
+        if item["state"] in ("stale", "missing_env")
+    ]
 
     if stale:
         return Check(

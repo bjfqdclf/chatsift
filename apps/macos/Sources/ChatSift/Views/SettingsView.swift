@@ -49,6 +49,10 @@ struct SettingsView: View {
             .padding(DS.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onAppear {
+            // 设置页打开时若检查缺失或知识库环境已变化，补一次只读检查。
+            model.refreshMCPPathStatusIfNeeded()
+        }
         .onChange(of: editingPath) { _, focused in if focused == nil { model.reload() } }
         .onDisappear {
             revealKey = false
@@ -260,8 +264,9 @@ struct SettingsView: View {
                     Spacer()
                 }
                 Button("选择目录…", action: model.chooseHomeDirectory).buttonStyle(.pressable)
-                    .help("选择包含 chatsift-knowledge 的目录，仅在本 App 中生效")
+                    .help("选择包含 chatsift-knowledge 的目录，仅在本 App 中生效；换库后需确认同步各 Agent 的 MCP 路径")
             }
+            MCPSyncBanner()
             Divider()
             row("Dock 图标") {
                 Text(model.hidesDockIcon ? "已隐藏，只在菜单栏常驻" : "显示在 Dock 与 ⌘Tab")

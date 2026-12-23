@@ -1290,3 +1290,65 @@ def test_check_schedule_ignores_archived_records(tmp_path, monkeypatch):
 
     assert check.level == status.OK
     assert "23:30" in check.title
+
+
+def test_check_mcp_paths_matches_path_status_helper(tmp_path, monkeypatch):
+    from chatsift import mcp_install
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SIFT_HOME", "/new/home")
+
+    claude = home / ".claude.json"
+    claude.write_text(
+        json.dumps({"mcpServers": {"chatsift-wiki": {"env": {"SIFT_HOME": "/new/home"}}}}),
+        encoding="utf-8",
+    )
+    codex = home / ".codex" / "config.toml"
+    codex.parent.mkdir()
+    codex.write_text(
+        '[mcp_servers.chatsift-wiki.env]\nSIFT_HOME = "/old/home"\n',
+        encoding="utf-8",
+    )
+    opencode = home / ".config" / "opencode" / "opencode.json"
+    opencode.parent.mkdir(parents=True)
+    opencode.write_text(
+        json.dumps({"mcp": {"chatsift-wiki": {"type": "remote", "url": "http://h/mcp"}}}),
+        encoding="utf-8",
+    )
+    gemini = home / ".gemini" / "settings.json"
+    gemini.parent.mkdir()
+    gemini.write_text("{bad", encoding="utf-8")
+
+    paths = {
+        "claude": claude,
+        "codex": codex,
+        "opencode": opencode,
+        "gemini": gemini,
+    }
+    result = mcp_install.path_status(expected={"SIFT_HOME": "/new/home"}, paths=paths)
+    states = {item["agent"]: item["state"] for item in result["agents"]}
+    assert states == {
+        "claude": "ok",
+        "codex": "stale",
+        "opencode": "missing_env",
+        "gemini": "unreadable",
+    }
+
+    check = status.check_mcp_paths(paths)
+    assert check.level == status.WARN
+    assert check.title == "MCP 库路径已过期：Codex、OpenCode"
+    assert "sift mcp install" in check.detail
+
+
+def test_check_mcp_paths_warns_when_expected_empty(tmp_path, monkeypatch):
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+
+    check = status.check_mcp_paths({})
+
+    assert check.level == status.WARN
+    assert check.title == "MCP 库路径无法比对"

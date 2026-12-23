@@ -194,6 +194,27 @@ final class AppModel: ObservableObject {
     @Published private(set) var integrationsRefreshing = false
     private var integrationSession = UUID()
 
+    // MCP 路径检查（只读）
+    /// 最近一次成功解析的 `sift mcp status --json`，绑定当前 homeOverride / envForChild 快照。
+    @Published private(set) var mcpPathCheck: McpPathCheck?
+    @Published private(set) var mcpPathCheckLoading = false
+    /// 无法检查时的可读原因；旧版 CLI 单独用 unsupported 提示升级。
+    @Published private(set) var mcpPathCheckError: String?
+    @Published private(set) var mcpPathCheckUnsupported = false
+    @Published private(set) var mcpPathSyncPending = false
+    @Published private(set) var mcpPathSyncConfirmation: McpPathSyncConfirmation?
+    @Published private(set) var mcpPathSyncDeferred = false
+    @Published private(set) var mcpPathSyncFailure: McpPathSyncFailure?
+    private var mcpPathCheckSession = UUID()
+    private var mcpPathCheckSnapshot: [String: String]?
+    private var mcpPathCheckHomeSnapshot: String?
+    private var mcpSyncQueueAgents: [String] = []
+    private var mcpSyncActive = false
+    /// 测试可替换 MCP 路径查询器；默认调用 `sift mcp status --json`。
+    var mcpPathStatusProvider: (@Sendable (URL?, [String: String]) -> Result<McpPathCheck, McpPathCheckFailure>)?
+    /// 测试可替换同步命令启动器；默认走 `runSequence`（单任务互斥 + envForChild）。
+    var mcpSyncLauncher: (@Sendable ([(title: String, arguments: [String])], [String: String]) -> Void)?
+
     /// 非空时从本地目录安装（自己 clone 的仓库），否则走 GitHub。
     @Published var cliLocalPath: String = "" {
         didSet { if cliLocalPath != oldValue { cliNote = nil } }
@@ -553,6 +574,12 @@ final class AppModel: ObservableObject {
             }
             refreshSchedule()
         }
+        completeCommand(
+            command: runCommand,
+            arguments: runArguments,
+            code: code,
+            tail: outputTail
+        )
         let command = currentCommand
         currentCommand = nil
         let wasCancelled = cancelledRun
@@ -1641,6 +1668,7 @@ final class AppModel: ObservableObject {
         reload()
         reloadModelConfig()
         if integrations.isEmpty { refreshIntegrations() }
+        refreshMCPPathStatusIfNeeded()
     }
 
     /// `markSeen` 为 false 时（跳去某页处理），下次启动还会再弹一次。
@@ -1681,6 +1709,7 @@ final class AppModel: ObservableObject {
         integrationsRefreshing = true
         let binary = binaryURL
         let env = envForChild
+        refreshMCPPathStatus()
         Task.detached(priority: .utility) {
             let specs = binary.map {
                 IntegrationScanner.fetchSkillSpecs(binary: $0, environment: env)
@@ -1692,6 +1721,154 @@ final class AppModel: ObservableObject {
                 self.integrations = scanned
                 self.integrationsRefreshing = false
             }
+        }
+    }
+
+    // MARK: - MCP 路径检查（只读）
+
+    /// 集成页 / 设置页 / 指引展示层：把路径检查结果合并进 MCP 行与摘要。
+    var mergedIntegrations: [AgentIntegration] {
+        mcpPathCheck?.merged(into: integrations) ?? integrations
+    }
+
+    /// 当前环境快照是否还没有对应的检查结果，或环境已经变化。
+    func refreshMCPPathStatusIfNeeded() {
+        let env = McpPathCheck.libraryEnvironment(from: envForChild)
+        let homeChanged = mcpPathCheckHomeSnapshot != homeOverride
+        let missing = mcpPathCheck == nil && mcpPathCheckError == nil && !mcpPathCheckUnsupported
+        if missing || homeChanged || mcpPathCheckSnapshot != env {
+            refreshMCPPathStatus()
+        }
+    }
+
+    /// 只读运行 `sift mcp status --json`；旧响应按 session + 环境快照丢弃。
+    func refreshMCPPathStatus() {
+        let session = UUID()
+        mcpPathCheckSession = session
+        let binary = binaryURL
+        let env = envForChild
+        let libraryEnv = McpPathCheck.libraryEnvironment(from: env)
+        let homeSnapshot = homeOverride
+        let homeChanged = mcpPathCheckHomeSnapshot != nil && mcpPathCheckHomeSnapshot != homeSnapshot
+        mcpPathCheckSnapshot = libraryEnv
+        mcpPathCheckHomeSnapshot = homeSnapshot
+        mcpPathCheckLoading = true
+        mcpPathCheckError = nil
+        mcpPathCheckUnsupported = false
+        let provider = mcpPathStatusProvider ?? McpPathStatusLoader.load
+
+        Task.detached(priority: .utility) {
+            let result = provider(binary, env)
+            await MainActor.run { [weak self] in
+                guard let self, self.mcpPathCheckSession == session else { return }
+                self.mcpPathCheckLoading = false
+                // 目录 / 环境又变了但还没发新请求时，也不把旧结果贴到新库上。
+                guard McpPathCheck.libraryEnvironment(from: self.envForChild) == libraryEnv else { return }
+                switch result {
+                case let .success(check):
+                    self.mcpPathCheck = check
+                    self.mcpPathCheckError = nil
+                    self.mcpPathCheckUnsupported = false
+                    self.mcpPathSyncPending = check.needsSync
+                    if check.needsSync {
+                        if homeChanged { self.mcpPathSyncDeferred = false }
+                    } else {
+                        self.mcpPathSyncConfirmation = nil
+                        self.mcpPathSyncDeferred = false
+                        self.mcpPathSyncFailure = nil
+                    }
+                case let .failure(failure):
+                    if failure.unsupported {
+                        self.mcpPathCheckUnsupported = true
+                        self.mcpPathCheckError = nil
+                    } else {
+                        self.mcpPathCheckUnsupported = false
+                        self.mcpPathCheckError = failure.message
+                    }
+                    // 失败时保留上一次的检查结果与待同步状态，不静默清空警告。
+                }
+            }
+        }
+    }
+
+    /// 用户点击「立即同步 / 重试」：生成确认框内容，不直接写盘。
+    func requestMCPSync() {
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        guard let check = mcpPathCheck else { return }
+        let targets = check.syncTargets
+        guard !targets.isEmpty else { return }
+        mcpPathSyncConfirmation = McpPathSyncConfirmation(targets: targets, expected: check.expected)
+    }
+
+    /// 关闭确认框但不表示永久忽略。
+    func cancelMCPSync() {
+        mcpPathSyncConfirmation = nil
+    }
+
+    /// 「稍后处理」：收起确认 / 详情，保留待同步警告，不写配置也不持久化忽略。
+    func deferMCPSync() {
+        mcpPathSyncConfirmation = nil
+        mcpPathSyncDeferred = true
+    }
+
+    /// 确认后只对 stale / missing_env 的受影响 Agent 依次执行 `mcp install --agent`。
+    func confirmMCPSync() {
+        guard let confirmation = mcpPathSyncConfirmation else { return }
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        mcpPathSyncConfirmation = nil
+        mcpPathSyncDeferred = false
+        mcpPathSyncFailure = nil
+        let targets = confirmation.targets
+        guard !targets.isEmpty else { return }
+        mcpSyncQueueAgents = targets.map(\.agent)
+        mcpSyncActive = true
+        let items = targets.map { target in
+            (title: "同步 \(target.label) MCP",
+             arguments: ["mcp", "install", "--agent", target.agent])
+        }
+        let env = envForChild
+        if let launcher = mcpSyncLauncher {
+            launcher(items, env)
+        } else {
+            runSequence(items)
+        }
+    }
+
+    /// 命令结束时的集成刷新与同步结果记录；`finish(code:)` 会调用这里。
+    func completeCommand(command: String, arguments: [String], code: Int32, tail: [String]) {
+        if command == "mcp", let index = arguments.firstIndex(of: "--agent"),
+           index + 1 < arguments.count {
+            let agent = arguments[index + 1]
+            if mcpSyncActive && mcpSyncQueueAgents.contains(agent) {
+                if code == 0 {
+                    mcpSyncQueueAgents.removeAll { $0 == agent }
+                    if mcpSyncQueueAgents.isEmpty { mcpSyncActive = false }
+                } else {
+                    let status = mcpPathCheck?.agents.first { $0.agent == agent }
+                    let label = status?.label ?? agent
+                    let path = status?.path ?? ""
+                    let detail = tail.suffix(4).joined(separator: " ; ")
+                    let reason = detail.isEmpty ? "exit \(code)" : "exit \(code)：\(detail)"
+                    mcpPathSyncFailure = McpPathSyncFailure(
+                        agent: agent,
+                        label: label,
+                        path: path,
+                        message: reason
+                    )
+                    mcpSyncActive = false
+                    mcpSyncQueueAgents = []
+                }
+            }
+        }
+        if code == 0 && ["mcp", "setup-hooks", "setup-skills"].contains(command) {
+            refreshIntegrations()
+            refreshMCPPathStatus()
         }
     }
 
@@ -1799,6 +1976,13 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(root)
     }
 
+    /// 换库后只覆盖本 App 的 SIFT_HOME 并重扫，同时只读检查各 Agent 的 MCP 路径。
+    func applyHomeOverride(_ path: String) {
+        homeOverride = path
+        reload()
+        refreshMCPPathStatus()
+    }
+
     /// 选知识库所在的父目录（实际库是其中的 `chatsift-knowledge`），只覆盖本 App 的 SIFT_HOME。
     func chooseHomeDirectory() {
         let panel = NSOpenPanel()
@@ -1808,13 +1992,11 @@ final class AppModel: ObservableObject {
         panel.prompt = "选择知识库所在的父目录"
         panel.message = "笔记会写到这个目录下的 chatsift-knowledge 里；只影响本 App。"
         if panel.runModal() == .OK, let url = panel.url {
-            homeOverride = url.path
-            reload()
+            applyHomeOverride(url.path)
         }
     }
 
-    func openTodayFolder() {
-        guard let daily = snapshot.dailyRoot else { return }
+    func openTodayFolder() {        guard let daily = snapshot.dailyRoot else { return }
         let dir = daily.appendingPathComponent(snapshot.today)
         if FileManager.default.fileExists(atPath: dir.path) {
             NSWorkspace.shared.open(dir)

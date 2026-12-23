@@ -1643,6 +1643,20 @@ def cmd_mcp_install(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_mcp_status(args: argparse.Namespace) -> None:
+    """只读查看各 agent 的 chatsift-wiki MCP 路径快照是否与当前库一致。"""
+    import json
+
+    from chatsift import mcp_install
+
+    agents = tuple(args.agents) if args.agents else mcp_install.AGENTS
+    result = mcp_install.path_status(agents=agents)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(mcp_install.render_status(result))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sift",
@@ -2112,6 +2126,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp_install.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_mcp_install.add_argument("--remove", action="store_true", help="移除已注册的 chatsift-wiki")
     p_mcp_install.set_defaults(func=cmd_mcp_install)
+
+    p_mcp_status = mcp_sub.add_parser(
+        "status", help="只读查看各 agent 的 MCP 路径快照是否与当前库一致"
+    )
+    p_mcp_status.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_mcp_status.add_argument(
+        "--agent",
+        dest="agents",
+        action="append",
+        choices=["claude", "codex", "opencode", "gemini"],
+        help="只检查某个 agent，可重复；缺省全部",
+    )
+    p_mcp_status.set_defaults(func=cmd_mcp_status)
 
     p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
     p_doctor.set_defaults(func=cmd_doctor)

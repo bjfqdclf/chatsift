@@ -279,3 +279,178 @@ def test_sift_argv_prefers_running_console_script(monkeypatch, tmp_path):
 
     assert mcp_install.sift_argv() == [str(fake.resolve())]
 
+
+
+def _clear_sift_env(monkeypatch):
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_path_status_four_agent_states(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    _clear_sift_env(monkeypatch)
+    monkeypatch.setenv("SIFT_HOME", "/new/home")
+    monkeypatch.setattr(mcp_install, "sift_argv", lambda: ["/x/sift"])
+
+    (home / ".claude.json").write_text(
+        json.dumps(
+            {"mcpServers": {"chatsift-wiki": {"command": "/x/sift", "env": {"SIFT_HOME": "/new/home"}}}}
+        ),
+        encoding="utf-8",
+    )
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text(
+        '[mcp_servers.chatsift-wiki]\ncommand = "/x/sift"\n'
+        '[mcp_servers.chatsift-wiki.env]\nSIFT_HOME = "/old/home"\n',
+        encoding="utf-8",
+    )
+    (home / ".config" / "opencode").mkdir(parents=True)
+    (home / ".config" / "opencode" / "opencode.json").write_text(
+        json.dumps({"mcp": {"chatsift-wiki": {"type": "remote", "url": "http://h/mcp"}}}),
+        encoding="utf-8",
+    )
+
+    result = mcp_install.path_status()
+
+    by_agent = {item["agent"]: item for item in result["agents"]}
+    assert by_agent["claude"]["state"] == "ok"
+    assert by_agent["codex"]["state"] == "stale"
+    assert by_agent["codex"]["mismatched_keys"] == ["SIFT_HOME"]
+    assert by_agent["codex"]["current"] == {"SIFT_HOME": "/old/home"}
+    assert by_agent["opencode"]["state"] == "missing_env"
+    assert by_agent["opencode"]["configured"] == {}
+    assert by_agent["gemini"]["state"] == "not_registered"
+    assert by_agent["gemini"]["registered"] is False
+    assert by_agent["gemini"]["error"]
+    assert result["stale"] == ["codex"]
+    assert result["expected"] == {"SIFT_HOME": "/new/home"}
+    for item in result["agents"]:
+        for key in (
+            "agent",
+            "label",
+            "path",
+            "registered",
+            "expected",
+            "configured",
+            "state",
+            "error",
+            "mismatched_keys",
+            "current",
+        ):
+            assert key in item
+
+
+def test_path_status_detects_stale_across_all_writing_formats(monkeypatch, tmp_path):
+    home = _sandbox(monkeypatch, tmp_path)
+    monkeypatch.setenv("SIFT_HOME", "/old/home")
+    mcp_install.install()
+    # OpenCode 用 environment，其他 JSON 用 env，Codex 用 TOML env 表
+    opencode = json.loads((home / ".config/opencode/opencode.json").read_text(encoding="utf-8"))
+    assert opencode["mcp"]["chatsift-wiki"]["environment"] == {"SIFT_HOME": "/old/home"}
+
+    monkeypatch.setenv("SIFT_HOME", "/new/home")
+    result = mcp_install.path_status()
+
+    assert result["stale"] == ["claude", "codex", "opencode", "gemini"]
+    by_agent = {item["agent"]: item for item in result["agents"]}
+    for agent in mcp_install.AGENTS:
+        assert by_agent[agent]["state"] == "stale"
+        assert by_agent[agent]["mismatched_keys"] == ["SIFT_HOME"]
+        assert by_agent[agent]["current"] == {"SIFT_HOME": "/old/home"}
+        assert by_agent[agent]["configured"] == {"SIFT_HOME": "/old/home"}
+
+
+def test_path_status_detects_leftover_old_path_key(monkeypatch, tmp_path):
+    home = _sandbox(monkeypatch, tmp_path)
+    monkeypatch.setenv("SIFT_VAULT", "/new/vault")
+    (home / ".gemini").mkdir()
+    (home / ".gemini" / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "chatsift-wiki": {
+                        "env": {"SIFT_VAULT": "/new/vault", "SIFT_HOME": "/old/home"}
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    item = mcp_install.path_status(agents=("gemini",))["agents"][0]
+
+    assert item["state"] == "stale"
+    assert item["mismatched_keys"] == ["SIFT_HOME"]
+    assert item["current"] == {"SIFT_HOME": "/old/home"}
+
+
+def test_path_status_unreadable_bad_json_and_toml(monkeypatch, tmp_path):
+    home = _sandbox(monkeypatch, tmp_path)
+    monkeypatch.setenv("SIFT_HOME", "/new/home")
+    (home / ".claude.json").write_text("{不是 JSON", encoding="utf-8")
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text("[mcp_servers.chatsift-wiki\n", encoding="utf-8")
+
+    result = mcp_install.path_status(agents=("claude", "codex"))
+    by_agent = {item["agent"]: item for item in result["agents"]}
+
+    for agent in ("claude", "codex"):
+        assert by_agent[agent]["state"] == "unreadable"
+        assert by_agent[agent]["registered"] is False
+        assert by_agent[agent]["configured"] is None
+        assert by_agent[agent]["error"]
+    assert result["stale"] == []
+    assert (home / ".claude.json").read_text(encoding="utf-8") == "{不是 JSON"
+    assert not (home / ".codex-backups").exists()
+
+
+def test_path_status_cannot_compare_when_expected_empty(monkeypatch, tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    _clear_sift_env(monkeypatch)
+    mcp_install.install(agents=("claude",), transport="http", url="http://h/mcp")
+
+    result = mcp_install.path_status()
+
+    assert result["expected"] == {}
+    assert result["stale"] == []
+    for item in result["agents"]:
+        assert item["cannot_compare"] is True
+        assert item["state"] != "stale"
+
+
+def test_path_status_is_read_only(monkeypatch, tmp_path):
+    home = _sandbox(monkeypatch, tmp_path)
+    monkeypatch.setenv("SIFT_HOME", "/new/home")
+    paths = [
+        home / ".claude.json",
+        home / ".codex" / "config.toml",
+        home / ".config" / "opencode" / "opencode.json",
+        home / ".gemini" / "settings.json",
+    ]
+    for agent, path in zip(mcp_install.AGENTS, paths, strict=True):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if agent == "codex":
+            path.write_text(
+                '[mcp_servers.chatsift-wiki]\n[mcp_servers.chatsift-wiki.env]\nSIFT_HOME = "/old"\n',
+                encoding="utf-8",
+            )
+        elif agent == "opencode":
+            path.write_text(
+                json.dumps({"mcp": {"chatsift-wiki": {"environment": {"SIFT_HOME": "/old"}}}}),
+                encoding="utf-8",
+            )
+        else:
+            path.write_text(
+                json.dumps({"mcpServers": {"chatsift-wiki": {"env": {"SIFT_HOME": "/old"}}}}),
+                encoding="utf-8",
+            )
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in paths]
+
+    mcp_install.path_status()
+    mcp_install.render_status(mcp_install.path_status())
+
+    after = [(p.read_bytes(), p.stat().st_mtime_ns) for p in paths]
+    assert before == after
+    assert not (home / ".codex-backups").exists()

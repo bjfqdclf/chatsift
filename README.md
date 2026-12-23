@@ -54,6 +54,8 @@ sift
 2. **选择要接入的工具**。通常选「自动检测」即可。想让 AI 工具只读检索 Wiki，可以同时注册 `chatsift-wiki` MCP。核对计划后确认，ChatSift 会安装总结提示词（skill）和保存总结的钩子（hook），并自动体检。
 3. **按需配置「设置 → 大模型接口」**。想用「一键总结」生成 Wiki，填入 OpenAI 兼容接口地址和 API Key，选择模型并确认连接测试成功。只写每日笔记可以跳过这一步。
 
+之后如果更换知识库目录，已注册的 Agent MCP 仍会指向旧库。客户端会在换库后只读检查各 Agent 的 MCP 路径并显示「MCP 仍指向旧库」提示，由你点「立即同步」确认后再调用 `sift mcp install --agent <id>` 重新注册 `chatsift-wiki`（写前备份到同目录 `.codex-backups/`，保留第三方 MCP 条目、不改全局配置；客户端本身不会自动改写任何配置或 `.env`）。终端可用 `sift mcp status --json` 查看同样的只读检查结果。
+
 使用 Codex 时，需在 Codex 的 `/hooks` 中手动信任 ChatSift hook，才能自动保存会话内生成的总结。`sift doctor` 与客户端集成页只把 `hooks.json` 中 sift Stop 条目对应到 `config.toml` 的 `[hooks.state.*]` 记录（`trusted = true` 或 `trusted_hash`）时才判为已信任；只信任其他 hook、sift 记录为 `trusted = false` 或无法确认时都会提示运行 `/hooks`，不会误报就绪。随时可以在「设置 → 体检」检查配置。
 
 ## 日常使用

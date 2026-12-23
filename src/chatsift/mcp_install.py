@@ -171,47 +171,197 @@ def render_all(*, transport: str = "stdio", url: str | None = None, agents: tupl
     return "\n\n".join(render(agent, transport=transport, url=url) for agent in agents)
 
 
+_PATH_ENV_KEYS = ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT")
+
+
+@dataclass(frozen=True)
+class RegistrationRead:
+    """只读解析一个 agent 的 MCP 注册项；不抛解析 / 读取异常。"""
+
+    state: str  # registered / not_registered / unreadable
+    env: dict[str, str] | None = None
+    error: str | None = None
+
+    @property
+    def registered(self) -> bool:
+        return self.state == "registered"
+
+
+def _read_registration(agent: str, path: Path) -> RegistrationRead:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return RegistrationRead("not_registered", error=f"配置文件不存在：{path}")
+    except OSError as exc:
+        return RegistrationRead("unreadable", error=f"读取 {path} 失败：{exc}")
+    if not text.strip():
+        return RegistrationRead("not_registered", error=f"配置文件为空：{path}")
+
+    if agent == "codex":
+        try:
+            doc = tomlkit.parse(text)
+        except Exception as exc:  # tomlkit 的异常类型较杂，统一按「读不出来」处理
+            return RegistrationRead("unreadable", error=f"{path} 不是合法 TOML：{exc}")
+        servers = doc.get("mcp_servers")
+        entry = servers.get(SERVER_NAME) if servers is not None else None
+        if entry is None:
+            return RegistrationRead("not_registered")
+        raw = entry.get("env")
+        if raw is None:
+            return RegistrationRead("registered", env={})
+        try:
+            env = {str(key): str(value) for key, value in raw.items()}
+        except AttributeError:
+            return RegistrationRead("registered", env={})
+        return RegistrationRead("registered", env=env)
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return RegistrationRead("unreadable", error=f"{path} 不是合法 JSON：{exc}")
+    if not isinstance(data, dict):
+        return RegistrationRead("unreadable", error=f"{path} 顶层不是 JSON 对象")
+    container = data.get("mcp" if agent == "opencode" else "mcpServers")
+    if not isinstance(container, dict):
+        return RegistrationRead("not_registered")
+    entry = container.get(SERVER_NAME)
+    if not isinstance(entry, dict):
+        return RegistrationRead("not_registered")
+    key = "environment" if agent == "opencode" else "env"
+    raw = entry.get(key)
+    if not isinstance(raw, dict):
+        return RegistrationRead("registered", env={})
+    return RegistrationRead(
+        "registered", env={str(item): str(value) for item, value in raw.items()}
+    )
+
+
 def configured_env(agent: str, path: Path) -> dict[str, str] | None:
     """读 agent 配置里 ``chatsift-wiki`` 的 env；没注册或读不出来返回 None。
 
     只用于体检比对：注册项存在但 env 为空也会返回 ``{}``，交给调用方判断。
     """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    if not text.strip():
-        return None
+    read = _read_registration(agent, path)
+    return read.env if read.registered else None
 
-    if agent == "codex":
-        try:
-            doc = tomlkit.parse(text)
-        except Exception:  # tomlkit 的异常类型较杂，统一按「读不出来」处理
-            return None
-        servers = doc.get("mcp_servers")
-        entry = servers.get(SERVER_NAME) if servers is not None else None
-        if entry is None:
-            return None
-        raw = entry.get("env")
-        return {str(key): str(value) for key, value in (raw or {}).items()} if raw is not None else {}
 
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    container = data.get("mcp" if agent == "opencode" else "mcpServers")
-    if not isinstance(container, dict):
-        return None
-    entry = container.get(SERVER_NAME)
-    if not isinstance(entry, dict):
-        return None
-    key = "environment" if agent == "opencode" else "env"
-    raw = entry.get(key)
-    if not isinstance(raw, dict):
-        return {}
-    return {str(item): str(value) for item, value in raw.items()}
+def path_status(
+    agents: tuple[str, ...] = AGENTS,
+    expected: dict[str, str] | None = None,
+    paths: dict[str, Path | None] | None = None,
+) -> dict:
+    """只读比对各 agent 的 MCP 路径快照，返回可 JSON 序列化的结构化结果。
+
+    不写配置、不建备份、不改环境；解析失败与权限异常收敛到 ``unreadable``。
+    """
+    expected_env = dict(inherited_env() if expected is None else expected)
+    cannot_compare = not expected_env
+    items: list[dict] = []
+    stale: list[str] = []
+
+    for agent in agents:
+        if paths is not None:
+            path = paths.get(agent)
+            if path is None:
+                continue
+        else:
+            path = config_path(agent)
+
+        read = _read_registration(agent, path)
+        registered = read.registered
+        configured = read.env if registered else None
+        state = read.state
+        error = read.error
+        mismatched_keys: list[str] = []
+        current: dict[str, str | None] = {}
+
+        if read.state == "not_registered":
+            state = "not_registered"
+        elif read.state == "unreadable":
+            state = "unreadable"
+        elif not configured:
+            state = "missing_env"
+        elif cannot_compare:
+            state = "ok"
+        else:
+            mismatched_keys = [
+                key for key, value in expected_env.items() if configured.get(key) != value
+            ]
+            for key in _PATH_ENV_KEYS:
+                if key in configured and key not in expected_env and key not in mismatched_keys:
+                    mismatched_keys.append(key)
+            if mismatched_keys:
+                state = "stale"
+                current = {key: configured.get(key) for key in mismatched_keys}
+                stale.append(agent)
+            else:
+                state = "ok"
+
+        items.append(
+            {
+                "agent": agent,
+                "label": AGENT_LABELS[agent],
+                "path": str(path),
+                "registered": registered,
+                "expected": dict(expected_env),
+                "configured": configured,
+                "state": state,
+                "error": error,
+                "mismatched_keys": mismatched_keys,
+                "current": current,
+                "cannot_compare": cannot_compare,
+            }
+        )
+
+    return {"expected": expected_env, "agents": items, "stale": stale}
+
+
+def render_status(result: dict) -> str:
+    """把 ``path_status`` 结果渲染成逐 agent 的人类可读文本。"""
+    expected = result.get("expected") or {}
+    lines: list[str] = []
+    if expected:
+        lines.append(
+            "期望库路径：" + "、".join(f"{key}={value}" for key, value in expected.items())
+        )
+    else:
+        lines.append("期望库路径：当前环境未提供 SIFT_HOME / SIFT_VAULT，无法比对")
+
+    state_labels = {
+        "ok": "正常",
+        "stale": "仍指向旧库",
+        "missing_env": "未绑定当前库路径",
+        "not_registered": "未注册",
+        "unreadable": "配置无法读取",
+    }
+    for item in result.get("agents", []):
+        label = state_labels.get(item["state"], item["state"])
+        suffix = "（无法比对）" if item.get("cannot_compare") else ""
+        lines.append(f"· {item['label']}：{label}{suffix}")
+        lines.append(f"  配置：{item['path']}")
+        if item["state"] == "stale":
+            current = item.get("current") or {}
+            for key in item.get("mismatched_keys") or []:
+                old = current.get(key)
+                old_text = old if old else "（未设置）"
+                new = expected.get(key)
+                new_text = new if new else "（未设置）"
+                lines.append(f"  {key}：{old_text} → {new_text}")
+        elif item["state"] == "missing_env":
+            if expected:
+                lines.append(
+                    "  配置里没有 chatsift-wiki 的 env（可能是 HTTP 模式或旧安装）："
+                    + "、".join(f"{key}={value}" for key, value in expected.items())
+                )
+        elif item["state"] == "ok" and expected:
+            lines.append(
+                "  当前：" + "、".join(f"{key}={value}" for key, value in expected.items())
+            )
+        elif item.get("error"):
+            lines.append(f"  说明：{item['error']}")
+        elif item["state"] == "not_registered":
+            lines.append("  说明：配置里没有 chatsift-wiki 条目")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

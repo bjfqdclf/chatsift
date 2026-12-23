@@ -953,3 +953,59 @@ def test_cmd_summarize_empty_source_still_exits_3(monkeypatch, capsys):
 
     assert excinfo.value.code == cli.EMPTY_SOURCE_EXIT_CODE == 3
     assert "跳过" in capsys.readouterr().err
+
+
+def test_mcp_status_parser_and_json_output(monkeypatch, tmp_path, capsys):
+    from chatsift.cli import build_parser
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SIFT_HOME", "/new/home")
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"chatsift-wiki": {"env": {"SIFT_HOME": "/old/home"}}}}),
+        encoding="utf-8",
+    )
+    before = (home / ".claude.json").stat().st_mtime_ns
+
+    args = build_parser().parse_args(["mcp", "status", "--json", "--agent", "claude", "--agent", "codex"])
+    assert args.func.__name__ == "cmd_mcp_status"
+    args.func(args)
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["expected"] == {"SIFT_HOME": "/new/home"}
+    assert out["stale"] == ["claude"]
+    assert [item["agent"] for item in out["agents"]] == ["claude", "codex"]
+    assert out["agents"][0]["state"] == "stale"
+    assert out["agents"][0]["error"] is None
+    assert out["agents"][1]["state"] == "not_registered"
+    assert out["agents"][1]["error"]
+    assert (home / ".claude.json").stat().st_mtime_ns == before
+    assert not (home / ".codex-backups").exists()
+
+
+def test_mcp_status_human_output_lists_states(monkeypatch, tmp_path, capsys):
+    from chatsift.cli import build_parser
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SIFT_HOME", "/new/home")
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text(
+        '[mcp_servers.chatsift-wiki.env]\nSIFT_HOME = "/old/home"\n',
+        encoding="utf-8",
+    )
+
+    args = build_parser().parse_args(["mcp", "status"])
+    args.func(args)
+
+    out = capsys.readouterr().out
+    assert "Codex" in out
+    assert "仍指向旧库" in out
+    assert "/old/home" in out and "/new/home" in out
+    assert "Claude Code" in out and "未注册" in out

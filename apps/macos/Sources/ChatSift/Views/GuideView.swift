@@ -57,6 +57,10 @@ struct GuideView: View {
         .frame(width: 660)
         .background(Color(nsColor: .windowBackgroundColor))
         .animation(DS.Motion.state(reduceMotion), value: step)
+        .onAppear {
+            model.refreshMCPPathStatusIfNeeded()
+            model.refreshIntegrations()
+        }
         .onChange(of: model.isRunning) { _, running in
             // 指引里装的 Hook / Skill / MCP 跑完就重扫一遍，状态点立刻变绿。
             // 串联安装会连续切换 isRunning，延迟半秒只扫最后一次。
@@ -238,7 +242,7 @@ struct GuideView: View {
         case .agents:
             "让各个 agent 主动配合：每轮结束自动交回总结，也能用触发词手动召唤。"
         case .vault:
-            "所有笔记写进 Obsidian 的一个目录。换库之后要重新注册 MCP，agent 才能读到新路径。"
+            "所有笔记写进 Obsidian 的一个目录。换库后需确认同步各 Agent 的 MCP 路径，写前会备份到 .codex-backups/；只影响本 App 的库设置，不改全局配置。"
         case .firstRun:
             "在总结页选好来源，点「运行全部」，剩下三步会依次执行。"
         }
@@ -459,10 +463,11 @@ struct GuideView: View {
     }
 
     private var agentStatus: some View {
-        let total = model.integrations.count
-        let hooks = model.integrations.filter { $0.hook.state == .installed }.count
-        let skills = model.integrations.filter { $0.skills.state == .installed }.count
-        let mcp = model.integrations.filter { $0.mcp.state == .installed }.count
+        let integrations = model.mergedIntegrations
+        let total = integrations.count
+        let hooks = integrations.filter { $0.hook.state == .installed }.count
+        let skills = integrations.filter { $0.skills.state == .installed }.count
+        let mcp = integrations.filter { $0.mcp.state == .installed }.count
         let allReady = total > 0 && hooks == total && skills == total && mcp == total
         return statusBox {
             if model.binaryURL == nil {
@@ -506,18 +511,21 @@ struct GuideView: View {
     }
 
     private var vaultStatus: some View {
-        statusBox {
-            if let root = model.knowledgeRoot {
-                statusRow(.ok, title: "知识库已就绪", detail: root.path)
-            } else {
-                statusRow(.warn, title: "还没有指定知识库", detail: "选一个父目录，笔记会写到它下面的 chatsift-knowledge。")
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            statusBox {
+                if let root = model.knowledgeRoot {
+                    statusRow(.ok, title: "知识库已就绪", detail: root.path)
+                } else {
+                    statusRow(.warn, title: "还没有指定知识库", detail: "选一个父目录，笔记会写到它下面的 chatsift-knowledge。")
+                }
+            } action: {
+                Button(model.knowledgeRoot == nil ? "选择目录…" : "更换目录…") {
+                    model.chooseHomeDirectory()
+                }
+                .buttonStyle(.pressableProminent)
+                .help("选择包含 chatsift-knowledge 的父目录，只影响本 App")
             }
-        } action: {
-            Button(model.knowledgeRoot == nil ? "选择目录…" : "更换目录…") {
-                model.chooseHomeDirectory()
-            }
-            .buttonStyle(.pressableProminent)
-            .help("选择包含 chatsift-knowledge 的父目录，只影响本 App")
+            MCPSyncBanner()
         }
     }
 

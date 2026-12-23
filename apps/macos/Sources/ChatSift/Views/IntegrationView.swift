@@ -21,7 +21,8 @@ struct IntegrationView: View {
                 if model.binaryURL == nil { missingCLI }
                 if model.integrations.isEmpty { placeholder } else {
                     summary
-                    ForEach(model.integrations) { item in
+                    MCPSyncBanner()
+                    ForEach(model.mergedIntegrations) { item in
                         card(item)
                     }
                 }
@@ -138,18 +139,32 @@ struct IntegrationView: View {
     // MARK: - 汇总
 
     private var summary: some View {
-        let hooks = model.integrations.filter { $0.hook.state == .installed }.count
-        let skills = model.integrations.filter { $0.skills.state == .installed }.count
-        let mcp = model.integrations.filter { $0.mcp.state == .installed }.count
-        let total = model.integrations.count
+        let integrations = model.mergedIntegrations
+        let hooks = integrations.filter { $0.hook.state == .installed }.count
+        let skills = integrations.filter { $0.skills.state == .installed }.count
+        let mcp = integrations.filter { $0.mcp.state == .installed }.count
+        let total = integrations.count
+        let needsSync = model.mcpPathCheck?.syncTargets.count ?? 0
         return HStack(spacing: DS.Space.md) {
             tile("Hook", symbol: "arrow.turn.down.right", done: hooks, total: total)
             tile("Skill", symbol: "books.vertical", done: skills, total: total)
-            tile("MCP", symbol: "antenna.radiowaves.left.and.right", done: mcp, total: total)
+            tile(
+                "MCP",
+                symbol: "antenna.radiowaves.left.and.right",
+                done: mcp,
+                total: total,
+                note: needsSync > 0 ? "\(needsSync) 个需同步" : nil
+            )
         }
     }
 
-    private func tile(_ title: String, symbol: String, done: Int, total: Int) -> some View {
+    private func tile(
+        _ title: String,
+        symbol: String,
+        done: Int,
+        total: Int,
+        note: String? = nil
+    ) -> some View {
         HStack(spacing: DS.Space.md) {
             Image(systemName: symbol)
                 .font(.system(size: 16, weight: .semibold))
@@ -159,6 +174,11 @@ struct IntegrationView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(done)/\(total)").font(DS.Typo.display(18)).monospacedDigit()
                 Text(title).font(DS.Typo.caption).foregroundStyle(.secondary)
+                if let note {
+                    Text(note)
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(DS.StatusColor.warn)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -253,11 +273,16 @@ struct IntegrationView: View {
         return row(
             "MCP",
             state: item.mcp.state,
-            text: mcpText(item.mcp.state),
+            text: mcpText(item),
             detail: item.mcp.detail,
             help: item.mcp.detail
         ) {
-            if item.mcp.state == .installed {
+            if item.mcp.pathWarning != nil {
+                Button("同步") { model.requestMCPSync() }
+                    .buttonStyle(.pressableProminent)
+                    .help("按确认框只同步受影响的 Agent，写前备份")
+            }
+            if item.mcp.pathWarning != nil || item.mcp.state == .installed {
                 Button("重新注册") { model.installMCP(source) }
                     .buttonStyle(.pressable)
                     .help("库路径换过之后重跑一次，让 agent 读到新的知识库")
@@ -434,13 +459,16 @@ struct IntegrationView: View {
         }
     }
 
-    private func mcpText(_ state: IntegrationState) -> String {
-        switch state {
+    private func mcpText(_ item: AgentIntegration) -> String {
+        if let warning = item.mcp.pathWarning, item.mcp.state != .broken {
+            return warning
+        }
+        return switch item.mcp.state {
         case .installed: "已注册"
-        case .outdated: "待更新"
+        case .outdated: "MCP 仍指向旧库"
         case .needsTrust: "已注册"
         case .missing: "未注册"
-        case .broken: "配置无法读取"
+        case .broken: item.mcp.pathWarning ?? "配置无法读取"
         }
     }
 

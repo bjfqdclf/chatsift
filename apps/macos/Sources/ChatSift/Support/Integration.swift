@@ -78,6 +78,8 @@ enum CodexHookTrust: Equatable {
 struct IntegrationItem: Equatable {
     var state: IntegrationState = .missing
     var detail: String = ""
+    /// 路径检查合并出来的过期 / 未绑定 / 不可读提示（非持久化展示字段）。
+    var pathWarning: String? = nil
 
     var isConfigured: Bool { state == .installed || state == .needsTrust }
 }
