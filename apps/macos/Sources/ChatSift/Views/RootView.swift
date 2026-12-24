@@ -96,6 +96,7 @@ struct RootView: View {
                     case .schedule: ScheduleView()
                     case .activity: ActivityView()
                     case .graph: GraphView()
+                    case .search: SearchView()
                     case .doctor: DoctorView()
                     case .cli: CLIView()
                     case .integrations: IntegrationView()

@@ -19,6 +19,7 @@ from chatsift import (
     package_version,
     runlog,
     schedule as schedule_mod,
+    search as search_mod,
     setup as quickstart,
     status,
     style,
@@ -119,6 +120,15 @@ def valid_date(value: str) -> str:
             f"日期格式应为 YYYY-MM-DD，收到：{value}"
         ) from exc
     return value
+
+
+def cmd_search(args: argparse.Namespace) -> None:
+    """只读搜索 Wiki 与每日笔记；不取公共操作锁、不写知识库。"""
+    payload = search_mod.search(args.query, scope=args.scope, limit=args.limit)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    print(search_mod.render_text(payload))
 
 
 def cmd_prompt(args: argparse.Namespace) -> None:
@@ -1743,6 +1753,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prompt.set_defaults(func=cmd_prompt)
 
+    p_search = subparsers.add_parser(
+        "search", help="只读搜索 Wiki 与每日笔记（概念页 / 来源页 / 会话 / 待办）"
+    )
+    p_search.add_argument("query", help="搜索关键词")
+    p_search.add_argument(
+        "--scope",
+        choices=list(search_mod.SCOPES),
+        default="all",
+        help="搜索范围：wiki / daily / all，默认 all",
+    )
+    p_search.add_argument(
+        "--limit",
+        type=int,
+        default=search_mod.DEFAULT_LIMIT,
+        help=f"返回条数上限，夹到 1–{search_mod.MAX_LIMIT}，默认 {search_mod.DEFAULT_LIMIT}",
+    )
+    p_search.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_search.set_defaults(func=cmd_search)
+
     p_sum = subparsers.add_parser("summarize", help="立即总结：调 agent 跑完当天对话并写入笔记")
     p_sum.add_argument(
         "--source",
@@ -2240,6 +2269,9 @@ def _log_failure(
 
     留档本身不能改变退出码，所以这里只做「写文件 + 打一行」，任何异常都吞掉。
     """
+    # 搜索是只读隐私入口：失败也不把查询词 / 片段写进 runlog。
+    if args.command == "search":
+        return
     code: int | None = 1
     message = ""
     if isinstance(exc, SystemExit):

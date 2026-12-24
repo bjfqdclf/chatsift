@@ -58,6 +58,8 @@ struct ChatSiftApp: App {
                     .keyboardShortcut("7", modifiers: .command)
                 Button("定时任务") { model.openSection(.schedule) }
                     .keyboardShortcut("8", modifiers: .command)
+                Button("搜索") { model.openSection(.search) }
+                    .keyboardShortcut("9", modifiers: .command)
                 Divider()
                 Button("刷新总览") { model.reload() }
                     .keyboardShortcut("r", modifiers: .command)

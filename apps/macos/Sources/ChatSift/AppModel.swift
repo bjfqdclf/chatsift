@@ -231,6 +231,30 @@ final class AppModel: ObservableObject {
     @Published private(set) var doctorChecks: [DoctorCheck] = []
     @Published private(set) var wikiState: WikiState = .stopped
 
+    // 本地搜索（独立于主任务队列，不占用 isRunning / 公共操作锁）
+    @Published var searchQuery: String = "" {
+        didSet { if searchQuery != oldValue { searchQueryDidChange() } }
+    }
+    @Published var searchScope: SearchScope = .all {
+        didSet { if searchScope != oldValue { searchScopeDidChange() } }
+    }
+    @Published private(set) var searchState: SearchState = .idle
+    private var searchDebounceTask: Task<Void, Never>?
+    private var searchTimeoutTask: Task<Void, Never>?
+    private var searchGeneration = 0
+    private var searchStdout = ""
+    private var searchStderr = ""
+    /// 输入防抖与超时；测试可调小。
+    var searchDebounce: TimeInterval = 0.3
+    var searchTimeout: TimeInterval = 10
+    /// 搜索子进程执行器；测试可替换为 fake runner。
+    var searchRunner: SearchProcessRunning = SearchRunner()
+    /// 可执行文件定位器；测试可注入返回 nil 模拟未安装。
+    var binaryResolver: (String) -> URL? = { SiftLocator.detect(manual: $0) }
+    /// 打开 / 在 Finder 显示结果的可注入闭包。
+    var searchOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var searchRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+
     // 总结表单
     @Published var summarizeDate: Date = Date()
     @Published var summarizeModel: String = ""
@@ -452,7 +476,7 @@ final class AppModel: ObservableObject {
     // MARK: - 刷新
 
     func reload(scanVault: Bool = true) {
-        let discovered = SiftLocator.detect(manual: binaryPathSetting)
+        let discovered = binaryResolver(binaryPathSetting)
         let changed = discovered != binaryURL
         binaryURL = discovered
         // 只在可执行文件变了或还没读到过版本时重新跑，避免每次刷新都多起一个进程。
@@ -2449,10 +2473,166 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    /// 切页并确保窗口在眼前：窗口关掉时菜单命令（⌘1…⌘7、⌘,）也要能把它叫回来。
+    /// 切页并确保窗口在眼前：窗口关掉时菜单命令（⌘1…⌘9、⌘,）也要能把它叫回来。
     func openSection(_ section: AppSection) {
         self.section = section
         WindowReopener.reopenMain()
+    }
+
+    // MARK: - 本地搜索
+
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func searchQueryDidChange() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        let query = trimmedSearchQuery
+        guard !query.isEmpty else {
+            resetSearch(clearQueryState: true)
+            return
+        }
+        guard binaryURL != nil else {
+            resetSearch(clearQueryState: false)
+            searchState = .unavailable
+            return
+        }
+        // 输入一变就终止上一次搜索并递增代次，防抖等待期间的旧响应也丢弃。
+        resetSearch(clearQueryState: false)
+        searchState = .loading
+        let delay = searchDebounce
+        searchDebounceTask = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard !Task.isCancelled else { return }
+            self?.beginSearch()
+        }
+    }
+
+    private func searchScopeDidChange() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        guard !trimmedSearchQuery.isEmpty else { return }
+        beginSearch()
+    }
+
+    /// 回车立即搜索（跳过 300ms 防抖）。
+    func submitSearch() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        guard !trimmedSearchQuery.isEmpty else {
+            resetSearch(clearQueryState: true)
+            return
+        }
+        beginSearch()
+    }
+
+    /// 清空输入：立即回到初始态，不发新请求并终止在跑的搜索进程。
+    func clearSearch() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        if searchQuery.isEmpty {
+            resetSearch(clearQueryState: true)
+        } else {
+            // didSet 会取消任务并调用 resetSearch。
+            searchQuery = ""
+        }
+    }
+
+    private func resetSearch(clearQueryState: Bool) {
+        searchTimeoutTask?.cancel()
+        searchTimeoutTask = nil
+        searchGeneration += 1
+        searchRunner.terminateAll()
+        searchStdout = ""
+        searchStderr = ""
+        if clearQueryState { searchState = .idle }
+    }
+
+    private func beginSearch() {
+        let query = trimmedSearchQuery
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        searchTimeoutTask?.cancel()
+        searchTimeoutTask = nil
+        searchGeneration += 1
+        let generation = searchGeneration
+        searchRunner.terminateAll()
+        searchStdout = ""
+        searchStderr = ""
+        guard !query.isEmpty else {
+            searchState = .idle
+            return
+        }
+        guard let binary = binaryURL else {
+            searchState = .unavailable
+            return
+        }
+        searchState = .loading
+        let arguments = SearchCLI.arguments(scope: searchScope, query: query)
+        do {
+            try searchRunner.start(
+                binary: binary,
+                arguments: arguments,
+                environment: envForChild,
+                onStdout: { [weak self] chunk in
+                    guard let self, self.searchGeneration == generation else { return }
+                    self.searchStdout += chunk
+                },
+                onStderr: { [weak self] chunk in
+                    guard let self, self.searchGeneration == generation else { return }
+                    self.searchStderr += chunk
+                },
+                onExit: { [weak self] code in
+                    self?.finishSearch(generation: generation, exitCode: code)
+                }
+            )
+        } catch {
+            searchState = .failed("无法启动搜索：\(error.localizedDescription)")
+            return
+        }
+        let timeout = max(0.01, searchTimeout)
+        searchTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.timeoutSearch(generation: generation)
+        }
+    }
+
+    private func timeoutSearch(generation: Int) {
+        guard generation == searchGeneration, searchState.isLoading else { return }
+        searchGeneration += 1
+        searchTimeoutTask = nil
+        searchRunner.terminateAll()
+        searchState = .failed("搜索超时，请稍后重试")
+    }
+
+    private func finishSearch(generation: Int, exitCode: Int32) {
+        guard generation == searchGeneration else { return }
+        searchTimeoutTask?.cancel()
+        searchTimeoutTask = nil
+        guard exitCode == 0 else {
+            searchState = .failed(
+                SearchCLI.errorMessage(stderr: searchStderr, stdout: searchStdout, exitCode: exitCode)
+            )
+            return
+        }
+        guard let data = searchStdout.data(using: .utf8),
+              let response = SearchCLI.parseResponse(data) else {
+            searchState = .failed("无法解析搜索结果")
+            return
+        }
+        searchState = .loaded(response)
+    }
+
+    func openSearchHit(_ hit: SearchHit) {
+        searchOpener(URL(fileURLWithPath: hit.path))
+    }
+
+    func revealSearchHit(_ hit: SearchHit) {
+        searchRevealer(URL(fileURLWithPath: hit.path))
     }
 
     /// 隐藏 / 恢复 Dock 图标。隐藏后 app 只在菜单栏常驻，退出走菜单栏的「退出 ChatSift」。
@@ -2572,7 +2752,18 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    /// 取消搜索防抖 / 超时任务并终止搜索子进程（退出 App 与测试共用）。
+    func cancelSearchWork() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        searchTimeoutTask?.cancel()
+        searchTimeoutTask = nil
+        searchGeneration += 1
+        searchRunner.terminateAll()
+    }
+
     func quit() {
+        cancelSearchWork()
         runner.terminateAll()
         wikiRunner.terminateAll()
         cliRunner.terminateAll()

@@ -1,0 +1,546 @@
+"""只读本地搜索：Wiki 页面 + 每日笔记（来源页 / 会话 / 待办）。
+
+统一入口 ``search(query, scope=..., limit=...)`` 返回 CLI JSON 契约的
+``{"query", "scope", "hits", "truncated"}``；``render_text(payload)`` 给出
+人类可读输出。Wiki 范围直接复用 :class:`chatsift.wiki_index.WikiIndex`，
+每日范围按当前 ``vault.layout()`` 扫描三个目录（同时兼容旧布局与旧扁平
+文件名），打分 / 中文二元组 / 片段规则复用 ``wiki_index`` 的私有工具函数。
+
+只读：不写文件、不取公共操作锁、不联网、不调用模型；解析结果仅保存在
+本进程内存中，按 ``(mtime_ns, size)`` 增量复用。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat as stat_mod
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+
+from chatsift.parse import parse_frontmatter
+from chatsift.style import dim, info, title as style_title
+from chatsift.vault import data_root, layout, wiki_root
+from chatsift.wiki_index import (
+    _SPLIT_RE,
+    KIND_LABELS,
+    WikiIndex,
+    _bigrams,
+    _norm,
+    _snippet,
+)
+
+# 限额常量集中定义，便于测试 monkeypatch。
+MAX_FILE_BYTES = 512 * 1024
+MAX_DAILY_FILES = 5000
+MAX_LIMIT = 50
+DEFAULT_LIMIT = 20
+MAX_SNIPPET_CHARS = 160
+
+SCOPES = ("wiki", "daily", "all")
+SCOPE_LABELS = {"wiki": "Wiki", "daily": "每日笔记", "all": "全部"}
+
+TYPE_LABELS = {
+    **KIND_LABELS,
+    "session": "每日笔记",
+    "todo": "待办",
+    "daily-source": "日汇总",
+}
+
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_FILE_RE = re.compile(r"^(?P<day>\d{4}-\d{2}-\d{2})\.md$")
+_FLAT_NAME_RE = re.compile(r"^(?P<day>\d{4}-\d{2}-\d{2})-(?P<source>.+)\.md$")
+
+
+@dataclass(frozen=True)
+class _DailyDoc:
+    """一份已解析的每日 Markdown 文档（进程内缓存值）。"""
+
+    path: str
+    relative: str
+    title: str
+    heading: str
+    kind: str
+    source: str
+    day: str
+    updated: str
+    body: str
+    title_lower: str
+    heading_lower: str
+    relative_lower: str
+    body_lower: str
+
+
+# path(绝对路径字符串) -> (mtime_ns, size, _DailyDoc)
+_CACHE: dict[str, tuple[int, int, _DailyDoc]] = {}
+# wiki 根字符串 -> WikiIndex（内部自带 mtime_ns + size 增量刷新）
+_WIKI_INDICES: dict[str, WikiIndex] = {}
+
+
+def clear_cache() -> None:
+    """清空进程内解析缓存（测试或长驻调用方需要重新初始化时用）。"""
+    _CACHE.clear()
+    _WIKI_INDICES.clear()
+
+
+def _valid_day(value: str) -> str:
+    if not _DATE_DIR_RE.match(value):
+        return ""
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return ""
+    return value
+
+
+def _meta_str(meta: dict[str, object], key: str) -> str:
+    value = meta.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _first_heading(body: str) -> str:
+    in_fence = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line.startswith("# "):
+            text = line[2:].strip()
+            if text:
+                return text
+    return ""
+
+
+def _resolve_day_source(
+    path: Path, category: str
+) -> tuple[str, str]:
+    """从路径解析 ``day`` 与 ``source``；解析不到返回空串。"""
+    if category == "sessions":
+        parent = path.parent.name
+        if _DATE_DIR_RE.match(parent):
+            return _valid_day(parent), path.stem
+        flat = _FLAT_NAME_RE.match(path.name)
+        if flat:
+            return _valid_day(flat.group("day")), flat.group("source")
+        return "", path.stem
+    matched = _DATE_FILE_RE.match(path.name)
+    if matched:
+        return _valid_day(matched.group("day")), ""
+    return "", ""
+
+
+def _read_text_prefix(path: Path, *, truncated: bool) -> str:
+    """读取文件前 ``MAX_FILE_BYTES`` 字节并严格按 UTF-8 解码。
+
+    超限时在 UTF-8 边界安全截断（只可能裁掉末尾 1–3 个不完整字节），
+    其余非法字节仍抛 ``UnicodeDecodeError``。``OSError`` 原样抛出。
+    """
+    with open(path, "rb") as handle:
+        data = handle.read(MAX_FILE_BYTES)
+    if not truncated:
+        return data.decode("utf-8")
+    last_error: UnicodeDecodeError | None = None
+    for trim in range(4):
+        chunk = data[: len(data) - trim] if trim else data
+        try:
+            return chunk.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            last_error = exc
+            if exc.reason == "unexpected end of data" and exc.end >= len(chunk):
+                continue
+            raise
+    assert last_error is not None  # pragma: no cover
+    raise last_error
+
+
+def _load_daily_doc(
+    path: Path,
+    *,
+    relative: str,
+    category: str,
+    mtime_seconds: float,
+    truncated: bool,
+) -> _DailyDoc | None:
+    """读取并解析每日文档；读取 / 解码失败返回 None（调用方不缓存坏结果）。"""
+    try:
+        text = _read_text_prefix(path, truncated=truncated)
+    except (OSError, UnicodeDecodeError):
+        return None
+    meta, body = parse_frontmatter(text)
+    day, source = _resolve_day_source(path, category)
+    kind = {"sources": "daily-source", "sessions": "session", "todo": "todo"}[category]
+    heading = _first_heading(body)
+    title = _meta_str(meta, "title") or heading
+    if not title:
+        if kind == "session" and day and source:
+            title = f"{day} {source}"
+        elif kind == "todo" and day:
+            title = f"{day} 待办"
+        elif kind == "daily-source" and day:
+            title = f"{day} 日汇总"
+        else:
+            title = path.stem
+    updated = _meta_str(meta, "updated")
+    if not updated:
+        updated = datetime.fromtimestamp(mtime_seconds).date().isoformat()
+    absolute = str(path.absolute())
+    return _DailyDoc(
+        path=absolute,
+        relative=relative,
+        title=title,
+        heading=heading,
+        kind=kind,
+        source=source,
+        day=day,
+        updated=updated,
+        body=body,
+        title_lower=title.lower(),
+        heading_lower=heading.lower(),
+        relative_lower=relative.lower(),
+        body_lower=body.lower(),
+    )
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _iter_markdown(root: Path) -> list[Path]:
+    """递归列出 ``root`` 下合规的 ``*.md``，不跟随目录软链、跳过隐藏路径。"""
+    root_abs = root.absolute()
+    try:
+        root_resolved = root_abs.resolve()
+    except OSError:
+        return []
+    if not root_abs.is_dir():
+        return []
+    found: list[Path] = []
+    stack = [root_abs]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        entries.sort(key=lambda entry: entry.name)
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name == ".backups":
+                continue
+            path = Path(entry.path)
+            try:
+                if entry.is_symlink():
+                    if entry.is_dir(follow_symlinks=False):
+                        continue
+                    try:
+                        target = path.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if not _within(target, root_resolved):
+                        continue
+                    if not target.is_file():
+                        continue
+                    if not name.endswith(".md"):
+                        continue
+                    # 仍然要求软链目标在目标目录内；存储时使用链接路径自身。
+                    try:
+                        path.stat()
+                    except OSError:
+                        continue
+                    found.append(path)
+                elif entry.is_dir(follow_symlinks=False):
+                    stack.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    if name.endswith(".md"):
+                        found.append(path)
+            except OSError:
+                continue
+    return found
+
+
+def _daily_entries(base: Path) -> tuple[list[tuple[Path, str, int, int, float]], bool]:
+    """扫描三个每日目录，返回条目列表与是否因文件数超限被截断。
+
+    条目字段：``(path, category, mtime_ns, size, mtime_seconds)``。
+    """
+    current = layout()
+    roots = (
+        ("sources", base / current.sources),
+        ("sessions", base / current.sessions),
+        ("todo", base / current.todo),
+    )
+    entries: list[tuple[Path, str, int, int, float]] = []
+    seen: set[str] = set()
+    for category, root in roots:
+        for path in _iter_markdown(root):
+            absolute = str(path.absolute())
+            if absolute in seen:
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if not stat_mod.S_ISREG(stat.st_mode):
+                continue
+            seen.add(absolute)
+            entries.append((path, category, stat.st_mtime_ns, stat.st_size, stat.st_mtime))
+    # 按 mtime 从新到旧取舍，tie 用路径升序保证确定性。
+    entries.sort(key=lambda item: (-item[2], str(item[0].absolute())))
+    truncated = len(entries) > MAX_DAILY_FILES
+    selected = entries[:MAX_DAILY_FILES]
+    # 删除已消失 / 不再合规文件的缓存。
+    for cached in list(_CACHE):
+        if cached not in seen:
+            _CACHE.pop(cached, None)
+    return selected, truncated
+
+
+def _collect_daily_docs(base: Path) -> tuple[list[_DailyDoc], bool]:
+    entries, truncated = _daily_entries(base)
+    docs: list[_DailyDoc] = []
+    for path, category, mtime_ns, size, mtime_seconds in entries:
+        absolute = str(path.absolute())
+        if size > MAX_FILE_BYTES:
+            truncated = True
+        cached = _CACHE.get(absolute)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            docs.append(cached[2])
+            continue
+        try:
+            relative = path.relative_to(base).as_posix()
+        except ValueError:
+            relative = path.name
+        doc = _load_daily_doc(
+            path,
+            relative=relative,
+            category=category,
+            mtime_seconds=mtime_seconds,
+            truncated=size > MAX_FILE_BYTES,
+        )
+        if doc is None:
+            _CACHE.pop(absolute, None)
+            continue
+        _CACHE[absolute] = (mtime_ns, size, doc)
+        docs.append(doc)
+    return docs, truncated
+
+
+def _query_parts(raw: str) -> tuple[list[str], tuple[str, ...], list[str]]:
+    normalized = _norm(raw)
+    terms = [term for term in _SPLIT_RE.split(normalized) if term]
+    terms = list(dict.fromkeys([normalized, *terms]))
+    grams = _bigrams(normalized)
+    needles = [normalized, *terms, *grams]
+    return terms, grams, needles
+
+
+def _clip_snippet(text: str) -> str:
+    if len(text) > MAX_SNIPPET_CHARS:
+        return text[: MAX_SNIPPET_CHARS - 1] + "…"
+    return text
+
+
+def _score_daily(doc: _DailyDoc, terms: list[str], grams: tuple[str, ...]) -> int:
+    headings = [text for text in (doc.title_lower, doc.heading_lower) if text]
+    relative = doc.relative_lower
+    body = doc.body_lower
+    score = 0
+    for term in terms:
+        if any(term in heading for heading in headings):
+            score += 6
+        if term in relative:
+            score += 3
+        if term in body:
+            score += 2 + min(body.count(term) - 1, 3)
+    if grams:
+        gram_score = 0
+        for gram in grams:
+            if any(gram in heading for heading in headings):
+                gram_score += 2
+            elif gram in body:
+                gram_score += 1
+        score += min(gram_score, 8)
+    return score
+
+
+def _daily_hits(
+    docs: list[_DailyDoc], terms: list[str], grams: tuple[str, ...]
+) -> list[dict[str, object]]:
+    """打分生成候选 hit；片段留到截断后只对最终展示条数生成。"""
+    hits: list[dict[str, object]] = []
+    for doc in docs:
+        score = _score_daily(doc, terms, grams)
+        if score <= 0:
+            continue
+        hits.append(
+            {
+                "scope": "daily",
+                "path": doc.path,
+                "title": doc.title,
+                "kind": doc.kind,
+                "source": doc.source,
+                "day": doc.day,
+                "updated": doc.updated,
+                "score": score,
+                "snippet": "",
+            }
+        )
+    return hits
+
+
+def _sort_hits(hits: list[dict[str, object]]) -> list[dict[str, object]]:
+    """统一排序：score 降序 → day（缺失用 updated）降序 → path 升序。"""
+    ordered = sorted(hits, key=lambda hit: str(hit["path"]))
+    ordered.sort(
+        key=lambda hit: str(hit["day"] or hit["updated"]),
+        reverse=True,
+    )
+    ordered.sort(key=lambda hit: int(hit["score"]), reverse=True)
+    return ordered
+
+
+def _search_wiki(query: str) -> list[dict[str, object]]:
+    root = wiki_root()
+    key = str(root)
+    index = _WIKI_INDICES.get(key)
+    if index is None:
+        index = WikiIndex(root)
+        _WIKI_INDICES[key] = index
+    raw = index.search(query, limit=MAX_LIMIT)
+    hits: list[dict[str, object]] = []
+    for hit in raw:
+        path = (root / hit.relative).absolute()
+        hits.append(
+            {
+                "scope": "wiki",
+                "path": str(path),
+                "title": hit.title,
+                "kind": hit.kind,
+                "source": "",
+                "day": "",
+                "updated": hit.updated,
+                "score": int(hit.score),
+                "snippet": _clip_snippet(hit.snippet),
+            }
+        )
+    return hits
+
+
+def _dedupe(hits: list[dict[str, object]]) -> list[dict[str, object]]:
+    seen: set[str] = set()
+    unique: list[dict[str, object]] = []
+    for hit in hits:
+        path = str(hit["path"])
+        if path in seen:
+            continue
+        seen.add(path)
+        unique.append(hit)
+    return unique
+
+
+def search(
+    query: str,
+    *,
+    scope: str = "all",
+    limit: int = DEFAULT_LIMIT,
+) -> dict[str, object]:
+    """只读搜索并返回 ``{"query", "scope", "hits", "truncated"}``。"""
+    base = data_root()
+    if scope not in SCOPES:
+        raise ValueError(f"未知搜索范围：{scope}")
+    raw_query = (query or "").strip()
+    try:
+        wanted = int(limit)
+    except (TypeError, ValueError):
+        wanted = DEFAULT_LIMIT
+    wanted = max(1, min(wanted, MAX_LIMIT))
+    payload: dict[str, object] = {
+        "query": raw_query,
+        "scope": scope,
+        "hits": [],
+        "truncated": False,
+    }
+    if not raw_query:
+        return payload
+
+    terms, grams, needles = _query_parts(raw_query)
+    candidates: list[dict[str, object]] = []
+    truncated = False
+
+    if scope in ("wiki", "all"):
+        wiki_hits = _search_wiki(raw_query)
+        # WikiIndex.search 内部上限为 50（即 MAX_LIMIT）；超过 wanted 即视为截断。
+        if len(wiki_hits) > wanted:
+            truncated = True
+        candidates.extend(wiki_hits)
+
+    daily_docs: dict[str, _DailyDoc] = {}
+    if scope in ("daily", "all"):
+        docs, daily_truncated = _collect_daily_docs(base)
+        if daily_truncated:
+            truncated = True
+        daily_hits = _daily_hits(docs, terms, grams)
+        if len(daily_hits) > wanted:
+            truncated = True
+        daily_docs = {doc.path: doc for doc in docs}
+        candidates.extend(daily_hits)
+
+    ordered = _sort_hits(_dedupe(candidates))
+    if len(ordered) > wanted:
+        truncated = True
+    selected = ordered[:wanted]
+    for hit in selected:
+        if hit["snippet"]:
+            continue
+        doc = daily_docs.get(str(hit["path"]))
+        if doc is not None:
+            hit["snippet"] = _clip_snippet(_snippet(doc.body, needles))
+    payload["hits"] = selected
+    payload["truncated"] = bool(truncated)
+    return payload
+
+
+def _scope_label(scope: str) -> str:
+    return SCOPE_LABELS.get(scope, scope)
+
+
+def render_text(payload: dict[str, object]) -> str:
+    """把 :func:`search` 的 payload 渲染成人类可读文本（沿用 style / NO_COLOR）。"""
+    hits = payload.get("hits") or []
+    query = str(payload.get("query") or "")
+    scope = str(payload.get("scope") or "all")
+    if not hits:
+        return dim(f"没有找到与「{query}」相关的内容。")
+    lines = [style_title(f"找到 {len(hits)} 条（范围：{_scope_label(scope)}）")]
+    for index, hit in enumerate(hits, start=1):
+        kind = str(hit.get("kind") or "")
+        label = TYPE_LABELS.get(kind, kind)
+        day = str(hit.get("day") or hit.get("updated") or "")
+        line = (
+            f"{index}. [{label}] {hit.get('title', '')} · {day} · {hit.get('path', '')}"
+        )
+        lines.append(info(line))
+        snippet = str(hit.get("snippet") or "")
+        if snippet:
+            lines.append("   " + dim(snippet))
+    return "\n".join(lines)
+
+
+__all__ = [
+    "DEFAULT_LIMIT",
+    "MAX_DAILY_FILES",
+    "MAX_FILE_BYTES",
+    "MAX_LIMIT",
+    "MAX_SNIPPET_CHARS",
+    "clear_cache",
+    "render_text",
+    "search",
+]

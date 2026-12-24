@@ -1187,6 +1187,207 @@ def test_pipeline_holds_same_lock_across_digest_and_compile(tmp_path, monkeypatc
     assert seen == [("digest", False), ("compile", False)]
 
 
+# ---------------------------------------------------------------- 本地搜索
+
+
+def _search_fixture(tmp_path, monkeypatch):
+    from chatsift import search as search_mod
+
+    search_mod.clear_cache()
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    home = tmp_path / "home"
+    monkeypatch.setenv("SIFT_HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    base = home / "chatsift-knowledge"
+    wiki = base / "wiki" / "concepts" / "git-worktree.md"
+    wiki.parent.mkdir(parents=True)
+    wiki.write_text(
+        "---\ntitle: Git Worktree\ntype: concept\nupdated: 2026-12-05\n---\n\n"
+        "用 git worktree 管理多分支。\n",
+        encoding="utf-8",
+    )
+    todo = base / "raw" / "todo" / "2026-12-02.md"
+    todo.parent.mkdir(parents=True)
+    todo.write_text("# 2026-12-02 待办\n\n- [ ] 搜索 git 配置\n", encoding="utf-8")
+    return base
+
+
+def test_search_parser_defaults_and_validation():
+    import pytest
+
+    from chatsift.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["search", "git"])
+    assert args.command == "search"
+    assert args.query == "git"
+    assert args.scope == "all"
+    assert args.limit == 20
+    assert args.json is False
+    assert args.func.__name__ == "cmd_search"
+
+    args = parser.parse_args(["search", "--scope", "wiki", "--limit", "5", "--json", "--", "-dash"])
+    assert args.query == "-dash"
+    assert args.scope == "wiki"
+    assert args.limit == 5
+    assert args.json is True
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["search"])
+    assert excinfo.value.code == 2
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["search", "git", "--scope", "invalid"])
+    assert excinfo.value.code == 2
+
+
+def test_search_json_contract_and_scopes(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, search as search_mod
+
+    base = _search_fixture(tmp_path, monkeypatch)
+    assert base.is_dir()
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "  git  ", "--scope", "wiki", "--json"])
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["query"] == "git"
+    assert payload["scope"] == "wiki"
+    assert isinstance(payload["truncated"], bool)
+    assert len(payload["hits"]) == 1
+    hit = payload["hits"][0]
+    assert hit["scope"] == "wiki"
+    assert hit["kind"] == "concept"
+    assert hit["source"] == ""
+    assert hit["day"] == ""
+    assert hit["updated"] == "2026-12-05"
+    assert hit["path"] == str((base / "wiki" / "concepts" / "git-worktree.md").absolute())
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git", "--scope", "daily", "--json"])
+    cli.main()
+    daily = json.loads(capsys.readouterr().out)
+    assert daily["scope"] == "daily"
+    assert len(daily["hits"]) == 1
+    assert daily["hits"][0]["kind"] == "todo"
+    assert daily["hits"][0]["day"] == "2026-12-02"
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git", "--json"])
+    cli.main()
+    both = json.loads(capsys.readouterr().out)
+    assert both["scope"] == "all"
+    assert {h["scope"] for h in both["hits"]} == {"wiki", "daily"}
+    assert len(both["hits"]) == 2
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git", "--json", "--limit", "1"])
+    cli.main()
+    limited = json.loads(capsys.readouterr().out)
+    assert len(limited["hits"]) == 1
+    assert limited["truncated"] is True
+
+    search_mod.clear_cache()
+
+
+def test_search_empty_blank_and_no_hit_exit_zero(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, search as search_mod
+
+    _search_fixture(tmp_path, monkeypatch)
+    for query in ("", "   ", "zzz-not-found"):
+        monkeypatch.setattr(cli.sys, "argv", ["sift", "search", query, "--json"])
+        cli.main()
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["hits"] == []
+        assert payload["truncated"] is False
+        assert payload["query"] == query.strip()
+    search_mod.clear_cache()
+
+
+def test_search_dash_query_after_separator(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, search as search_mod
+
+    base = _search_fixture(tmp_path, monkeypatch)
+    todo = base / "raw" / "todo" / "2026-12-03.md"
+    todo.write_text("包含 -filter-flag 关键词\n", encoding="utf-8")
+    monkeypatch.setattr(
+        cli.sys, "argv", ["sift", "search", "--json", "--", "-filter-flag"]
+    )
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["query"] == "-filter-flag"
+    assert len(payload["hits"]) == 1
+    search_mod.clear_cache()
+
+
+def test_search_human_output_and_no_color(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, search as search_mod
+
+    _search_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "找到 2 条（范围：全部）" in out
+    assert "[概念] Git Worktree · 2026-12-05 ·" in out
+    assert "[待办]" in out
+    assert "git worktree" in out
+    assert "\x1b[" not in out
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "zzz-not-found"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "没有找到与「zzz-not-found」相关的内容。" in out
+    search_mod.clear_cache()
+
+
+def test_search_illegal_args_exit_2():
+    import pytest
+
+    from chatsift import cli
+
+    parser = cli.build_parser()
+    for argv in (
+        ["search"],
+        ["search", "git", "--scope", "bad"],
+        ["search", "git", "--limit", "abc"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(argv)
+        assert excinfo.value.code == 2
+
+
+def test_search_unconfigured_exits_nonzero_without_runlog(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, runlog, search as search_mod
+
+    search_mod.clear_cache()
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_VAULT", "SIFT_WIKI_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(
+        cli.sys, "argv", ["sift", "search", "secret-query", "--json"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code not in (0, None)
+    captured = capsys.readouterr()
+    assert "secret-query" not in captured.out
+    assert "secret-query" not in captured.err
+    assert not runlog.log_path().exists()
+
+
+def test_search_works_while_operation_lock_held(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, locking, search as search_mod
+
+    _search_fixture(tmp_path, monkeypatch)
+    with locking.operation_lock() as acquired:
+        assert acquired is True
+        monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git", "--json"])
+        cli.main()
+        payload = json.loads(capsys.readouterr().out)
+        assert len(payload["hits"]) == 2
+    search_mod.clear_cache()
+
+
 def test_cli_lock_system_error_exits_1_and_logs_failure(tmp_path, monkeypatch, capsys):
     import pytest
 

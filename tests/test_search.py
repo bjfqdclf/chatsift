@@ -1,0 +1,556 @@
+"""search 模块测试：范围 / 布局 / 解析 / 排序 / 缓存 / 限额 / 只读。"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from chatsift import locking, search as search_mod
+
+
+@pytest.fixture(autouse=True)
+def _clear_search_cache():
+    search_mod.clear_cache()
+    yield
+    search_mod.clear_cache()
+
+
+def _env_keys(monkeypatch):
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _knowledge(tmp_path, monkeypatch):
+    _env_keys(monkeypatch)
+    home = tmp_path / "home"
+    monkeypatch.setenv("SIFT_HOME", str(home))
+    base = home / "chatsift-knowledge"
+    return base
+
+
+def _write(path: Path, text: str, mtime: float | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def _build_new_layout(base: Path):
+    _write(
+        base / "wiki" / "concepts" / "git-worktree.md",
+        "---\ntitle: Git Worktree 多分支\ntype: concept\ntags: [git]\nupdated: 2026-12-05\n---\n\n"
+        "## 一句话\n\n用 git worktree 同时开多个分支。\n",
+    )
+    _write(
+        base / "wiki" / "sources" / "2026-12-01.md",
+        "---\ntitle: 12 月 1 日汇总\nupdated: 2026-12-01\n---\n\n"
+        "# 来源页标题\n\n每日汇总关键词 sharedterm 在这里。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-01" / "claude.md",
+        "---\ntitle: Claude 会话\nupdated: 2026-12-02\n---\n\n"
+        "# 会话一级标题\n\n讨论了 sharedterm 和 sessionkeyword，内容包含中文检索词。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-01" / "my-custom-source.md",
+        "# 自定义来源\n\nsharedterm 自定义来源内容。\n",
+    )
+    _write(
+        base / "raw" / "todo" / "2026-12-02.md",
+        "---\nupdated: 2026-12-02\n---\n\n# 今日待办\n\n- [ ] sharedterm todo 待办关键词\n",
+    )
+    # 干扰项
+    _write(
+        base / "raw" / "sessions" / ".hidden" / "claude.md",
+        "hiddenmarker",
+    )
+    _write(base / "raw" / "todo" / ".hidden.md", "hiddenmarker")
+    _write(base / "raw" / "articles" / "2026-12-01.md", "articlemarker")
+    _write(base / "raw" / "clippings" / "a.md", "articlemarker")
+    _write(base / "wiki" / ".backups" / "concepts" / "old.md", "---\ntitle: 旧\n---\n\nhiddenmarker")
+    _write(base / "raw" / "sessions" / "2026-12-03" / ".backups.md", "hiddenmarker")
+    bad = base / "raw" / "sessions" / "2026-12-03" / "bad.md"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"\xff\xfe invalid utf8 sharedterm")
+    _write(base / "raw" / "sessions" / "2026-12-03" / "skipped.txt", "sharedterm")
+
+
+def test_wiki_scope_fields_and_isolation(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+
+    payload = search_mod.search("git worktree", scope="wiki", limit=20)
+    assert payload["query"] == "git worktree"
+    assert payload["scope"] == "wiki"
+    assert payload["truncated"] is False
+    assert len(payload["hits"]) == 1
+    hit = payload["hits"][0]
+    assert set(hit) == {
+        "scope",
+        "path",
+        "title",
+        "kind",
+        "source",
+        "day",
+        "updated",
+        "score",
+        "snippet",
+    }
+    assert hit["scope"] == "wiki"
+    assert hit["kind"] == "concept"
+    assert hit["source"] == ""
+    assert hit["day"] == ""
+    assert hit["updated"] == "2026-12-05"
+    assert hit["path"] == str((base / "wiki" / "concepts" / "git-worktree.md").absolute())
+    assert Path(hit["path"]).is_file()
+    assert isinstance(hit["score"], int) and hit["score"] > 0
+    assert "\n" not in hit["snippet"]
+    assert len(hit["snippet"]) <= 160
+
+    # wiki 范围不包含每日笔记
+    daily_only = search_mod.search("sharedterm", scope="wiki", limit=20)
+    assert daily_only["hits"] == []
+
+
+def test_wiki_missing_dir_returns_empty(tmp_path, monkeypatch):
+    _knowledge(tmp_path, monkeypatch)
+    # 不创建 wiki 目录
+    payload = search_mod.search("anything", scope="wiki")
+    assert payload["hits"] == []
+    assert payload["truncated"] is False
+
+
+def test_wiki_root_override(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _write(base / "raw" / "todo" / "2026-12-02.md", "todo sharedterm")
+    separate = tmp_path / "external-wiki"
+    _write(
+        separate / "concepts" / "x.md",
+        "---\ntitle: 外部 Wiki\ntype: skill\nupdated: 2026-12-04\n---\n\n外部 wiki 内容 externalterm\n",
+    )
+    monkeypatch.setenv("SIFT_WIKI_DIR", str(separate))
+
+    wiki = search_mod.search("externalterm", scope="wiki")
+    assert len(wiki["hits"]) == 1
+    assert wiki["hits"][0]["path"] == str((separate / "concepts" / "x.md").absolute())
+    assert wiki["hits"][0]["kind"] == "skill"
+
+    daily = search_mod.search("sharedterm", scope="daily")
+    assert len(daily["hits"]) == 1
+    assert daily["hits"][0]["kind"] == "todo"
+
+
+def test_daily_scope_parses_three_kinds_and_fields(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+
+    payload = search_mod.search("sharedterm", scope="daily", limit=50)
+    kinds = {hit["kind"]: hit for hit in payload["hits"]}
+    assert set(kinds) == {"daily-source", "session", "todo"}
+    assert payload["truncated"] is False
+
+    source = kinds["daily-source"]
+    assert source["scope"] == "daily"
+    assert source["day"] == "2026-12-01"
+    assert source["source"] == ""
+    assert source["title"] == "12 月 1 日汇总"
+    assert source["updated"] == "2026-12-01"
+    assert source["path"] == str((base / "wiki" / "sources" / "2026-12-01.md").absolute())
+
+    sessions = [hit for hit in payload["hits"] if hit["kind"] == "session"]
+    assert len(sessions) == 2
+    claude = next(hit for hit in sessions if hit["source"] == "claude")
+    assert claude["day"] == "2026-12-01"
+    assert claude["title"] == "Claude 会话"
+    assert claude["updated"] == "2026-12-02"
+    custom = next(hit for hit in sessions if hit["source"] == "my-custom-source")
+    assert custom["day"] == "2026-12-01"
+    assert custom["updated"] == datetime.fromtimestamp(
+        (base / "raw" / "sessions" / "2026-12-01" / "my-custom-source.md").stat().st_mtime
+    ).date().isoformat()
+
+    todo = kinds["todo"]
+    assert todo["day"] == "2026-12-02"
+    assert todo["source"] == ""
+    assert todo["title"] == "今日待办"
+    assert todo["updated"] == "2026-12-02"
+
+    for hit in payload["hits"]:
+        assert set(hit) == {
+            "scope",
+            "path",
+            "title",
+            "kind",
+            "source",
+            "day",
+            "updated",
+            "score",
+            "snippet",
+        }
+        assert "\n" not in hit["snippet"]
+        assert len(hit["snippet"]) <= 160
+
+
+def test_daily_ignores_hidden_backup_articles_and_bad_utf8(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+
+    for marker in ("hiddenmarker", "articlemarker", "invalid utf8"):
+        payload = search_mod.search(marker, scope="daily", limit=50)
+        assert payload["hits"] == [], marker
+
+
+def test_daily_title_and_source_fallbacks_and_mtime_updated(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    session_path = _write(
+        base / "raw" / "sessions" / "2026-12-06" / "custom-source.md",
+        "正文没有标题 fallbackbody\n",
+        mtime=1735689600,  # 2025-01-01 local date in many TZs; compute below instead
+    )
+    # 使用本地日期计算预期 updated，避免时区差异。
+    expected_updated = datetime.fromtimestamp(session_path.stat().st_mtime).date().isoformat()
+    todo_path = _write(
+        base / "raw" / "todo" / "2026-12-07.md",
+        "todo fallbackbody\n",
+    )
+    source_path = _write(
+        base / "wiki" / "sources" / "2026-12-08.md",
+        "source fallbackbody\n",
+    )
+    payload = search_mod.search("fallbackbody", scope="daily", limit=50)
+    by_path = {hit["path"]: hit for hit in payload["hits"]}
+    session = by_path[str(session_path.absolute())]
+    assert session["title"] == "2026-12-06 custom-source"
+    assert session["source"] == "custom-source"
+    assert session["day"] == "2026-12-06"
+    assert session["updated"] == expected_updated
+    todo = by_path[str(todo_path.absolute())]
+    assert todo["title"] == "2026-12-07 待办"
+    assert todo["source"] == ""
+    assert todo["day"] == "2026-12-07"
+    source = by_path[str(source_path.absolute())]
+    assert source["title"] == "2026-12-08 日汇总"
+    assert source["day"] == "2026-12-08"
+
+
+def test_daily_heading_title_precedence(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _write(
+        base / "raw" / "todo" / "2026-12-01.md",
+        "---\ntitle: 前置标题\n---\n\n# 一级标题\n\n正文含 headingbody\n",
+    )
+    _write(
+        base / "raw" / "todo" / "2026-12-02.md",
+        "---\n---\n\n# 只有一级标题\n\n正文含 headingbody\n",
+    )
+    payload = search_mod.search("headingbody", scope="daily", limit=50)
+    by_day = {hit["day"]: hit for hit in payload["hits"]}
+    assert by_day["2026-12-01"]["title"] == "前置标题"
+    assert by_day["2026-12-02"]["title"] == "只有一级标题"
+    # 一级标题也参与打分
+    assert search_mod.search("一级标题", scope="daily")["hits"]
+
+
+def test_legacy_layout_and_flat_notes(tmp_path, monkeypatch):
+    _env_keys(monkeypatch)
+    root = tmp_path / "vault"
+    monkeypatch.setenv("SIFT_VAULT", str(root))
+    flat = _write(
+        root / "Daily" / "2026-12-01-codex.md",
+        "# 旧扁平\n\n旧扁平关键词 legacykeyword\n",
+    )
+    nested = _write(
+        root / "Daily" / "2026-12-02" / "claude.md",
+        "# 旧嵌套\n\nlegacykeyword nested\n",
+    )
+    source = _write(
+        root / "DailySiftWiki" / "2026-12-01.md",
+        "旧来源页 legacykeyword\n",
+    )
+    todo = _write(
+        root / "DailySiftTODO" / "2026-12-03.md",
+        "旧待办 legacykeyword\n",
+    )
+    wiki = _write(
+        root / "SiftWiki" / "concepts" / "old.md",
+        "---\ntitle: 旧概念\ntype: concept\nupdated: 2026-12-01\n---\n\nlegacykeyword wiki\n",
+    )
+    payload = search_mod.search("legacykeyword", scope="all", limit=50)
+    paths = {hit["path"]: hit for hit in payload["hits"]}
+    assert str(flat.absolute()) in paths
+    flat_hit = paths[str(flat.absolute())]
+    assert flat_hit["day"] == "2026-12-01"
+    assert flat_hit["source"] == "codex"
+    assert flat_hit["kind"] == "session"
+    assert paths[str(nested.absolute())]["day"] == "2026-12-02"
+    assert paths[str(nested.absolute())]["source"] == "claude"
+    assert paths[str(source.absolute())]["kind"] == "daily-source"
+    assert paths[str(todo.absolute())]["kind"] == "todo"
+    assert paths[str(wiki.absolute())]["scope"] == "wiki"
+    assert paths[str(wiki.absolute())]["kind"] == "concept"
+
+
+def test_flat_naming_inside_new_sessions_dir(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    flat = _write(
+        base / "raw" / "sessions" / "2026-12-09-gemini.md",
+        "flatnewkeyword\n",
+    )
+    payload = search_mod.search("flatnewkeyword", scope="daily")
+    assert len(payload["hits"]) == 1
+    hit = payload["hits"][0]
+    assert hit["path"] == str(flat.absolute())
+    assert hit["day"] == "2026-12-09"
+    assert hit["source"] == "gemini"
+
+
+def test_symlink_outside_and_symlink_dir_are_skipped(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside_file = _write(outside / "leak.md", "linkmarker outside")
+    outside_dir_file = _write(outside / "dir" / "dirleak.md", "linkmarker outdir")
+    todo = base / "raw" / "todo"
+    todo.mkdir(parents=True, exist_ok=True)
+    (todo / "link.md").symlink_to(outside_file)
+    sessions = base / "raw" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    (sessions / "linkdir").symlink_to(outside_dir_file.parent, target_is_directory=True)
+    # 范围内软链允许（目标仍在目标目录内）
+    inside_target = _write(base / "raw" / "todo" / "inside.md", "linkmarker inside")
+    (todo / "inside-link.md").symlink_to(inside_target)
+
+    payload = search_mod.search("linkmarker", scope="daily", limit=50)
+    paths = {hit["path"] for hit in payload["hits"]}
+    assert str(outside_file.absolute()) not in paths
+    assert str(outside_dir_file.absolute()) not in paths
+    assert str(todo / "link.md") not in paths
+    assert not any("linkdir" in path for path in paths)
+    assert str((todo / "inside-link.md").absolute()) in paths
+    assert str((todo / "inside.md").absolute()) in paths
+
+
+def test_sorting_tie_break_rules():
+    hits = [
+        {"scope": "daily", "path": "b", "title": "", "kind": "todo", "source": "", "day": "2026-12-01", "updated": "2026-12-01", "score": 5, "snippet": ""},
+        {"scope": "daily", "path": "a", "title": "", "kind": "todo", "source": "", "day": "2026-12-01", "updated": "2026-12-01", "score": 5, "snippet": ""},
+        {"scope": "wiki", "path": "c", "title": "", "kind": "concept", "source": "", "day": "", "updated": "2026-12-02", "score": 5, "snippet": ""},
+        {"scope": "wiki", "path": "d", "title": "", "kind": "concept", "source": "", "day": "", "updated": "2026-12-03", "score": 10, "snippet": ""},
+        {"scope": "daily", "path": "e", "title": "", "kind": "todo", "source": "", "day": "", "updated": "2026-12-04", "score": 5, "snippet": ""},
+    ]
+    ordered = search_mod._sort_hits(hits)
+    # score 10 最前；同分 5 按 day/updated 降序：2026-12-04(e) → 12-03? d score10；12-02(c) → 12-01(a,b)
+    assert [hit["path"] for hit in ordered] == ["d", "e", "c", "a", "b"]
+    assert search_mod._sort_hits(list(ordered)) == ordered
+
+
+def test_all_scope_union_sorted_and_limit(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+    wiki = search_mod.search("sharedterm", scope="wiki", limit=50)
+    daily = search_mod.search("sharedterm", scope="daily", limit=50)
+    combined = search_mod.search("sharedterm", scope="all", limit=50)
+    assert len(combined["hits"]) == len(daily["hits"])  # wiki 下无 sharedterm
+    assert wiki["hits"] == []
+    expected = search_mod._sort_hits(daily["hits"])
+    assert [hit["path"] for hit in combined["hits"]] == [
+        hit["path"] for hit in expected
+    ]
+    assert len({hit["path"] for hit in combined["hits"]}) == len(combined["hits"])
+
+    limited = search_mod.search("sharedterm", scope="all", limit=2)
+    assert len(limited["hits"]) == 2
+    assert limited["truncated"] is True
+    assert [hit["path"] for hit in limited["hits"]] == [
+        hit["path"] for hit in expected[:2]
+    ]
+
+    # 同一查询的 wiki/daily 结果都出现在 all 中（无重复）
+    both = search_mod.search("git", scope="all", limit=50)
+    assert any(hit["scope"] == "wiki" for hit in both["hits"])
+    assert len({hit["path"] for hit in both["hits"]}) == len(both["hits"])
+
+
+def test_limit_clamp_blank_query_and_truncation(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+
+    blank = search_mod.search("   ", scope="all", limit=500)
+    assert blank == {"query": "", "scope": "all", "hits": [], "truncated": False}
+
+    clamped = search_mod.search("sharedterm", scope="daily", limit=0)
+    assert len(clamped["hits"]) == 1
+    assert clamped["truncated"] is True
+
+    huge = search_mod.search("sharedterm", scope="daily", limit=999)
+    assert len(huge["hits"]) <= search_mod.MAX_LIMIT
+
+    with pytest.raises(ValueError):
+        search_mod.search("x", scope="bad")
+
+
+def test_cache_reuse_mutation_delete_add_and_bad_result_not_cached(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    doc = _write(base / "raw" / "todo" / "2026-12-01.md", "cachekeyword 原始内容")
+    other = _write(base / "raw" / "sessions" / "2026-12-01" / "claude.md", "cachekeyword 会话")
+
+    original = search_mod._read_text_prefix
+    reads: list[str] = []
+
+    def counting(path, *, truncated):
+        reads.append(str(path.absolute()))
+        return original(path, truncated=truncated)
+
+    monkeypatch.setattr(search_mod, "_read_text_prefix", counting)
+
+    first = search_mod.search("cachekeyword", scope="daily")
+    assert len(first["hits"]) == 2
+    assert len(reads) == 2
+
+    second = search_mod.search("cachekeyword", scope="daily")
+    assert [hit["path"] for hit in second["hits"]] == [
+        hit["path"] for hit in first["hits"]
+    ]
+    assert len(reads) == 2  # 无变化不重读
+
+    # 修改：大小变化 → 只重读该文件，并能命中新关键词
+    doc.write_text("newcachekeyword 修改后的内容更长一些", encoding="utf-8")
+    updated = search_mod.search("newcachekeyword", scope="daily")
+    assert len(updated["hits"]) == 1
+    assert updated["hits"][0]["path"] == str(doc.absolute())
+    assert len(reads) == 3  # 只重读变化的文件，未变化文件仍缓存
+
+    # 删除后剔除，不再出现，也不应重读（其他未变文件仍缓存）
+    doc.unlink()
+    before = len(reads)
+    after_delete = search_mod.search("newcachekeyword", scope="daily")
+    assert after_delete["hits"] == []
+    assert str(doc.absolute()) not in search_mod._CACHE
+    assert len(reads) == before
+
+    # 新增文件可搜到
+    added = _write(base / "raw" / "todo" / "2026-12-02.md", "addedkeyword 新增")
+    added_result = search_mod.search("addedkeyword", scope="daily")
+    assert [hit["path"] for hit in added_result["hits"]] == [str(added.absolute())]
+    assert len(reads) == before + 1
+
+    # 读取失败不缓存坏结果：同一 stat 下恢复后下次可搜到
+    failing = _write(base / "raw" / "todo" / "2026-12-03.md", "recoverkeyword")
+    real = search_mod._read_text_prefix
+
+    def fail_once(path, *, truncated):
+        if Path(path) == failing:
+            raise OSError("simulated")
+        return real(path, truncated=truncated)
+
+    monkeypatch.setattr(search_mod, "_read_text_prefix", fail_once)
+    assert search_mod.search("recoverkeyword", scope="daily")["hits"] == []
+    assert str(failing.absolute()) not in search_mod._CACHE
+    monkeypatch.setattr(search_mod, "_read_text_prefix", real)
+    assert len(search_mod.search("recoverkeyword", scope="daily")["hits"]) == 1
+    assert other.is_file()
+
+
+def test_file_size_limit_truncates_and_utf8_boundary_safe(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    monkeypatch.setattr(search_mod, "MAX_FILE_BYTES", 64)
+    big = _write(
+        base / "raw" / "todo" / "2026-12-01.md",
+        "prefixkeyword " + "填充内容" * 40 + " tailkeyword\n",
+    )
+    payload = search_mod.search("prefixkeyword", scope="daily")
+    assert len(payload["hits"]) == 1
+    assert payload["truncated"] is True
+    assert search_mod.search("tailkeyword", scope="daily")["hits"] == []
+    assert big.stat().st_size > 64
+
+    # 截断位置落在多字节字符中间也应安全解码
+    boundary = tmp_path / "boundary.md"
+    boundary.write_bytes("abcd中文更多".encode("utf-8"))
+    monkeypatch.setattr(search_mod, "MAX_FILE_BYTES", 5)
+    text = search_mod._read_text_prefix(boundary, truncated=True)
+    assert text == "abcd"
+    assert len(text.encode("utf-8")) <= 5
+
+    # 非 UTF-8 文件返回 None，不崩溃
+    bad = tmp_path / "bad.md"
+    bad.write_bytes(b"abc\xff\xfe")
+    assert search_mod._load_daily_doc(
+        bad,
+        relative="bad.md",
+        category="todo",
+        mtime_seconds=bad.stat().st_mtime,
+        truncated=False,
+    ) is None
+
+
+def test_daily_file_count_limit_newest_first(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    monkeypatch.setattr(search_mod, "MAX_DAILY_FILES", 2)
+    files = []
+    for index, stamp in enumerate([100, 200, 300], start=1):
+        path = _write(
+            base / "raw" / "todo" / f"2026-12-0{index}.md",
+            f"countkeyword file{index}",
+            mtime=stamp,
+        )
+        files.append(path)
+    original = search_mod._read_text_prefix
+    reads: list[str] = []
+
+    def counting(path, *, truncated):
+        reads.append(str(path.absolute()))
+        return original(path, truncated=truncated)
+
+    monkeypatch.setattr(search_mod, "_read_text_prefix", counting)
+    payload = search_mod.search("countkeyword", scope="daily", limit=50)
+    assert payload["truncated"] is True
+    hit_paths = {hit["path"] for hit in payload["hits"]}
+    assert hit_paths == {str(files[1].absolute()), str(files[2].absolute())}
+    assert len(reads) == 2
+    assert str(files[0].absolute()) not in reads
+
+
+def test_readonly_no_files_changed_and_search_works_while_locked(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+
+    def snapshot(root: Path):
+        result = []
+        for path in sorted(root.rglob("*")):
+            try:
+                stat = path.lstat()
+            except OSError:
+                continue
+            result.append((str(path.relative_to(root)), stat.st_mtime_ns, stat.st_size, stat.st_mode))
+        return result
+
+    before = snapshot(base)
+    with locking.operation_lock(tmp_path / "lock") as acquired:
+        assert acquired is True
+        payload = search_mod.search("sharedterm", scope="all", limit=50)
+        assert payload["hits"]
+        assert search_mod.render_text(payload)
+    after = snapshot(base)
+    assert before == after
+
+
+def test_render_text_outputs_header_rows_and_no_result(tmp_path, monkeypatch, capsys):
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+    monkeypatch.setenv("NO_COLOR", "1")
+    payload = search_mod.search("git worktree", scope="wiki")
+    text = search_mod.render_text(payload)
+    assert "找到 1 条（范围：Wiki）" in text
+    assert "[概念] Git Worktree 多分支 · 2026-12-05 ·" in text
+    assert "git worktree" in text
+    assert "\x1b[" not in text
+    capsys.readouterr()
+
+    empty = search_mod.search("不存在的词zzz", scope="all")
+    text = search_mod.render_text(empty)
+    assert "没有找到与「不存在的词zzz」相关的内容。" in text
+    assert "\x1b[" not in text

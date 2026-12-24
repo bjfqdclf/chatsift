@@ -6,6 +6,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     case schedule
     case activity
     case graph
+    case search
     case doctor
     case cli
     case integrations
@@ -20,6 +21,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .schedule: "定时任务"
         case .activity: "活动"
         case .graph: "图谱"
+        case .search: "搜索"
         case .doctor: "体检"
         case .cli: "CLI"
         case .integrations: "集成"
@@ -34,6 +36,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .schedule: "⌘8"
         case .activity: "⌘3"
         case .graph: "⌘4"
+        case .search: "⌘9"
         case .doctor: "⌘5"
         case .cli: "⌘6"
         case .integrations: "⌘7"
@@ -48,6 +51,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .schedule: "clock.arrow.2.circlepath"
         case .activity: "bolt.horizontal"
         case .graph: "point.3.connected.trianglepath.dotted"
+        case .search: "magnifyingglass"
         case .doctor: "stethoscope"
         case .cli: "terminal"
         case .integrations: "puzzlepiece.extension"
@@ -55,6 +59,6 @@ enum AppSection: String, CaseIterable, Identifiable {
         }
     }
 
-    static let workspace: [AppSection] = [.dashboard, .summarize, .schedule, .activity, .graph]
+    static let workspace: [AppSection] = [.dashboard, .summarize, .schedule, .activity, .graph, .search]
     static let maintenance: [AppSection] = [.doctor, .cli, .integrations, .settings]
 }
