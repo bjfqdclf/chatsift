@@ -128,6 +128,17 @@ def test_run_child_env_contains_resolved_script_dir(fake_agent, tmp_path, monkey
     assert str(script.parent) in result.text.split(":")
 
 
+def test_run_marks_child_process_as_internal(fake_agent):
+    from chatsift.hook import INTERNAL_RUN_ENV
+
+    fake_agent("import os, sys\nsys.stdin.read()\nprint(os.environ.get('CHATSIFT_SUMMARIZE_CHILD', ''))")
+
+    result = summarize.run("claude", "x", timeout=30)
+
+    assert result.text.strip() == "1"
+    assert INTERNAL_RUN_ENV == "CHATSIFT_SUMMARIZE_CHILD"
+
+
 def test_run_raises_on_nonzero_without_output(fake_agent):
     fake_agent("import sys\nsys.stdin.read()\nsys.stderr.write('boom')\nsys.exit(3)")
     with pytest.raises(summarize.SummarizeError) as excinfo:

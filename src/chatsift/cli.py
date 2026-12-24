@@ -37,6 +37,7 @@ from chatsift.config import (
 )
 from chatsift.hook import (
     extract_summary,
+    is_internal_process,
     is_internal_run,
     is_summary,
     normalize_summary,
@@ -146,8 +147,8 @@ def cmd_hook(args: argparse.Namespace) -> None:
             # stdin 不是 JSON（直接管道传了总结文本），当作总结处理
             payload = {"last_assistant_message": raw}
 
-    if is_internal_run(payload):
-        # sift 自己跑的 summarize（Gemini headless 会触发 AfterAgent），跳过不写盘
+    if is_internal_process() or is_internal_run(payload):
+        # sift 自己跑的 summarize（Claude Code Stop hook / Gemini AfterAgent 等），跳过不写盘
         return
 
     text = extract_summary(payload)

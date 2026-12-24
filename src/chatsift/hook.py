@@ -8,12 +8,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from chatsift.collect import GEMINI_INTERNAL_MARKER
+
+# summarize 起子进程时注入的环境变量：agent 的 Stop hook 继承后跳过写盘，
+# 避免 sift 自己生成的总结被子进程 hook 抢先写入，反过来触发冲突保护。
+INTERNAL_RUN_ENV = "CHATSIFT_SUMMARIZE_CHILD"
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -62,13 +67,35 @@ def extract_summary(payload: dict) -> str | None:
     return None
 
 
-def is_internal_run(payload: dict) -> bool:
-    """这轮是不是 sift 自己跑的 summarize（Gemini 的 AfterAgent 会带上原始 prompt）。
+def _is_sift_run_path(value: object) -> bool:
+    """路径是否落在 summarize 创建的临时工作目录（``sift-run-*``）里。
 
-    命中时 hook 直接跳过：避免 `sift summarize --source gemini --no-write` 被 hook 偷偷写盘。
+    Claude Code 的 Stop hook 输入不带 prompt，但会带 ``cwd`` 与
+    ``transcript_path``：临时目录和它对应的 projects 编码目录都能据此识别。
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    return any("sift-run-" in part for part in Path(value).parts)
+
+
+def is_internal_process(env: dict[str, str] | None = None) -> bool:
+    """当前 hook 进程是否由 sift summarize 的子进程触发（继承内部标记环境变量）。"""
+    source = os.environ if env is None else env
+    return source.get(INTERNAL_RUN_ENV) == "1"
+
+
+def is_internal_run(payload: dict) -> bool:
+    """这轮是不是 sift 自己跑的 summarize。
+
+    命中时 hook 直接跳过：避免 summarize 生成的总结被 hook 抢先写盘
+    （Gemini 的 AfterAgent 会带原始 prompt；Claude Code 看 cwd / transcript 路径）。
     """
     prompt = payload.get("prompt")
-    return isinstance(prompt, str) and GEMINI_INTERNAL_MARKER in prompt
+    if isinstance(prompt, str) and GEMINI_INTERNAL_MARKER in prompt:
+        return True
+    return _is_sift_run_path(payload.get("cwd")) or _is_sift_run_path(
+        payload.get("transcript_path")
+    )
 
 
 def last_assistant_from_transcript(path: str) -> str | None:

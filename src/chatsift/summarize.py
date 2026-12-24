@@ -25,7 +25,7 @@ from datetime import date
 from pathlib import Path
 
 from chatsift import collect
-from chatsift.hook import is_summary, normalize_summary
+from chatsift.hook import INTERNAL_RUN_ENV, is_summary, normalize_summary
 from chatsift.skills import render_body
 from chatsift.vault import data_root, note_path, save_daily_summary
 
@@ -386,6 +386,11 @@ def _exec(
     err: list[str] = []
     counter = [0]
 
+    child_env = _child_env(cmd[0])
+    # 标记这是 sift 自己起的总结子进程：agent 的 Stop hook 继承后会跳过写盘，
+    # 否则 hook 会抢在 summarize 写盘前把同一份总结写进目标笔记，触发冲突保护。
+    child_env[INTERNAL_RUN_ENV] = "1"
+
     try:
         proc = subprocess.Popen(
             cmd,
@@ -396,7 +401,7 @@ def _exec(
             encoding="utf-8",
             errors="replace",
             cwd=str(workdir),
-            env=_child_env(cmd[0]),
+            env=child_env,
         )
     except OSError as exc:
         raise SummarizeError(f"启动 {agent.label} 失败：{exc}") from exc

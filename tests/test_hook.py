@@ -174,6 +174,61 @@ def test_is_internal_run_detects_gemini_marker():
     assert not is_internal_run({})
 
 
+def test_is_internal_run_detects_sift_run_cwd_and_transcript():
+    assert is_internal_run({"cwd": "/private/var/folders/x/T/sift-run-abc123"})
+    assert is_internal_run(
+        {
+            "transcript_path": (
+                "/Users/me/.claude/projects/"
+                "-private-var-folders-x-T-sift-run-abc123/session.jsonl"
+            )
+        }
+    )
+    assert not is_internal_run({"cwd": "/Users/me/Public/dev/chatsift"})
+    assert not is_internal_run({"transcript_path": "/tmp/other/session.jsonl"})
+
+
+def test_is_internal_process_reads_env_marker(monkeypatch):
+    from chatsift.hook import INTERNAL_RUN_ENV, is_internal_process
+
+    assert is_internal_process({INTERNAL_RUN_ENV: "1"})
+    assert not is_internal_process({INTERNAL_RUN_ENV: "0"})
+    assert not is_internal_process({})
+    monkeypatch.setenv(INTERNAL_RUN_ENV, "1")
+    assert is_internal_process()
+    monkeypatch.delenv(INTERNAL_RUN_ENV)
+    assert not is_internal_process()
+
+
+def test_cmd_hook_skips_sift_own_summarize(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+    from chatsift.hook import INTERNAL_RUN_ENV
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    payload = json.dumps({"last_assistant_message": SUMMARY})
+    args = cli.build_parser().parse_args(["hook"])
+    target = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+
+    # 内部标记环境变量（summarize 子进程继承）
+    monkeypatch.setenv(INTERNAL_RUN_ENV, "1")
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(payload))
+    args.func(args)
+    assert not target.exists()
+    monkeypatch.delenv(INTERNAL_RUN_ENV)
+
+    # 兜底：cwd 指向 summarize 临时目录
+    monkeypatch.setattr(
+        cli.sys,
+        "stdin",
+        io.StringIO(json.dumps({**json.loads(payload), "cwd": "/tmp/sift-run-xyz"})),
+    )
+    args.func(args)
+    assert not target.exists()
+    capsys.readouterr()
+
+
 def test_cmd_hook_backs_up_existing_note_before_overwrite(tmp_path, monkeypatch, capsys):
     import io
 
