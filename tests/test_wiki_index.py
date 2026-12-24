@@ -252,6 +252,133 @@ def test_wiki_root_prefers_env(monkeypatch, tmp_path):
     assert wiki_root() == tmp_path / "自定义"
 
 
+def test_snapshot_uses_mtime_ns_and_size_and_tracks_page_changes(tmp_path):
+    import os
+
+    root = _build(tmp_path)
+    index = WikiIndex(root)
+    first = index.snapshot()
+    base = root / "concepts" / "minimax-image-generation-adapter.md"
+
+    assert first == index.snapshot()
+    assert first[0] == str(root)
+    entries = dict((rel, (mtime, size)) for rel, mtime, size in first[1])
+    assert set(entries) == {
+        "concepts/chatsift-hook-driven-summary.md",
+        "concepts/minimax-image-generation-adapter.md",
+        "skills/git-dual-push.md",
+    }
+    stat = base.stat()
+    assert entries["concepts/minimax-image-generation-adapter.md"] == (stat.st_mtime_ns, stat.st_size)
+    assert [rel for rel, _, _ in first[1]] == sorted(entries)
+
+    # 同长度内容改写 + 显式不同纳秒 mtime：只有 mtime_ns 能察觉变化
+    same_size = base.read_text(encoding="utf-8").replace("二段式", "三段式", 1)
+    inner_ns = stat.st_mtime_ns + 1_000_000_000
+    base.write_text(same_size, encoding="utf-8")
+    os.utime(base, ns=(inner_ns, inner_ns))
+    changed = index.snapshot()
+    assert changed != first
+    changed_entries = dict((rel, (mtime, size)) for rel, mtime, size in changed[1])
+    assert changed_entries["concepts/minimax-image-generation-adapter.md"][0] == inner_ns
+
+    # 新增 / 删除 / 改名都会改变签名
+    added = root / "skills" / "cloudkit.md"
+    added.write_text("---\ntitle: CloudKit\ntype: skill\n---\n\n正文\n", encoding="utf-8")
+    after_add = index.snapshot()
+    assert after_add != changed
+    assert "skills/cloudkit.md" in {rel for rel, _, _ in after_add[1]}
+
+    git = root / "skills" / "git-dual-push.md"
+    git.unlink()
+    after_delete = index.snapshot()
+    assert after_delete != after_add
+    assert "skills/git-dual-push.md" not in {rel for rel, _, _ in after_delete[1]}
+
+    added.rename(root / "skills" / "cloudkit-renamed.md")
+    after_rename = index.snapshot()
+    assert after_rename != after_delete
+    rels = {rel for rel, _, _ in after_rename[1]}
+    assert "skills/cloudkit-renamed.md" in rels and "skills/cloudkit.md" not in rels
+
+
+def test_snapshot_ignores_unindexed_and_filtered_files(tmp_path):
+    root = _build(tmp_path)
+    index = WikiIndex(root)
+    baseline = index.snapshot()
+
+    (root / "index.md").write_text("---\ntitle: 新索引\n---\n\n改了很多内容\n", encoding="utf-8")
+    (root / "log.md").write_text("- 新增一行日志\n", encoding="utf-8")
+    backup = root / ".backups" / "20261224-100000" / "concepts" / "a.md"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text("备份页", encoding="utf-8")
+    (root / "notes" / "random.md").write_text("外部目录改了很多内容", encoding="utf-8")
+    (root / "concepts" / "not-md.txt").write_text("非 md", encoding="utf-8")
+
+    assert index.snapshot() == baseline
+
+
+def test_snapshot_is_stable_for_missing_and_empty_roots(tmp_path):
+    missing = WikiIndex(tmp_path / "没有这个目录")
+    assert missing.snapshot() == (str(tmp_path / "没有这个目录"), ())
+    assert missing.snapshot() == missing.snapshot()
+
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    empty = WikiIndex(empty_root)
+    assert empty.snapshot() == (str(empty_root), ())
+    assert empty.snapshot() == empty.snapshot()
+
+    (empty_root / "index.md").write_text("仅索引", encoding="utf-8")
+    (empty_root / ".backups").mkdir()
+    (empty_root / ".backups" / "x.md").write_text("备份", encoding="utf-8")
+    assert empty.snapshot() == (str(empty_root), ())
+
+
+def test_snapshot_does_not_read_page_bodies(tmp_path, monkeypatch):
+    index = WikiIndex(_build(tmp_path))
+
+    def fail_load(relative):
+        raise AssertionError(f"snapshot 不应读取正文: {relative}")
+
+    monkeypatch.setattr(index, "_load", fail_load)
+    _, entries = index.snapshot()
+    assert len(entries) == 3
+
+
+def test_refresh_and_signature_share_single_zero_body_scan(tmp_path, monkeypatch):
+    index = WikiIndex(_build(tmp_path))
+    scans: list[int] = []
+    loads: list[str] = []
+    original_scan = index._scan
+    original_load = index._load
+
+    def counting_scan():
+        scans.append(1)
+        return original_scan()
+
+    def counting_load(relative):
+        loads.append(relative)
+        return original_load(relative)
+
+    monkeypatch.setattr(index, "_scan", counting_scan)
+    monkeypatch.setattr(index, "_load", counting_load)
+
+    signature = index.refresh_with_signature()
+    assert scans == [1]
+    assert loads and len(loads) == 3
+    assert signature == index._signature(index._files)
+
+    # 无变化时再用签名刷新只扫描一次且不重读任何页面
+    loads.clear()
+    assert index.refresh_with_signature() == signature
+    assert scans == [1, 1]
+    assert loads == []
+
+    index.refresh()
+    assert scans == [1, 1, 1]
+
+
 def test_indexes_entities_and_synthesis(tmp_path):
     root = tmp_path / "wiki"
     for relative, kind, title in (

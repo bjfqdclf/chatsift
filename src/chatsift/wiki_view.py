@@ -12,12 +12,18 @@
 
 ```text
 GET /                内嵌的图谱页面（canvas + 原生 JS，无 CDN）
-GET /api/graph       实时重建的节点 / 边 / 统计 / 孤岛
+GET /api/graph       按页面快照缓存的节点 / 边 / 统计 / 孤岛
 GET /api/page?path=  单页原文（Markdown + frontmatter 字段）
 ```
 
 默认只绑 ``127.0.0.1``，端口被占用时自动往后找；服务只读，且 ``/api/page``
 只接受索引里真实存在的相对路径，路径穿越一律 404。
+
+``/api/graph`` 按 ``WikiIndex`` 的快照签名（根路径 + 全部被索引页面的
+``(relative, mtime_ns, size)``）在每个 ``WikiViewServer`` 实例内缓存一份只读图
+payload；命中时直接返回首次构建的完整结果，``generated`` 保持首次构建时间
+（语义为“本次图数据构建时间”），不刷新为请求时间。页面增删改或改名后签名变化
+会触发重建；``mtime_ns`` 与大小同时未变的手工改写可能漏失效（已知限制）。
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ import webbrowser
 from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from chatsift.wiki_assets import GRAPH_HTML
@@ -68,10 +74,9 @@ def _tag_key(tag: str) -> str:
     return tag.lstrip("#").strip().lower()
 
 
-def build_graph(index: WikiIndex | None = None) -> dict[str, Any]:
-    """构建节点 / 边 / 统计。同一个页面在边里只出现一次，关系类型合并。"""
-    idx = index if index is not None else WikiIndex()
-    pages = idx.pages()
+def _assemble_graph(index: WikiIndex, pages: list[Page]) -> dict[str, Any]:
+    """由已刷新、按路径排序的页面列表组装完整图 payload。"""
+    idx = index
     pairs: dict[tuple[str, str], _Pair] = {}
 
     def ensure(left: str, right: str) -> _Pair:
@@ -177,6 +182,17 @@ def build_graph(index: WikiIndex | None = None) -> dict[str, Any]:
     }
 
 
+def build_graph(index: WikiIndex | None = None) -> dict[str, Any]:
+    """构建节点 / 边 / 统计。同一个页面在边里只出现一次，关系类型合并。
+
+    公开调用每次同步刷新并全量构建，不经服务器缓存；``lint.py`` / ``kb.py`` /
+    ``wiki_map.py`` 均直接走这里。
+    """
+    idx = index if index is not None else WikiIndex()
+    pages = idx.pages()
+    return _assemble_graph(idx, pages)
+
+
 def _missing_links(index: WikiIndex, page: Page) -> list[str]:
     """页面里指向不存在页面的 ``[[链接]]``。"""
     missing: list[str] = []
@@ -223,7 +239,7 @@ class WikiViewHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/graph":
-            self._send_json(200, build_graph(self.index))
+            self._send_json(200, self.server.graph())  # type: ignore[attr-defined]
             return
 
         if path == "/api/page":
@@ -263,14 +279,47 @@ class WikiViewHandler(BaseHTTPRequestHandler):
 
 
 class WikiViewServer(ThreadingHTTPServer):
-    """带索引的 HTTP 服务；每次请求都按 mtime 刷新，改完笔记刷新页面即可。"""
+    """带索引的 HTTP 服务；每次请求都按 mtime_ns + size 刷新，改完笔记刷新页面即可。
+
+    ``/api/graph`` 在本实例内持有一份只读图缓存与一把请求锁：锁覆盖“刷新索引 +
+    计算签名 + 必要时组装图 + 替换缓存”，并发请求等待后复用同一结果（单飞）。
+    构建抛异常时不写缓存、保留旧缓存，下一次请求可重试。
+    """
 
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, index: WikiIndex, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
+    def __init__(
+        self,
+        index: WikiIndex,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        *,
+        graph_builder: Callable[[WikiIndex, list[Page]], dict[str, Any]] | None = None,
+    ):
         self.index = index
+        self._graph_builder = graph_builder
+        self._graph_lock = threading.Lock()
+        self._graph_signature: tuple[str, tuple[tuple[str, int, int], ...]] | None = None
+        self._graph_payload: dict[str, Any] | None = None
         super().__init__((host, port), WikiViewHandler)
+
+    def _build_graph(self, pages: list[Page]) -> dict[str, Any]:
+        if self._graph_builder is not None:
+            return self._graph_builder(self.index, pages)
+        return _assemble_graph(self.index, pages)
+
+    def graph(self) -> dict[str, Any]:
+        """刷新索引并按快照签名复用缓存；只有成功构建后才替换缓存。"""
+        with self._graph_lock:
+            signature = self.index.refresh_with_signature()
+            if self._graph_payload is not None and signature == self._graph_signature:
+                return self._graph_payload
+            pages = self.index.pages(refresh=False)
+            payload = self._build_graph(pages)
+            self._graph_signature = signature
+            self._graph_payload = payload
+            return payload
 
 
 def create_server(

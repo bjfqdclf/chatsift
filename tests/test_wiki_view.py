@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 
 import pytest
 
@@ -391,3 +392,300 @@ def test_build_graph_large_fixture_smoke(tmp_path):
     assert graph["stats"]["edges"] > 0
     assert graph["stats"]["links"] > 0
     assert elapsed < 15.0
+
+
+# ---------------------------------------------------------------------------
+# IDEA-0029：/api/graph 按索引快照失效的内存缓存与单飞
+# ---------------------------------------------------------------------------
+
+
+def _without_generated(graph):
+    return {key: value for key, value in graph.items() if key != "generated"}
+
+
+@contextmanager
+def _graph_server(index, builder=None):
+    httpd = wiki_view.WikiViewServer(index, "127.0.0.1", 0, graph_builder=builder)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def _get_json(url):
+    with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310 - 本地测试
+        return response.status, dict(response.headers), json.loads(response.read())
+
+
+def _counting_builder(calls):
+    def builder(index, pages):
+        calls.append(list(pages))
+        return wiki_view._assemble_graph(index, pages)
+
+    return builder
+
+
+def test_graph_cache_hit_reuses_payload_and_generated(tmp_path):
+    calls = []
+    root = _wiki(tmp_path)
+    with _graph_server(WikiIndex(root), _counting_builder(calls)) as (_httpd, base):
+        responses = [_get_json(base + "/api/graph") for _ in range(3)]
+
+    assert len(calls) == 1
+    assert [status for status, _, _ in responses] == [200, 200, 200]
+    assert all(headers.get("Cache-Control") == "no-store" for _, headers, _ in responses)
+    payloads = [payload for _, _, payload in responses]
+    assert payloads[0] == payloads[1] == payloads[2]
+    assert payloads[0]["generated"] == payloads[2]["generated"]
+
+
+def test_graph_cache_invalidates_on_modify_add_delete_rename(tmp_path):
+    calls = []
+    root = _wiki(tmp_path)
+    with _graph_server(WikiIndex(root), _counting_builder(calls)) as (httpd, base):
+        first = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 1
+
+        def refetch(expected_calls):
+            payload = _get_json(base + "/api/graph")[2]
+            assert len(calls) == expected_calls
+            expected = wiki_view.build_graph(WikiIndex(root))
+            assert _without_generated(payload) == _without_generated(expected)
+            # 再请求一次不再重建
+            again = _get_json(base + "/api/graph")[2]
+            assert len(calls) == expected_calls
+            assert payload == again
+            return payload
+
+        # 修改正文 / frontmatter / 双链：a 改链到 c 并改标签与标题
+        _write(
+            root,
+            "concepts/a.md",
+            "A 页（改）",
+            tags="git, ios",
+            source="DailySiftWiki/2026-12-09.md",
+            body="改为见 [[c]]。",
+        )
+        modified = refetch(2)
+        assert modified != first
+        assert modified["nodes"]
+        assert any(node["title"] == "A 页（改）" for node in modified["nodes"])
+
+        # 新增页面
+        _write(root, "entities/new.md", "新页", kind="entity", tags="ios", body="见 [[a]]。")
+        added = refetch(3)
+        assert "entities/new.md" in {node["id"] for node in added["nodes"]}
+
+        # 删除页面
+        (root / "concepts" / "d.md").unlink()
+        deleted = refetch(4)
+        assert "concepts/d.md" not in {node["id"] for node in deleted["nodes"]}
+
+        # 页面改名
+        (root / "skills" / "b.md").rename(root / "skills" / "b2.md")
+        renamed = refetch(5)
+        assert "skills/b2.md" in {node["id"] for node in renamed["nodes"]}
+        assert "skills/b.md" not in {node["id"] for node in renamed["nodes"]}
+        assert httpd._graph_signature is not None
+
+
+def test_graph_cache_ignores_index_log_backups_and_foreign_files(tmp_path):
+    calls = []
+    root = _wiki(tmp_path)
+    with _graph_server(WikiIndex(root), _counting_builder(calls)) as (_httpd, base):
+        first = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 1
+
+        (root / "index.md").write_text("---\ntitle: 索引（改）\n---\n\n改了很多\n", encoding="utf-8")
+        (root / "log.md").write_text("- 2026-12-24 编译日志\n", encoding="utf-8")
+        backup = root / ".backups" / "20261224-120000" / "concepts" / "a.md"
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        backup.write_text("备份内容", encoding="utf-8")
+        (root / "notes").mkdir(exist_ok=True)
+        (root / "notes" / "foreign.md").write_text("库外文件", encoding="utf-8")
+        (root / "other.md").write_text("根目录其他 md", encoding="utf-8")
+
+        second = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 1
+        assert second == first
+
+
+def test_graph_cache_concurrent_requests_single_flight(tmp_path):
+    root = _wiki(tmp_path)
+    calls = []
+    building = threading.Event()
+    release = threading.Event()
+
+    def slow_builder(index, pages):
+        calls.append(list(pages))
+        building.set()
+        assert release.wait(timeout=5)
+        return wiki_view._assemble_graph(index, pages)
+
+    with _graph_server(WikiIndex(root), slow_builder) as (_httpd, base):
+        barrier = threading.Barrier(5)
+        results = [None] * 4
+
+        def worker(slot):
+            barrier.wait()
+            results[slot] = _get_json(base + "/api/graph")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        assert building.wait(timeout=5)
+        time.sleep(0.15)  # 让其余线程都排在请求锁上
+        release.set()
+        for thread in threads:
+            thread.join(timeout=10)
+
+    assert len(calls) == 1
+    assert all(result is not None and result[0] == 200 for result in results)
+    payloads = [result[2] for result in results]
+    assert all(payload == payloads[0] for payload in payloads)
+
+
+def test_graph_cache_build_exception_does_not_pollute(tmp_path):
+    calls = []
+    root = _wiki(tmp_path)
+    failing = [False]
+
+    def builder(index, pages):
+        calls.append(list(pages))
+        if failing[0]:
+            raise RuntimeError("模拟构建失败")
+        return wiki_view._assemble_graph(index, pages)
+
+    with _graph_server(WikiIndex(root), builder) as (httpd, base):
+        # 首次构建就失败：不写缓存，修复后可正常构建
+        failing[0] = True
+        with pytest.raises(RuntimeError, match="模拟构建失败"):
+            httpd.graph()
+        assert httpd._graph_payload is None
+        assert httpd._graph_signature is None
+
+        failing[0] = False
+        first = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 2
+        cached_payload = httpd._graph_payload
+        cached_signature = httpd._graph_signature
+        assert cached_payload is not None and cached_signature is not None
+
+        # 已缓存后修改页面并让构建失败：保留旧缓存，下一次正常请求重建成功
+        _write(root, "concepts/a.md", "A 页（改）", tags="git", body="见 [[b]]。改。")
+        failing[0] = True
+        with pytest.raises(RuntimeError, match="模拟构建失败"):
+            httpd.graph()
+        assert httpd._graph_payload is cached_payload
+        assert httpd._graph_signature == cached_signature
+        assert len(calls) == 3
+
+        failing[0] = False
+        recovered = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 4
+        assert _without_generated(recovered) == _without_generated(
+            wiki_view.build_graph(WikiIndex(root))
+        )
+        assert recovered != first
+
+
+def test_graph_cache_empty_and_missing_root_stable(tmp_path):
+    missing_root = tmp_path / "没有这个目录"
+    index = WikiIndex(missing_root)
+    calls = []
+    with _graph_server(index, _counting_builder(calls)) as (httpd, base):
+        first_sig = index.snapshot()
+        payloads = [_get_json(base + "/api/graph")[2] for _ in range(2)]
+        assert len(calls) == 1
+        assert payloads[0] == payloads[1]
+        assert payloads[0]["nodes"] == []
+        assert payloads[0]["edges"] == []
+        assert payloads[0]["stats"]["total"] == 0
+        assert index.snapshot() == first_sig
+        assert httpd._graph_signature == first_sig
+
+    empty_root = tmp_path / "空目录"
+    empty_root.mkdir()
+    empty_calls = []
+    right = _wiki(tmp_path / "other")
+    with _graph_server(WikiIndex(empty_root), _counting_builder(empty_calls)) as (_httpd, base):
+        first = _get_json(base + "/api/graph")[2]
+        second = _get_json(base + "/api/graph")[2]
+        assert len(empty_calls) == 1
+        assert first == second
+        assert first["nodes"] == []
+        # 建立另一个目录不影响本实例的稳定空签名
+        _write(right, "concepts/z.md", "Z")
+        assert _get_json(base + "/api/graph")[2] == first
+        assert len(empty_calls) == 1
+
+
+def test_graph_request_scans_once_even_on_cache_hit(tmp_path):
+    root = _wiki(tmp_path)
+    index = WikiIndex(root)
+    scans = []
+    original_scan = index._scan
+
+    def counting_scan():
+        scans.append(1)
+        return original_scan()
+
+    index._scan = counting_scan  # type: ignore[method-assign]
+    calls = []
+    with _graph_server(index, _counting_builder(calls)) as (_httpd, base):
+        _get_json(base + "/api/graph")
+        _get_json(base + "/api/graph")
+
+    assert len(scans) == 2  # 每次请求恰好一次目录 stat 扫描
+    assert len(calls) == 1
+    assert index.snapshot() == index._signature(index._files)
+
+
+def test_build_graph_public_still_rebuilds_every_call(tmp_path, monkeypatch):
+    root = _wiki(tmp_path)
+    index = WikiIndex(root)
+    calls = []
+    original = wiki_view._assemble_graph
+
+    def counting(index_arg, pages):
+        calls.append(len(pages))
+        return original(index_arg, pages)
+
+    monkeypatch.setattr(wiki_view, "_assemble_graph", counting)
+    first = wiki_view.build_graph(index)
+    second = wiki_view.build_graph(index)
+
+    assert len(calls) == 2
+    assert _without_generated(first) == _without_generated(second)
+
+
+def test_graph_cache_large_fixture_hit_no_rebuild(tmp_path):
+    root = tmp_path / "SiftWiki"
+    count = 500
+    for i in range(count):
+        kind = "concept" if i % 3 else "skill"
+        tags = f"g{i % 20}, shared{i % 5}"
+        source = f"DailySiftWiki/2026-12-{1 + (i % 10):02d}.md"
+        body = f"见 [[n{(i + 1) % count}]]。" if i % 4 == 0 else "正文。"
+        _write(root, f"concepts/n{i}.md", f"节点 {i}", kind=kind, tags=tags, source=source, body=body)
+
+    calls = []
+    with _graph_server(WikiIndex(root), _counting_builder(calls)) as (_httpd, base):
+        started = time.perf_counter()
+        status, _headers, first = _get_json(base + "/api/graph")
+        miss_elapsed = time.perf_counter() - started
+
+        hit_started = time.perf_counter()
+        status2, _headers2, second = _get_json(base + "/api/graph")
+        hit_elapsed = time.perf_counter() - hit_started
+
+    assert status == status2 == 200
+    assert len(calls) == 1
+    assert first == second
+    assert len(first["nodes"]) == count
+    assert miss_elapsed < 15.0 and hit_elapsed < 15.0

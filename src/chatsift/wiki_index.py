@@ -236,12 +236,12 @@ def _snippet(body: str, needles: list[str], width: int = MAX_SNIPPET_WIDTH) -> s
 
 
 class WikiIndex:
-    """编译层页面的内存索引，按 mtime 增量刷新。"""
+    """编译层页面的内存索引，按 mtime_ns + size 增量刷新。"""
 
     def __init__(self, root: Path | None = None):
         self._root = Path(root) if root is not None else None
         self._pages: dict[str, Page] = {}
-        self._files: dict[str, tuple[float, int]] = {}
+        self._files: dict[str, tuple[int, int]] = {}
 
     @property
     def root(self) -> Path:
@@ -251,11 +251,12 @@ class WikiIndex:
 
     # -- 刷新 ---------------------------------------------------------
 
-    def _scan(self) -> dict[str, tuple[float, int]]:
+    def _scan(self) -> dict[str, tuple[int, int]]:
+        """stat 一遍被索引页面，返回 ``relative -> (mtime_ns, size)``。"""
         root = self.root
         if not root.is_dir():
             return {}
-        found: dict[str, tuple[float, int]] = {}
+        found: dict[str, tuple[int, int]] = {}
         for path in root.rglob("*.md"):
             try:
                 relative = path.relative_to(root).as_posix()
@@ -269,11 +270,24 @@ class WikiIndex:
                 stat = path.stat()
             except OSError:
                 continue
-            found[relative] = (stat.st_mtime, stat.st_size)
+            found[relative] = (stat.st_mtime_ns, stat.st_size)
         return found
 
-    def refresh(self) -> None:
-        """stat 一遍目录，只重读新增或改动的页面。"""
+    def _signature(
+        self, found: dict[str, tuple[int, int]]
+    ) -> tuple[str, tuple[tuple[str, int, int], ...]]:
+        """把扫描结果折成只读快照签名：根路径 + 按相对路径排序的文件戳元组。"""
+        entries = tuple(
+            (relative, stamp[0], stamp[1]) for relative, stamp in sorted(found.items())
+        )
+        return (str(self.root), entries)
+
+    def snapshot(self) -> tuple[str, tuple[tuple[str, int, int], ...]]:
+        """只读快照签名：仅扫描文件戳，不读正文、不更新索引、不构建图。"""
+        return self._signature(self._scan())
+
+    def refresh_with_signature(self) -> tuple[str, tuple[tuple[str, int, int], ...]]:
+        """刷新索引并返回本次扫描的快照签名；刷新与签名共用同一次目录扫描。"""
         found = self._scan()
         for relative in list(self._pages):
             if relative not in found:
@@ -287,6 +301,11 @@ class WikiIndex:
             else:
                 self._pages[relative] = page
         self._files = found
+        return self._signature(found)
+
+    def refresh(self) -> None:
+        """stat 一遍目录，只重读新增或改动的页面。"""
+        self.refresh_with_signature()
 
     def _load(self, relative: str) -> Page | None:
         path = self.root / relative
@@ -312,8 +331,9 @@ class WikiIndex:
 
     # -- 查询 ---------------------------------------------------------
 
-    def pages(self) -> list[Page]:
-        self.refresh()
+    def pages(self, *, refresh: bool = True) -> list[Page]:
+        if refresh:
+            self.refresh()
         return sorted(self._pages.values(), key=lambda page: page.relative)
 
     def get(self, ref: str, *, refresh: bool = True) -> Page | None:
