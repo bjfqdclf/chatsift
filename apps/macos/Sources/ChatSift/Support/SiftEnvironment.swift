@@ -58,14 +58,19 @@ struct VaultSnapshot: Equatable {
     }
 }
 
-/// 从 `~/.config/chatsift/.env` 与进程环境里解析配置。
+/// 从解析后的 `chatsift/.env` 与进程环境里解析配置。
 enum SiftEnvironment {
-    private static let envPath = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/chatsift/.env")
+    /// 由 `SiftConfigDirectory` 派生的 `.env` 路径；每次读取按当前进程环境计算。
+    private static var envPath: URL { SiftConfigDirectory.current.envFileURL }
 
     /// 读 .env（KEY=VALUE），不做覆盖。
     static func fileValues() -> [String: String] {
         fileValues(at: envPath)
+    }
+
+    /// 同上，但按注入的配置目录读取（测试隔离用）。
+    static func fileValues(directory: SiftConfigDirectory) -> [String: String] {
+        fileValues(at: directory.envFileURL)
     }
 
     /// 同上，但读指定文件（自检用隔离目录验证落盘内容）。
@@ -89,8 +94,11 @@ enum SiftEnvironment {
     }
 
     /// 生效值：进程环境 > app 覆盖 > .env。
-    static func resolved(overrides: [String: String]) -> [String: String] {
-        var merged = fileValues()
+    static func resolved(
+        overrides: [String: String],
+        directory: SiftConfigDirectory = .current
+    ) -> [String: String] {
+        var merged = fileValues(directory: directory)
         for (key, value) in overrides where !value.isEmpty { merged[key] = value }
         for (key, value) in ProcessInfo.processInfo.environment where merged[key] == nil {
             merged[key] = value
@@ -99,7 +107,12 @@ enum SiftEnvironment {
     }
 
     /// XDG 配置文件路径，供「打开配置」用。
-    static var configFilePath: URL { envPath }
+    static var configFilePath: URL { SiftConfigDirectory.current.envFileURL }
+
+    /// 注入配置目录版本的 `.env` 路径（测试用）。
+    static func configFilePath(in directory: SiftConfigDirectory) -> URL {
+        directory.envFileURL
+    }
 }
 
 /// `sift` 可执行文件的定位。

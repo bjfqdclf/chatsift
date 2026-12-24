@@ -4,6 +4,7 @@
 """
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -286,3 +287,32 @@ def test_update_env_atomic_replace_failure_keeps_old_file(cfg, monkeypatch):
     assert cfg.read_bytes() == before
     leftovers = [p.name for p in cfg.parent.iterdir() if p.name.startswith(".env.")]
     assert leftovers == []
+
+
+# ------------------------------------------------------------ 配置目录解析（与 Swift SiftConfigDirectory 对照）
+
+
+@pytest.mark.parametrize(
+    ("xdg", "expected"),
+    [
+        (None, "{home}/.config/chatsift/.env"),
+        ("", "{home}/.config/chatsift/.env"),
+        ("/tmp/x", "/tmp/x/chatsift/.env"),
+        ("/tmp/x/", "/tmp/x/chatsift/.env"),
+        ("/tmp/x//", "/tmp/x/chatsift/.env"),
+        ("/", "/chatsift/.env"),
+        ("~/cfg", "~/cfg/chatsift/.env"),
+        ("rel/dir", "rel/dir/chatsift/.env"),
+        ("rel/dir/", "rel/dir/chatsift/.env"),
+    ],
+)
+def test_user_config_path_matches_swift_resolver(tmp_path, monkeypatch, xdg, expected):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    if xdg is None:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", xdg)
+
+    assert config.user_config_path() == Path(expected.format(home=home))

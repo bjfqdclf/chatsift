@@ -32,8 +32,8 @@ enum ModelConfigStore {
     static let modelKey = "SIFT_API_MODEL"
 
     /// 以用户级 `.env` 为准（就是 `sift model set` 写入的那个文件）。
-    static func load() -> ModelConfig {
-        let values = SiftEnvironment.fileValues()
+    static func load(directory: SiftConfigDirectory = .current) -> ModelConfig {
+        let values = SiftEnvironment.fileValues(directory: directory)
         return ModelConfig(
             baseURL: values[baseURLKey] ?? "",
             apiKey: values[apiKeyKey] ?? "",
@@ -42,6 +42,10 @@ enum ModelConfigStore {
     }
 
     static var configFilePath: URL { SiftEnvironment.configFilePath }
+
+    static func configFilePath(in directory: SiftConfigDirectory) -> URL {
+        SiftEnvironment.configFilePath(in: directory)
+    }
 
     /// 从 CLI 输出（`已写入` / `连接成功` / `连接失败` / `未保存` / `已跳过连接测试` / `已清除`）推断状态。
     static func note(for line: String) -> ModelStatusNote? {

@@ -2209,9 +2209,7 @@ final class AppModel: ObservableObject {
         let provider = scheduleStatusProvider
         Task.detached(priority: .utility) {
             let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
-            let defaultPath = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config/chatsift/schedule-last-run.json").path
-            let path = (state.lastRunPath?.isEmpty == false ? state.lastRunPath! : defaultPath)
+            let path = SiftConfigDirectory.current.scheduleLastRunPath(preferring: state.lastRunPath)
             let data = try? Data(contentsOf: URL(fileURLWithPath: path))
             let decoded = data.flatMap { try? JSONDecoder().decode(ScheduleLastRun.self, from: $0) }
             let lastRun = (data != nil ? decoded : nil) ?? state.lastRun
@@ -2325,9 +2323,7 @@ final class AppModel: ObservableObject {
         let provider = scheduleStatusProvider
         Task.detached(priority: .utility) {
             let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
-            let defaultPath = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config/chatsift/schedule-last-run.json").path
-            let path = (state.lastRunPath?.isEmpty == false ? state.lastRunPath! : defaultPath)
+            let path = SiftConfigDirectory.current.scheduleLastRunPath(preferring: state.lastRunPath)
             let data = try? Data(contentsOf: URL(fileURLWithPath: path))
             let decoded = data.flatMap { try? JSONDecoder().decode(ScheduleLastRun.self, from: $0) }
             let lastRun = (data != nil ? decoded : nil) ?? state.lastRun
@@ -2347,9 +2343,7 @@ final class AppModel: ObservableObject {
         let provider = scheduleStatusProvider
         Task.detached(priority: .utility) {
             let state = provider?(binary, env) ?? ScheduleCLI.load(binary: binary, environment: env)
-            let defaultPath = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config/chatsift/schedule-last-run.json").path
-            let path = (state.lastRunPath?.isEmpty == false ? state.lastRunPath! : defaultPath)
+            let path = SiftConfigDirectory.current.scheduleLastRunPath(preferring: state.lastRunPath)
             let data = try? Data(contentsOf: URL(fileURLWithPath: path))
             let decoded = data.flatMap { try? JSONDecoder().decode(ScheduleLastRun.self, from: $0) }
             let lastRun = (data != nil ? decoded : nil) ?? state.lastRun
@@ -2440,13 +2434,14 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(note.url)
     }
 
+    /// 测试可注入配置目录与打开动作，默认跟随进程环境并用系统默认方式打开。
+    var configDirectoryProvider: () -> SiftConfigDirectory = { .current }
+    var configTargetOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
+    /// 打开配置目标：`.env` → 解析后的 chatsift 目录 → 最近已存在上级；只读探测、不自动建目录。
     func openConfigFile() {
-        let url = SiftEnvironment.configFilePath
-        if FileManager.default.fileExists(atPath: url.path) {
-            NSWorkspace.shared.open(url)
-        } else {
-            NSWorkspace.shared.open(url.deletingLastPathComponent())
-        }
+        guard let target = configDirectoryProvider().openTarget() else { return }
+        configTargetOpener(target)
     }
 
     func revealInFinder(_ url: URL?) {

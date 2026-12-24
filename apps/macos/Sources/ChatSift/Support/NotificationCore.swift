@@ -495,8 +495,12 @@ enum ScheduleRetryPolicy {
 // MARK: - 通知偏好共享文件
 
 enum NotificationPreferenceFile {
-    static let defaultURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".config/chatsift/notifications.json")
+    static var defaultURL: URL { SiftConfigDirectory.current.notificationsFileURL }
+
+    /// 按注入的环境与主目录解析默认路径（测试用，避免触碰真实目录）。
+    static func resolvedURL(environment: [String: String], homeDirectory: URL) -> URL {
+        SiftConfigDirectory(environment: environment, homeDirectory: homeDirectory).notificationsFileURL
+    }
 
     static func payload(enabled: Bool) -> Data {
         Data("{\n  \"version\": 1,\n  \"enabled\": \(enabled ? "true" : "false")\n}\n".utf8)

@@ -17,6 +17,14 @@ enum SelfCheck {
         let binary = SiftLocator.detect(manual: manual)
         let snapshot = VaultScanner.scan(env: env)
 
+        let configDirectory = SiftConfigDirectory.current
+        print("配置目录    : \(configDirectory.chatsiftDirectory.path)（\(configDirectory.sourceLabel)）")
+        print(".env 路径   : \(configDirectory.envFileURL.path)")
+        print("通知偏好    : \(configDirectory.notificationsFileURL.path)")
+        print("定时摘要    : \(configDirectory.scheduleLastRunURL.path)")
+        if let warning = configDirectory.xdgConfigHomeWarning {
+            print("配置提示    : \(warning)")
+        }
         print("sift        : \(binary?.path ?? "未找到")")
         print("SIFT_HOME   : \(env["SIFT_HOME"] ?? "—")")
         print("SIFT_VAULT  : \(env["SIFT_VAULT"] ?? "—")")
