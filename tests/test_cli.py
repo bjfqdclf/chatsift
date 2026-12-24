@@ -1388,6 +1388,39 @@ def test_search_works_while_operation_lock_held(tmp_path, monkeypatch, capsys):
     search_mod.clear_cache()
 
 
+def test_search_cli_never_calls_model_or_agent(tmp_path, monkeypatch, capsys):
+    import socket
+    import subprocess
+    import urllib.request
+
+    from chatsift import cli, search as search_mod
+
+    _search_fixture(tmp_path, monkeypatch)
+    calls: list[str] = []
+
+    def forbidden(label):
+        def _fail(*args, **kwargs):
+            calls.append(label)
+            raise AssertionError(f"search must not call {label}")
+
+        return _fail
+
+    monkeypatch.setattr(cli.summarize, "summarize", forbidden("summarize"))
+    monkeypatch.setattr(cli.api, "chat", forbidden("api.chat"))
+    monkeypatch.setattr(cli.api, "list_models", forbidden("api.list_models"))
+    monkeypatch.setattr(subprocess, "Popen", forbidden("subprocess.Popen"))
+    monkeypatch.setattr(subprocess, "run", forbidden("subprocess.run"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden("socket.connect"))
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden("urllib.urlopen"))
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git", "--json"])
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["hits"]) == 2
+    assert calls == []
+    search_mod.clear_cache()
+
+
 def test_cli_lock_system_error_exits_1_and_logs_failure(tmp_path, monkeypatch, capsys):
     import pytest
 

@@ -160,6 +160,7 @@ def _read_text_prefix(path: Path, *, truncated: bool) -> str:
 def _load_daily_doc(
     path: Path,
     *,
+    absolute: str,
     relative: str,
     category: str,
     mtime_seconds: float,
@@ -187,7 +188,6 @@ def _load_daily_doc(
     updated = _meta_str(meta, "updated")
     if not updated:
         updated = datetime.fromtimestamp(mtime_seconds).date().isoformat()
-    absolute = str(path.absolute())
     return _DailyDoc(
         path=absolute,
         relative=relative,
@@ -266,10 +266,24 @@ def _iter_markdown(root: Path) -> list[Path]:
     return found
 
 
-def _daily_entries(base: Path) -> tuple[list[tuple[Path, str, int, int, float]], bool]:
+def _relative_posix(absolute: str, base: str) -> str:
+    """``absolute`` 相对 ``base`` 的 POSIX 路径；不在其下时退回文件名。
+
+    ``pathlib.Path.relative_to`` 在 Python 3.12 每次调用开销较大（冷启动
+    2000 个文件可占数百毫秒），这里只在已规范化的绝对路径字符串上切前缀。
+    """
+    prefix = base if base.endswith(os.sep) else base + os.sep
+    if absolute.startswith(prefix):
+        return absolute[len(prefix) :].replace(os.sep, "/")
+    return Path(absolute).name
+
+
+def _daily_entries(
+    base: Path,
+) -> tuple[list[tuple[Path, str, str, int, int, float]], bool]:
     """扫描三个每日目录，返回条目列表与是否因文件数超限被截断。
 
-    条目字段：``(path, category, mtime_ns, size, mtime_seconds)``。
+    条目字段：``(path, category, absolute, mtime_ns, size, mtime_seconds)``。
     """
     current = layout()
     roots = (
@@ -277,7 +291,7 @@ def _daily_entries(base: Path) -> tuple[list[tuple[Path, str, int, int, float]],
         ("sessions", base / current.sessions),
         ("todo", base / current.todo),
     )
-    entries: list[tuple[Path, str, int, int, float]] = []
+    entries: list[tuple[Path, str, str, int, int, float]] = []
     seen: set[str] = set()
     for category, root in roots:
         for path in _iter_markdown(root):
@@ -291,9 +305,11 @@ def _daily_entries(base: Path) -> tuple[list[tuple[Path, str, int, int, float]],
             if not stat_mod.S_ISREG(stat.st_mode):
                 continue
             seen.add(absolute)
-            entries.append((path, category, stat.st_mtime_ns, stat.st_size, stat.st_mtime))
-    # 按 mtime 从新到旧取舍，tie 用路径升序保证确定性。
-    entries.sort(key=lambda item: (-item[2], str(item[0].absolute())))
+            entries.append(
+                (path, category, absolute, stat.st_mtime_ns, stat.st_size, stat.st_mtime)
+            )
+    # 按 mtime 从新到旧取舍，tie 用绝对路径升序保证确定性。
+    entries.sort(key=lambda item: (-item[3], item[2]))
     truncated = len(entries) > MAX_DAILY_FILES
     selected = entries[:MAX_DAILY_FILES]
     # 删除已消失 / 不再合规文件的缓存。
@@ -305,22 +321,19 @@ def _daily_entries(base: Path) -> tuple[list[tuple[Path, str, int, int, float]],
 
 def _collect_daily_docs(base: Path) -> tuple[list[_DailyDoc], bool]:
     entries, truncated = _daily_entries(base)
+    base_str = str(base.absolute())
     docs: list[_DailyDoc] = []
-    for path, category, mtime_ns, size, mtime_seconds in entries:
-        absolute = str(path.absolute())
+    for path, category, absolute, mtime_ns, size, mtime_seconds in entries:
         if size > MAX_FILE_BYTES:
             truncated = True
         cached = _CACHE.get(absolute)
         if cached is not None and cached[0] == mtime_ns and cached[1] == size:
             docs.append(cached[2])
             continue
-        try:
-            relative = path.relative_to(base).as_posix()
-        except ValueError:
-            relative = path.name
         doc = _load_daily_doc(
             path,
-            relative=relative,
+            absolute=absolute,
+            relative=_relative_posix(absolute, base_str),
             category=category,
             mtime_seconds=mtime_seconds,
             truncated=size > MAX_FILE_BYTES,

@@ -4,6 +4,13 @@ import SwiftUI
 struct SearchView: View {
     @EnvironmentObject private var model: AppModel
     @FocusState private var searchFocused: Bool
+    @State private var selectedIndex: Int?
+    @State private var selectionActive = false
+    @State private var keyMonitor: Any?
+
+    private var hits: [SearchHit] {
+        model.searchState.response?.hits ?? []
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
@@ -13,7 +20,22 @@ struct SearchView: View {
         }
         .padding(DS.Space.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { searchFocused = true }
+        .onAppear {
+            searchFocused = true
+            installKeyMonitor()
+        }
+        .onDisappear { removeKeyMonitor() }
+        .onChange(of: model.searchQuery) { _, _ in resetSelection() }
+        .onChange(of: model.searchScope) { _, _ in resetSelection() }
+        .onChange(of: model.searchState) { _, state in
+            switch state {
+            case let .loaded(response):
+                selectedIndex = SearchSelection.initialIndex(count: response.hits.count)
+            default:
+                selectedIndex = nil
+            }
+            selectionActive = false
+        }
     }
 
     private var header: some View {
@@ -145,30 +167,98 @@ struct SearchView: View {
                         .foregroundStyle(.orange)
                 }
                 Spacer()
+                Text("↑↓ 选择 · 回车打开 · 单击打开")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: DS.Space.sm) {
-                    ForEach(response.hits) { hit in
-                        SearchResultRow(hit: hit, needles: SearchHighlight.needles(for: model.searchQuery))
-                            .onTapGesture { model.openSearchHit(hit) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: DS.Space.sm) {
+                        ForEach(response.hits.indices, id: \.self) { index in
+                            let hit = response.hits[index]
+                            SearchResultRow(
+                                hit: hit,
+                                needles: SearchHighlight.needles(for: model.searchQuery),
+                                isSelected: selectionActive && selectedIndex == index
+                            )
+                            .id(hit.id)
+                            .onTapGesture {
+                                selectedIndex = index
+                                selectionActive = true
+                                model.openSearchHit(hit)
+                            }
                             .contextMenu {
                                 Button("打开笔记") { model.openSearchHit(hit) }
                                 Button("在 Finder 中显示") { model.revealSearchHit(hit) }
                             }
+                        }
+                    }
+                    .padding(.vertical, DS.Space.xs)
+                }
+                .onChange(of: selectedIndex) { _, index in
+                    guard selectionActive, let index, response.hits.indices.contains(index) else { return }
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo(response.hits[index].id, anchor: .center)
                     }
                 }
-                .padding(.vertical, DS.Space.xs)
             }
         }
         .padding(DS.Space.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .cardSurface(padding: 0)
     }
+
+    private func resetSelection() {
+        selectionActive = false
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard model.section == .search else { return event }
+            let blocking = event.modifierFlags.intersection([.command, .control, .option])
+            guard blocking.isEmpty else { return event }
+            switch event.keyCode {
+            case 125: // ↓
+                moveSelection(delta: 1)
+                return nil
+            case 126: // ↑
+                moveSelection(delta: -1)
+                return nil
+            case 36, 76: // Return / 小键盘 Enter：仅选中态接管，否则交回搜索框提交查询
+                guard selectionActive, let index = selectedIndex,
+                      hits.indices.contains(index) else { return event }
+                model.openSearchHit(hits[index])
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        keyMonitor = nil
+    }
+
+    private func moveSelection(delta: Int) {
+        let current = hits
+        guard !current.isEmpty else { return }
+        selectedIndex = SearchSelection.move(
+            current: selectionActive ? selectedIndex : nil,
+            delta: delta,
+            count: current.count
+        )
+        selectionActive = true
+    }
 }
 
 private struct SearchResultRow: View {
     let hit: SearchHit
     let needles: [String]
+    var isSelected: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
@@ -209,7 +299,14 @@ private struct SearchResultRow: View {
         }
         .padding(DS.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.control))
+        .background(
+            isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.035),
+            in: RoundedRectangle(cornerRadius: DS.Radius.control)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.control)
+                .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+        }
         .contentShape(Rectangle())
     }
 

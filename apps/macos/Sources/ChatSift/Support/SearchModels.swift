@@ -163,3 +163,18 @@ enum SearchHighlight {
         (0x3400...0x9FFF).contains(scalar.value)
     }
 }
+
+/// 结果列表的键盘选中位置计算（↑/↓ 移动并夹在首尾）。
+enum SearchSelection {
+    static func initialIndex(count: Int) -> Int? {
+        count > 0 ? 0 : nil
+    }
+
+    static func move(current: Int?, delta: Int, count: Int) -> Int? {
+        guard count > 0 else { return nil }
+        guard let current, (0..<count).contains(current) else {
+            return delta >= 0 ? 0 : count - 1
+        }
+        return min(max(current + delta, 0), count - 1)
+    }
+}

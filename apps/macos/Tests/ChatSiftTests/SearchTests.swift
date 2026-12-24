@@ -204,6 +204,18 @@ struct SearchTests {
         #expect(SearchHighlight.needles(for: "   ").isEmpty)
     }
 
+    @Test func selectionMoveClampsAtEdges() {
+        #expect(SearchSelection.initialIndex(count: 0) == nil)
+        #expect(SearchSelection.initialIndex(count: 3) == 0)
+        #expect(SearchSelection.move(current: nil, delta: 1, count: 0) == nil)
+        #expect(SearchSelection.move(current: nil, delta: 1, count: 3) == 0)
+        #expect(SearchSelection.move(current: nil, delta: -1, count: 3) == 2)
+        #expect(SearchSelection.move(current: 1, delta: 1, count: 3) == 2)
+        #expect(SearchSelection.move(current: 2, delta: 1, count: 3) == 2)
+        #expect(SearchSelection.move(current: 0, delta: -1, count: 3) == 0)
+        #expect(SearchSelection.move(current: 9, delta: 1, count: 3) == 0)
+    }
+
     @Test func sectionIsInSidebarWithShortcut() {
         #expect(AppSection.workspace.contains(.search))
         #expect(AppSection.search.title == "搜索")

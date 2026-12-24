@@ -480,6 +480,7 @@ def test_file_size_limit_truncates_and_utf8_boundary_safe(tmp_path, monkeypatch)
     bad.write_bytes(b"abc\xff\xfe")
     assert search_mod._load_daily_doc(
         bad,
+        absolute=str(bad.absolute()),
         relative="bad.md",
         category="todo",
         mtime_seconds=bad.stat().st_mtime,
@@ -536,6 +537,41 @@ def test_readonly_no_files_changed_and_search_works_while_locked(tmp_path, monke
         assert search_mod.render_text(payload)
     after = snapshot(base)
     assert before == after
+
+
+def test_search_never_calls_model_agent_subprocess_or_network(tmp_path, monkeypatch):
+    """搜索必须是纯本地词法检索：不调用模型 / agent / 子进程 / 网络。"""
+    import socket
+    import subprocess
+    import urllib.request
+
+    from chatsift import api, summarize
+
+    base = _knowledge(tmp_path, monkeypatch)
+    _build_new_layout(base)
+    calls: list[str] = []
+
+    def forbidden(label):
+        def _fail(*args, **kwargs):
+            calls.append(label)
+            raise AssertionError(f"search must not call {label}")
+
+        return _fail
+
+    monkeypatch.setattr(summarize, "summarize", forbidden("summarize"))
+    monkeypatch.setattr(api, "chat", forbidden("api.chat"))
+    monkeypatch.setattr(api, "list_models", forbidden("api.list_models"))
+    monkeypatch.setattr(subprocess, "Popen", forbidden("subprocess.Popen"))
+    monkeypatch.setattr(subprocess, "run", forbidden("subprocess.run"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden("socket.connect"))
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden("urllib.urlopen"))
+
+    with locking.operation_lock():
+        payload = search_mod.search("git worktree", scope="all", limit=50)
+        assert payload["hits"]
+        assert search_mod.render_text(payload)
+
+    assert calls == []
 
 
 def test_render_text_outputs_header_rows_and_no_result(tmp_path, monkeypatch, capsys):
