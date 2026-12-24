@@ -309,13 +309,20 @@ enum IngestCLI {
         max(0, response.items.count - resultLimit)
     }
 
-    /// 结果页路径必须规范化后位于 `wiki/` 根目录下。
+    /// 结果页路径必须规范化并解析符号链接后位于 `wiki/` 根目录下。
+    static let rejectedPathHint = "该页面不在知识库 wiki/ 下或已不存在，已忽略"
+
     static func isPath(_ path: String, insideWikiRoot root: String) -> Bool {
         guard !root.isEmpty, !path.isEmpty else { return false }
-        let rootURL = URL(fileURLWithPath: root, isDirectory: true).standardizedFileURL
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
         guard rootURL.path != "/", !rootURL.path.isEmpty else { return false }
         let rootPath = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-        let candidate = URL(fileURLWithPath: path).standardizedFileURL.path
+        let candidate = URL(fileURLWithPath: path)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
         return candidate.hasPrefix(rootPath)
     }
 

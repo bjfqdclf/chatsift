@@ -773,18 +773,32 @@ struct IngestTests {
         model.ingestRevealer = { revealed.append($0) }
         let stateBefore = model.ingestPreviewState
         let resultBefore = model.ingestResult
+        #expect(model.ingestOpenNotice == nil)
 
         model.openIngestPage(page.path)
         model.revealIngestPage(page.path)
         #expect(opened == [page.standardizedFileURL])
         #expect(revealed == [page.standardizedFileURL])
+        #expect(model.ingestOpenNotice == nil)
 
         model.openIngestPage(rawFile.path)
+        #expect(model.ingestOpenNotice == IngestCLI.rejectedPathHint)
         model.revealIngestPage(rawFile.path)
         model.openIngestPage(wiki.appendingPathComponent("../raw/a.md").path)
         model.openIngestPage("/etc/passwd")
         #expect(opened.count == 1)
         #expect(revealed.count == 1)
+
+        let link = page.deletingLastPathComponent().appendingPathComponent("link.md")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: rawFile)
+        #expect(!IngestCLI.isPath(link.path, insideWikiRoot: wiki.path))
+        model.openIngestPage(link.path)
+        #expect(opened.count == 1)
+        #expect(model.ingestOpenNotice == IngestCLI.rejectedPathHint)
+
+        model.openIngestPage(page.path)
+        #expect(opened.count == 2)
+        #expect(model.ingestOpenNotice == nil)
         #expect(model.ingestPreviewState == stateBefore)
         #expect(model.ingestResult == resultBefore)
 
@@ -795,7 +809,8 @@ struct IngestTests {
         try FileManager.default.removeItem(at: page)
         model.openIngestPage(page.path)
         model.revealIngestPage(page.path)
-        #expect(opened.count == 1)
+        #expect(opened.count == 2)
         #expect(revealed.count == 1)
+        #expect(model.ingestOpenNotice == IngestCLI.rejectedPathHint)
     }
 }

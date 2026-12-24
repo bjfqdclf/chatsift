@@ -455,6 +455,12 @@ struct SummarizeView: View {
                 }
             }
             .cardSurface(padding: DS.Space.xs)
+            if let notice = model.ingestOpenNotice {
+                Text(notice)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

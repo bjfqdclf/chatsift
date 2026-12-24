@@ -261,6 +261,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var ingestPreview: IngestResponse?
     /// 最近一次 `sift ingest --json` 执行结果（仅内存保留，下次运行 / 刷新预览时替换）。
     @Published private(set) var ingestResult: IngestResponse?
+    /// 拒绝打开越界 / 不存在结果页时的弱提示（不弹窗、不改预览与结果状态）。
+    @Published private(set) var ingestOpenNotice: String?
     /// 点击主按钮后等待确认弹层的现场。
     @Published private(set) var ingestConfirmationPending = false
     /// 是否在「运行全部」末尾追加原文摄入；默认关，持久化在 UserDefaults。
@@ -1403,6 +1405,7 @@ final class AppModel: ObservableObject {
 
     private func refreshIngestPreview(preserveResult: Bool) {
         if !preserveResult { ingestResult = nil }
+        ingestOpenNotice = nil
         ingestConfirmationPending = false
         ingestPreviewTimeoutTask?.cancel()
         ingestPreviewTimeoutTask = nil
@@ -1553,12 +1556,20 @@ final class AppModel: ObservableObject {
     }
 
     func openIngestPage(_ path: String) {
-        guard let url = ingestPageURL(path) else { return }
+        guard let url = ingestPageURL(path) else {
+            ingestOpenNotice = IngestCLI.rejectedPathHint
+            return
+        }
+        ingestOpenNotice = nil
         ingestOpener(url)
     }
 
     func revealIngestPage(_ path: String) {
-        guard let url = ingestPageURL(path) else { return }
+        guard let url = ingestPageURL(path) else {
+            ingestOpenNotice = IngestCLI.rejectedPathHint
+            return
+        }
+        ingestOpenNotice = nil
         ingestRevealer(url)
     }
 
