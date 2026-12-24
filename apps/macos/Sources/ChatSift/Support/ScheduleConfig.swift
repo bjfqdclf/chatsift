@@ -8,6 +8,161 @@ struct ScheduleAttempt: Codable, Equatable {
     var errors: [String]?
     var digest_status: String?
     var compile_status: String?
+    /// 复用来源列表（原样保留后端 `reused_sources` 顺序）。
+    ///
+    /// 容错解码：缺字段 / `null` / 非数组降级为 `nil`；数组内非字符串元素忽略，
+    /// 过滤后为空数组时保留 `[]`（区分「显式为空」与「字段缺失」）。
+    /// 自定义 `init(from:)` 放在 extension，保留原有成员构造方式。
+    var reused_sources: [String]?
+}
+
+extension ScheduleAttempt {
+    private enum CodingKeys: String, CodingKey {
+        case started_at, finished_at, trigger, exit_code, errors
+        case digest_status, compile_status, reused_sources
+    }
+
+    private struct ReusedSourceElement: Decodable {
+        let value: String?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            value = try? container.decode(String.self)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        started_at = try container.decodeIfPresent(String.self, forKey: .started_at)
+        finished_at = try container.decodeIfPresent(String.self, forKey: .finished_at)
+        trigger = try container.decodeIfPresent(String.self, forKey: .trigger)
+        exit_code = try container.decodeIfPresent(Int.self, forKey: .exit_code)
+        errors = try container.decodeIfPresent([String].self, forKey: .errors)
+        digest_status = try container.decodeIfPresent(String.self, forKey: .digest_status)
+        compile_status = try container.decodeIfPresent(String.self, forKey: .compile_status)
+        if let elements = try? container.decodeIfPresent([ReusedSourceElement].self, forKey: .reused_sources) {
+            reused_sources = elements.compactMap(\.value)
+        } else {
+            reused_sources = nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(started_at, forKey: .started_at)
+        try container.encodeIfPresent(finished_at, forKey: .finished_at)
+        try container.encodeIfPresent(trigger, forKey: .trigger)
+        try container.encodeIfPresent(exit_code, forKey: .exit_code)
+        try container.encodeIfPresent(errors, forKey: .errors)
+        try container.encodeIfPresent(digest_status, forKey: .digest_status)
+        try container.encodeIfPresent(compile_status, forKey: .compile_status)
+        try container.encodeIfPresent(reused_sources, forKey: .reused_sources)
+    }
+}
+
+struct ScheduleFreshRetryConfirmation: Equatable {
+    var target: String
+    var reusedSources: [String]
+
+    var alertTitle: String { "强制全新重跑 \(target)？" }
+    var confirmLabel: String { "仍要全新重跑" }
+    var cancelLabel: String { "取消" }
+    var message: String {
+        ScheduleRetryUI.freshRetryMessage(target: target, reusedSources: reusedSources)
+    }
+}
+
+/// 定时任务重跑相关的纯函数：版本门控、旧 CLI 拒绝判定、复用来源与确认文案。
+enum ScheduleRetryUI {
+    static let minimumFreshCLIVersion = "2.0.6"
+    static let oldCLIHint = "当前 sift CLI 版本较旧，请更新后使用强制全新重跑"
+    static let unsupportedFreshHint = "当前 sift CLI 不支持强制全新重跑，请更新 CLI 后重试"
+    static let forceFreshEntryTitle = "强制全新重跑…"
+    static let defaultReuseAccessibilityLabel = "重新运行（默认复用已成功来源）"
+    static let forceFreshAccessibilityLabel = "强制全新重跑（重新调用所有来源）"
+    static let forceFreshHelp = "强制全新重跑：重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用（需确认）"
+
+    /// 已知 CLI 版本可解析且 `< 2.0.6` 时判定不支持 `--fresh`；版本未知 / 无法解析时允许尝试。
+    static func isFreshRetrySupported(cliVersion: String?) -> Bool {
+        guard let cliVersion,
+              let order = CLIManager.compareVersions(cliVersion, minimumFreshCLIVersion)
+        else { return true }
+        return order >= 0
+    }
+
+    static func freshRetryHelp(cliVersion: String?) -> String {
+        isFreshRetrySupported(cliVersion: cliVersion) ? forceFreshHelp : oldCLIHint
+    }
+
+    static func canStartFreshRetry(
+        isRunning: Bool,
+        hasBinary: Bool,
+        isCheckingPreflight: Bool,
+        cliVersion: String?
+    ) -> Bool {
+        !isRunning && hasBinary && !isCheckingPreflight && isFreshRetrySupported(cliVersion: cliVersion)
+    }
+
+    /// 旧 CLI 收到 `--fresh` 时 argparse 以退出码 2 拒绝；普通失败返回 false。
+    static func isUnsupportedFreshCLI(exitCode: Int32, stdout: String = "", stderr: String = "") -> Bool {
+        guard exitCode == 2 else { return false }
+        let text = (stdout + "\n" + stderr).lowercased()
+        return text.contains("unrecognized arguments")
+            || text.contains("invalid choice")
+            || text.contains("usage:")
+            || text.contains("error: argument")
+            || text.contains("--fresh")
+    }
+
+    static func isUnsupportedFreshCLI(exitCode: Int32, output: String) -> Bool {
+        isUnsupportedFreshCLI(exitCode: exitCode, stdout: output, stderr: "")
+    }
+
+    /// attempt 复用标注：按 JSON 原顺序展示，空 / nil 返回 nil。
+    static func attemptReuseLabel(_ sources: [String]?) -> String? {
+        let names = (sources ?? []).filter { !$0.isEmpty }
+        guard !names.isEmpty else { return nil }
+        return "复用 " + names.joined(separator: "、")
+    }
+
+    /// 单次 attempt 行文本；复用来源为空或缺失时保持原有格式、不追加任何推断。
+    static func attemptRowText(
+        index: Int,
+        when: String,
+        finish: String,
+        trigger: String,
+        outcome: String,
+        reusedSources: [String]?
+    ) -> String {
+        let base = "第 \(index) 次 · \(when) ～ \(finish) · \(trigger) · \(outcome)"
+        guard let reuse = attemptReuseLabel(reusedSources) else { return base }
+        return base + " · " + reuse
+    }
+
+    /// 从 `last_run.sources` 筛出值为 `reused` 的来源并按 key 排序。
+    static func lastRunReusedSources(_ lastRun: ScheduleLastRun?) -> [String] {
+        guard let sources = lastRun?.sources else { return [] }
+        return sources.filter { $0.value == "reused" }.map(\.key).sorted()
+    }
+
+    /// 「最近一次执行」摘要的复用提示；无 `reused` 来源时不显示。
+    static func lastRunReusedLabel(_ lastRun: ScheduleLastRun?) -> String? {
+        let names = lastRunReusedSources(lastRun)
+        guard !names.isEmpty else { return nil }
+        return "上次复用：" + names.joined(separator: "、")
+    }
+
+    static func freshRetryMessage(target: String, reusedSources: [String]?) -> String {
+        var lines = [
+            "将重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用；自动重试仍复用已成功来源。"
+        ]
+        let names = (reusedSources ?? []).filter { !$0.isEmpty }
+        if !names.isEmpty {
+            lines.append("上次复用来源：\(names.joined(separator: "、"))。")
+        }
+        lines.append("目标日期：\(target)。")
+        return lines.joined(separator: "\n")
+    }
 }
 
 struct ScheduleLastRun: Codable, Equatable {
@@ -301,9 +456,9 @@ enum ScheduleCLI {
         return .success(result)
     }
 
-    /// 拼出 `sift schedule retry <日期>` 的参数：绕过窗口与重试上限强制重跑。
-    static func retryArguments(target: String) -> [String] {
-        ["schedule", "retry", target]
+    /// 拼出 `sift schedule retry <日期>` 的参数；`fresh` 为 true 时追加 `--fresh` 强制全新重跑。
+    static func retryArguments(target: String, fresh: Bool = false) -> [String] {
+        fresh ? ["schedule", "retry", target, "--fresh"] : ["schedule", "retry", target]
     }
 
     /// 解析 `HH:MM`（兼容中文全角冒号）；格式/范围不对返回 nil。

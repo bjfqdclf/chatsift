@@ -309,6 +309,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var schedulePendingConfirmation: SchedulePreflightConfirmation?
     /// 点击「同步为默认来源」后等待用户确认的现场。
     @Published private(set) var scheduleSyncConfirmation: ScheduleSyncConfirmation?
+    /// 点击次要入口「强制全新重跑…」后等待用户确认的现场。
+    @Published private(set) var scheduleFreshRetryConfirmation: ScheduleFreshRetryConfirmation?
     /// 正在后台运行 `sift schedule preflight`；用于禁用重复点击。
     @Published private(set) var isCheckingSchedulePreflight = false
     /// 测试可替换预检执行器；默认调用真实 CLI。
@@ -357,6 +359,8 @@ final class AppModel: ObservableObject {
     private var cliBuffer = ""
     private var lineBuffer = ""
     private var outputTail: [String] = []
+    /// 当前命令的合并输出尾部（用于旧 CLI 拒绝 `--fresh` 的运行时判定）。
+    private var runOutputBuffer = ""
     private var runStartedAt: Date?
     private var runCommand = ""
     private var runTitle = ""
@@ -569,6 +573,10 @@ final class AppModel: ObservableObject {
     func clearLogs() { logs.removeAll() }
 
     private func consume(_ chunk: String) {
+        runOutputBuffer += chunk
+        if runOutputBuffer.count > 16_384 {
+            runOutputBuffer = String(runOutputBuffer.suffix(16_384))
+        }
         // `ingest --json` 的输出单独缓冲，结束时解析成结构化结果与可读摘要，
         // 不把整段 JSON 逐行灌进活动日志。
         if runCommand == "ingest", runArguments.contains("--json") {
@@ -613,6 +621,7 @@ final class AppModel: ObservableObject {
         }
         lineBuffer.removeAll()
         outputTail.removeAll()
+        runOutputBuffer.removeAll()
         let command = arguments.first ?? ""
         let capturesIngestJSON = command == "ingest" && arguments.contains("--json")
         if capturesIngestJSON {
@@ -724,6 +733,16 @@ final class AppModel: ObservableObject {
         isCancelling = false
         lastExit = code
         append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
+        if runCommand == "schedule",
+           runArguments.dropFirst().first == "retry",
+           runArguments.contains("--fresh"),
+           ScheduleRetryUI.isUnsupportedFreshCLI(
+               exitCode: code,
+               stdout: runOutputBuffer,
+               stderr: ""
+           ) {
+            append(ScheduleRetryUI.unsupportedFreshHint, kind: .notice)
+        }
         let operationBusy = PipelineExit.isOperationBusy(code)
         if code != 0, code != PipelineExit.emptySource, !operationBusy, !cancelledRun,
            let log = VaultScanner.runLogPath(env: envForChild) {
@@ -1346,12 +1365,65 @@ final class AppModel: ObservableObject {
         run("立即运行定时任务", arguments: ["schedule", "run", "--now"])
     }
 
+    /// 已知 CLI 版本支持强制全新重跑；未知 / 无法解析版本按允许尝试处理。
+    var scheduleFreshRetrySupported: Bool {
+        ScheduleRetryUI.isFreshRetrySupported(cliVersion: cliVersion)
+    }
+
+    /// 强制全新重跑入口是否可用：运行中 / 无 CLI / 预检中 / 已知旧版本均禁用。
+    var canRequestScheduleFreshRetry: Bool {
+        ScheduleRetryUI.canStartFreshRetry(
+            isRunning: isRunning,
+            hasBinary: binaryURL != nil,
+            isCheckingPreflight: isCheckingSchedulePreflight,
+            cliVersion: cliVersion
+        )
+    }
+
+    /// 点击「强制全新重跑…」：只进入确认态，不发命令；禁用条件不满足时直接忽略。
+    func requestScheduleFreshRetry(_ target: String) {
+        guard !isRunning, binaryURL != nil, !isCheckingSchedulePreflight else { return }
+        guard scheduleFreshRetrySupported else {
+            append(ScheduleRetryUI.oldCLIHint, kind: .notice)
+            return
+        }
+        guard scheduleFreshRetryConfirmation == nil else { return }
+        scheduleFreshRetryConfirmation = ScheduleFreshRetryConfirmation(
+            target: target,
+            reusedSources: ScheduleRetryUI.lastRunReusedSources(scheduleState.lastRun)
+        )
+    }
+
+    /// 取消强制全新重跑确认：清空待确认现场，不发起命令、不改变现有状态。
+    func cancelScheduleFreshRetry() {
+        scheduleFreshRetryConfirmation = nil
+    }
+
+    /// 用户确认强制全新重跑：只发起一次含 `--fresh` 的重跑命令。
+    func confirmScheduleFreshRetry() {
+        guard let pending = scheduleFreshRetryConfirmation else { return }
+        scheduleFreshRetryConfirmation = nil
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        runScheduleRetry(pending.target, fresh: true)
+    }
+
     /// 重跑指定目标日期（失败 / 错过补跑窗口后的一键重跑，绕过窗口与自动重试上限）。
-    func runScheduleRetry(_ target: String) {
+    /// 默认复用已成功来源；`fresh == true` 时追加 `--fresh` 强制重新生成所有来源。
+    func runScheduleRetry(_ target: String, fresh: Bool = false) {
+        if fresh, !scheduleFreshRetrySupported {
+            append(ScheduleRetryUI.oldCLIHint, kind: .notice)
+            return
+        }
         notifications.prepareForegroundAuthorizationIfNeeded()
         scheduleTriggeredByApp = true
         scheduleBaselineFingerprint = currentScheduleBaselineFingerprint()
-        run("重跑定时任务 \(target)", arguments: ScheduleCLI.retryArguments(target: target))
+        run(
+            "重跑定时任务 \(target)",
+            arguments: ScheduleCLI.retryArguments(target: target, fresh: fresh)
+        )
     }
 
     private func currentScheduleBaselineFingerprint() -> String? {

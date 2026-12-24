@@ -443,4 +443,321 @@ struct ScheduleConfigTests {
         #expect(ScheduleCLI.enableArguments() == ["schedule", "enable"])
         #expect(ScheduleCLI.enableArguments(yes: true) == ["schedule", "enable", "--yes"])
     }
+
+    @Test func reuseSourcesDecodeTolerantlyWithoutBreakingParseStatus() throws {
+        let json = """
+        {
+          "configured": true,
+          "enabled": true,
+          "installed": true,
+          "records": [
+            {
+              "target": "2026-12-19",
+              "status": "failed",
+              "retryable": true,
+              "history": [
+                {
+                  "started_at": "2026-12-20T08:00:00+08:00",
+                  "trigger": "retry",
+                  "exit_code": 1,
+                  "errors": ["codex: 超时"],
+                  "reused_sources": ["claude"]
+                },
+                {
+                  "started_at": "2026-12-20T08:10:00+08:00",
+                  "trigger": "catchup",
+                  "exit_code": 1
+                },
+                {
+                  "trigger": "retry",
+                  "exit_code": 0,
+                  "reused_sources": null
+                },
+                {
+                  "trigger": "retry",
+                  "exit_code": 1,
+                  "reused_sources": "claude"
+                },
+                {
+                  "trigger": "retry",
+                  "exit_code": 1,
+                  "reused_sources": 42
+                },
+                {
+                  "trigger": "retry",
+                  "exit_code": 1,
+                  "reused_sources": {"claude": "reused"}
+                },
+                {
+                  "trigger": "retry",
+                  "exit_code": 1,
+                  "reused_sources": [1, "claude", true, "codex", null, ["nested"]],
+                  "errors": ["codex: 超时"]
+                },
+                {
+                  "trigger": "retry",
+                  "exit_code": 0,
+                  "reused_sources": []
+                }
+              ]
+            },
+            {
+              "target": "2026-12-20",
+              "status": "ok",
+              "history": [
+                {
+                  "started_at": "2026-12-21T08:00:00+08:00",
+                  "trigger": "scheduled",
+                  "exit_code": 0,
+                  "reused_sources": ["codex", "claude"]
+                }
+              ]
+            }
+          ]
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        let history = try #require(state.records.first?.history)
+        #expect(history.count == 8)
+
+        #expect(history[0].reused_sources == ["claude"])
+        #expect(history[0].trigger == "retry")
+        #expect(history[0].exit_code == 1)
+        #expect(history[0].errors == ["codex: 超时"])
+
+        #expect(history[1].reused_sources == nil)
+        #expect(history[1].trigger == "catchup")
+        #expect(history[1].exit_code == 1)
+
+        #expect(history[2].reused_sources == nil)
+        #expect(history[2].exit_code == 0)
+
+        #expect(history[3].reused_sources == nil)
+        #expect(history[3].exit_code == 1)
+
+        #expect(history[4].reused_sources == nil)
+        #expect(history[5].reused_sources == nil)
+
+        #expect(history[6].reused_sources == ["claude", "codex"])
+        #expect(history[6].exit_code == 1)
+        #expect(history[6].errors == ["codex: 超时"])
+
+        #expect(history[7].reused_sources == [])
+        #expect(history[7].exit_code == 0)
+
+        let second = try #require(state.records.last?.history?.first)
+        #expect(second.reused_sources == ["codex", "claude"])
+
+        // 兼容原有成员构造方式（自定义 init(from:) 放在 extension）。
+        let constructed = ScheduleAttempt(
+            started_at: nil,
+            finished_at: nil,
+            trigger: "retry",
+            exit_code: 0,
+            errors: nil,
+            digest_status: nil,
+            compile_status: nil,
+            reused_sources: ["claude"]
+        )
+        #expect(constructed.reused_sources == ["claude"])
+
+        // 旧 state / 旧 attempt 缺字段仍可正常解析。
+        let legacy = try #require(ScheduleCLI.parseStatus(Data("""
+        {"configured": true, "records": [{"target": "2026-12-01", "history": [{"trigger": "scheduled", "exit_code": 0}]}]}
+        """.utf8)))
+        #expect(legacy.records.first?.history?.first?.reused_sources == nil)
+        #expect(legacy.records.first?.history?.first?.trigger == "scheduled")
+    }
+
+    @Test func retryArgumentsDefaultReuseAndFreshFlag() {
+        #expect(ScheduleCLI.retryArguments(target: "2026-12-19") == ["schedule", "retry", "2026-12-19"])
+        #expect(ScheduleCLI.retryArguments(target: "2026-12-19", fresh: false) == ["schedule", "retry", "2026-12-19"])
+        #expect(ScheduleCLI.retryArguments(target: "2026-12-19", fresh: true) == [
+            "schedule", "retry", "2026-12-19", "--fresh",
+        ])
+        #expect(!ScheduleCLI.retryArguments(target: "2026-12-19").contains("--fresh"))
+    }
+
+    @Test func freshRetryVersionGateAndDisabledStates() {
+        #expect(!ScheduleRetryUI.isFreshRetrySupported(cliVersion: "2.0.5"))
+        #expect(!ScheduleRetryUI.isFreshRetrySupported(cliVersion: "1.9.9"))
+        #expect(ScheduleRetryUI.isFreshRetrySupported(cliVersion: "2.0.6"))
+        #expect(ScheduleRetryUI.isFreshRetrySupported(cliVersion: "v2.0.6"))
+        #expect(ScheduleRetryUI.isFreshRetrySupported(cliVersion: "2.0.6-rc1"))
+        #expect(ScheduleRetryUI.isFreshRetrySupported(cliVersion: "2.1.0"))
+        // 版本未知 / 无法解析时允许尝试。
+        #expect(ScheduleRetryUI.isFreshRetrySupported(cliVersion: nil))
+        #expect(ScheduleRetryUI.isFreshRetrySupported(cliVersion: "unknown"))
+        #expect(ScheduleRetryUI.isFreshRetrySupported(cliVersion: ""))
+
+        #expect(ScheduleRetryUI.freshRetryHelp(cliVersion: "2.0.5") == "当前 sift CLI 版本较旧，请更新后使用强制全新重跑")
+        #expect(ScheduleRetryUI.freshRetryHelp(cliVersion: "2.1.0").contains("重新生成所有来源"))
+        #expect(ScheduleRetryUI.freshRetryHelp(cliVersion: nil).contains("重新生成所有来源"))
+
+        #expect(ScheduleRetryUI.canStartFreshRetry(
+            isRunning: false, hasBinary: true, isCheckingPreflight: false, cliVersion: "2.1.0"
+        ))
+        #expect(!ScheduleRetryUI.canStartFreshRetry(
+            isRunning: true, hasBinary: true, isCheckingPreflight: false, cliVersion: "2.1.0"
+        ))
+        #expect(!ScheduleRetryUI.canStartFreshRetry(
+            isRunning: false, hasBinary: false, isCheckingPreflight: false, cliVersion: "2.1.0"
+        ))
+        #expect(!ScheduleRetryUI.canStartFreshRetry(
+            isRunning: false, hasBinary: true, isCheckingPreflight: true, cliVersion: "2.1.0"
+        ))
+        #expect(!ScheduleRetryUI.canStartFreshRetry(
+            isRunning: false, hasBinary: true, isCheckingPreflight: false, cliVersion: "2.0.5"
+        ))
+        // 未知版本允许尝试。
+        #expect(ScheduleRetryUI.canStartFreshRetry(
+            isRunning: false, hasBinary: true, isCheckingPreflight: false, cliVersion: nil
+        ))
+    }
+
+    @Test func unsupportedFreshCLIDetectionMatchesExitCodeTwoAndArgparseFeatures() {
+        #expect(ScheduleRetryUI.isUnsupportedFreshCLI(
+            exitCode: 2,
+            stderr: "usage: sift schedule retry ...\nsift: error: unrecognized arguments: --fresh\n"
+        ))
+        #expect(ScheduleRetryUI.isUnsupportedFreshCLI(
+            exitCode: 2,
+            stdout: "usage: sift schedule retry [--fresh]",
+            stderr: "sift: error: unrecognized arguments: --fresh"
+        ))
+        #expect(ScheduleRetryUI.isUnsupportedFreshCLI(exitCode: 2, output: "unrecognized arguments: --fresh"))
+        #expect(ScheduleRetryUI.isUnsupportedFreshCLI(exitCode: 2, output: "error: argument --fresh: invalid choice"))
+        #expect(ScheduleRetryUI.isUnsupportedFreshCLI(exitCode: 2, output: "Usage: sift ...\n"))
+        #expect(!ScheduleRetryUI.isUnsupportedFreshCLI(exitCode: 1, output: "unrecognized arguments: --fresh"))
+        #expect(!ScheduleRetryUI.isUnsupportedFreshCLI(exitCode: 2, output: "Error: codex 超时"))
+        #expect(!ScheduleRetryUI.isUnsupportedFreshCLI(exitCode: 2, output: ""))
+        #expect(!ScheduleRetryUI.isUnsupportedFreshCLI(exitCode: 0, output: "ok"))
+    }
+
+    @Test func attemptRowReuseLabelPreservesOrderAndHidesEmptyOrMissing() throws {
+        #expect(ScheduleRetryUI.attemptReuseLabel(["claude", "codex"]) == "复用 claude、codex")
+        #expect(ScheduleRetryUI.attemptReuseLabel(["codex", "claude"]) == "复用 codex、claude")
+        #expect(ScheduleRetryUI.attemptReuseLabel(["claude"]) == "复用 claude")
+        #expect(ScheduleRetryUI.attemptReuseLabel(nil) == nil)
+        #expect(ScheduleRetryUI.attemptReuseLabel([]) == nil)
+        #expect(ScheduleRetryUI.attemptReuseLabel([""]) == nil)
+
+        let withReuse = ScheduleRetryUI.attemptRowText(
+            index: 2,
+            when: "2026-12-20 08:15:00",
+            finish: "2026-12-20 08:16:00",
+            trigger: "自动重试",
+            outcome: "codex: 超时",
+            reusedSources: ["claude", "codex"]
+        )
+        #expect(withReuse == "第 2 次 · 2026-12-20 08:15:00 ～ 2026-12-20 08:16:00 · 自动重试 · codex: 超时 · 复用 claude、codex")
+        #expect(withReuse.contains("复用 claude、codex"))
+
+        let empty = ScheduleRetryUI.attemptRowText(
+            index: 1, when: "a", finish: "b", trigger: "到点执行", outcome: "失败", reusedSources: []
+        )
+        #expect(empty == "第 1 次 · a ～ b · 到点执行 · 失败")
+        #expect(!empty.contains("复用"))
+        #expect(!empty.contains("全部"))
+
+        let missing = ScheduleRetryUI.attemptRowText(
+            index: 1, when: "a", finish: "b", trigger: "到点执行", outcome: "失败", reusedSources: nil
+        )
+        #expect(missing == empty)
+        #expect(!missing.contains("复用"))
+
+        // 多次 attempt 各自标注互不串用。
+        let attempts = [
+            ScheduleAttempt(started_at: nil, finished_at: nil, trigger: "catchup", exit_code: 1,
+                            errors: ["codex: 超时"], digest_status: nil, compile_status: nil,
+                            reused_sources: ["claude"]),
+            ScheduleAttempt(started_at: nil, finished_at: nil, trigger: "retry", exit_code: 0,
+                            errors: nil, digest_status: nil, compile_status: nil,
+                            reused_sources: []),
+            ScheduleAttempt(started_at: nil, finished_at: nil, trigger: "retry", exit_code: 1,
+                            errors: ["codex: 超时"], digest_status: nil, compile_status: nil,
+                            reused_sources: ["codex"]),
+        ]
+        let labels = attempts.map { ScheduleRetryUI.attemptReuseLabel($0.reused_sources) }
+        #expect(labels[0] == "复用 claude")
+        #expect(labels[1] == nil)
+        #expect(labels[2] == "复用 codex")
+    }
+
+    @Test func lastRunReusedSummaryOnlyDerivesFromReusedSources() throws {
+        var last = ScheduleLastRun(
+            version: 1,
+            started_at: nil,
+            finished_at: nil,
+            date: "2026-12-21",
+            target: "today",
+            trigger: "now",
+            trigger_label: nil,
+            exit_code: 1,
+            sources: ["claude": "reused", "codex": "failed"],
+            digest_status: nil,
+            compile_status: nil,
+            errors: nil,
+            conflicts: nil
+        )
+        #expect(ScheduleRetryUI.lastRunReusedSources(last) == ["claude"])
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == "上次复用：claude")
+
+        last.sources = ["codex": "reused", "claude": "reused", "gemini": "ok"]
+        #expect(ScheduleRetryUI.lastRunReusedSources(last) == ["claude", "codex"])
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == "上次复用：claude、codex")
+
+        last.sources = ["claude": "ok", "codex": "failed"]
+        #expect(ScheduleRetryUI.lastRunReusedSources(last).isEmpty)
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == nil)
+
+        last.sources = [:]
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == nil)
+
+        last.sources = nil
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == nil)
+        #expect(ScheduleRetryUI.lastRunReusedLabel(nil) == nil)
+
+        // 异常 / 未归一化状态值不推断为 reused。
+        last.sources = ["claude": "REUSED", "codex": "", "gemini": "skipped"]
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == nil)
+
+        // 从 JSON 解析后的 last_run 同样只从 reused 派生。
+        let json = """
+        {
+          "configured": true,
+          "last_run": {"exit_code": 1, "sources": {"codex": "reused", "claude": "failed"}}
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        #expect(ScheduleRetryUI.lastRunReusedLabel(state.lastRun) == "上次复用：codex")
+    }
+
+    @Test func freshRetryConfirmationMessageAndAccessibilityLabels() throws {
+        let message = ScheduleRetryUI.freshRetryMessage(
+            target: "2026-12-21",
+            reusedSources: ["claude", "codex"]
+        )
+        #expect(message.contains("重新生成所有来源的总结"))
+        #expect(message.contains("重新调用 agent / 模型"))
+        #expect(message.contains("耗时与额度高于默认复用"))
+        #expect(message.contains("自动重试仍复用已成功来源"))
+        #expect(message.contains("上次复用来源：claude、codex"))
+        #expect(message.contains("2026-12-21"))
+
+        let noKnown = ScheduleRetryUI.freshRetryMessage(target: "2026-12-21", reusedSources: [])
+        #expect(noKnown.contains("耗时与额度高于默认复用"))
+        #expect(!noKnown.contains("上次复用来源"))
+
+        let confirmation = ScheduleFreshRetryConfirmation(target: "2026-12-21", reusedSources: ["claude"])
+        #expect(confirmation.alertTitle.contains("2026-12-21"))
+        #expect(confirmation.confirmLabel == "仍要全新重跑")
+        #expect(confirmation.message.contains("上次复用来源：claude"))
+
+        #expect(ScheduleRetryUI.defaultReuseAccessibilityLabel.contains("默认复用"))
+        #expect(ScheduleRetryUI.forceFreshAccessibilityLabel.contains("重新调用所有来源"))
+        #expect(ScheduleRetryUI.defaultReuseAccessibilityLabel != ScheduleRetryUI.forceFreshAccessibilityLabel)
+        #expect(ScheduleRetryUI.forceFreshEntryTitle == "强制全新重跑…")
+        #expect(ScheduleRetryUI.freshRetryHelp(cliVersion: "2.0.5").contains("更新"))
+    }
 }

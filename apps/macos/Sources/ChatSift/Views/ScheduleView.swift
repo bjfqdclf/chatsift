@@ -54,6 +54,22 @@ struct ScheduleView: View {
         } message: {
             Text("将同时移除系统定时调度和本地配置文件（schedule.json），后续需要重新配置。")
         }
+        .alert(
+            model.scheduleFreshRetryConfirmation?.alertTitle ?? "强制全新重跑？",
+            isPresented: Binding(
+                get: { model.scheduleFreshRetryConfirmation != nil },
+                set: { presented in
+                    if !presented { model.cancelScheduleFreshRetry() }
+                }
+            )
+        ) {
+            Button("取消", role: .cancel) { model.cancelScheduleFreshRetry() }
+            Button(model.scheduleFreshRetryConfirmation?.confirmLabel ?? "仍要全新重跑") {
+                model.confirmScheduleFreshRetry()
+            }
+        } message: {
+            Text(model.scheduleFreshRetryConfirmation?.message ?? "")
+        }
     }
 
     // MARK: - 顶部概览卡（融合状态与下次执行态势）
@@ -194,8 +210,27 @@ struct ScheduleView: View {
                     }
                     .buttonStyle(.pressable)
                     .disabled(unavailable)
-                    .help("重跑 \(day) 的完整流程")
+                    .help("重跑 \(day)（默认复用已成功来源）")
+                    .accessibilityLabel(ScheduleRetryUI.defaultReuseAccessibilityLabel)
+
+                    Button(ScheduleRetryUI.forceFreshEntryTitle) {
+                        model.requestScheduleFreshRetry(day)
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(!model.canRequestScheduleFreshRetry)
+                    .help(ScheduleRetryUI.freshRetryHelp(cliVersion: model.cliVersion))
+                    .accessibilityLabel(ScheduleRetryUI.forceFreshAccessibilityLabel)
                 }
+            }
+            if let reusedLabel = ScheduleRetryUI.lastRunReusedLabel(last) {
+                Text(reusedLabel)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .textSelection(.enabled)
+                    .help(reusedLabel)
+                    .accessibilityLabel(reusedLabel)
             }
             if failed {
                 if let first = errors.first {
@@ -574,7 +609,16 @@ struct ScheduleView: View {
                     }
                     .buttonStyle(.pressable)
                     .disabled(unavailable)
-                    .help("绕过补跑窗口与重试上限，立即重跑 \(record.target) 的完整流程")
+                    .help("绕过补跑窗口与重试上限，立即重跑 \(record.target)（默认复用已成功来源）")
+                    .accessibilityLabel(ScheduleRetryUI.defaultReuseAccessibilityLabel)
+
+                    Button(ScheduleRetryUI.forceFreshEntryTitle) {
+                        model.requestScheduleFreshRetry(record.target)
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(!model.canRequestScheduleFreshRetry)
+                    .help(ScheduleRetryUI.freshRetryHelp(cliVersion: model.cliVersion))
+                    .accessibilityLabel(ScheduleRetryUI.forceFreshAccessibilityLabel)
                 }
             }
 
@@ -608,7 +652,15 @@ struct ScheduleView: View {
                         let trigger = attemptTriggerLabel(attempt.trigger)
                         let outcome = attempt.exit_code == 0 ? "成功" :
                             ((attempt.errors ?? []).isEmpty ? "失败" : (attempt.errors ?? []).joined(separator: "；"))
-                        Text("第 \(index + 1) 次 · \(when) ～ \(finish) · \(trigger) · \(outcome)")
+                        let line = ScheduleRetryUI.attemptRowText(
+                            index: index + 1,
+                            when: when,
+                            finish: finish,
+                            trigger: trigger,
+                            outcome: outcome,
+                            reusedSources: attempt.reused_sources
+                        )
+                        Text(line)
                             .font(DS.Typo.caption)
                             .foregroundStyle((attempt.exit_code == 0) ? Color.secondary : color)
                             .textSelection(.enabled)
