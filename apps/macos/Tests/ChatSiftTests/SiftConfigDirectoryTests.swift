@@ -22,6 +22,10 @@ struct SiftConfigDirectoryTests {
             (["XDG_CONFIG_HOME": "/tmp/x/"], "/tmp/x/chatsift", .xdgConfigHome),
             (["XDG_CONFIG_HOME": "/tmp/x//"], "/tmp/x/chatsift", .xdgConfigHome),
             (["XDG_CONFIG_HOME": "/"], "/chatsift", .xdgConfigHome),
+            (["XDG_CONFIG_HOME": "//tmp/x"], "//tmp/x/chatsift", .xdgConfigHome),
+            (["XDG_CONFIG_HOME": "///tmp/x"], "/tmp/x/chatsift", .xdgConfigHome),
+            (["XDG_CONFIG_HOME": "//"], "//chatsift", .xdgConfigHome),
+            (["XDG_CONFIG_HOME": "///"], "/chatsift", .xdgConfigHome),
             (["XDG_CONFIG_HOME": "~/cfg"], "\(cwdPrefix)/~/cfg/chatsift", .xdgConfigHome),
             (["XDG_CONFIG_HOME": "rel/dir"], "\(cwdPrefix)/rel/dir/chatsift", .xdgConfigHome),
             (["XDG_CONFIG_HOME": "rel//dir/"], "\(cwdPrefix)/rel/dir/chatsift", .xdgConfigHome),
@@ -105,6 +109,7 @@ struct SiftConfigDirectoryTests {
             homeDirectory: home
         )
         #expect(defaultURL.path == home.path + "/.config/chatsift/notifications.json")
+        #expect(NotificationPreferenceFile.defaultURL.path == SiftConfigDirectory.current.notificationsFileURL.path)
 
         let dir = SiftConfigDirectory(environment: ["XDG_CONFIG_HOME": xdg.path], homeDirectory: home)
         #expect(NotificationPreferenceFile.write(enabled: true, to: dir.notificationsFileURL))

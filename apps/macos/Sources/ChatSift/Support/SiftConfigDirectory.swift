@@ -103,10 +103,17 @@ struct SiftConfigDirectory {
     }
 
     static func normalize(_ raw: String) -> String {
-        let isAbsolute = raw.hasPrefix("/")
+        // 对齐 Python PurePosixPath：仅恰好两个前导斜杠保留为根，其余连续斜杠折叠。
+        let root: String
+        if raw.hasPrefix("//") && !raw.hasPrefix("///") {
+            root = "//"
+        } else if raw.hasPrefix("/") {
+            root = "/"
+        } else {
+            root = ""
+        }
         let parts = raw.split(separator: "/").map(String.init).filter { $0 != "." }
-        let body = parts.joined(separator: "/")
-        return isAbsolute ? "/" + body : body
+        return root + parts.joined(separator: "/")
     }
 
     static func append(_ base: String, _ component: String) -> String {
@@ -114,7 +121,7 @@ struct SiftConfigDirectory {
         let right = normalize(component)
         if right.isEmpty { return left }
         if left.isEmpty { return right }
-        if left == "/" { return "/" + right }
+        if left == "/" || left == "//" { return left + right }
         return left + "/" + right
     }
 
