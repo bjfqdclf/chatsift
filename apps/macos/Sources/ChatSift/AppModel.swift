@@ -255,6 +255,31 @@ final class AppModel: ObservableObject {
     var searchOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
     var searchRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 
+    // 原文摄入（预览独立于主任务队列，不占用 isRunning / 公共操作锁）
+    @Published private(set) var ingestPreviewState: IngestPreviewState = .idle
+    /// 最近一次成功预览的逐篇列表与汇总。
+    @Published private(set) var ingestPreview: IngestResponse?
+    /// 最近一次 `sift ingest --json` 执行结果（仅内存保留，下次运行 / 刷新预览时替换）。
+    @Published private(set) var ingestResult: IngestResponse?
+    /// 点击主按钮后等待确认弹层的现场。
+    @Published private(set) var ingestConfirmationPending = false
+    /// 是否在「运行全部」末尾追加原文摄入；默认关，持久化在 UserDefaults。
+    @Published var includeIngestInPipeline: Bool {
+        didSet { defaults.set(includeIngestInPipeline, forKey: Keys.includeIngestInPipeline) }
+    }
+    private var ingestPreviewGeneration = 0
+    private var ingestPreviewTimeoutTask: Task<Void, Never>?
+    private var ingestPreviewStdout = ""
+    private var ingestPreviewStderr = ""
+    private var ingestOutputBuffer = ""
+    /// 预览超时；测试可调小。
+    var ingestPreviewTimeout: TimeInterval = 30
+    /// 预览子进程执行器；测试可替换为 fake runner。
+    var ingestRunner: IngestProcessRunning = IngestRunner()
+    /// 打开 / 在 Finder 显示摄入结果页面的可注入闭包。
+    var ingestOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var ingestRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+
     // 总结表单
     @Published var summarizeDate: Date = Date()
     @Published var summarizeModel: String = ""
@@ -375,6 +400,7 @@ final class AppModel: ObservableObject {
         static let promptedVersion = "promptedUpdateVersion"
         static let lastUpdateCheck = "lastUpdateCheckAt"
         static let notificationsEnabled = "notificationsEnabled"
+        static let includeIngestInPipeline = "includeIngestInPipeline"
     }
 
     /// 单个来源一轮总结的结局。
@@ -431,6 +457,7 @@ final class AppModel: ObservableObject {
         modelName = loadedModel.model
         lastUpdateCheckAt = defaults.object(forKey: Keys.lastUpdateCheck) as? Date
         hidesDockIcon = DockIcon.isHidden(in: defaults)
+        includeIngestInPipeline = (defaults.object(forKey: Keys.includeIngestInPipeline) as? Bool) ?? false
         notifications.onAuthorizationChanged = { [weak self] status in
             self?.notificationAuthorizationStatus = status
         }
@@ -540,6 +567,12 @@ final class AppModel: ObservableObject {
     func clearLogs() { logs.removeAll() }
 
     private func consume(_ chunk: String) {
+        // `ingest --json` 的输出单独缓冲，结束时解析成结构化结果与可读摘要，
+        // 不把整段 JSON 逐行灌进活动日志。
+        if runCommand == "ingest", runArguments.contains("--json") {
+            ingestOutputBuffer += chunk
+            return
+        }
         lineBuffer += chunk
         while let idx = lineBuffer.firstIndex(of: "\n") {
             let line = String(lineBuffer[lineBuffer.startIndex..<idx]).replacingOccurrences(of: "\r", with: "")
@@ -578,13 +611,18 @@ final class AppModel: ObservableObject {
         }
         lineBuffer.removeAll()
         outputTail.removeAll()
+        let command = arguments.first ?? ""
+        let capturesIngestJSON = command == "ingest" && arguments.contains("--json")
+        if capturesIngestJSON {
+            ingestOutputBuffer = ""
+            ingestResult = nil
+        }
         runningTask = title
         isCancelling = false
         cancelledRun = false
         runStartedAt = Date()
         runTitle = title
         runArguments = arguments
-        let command = arguments.first ?? ""
         runCommand = command
         if taskBatch == nil, let implicit = Self.implicitTaskBatch(arguments: arguments) {
             taskBatch = implicit
@@ -661,6 +699,10 @@ final class AppModel: ObservableObject {
 
     private func finish(_ code: Int32) {
         flushBuffer()
+        let wasIngestJSON = runCommand == "ingest" && runArguments.contains("--json")
+        if wasIngestJSON {
+            finishIngestCapture(code: code)
+        }
         if let started = runStartedAt {
             let record = RunRecord(
                 title: runTitle,
@@ -708,6 +750,7 @@ final class AppModel: ObservableObject {
         if wasCancelled {
             abortQueue(reason: "已中断", outcome: .cancelled)
             reload()
+            if wasIngestJSON { refreshIngestPreview(preserveResult: true) }
             return
         }
 
@@ -717,6 +760,7 @@ final class AppModel: ObservableObject {
             pendingRuns.removeAll()
             abortQueue(reason: "已有任务正在运行，请稍后再试", outcome: .busy)
             reload()
+            if wasIngestJSON { refreshIngestPreview(preserveResult: true) }
             return
         }
 
@@ -799,6 +843,7 @@ final class AppModel: ObservableObject {
                 outcome: .stepFailed(exitCode: code, conflict: conflict, errorLine: errorLine)
             )
             reload()
+            if wasIngestJSON { refreshIngestPreview(preserveResult: true) }
             return
         }
 
@@ -806,6 +851,7 @@ final class AppModel: ObservableObject {
             && ["set", "enable", "disable", "remove"].contains(runArguments.dropFirst().first ?? ""))
         reload(scanVault: affectsVault)
         startNextInQueue()
+        if wasIngestJSON { refreshIngestPreview(preserveResult: true) }
     }
 
     func cancel() {
@@ -820,6 +866,33 @@ final class AppModel: ObservableObject {
     private func recordTail(_ line: String) {
         outputTail.append(line)
         if outputTail.count > 60 { outputTail.removeFirst(outputTail.count - 60) }
+    }
+
+    /// `sift ingest --json` 结束：从缓冲提取最外层 JSON，写可读摘要到活动日志并保存结果。
+    /// 非法 JSON / IngestError 回退到单行 ≤160 字符错误；busy / 中断不写失败摘要。
+    private func finishIngestCapture(code: Int32) {
+        let output = ingestOutputBuffer
+        ingestOutputBuffer = ""
+        guard !cancelledRun, !PipelineExit.isOperationBusy(code) else { return }
+        if let json = IngestCLI.extractJSONObject(from: output),
+           let response = IngestCLI.parseResponse(json) {
+            ingestResult = response
+            for line in IngestCLI.summaryLines(for: response) {
+                let kind: LogEntry.Kind = line.hasPrefix("失败：") ? .failure : .output
+                append(line, kind: kind)
+                recordTail(line)
+            }
+            let failures = response.failureCount
+            if failures > 0 {
+                let line = "\(failures) 篇失败"
+                append(line, kind: .failure)
+                recordTail(line)
+            }
+            return
+        }
+        let message = IngestCLI.errorMessage(stderr: output, stdout: "", exitCode: code)
+        append(message, kind: .failure)
+        recordTail(message)
     }
 
     /// 体检输出解析成结构化结果，供页面直接渲染。
@@ -1305,6 +1378,190 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - 原文摄入（只读预览 + 确认执行）
+
+    var ingestPendingCount: Int { ingestPreview?.pendingCount ?? 0 }
+    var ingestNewCount: Int { ingestPreview?.newCount ?? 0 }
+    var ingestChangedCount: Int { ingestPreview?.changedCount ?? 0 }
+    var ingestUnchangedCount: Int { ingestPreview?.unchangedCount ?? 0 }
+    var canRunIngest: Bool {
+        !isRunning && binaryURL != nil && ingestPendingCount > 0
+    }
+
+    /// 预览环境：沿用现有子进程环境并明确关闭颜色与交互输出。
+    var ingestPreviewEnvironment: [String: String] {
+        var env = envForChild
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        return env
+    }
+
+    /// 手动 / 首次进入卡片的预览：替换旧结果与预览数据。
+    func refreshIngestPreview() {
+        refreshIngestPreview(preserveResult: false)
+    }
+
+    private func refreshIngestPreview(preserveResult: Bool) {
+        if !preserveResult { ingestResult = nil }
+        ingestConfirmationPending = false
+        ingestPreviewTimeoutTask?.cancel()
+        ingestPreviewTimeoutTask = nil
+        ingestPreviewGeneration += 1
+        let generation = ingestPreviewGeneration
+        ingestRunner.terminateAll()
+        ingestPreviewStdout = ""
+        ingestPreviewStderr = ""
+        ingestPreview = nil
+        guard let binary = binaryURL else {
+            ingestPreviewState = .failed(IngestCLI.missingCLIMessage)
+            return
+        }
+        ingestPreviewState = .loading
+        do {
+            try ingestRunner.start(
+                binary: binary,
+                arguments: IngestCLI.previewArguments,
+                environment: ingestPreviewEnvironment,
+                onStdout: { [weak self] chunk in
+                    guard let self, self.ingestPreviewGeneration == generation else { return }
+                    self.ingestPreviewStdout += chunk
+                },
+                onStderr: { [weak self] chunk in
+                    guard let self, self.ingestPreviewGeneration == generation else { return }
+                    self.ingestPreviewStderr += chunk
+                },
+                onExit: { [weak self] code in
+                    self?.finishIngestPreview(generation: generation, exitCode: code)
+                }
+            )
+        } catch {
+            ingestPreviewState = .failed(
+                "无法启动预览：\(IngestCLI.clipSingleLine(error.localizedDescription))"
+            )
+            return
+        }
+        let timeout = max(0.01, ingestPreviewTimeout)
+        ingestPreviewTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.timeoutIngestPreview(generation: generation)
+        }
+    }
+
+    private func timeoutIngestPreview(generation: Int) {
+        guard generation == ingestPreviewGeneration, ingestPreviewState == .loading else { return }
+        ingestPreviewGeneration += 1
+        ingestPreviewTimeoutTask = nil
+        ingestRunner.terminateAll()
+        ingestPreview = nil
+        ingestPreviewState = .failed(IngestCLI.timeoutMessage)
+    }
+
+    private func finishIngestPreview(generation: Int, exitCode: Int32) {
+        guard generation == ingestPreviewGeneration else { return }
+        ingestPreviewTimeoutTask?.cancel()
+        ingestPreviewTimeoutTask = nil
+        let stdout = ingestPreviewStdout
+        let stderr = ingestPreviewStderr
+        ingestPreviewStdout = ""
+        ingestPreviewStderr = ""
+        guard exitCode == 0 else {
+            ingestPreview = nil
+            if IngestCLI.isUnsupportedCLI(exitCode: exitCode, stderr: stderr, stdout: stdout) {
+                ingestPreviewState = .failed(IngestCLI.unsupportedMessage)
+            } else if IngestCLI.isEmptyResult(stderr: stderr, stdout: stdout) {
+                ingestPreviewState = .empty
+            } else {
+                ingestPreviewState = .failed(
+                    IngestCLI.errorMessage(stderr: stderr, stdout: stdout, exitCode: exitCode)
+                )
+            }
+            return
+        }
+        guard let response = IngestCLI.parseResponse(stdout) else {
+            ingestPreview = nil
+            ingestPreviewState = .failed("无法解析预览结果")
+            return
+        }
+        if response.items.isEmpty {
+            ingestPreview = nil
+            ingestPreviewState = .empty
+        } else {
+            ingestPreview = response
+            ingestPreviewState = .loaded
+        }
+    }
+
+    /// 页面离开 / 退出 App：终止预览进程并丢弃旧代次响应。
+    func cancelIngestPreview() {
+        ingestPreviewTimeoutTask?.cancel()
+        ingestPreviewTimeoutTask = nil
+        ingestPreviewGeneration += 1
+        ingestRunner.terminateAll()
+        ingestPreviewStdout = ""
+        ingestPreviewStderr = ""
+        ingestConfirmationPending = false
+        if ingestPreviewState == .loading {
+            ingestPreviewState = .idle
+        }
+    }
+
+    /// 点击主按钮：只打开确认弹层，不发命令。
+    func requestIngestConfirmation() {
+        guard canRunIngest else { return }
+        ingestConfirmationPending = true
+    }
+
+    func cancelIngestConfirmation() {
+        ingestConfirmationPending = false
+    }
+
+    /// 确认后仅发一条 `sift ingest --json` 队列命令，沿用现有队列 / busy / 中断 / 通知。
+    func confirmIngest() {
+        guard ingestConfirmationPending else { return }
+        ingestConfirmationPending = false
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        guard binaryURL != nil else {
+            append("未找到 sift，先去「设置」里指定路径。", kind: .failure)
+            return
+        }
+        guard ingestPendingCount > 0 else {
+            append("没有待摄入的原文。", kind: .notice)
+            return
+        }
+        notifications.prepareForegroundAuthorizationIfNeeded()
+        enqueue([
+            PlannedCommand(
+                title: "摄入原文",
+                arguments: IngestCLI.runArguments,
+                step: nil
+            )
+        ])
+        section = .activity
+    }
+
+    /// 结果页面路径先校验位于 `wiki/` 下且仍存在，再交给注入的 opener / revealer。
+    func ingestPageURL(_ path: String) -> URL? {
+        guard let root = ingestResult?.root ?? ingestPreview?.root,
+              IngestCLI.isPath(path, insideWikiRoot: root) else { return nil }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    func openIngestPage(_ path: String) {
+        guard let url = ingestPageURL(path) else { return }
+        ingestOpener(url)
+    }
+
+    func revealIngestPage(_ path: String) {
+        guard let url = ingestPageURL(path) else { return }
+        ingestRevealer(url)
+    }
+
     // MARK: - 流水线
 
     /// 多选来源：点一下加入、再点一下移除；允许清空，界面据此禁用步骤。
@@ -1337,17 +1594,25 @@ final class AppModel: ObservableObject {
 
     /// 顺序执行若干步。总结来源是容错的：空结果跳过、异常重试 3 次后记为错误，
     /// 都继续往下跑；合并 / 编译失败或中断才停下。
+    /// 开启「运行全部时包含原文摄入」时，仅在运行全部（三步齐全）末尾追加 ingest。
     func runPipeline(_ steps: [PipelineStep]) {
         guard !isRunning else {
             append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
             return
         }
-        let commands = PipelinePlan.commands(
+        var commands = PipelinePlan.commands(
             steps: steps,
             date: summarizeDate,
             sources: orderedSelection,
             model: summarizeModel
         )
+        if includeIngestInPipeline && steps == PipelineStep.allCases && !commands.isEmpty {
+            commands.append(PlannedCommand(
+                title: "摄入原文",
+                arguments: IngestCLI.runArguments,
+                step: nil
+            ))
+        }
         guard !commands.isEmpty else {
             append("先选至少一个来源，再跑这一步。", kind: .notice)
             return
@@ -1356,6 +1621,20 @@ final class AppModel: ObservableObject {
         enqueue(commands)
         // 运行后直接看进度与日志：总结页只负责配置，活动页才是执行现场。
         section = .activity
+    }
+
+    /// 「查看待执行命令」折叠区展示的命令文本；开关开启时在来源步骤之后追加 ingest。
+    func plannedText(for date: Date) -> String {
+        var lines: [String] = []
+        for step in PipelineStep.allCases {
+            for command in plannedCommands(for: step, date: date) {
+                lines.append("sift " + command.arguments.joined(separator: " "))
+            }
+        }
+        if includeIngestInPipeline, !lines.isEmpty {
+            lines.append("sift " + IngestCLI.runArguments.joined(separator: " "))
+        }
+        return lines.isEmpty ? "（先选来源）" : lines.joined(separator: "\n")
     }
 
     private func enqueue(_ commands: [PlannedCommand]) {
@@ -2764,6 +3043,7 @@ final class AppModel: ObservableObject {
 
     func quit() {
         cancelSearchWork()
+        cancelIngestPreview()
         runner.terminateAll()
         wikiRunner.terminateAll()
         cliRunner.terminateAll()

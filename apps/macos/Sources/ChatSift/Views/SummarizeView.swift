@@ -10,6 +10,7 @@ struct SummarizeView: View {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
                 setupCard
                 pipelineCard
+                ingestCard
                 plannedCommands
             }
             .padding(DS.Space.xl)
@@ -21,6 +22,34 @@ struct SummarizeView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
+        }
+        .task {
+            // 首次出现自动只读预览；离开页面时取消在跑进程。
+            if model.ingestPreviewState == .idle {
+                model.refreshIngestPreview()
+            }
+        }
+        .onDisappear {
+            model.cancelIngestPreview()
+        }
+        .alert(
+            "确认摄入原文？",
+            isPresented: Binding(
+                get: { model.ingestConfirmationPending },
+                set: { shown in if !shown { model.cancelIngestConfirmation() } }
+            )
+        ) {
+            Button("取消", role: .cancel) { model.cancelIngestConfirmation() }
+            Button("摄入 \(model.ingestPendingCount) 篇原文") { model.confirmIngest() }
+        } message: {
+            Text(
+                """
+                将逐篇调用模型，耗时并消耗额度。
+                raw/ 原文只读，不会被修改、移动或删除。
+                写入前会备份已有页面，并在发现手工改动时跳过该篇。
+                中断影响：可能留下已写入的页面而本批 state 未推进，重跑会再次处理这些原文，不承诺回滚。
+                """
+            )
         }
         .onChange(of: model.showsGuide) { _, shown in
             // 指引浮层打开时收掉月历，别让它浮在指引上面。
@@ -238,6 +267,251 @@ struct SummarizeView: View {
         .animation(DS.Motion.state(reduceMotion), value: model.lastExit)
     }
 
+    // MARK: - 摄入原文
+
+    private var ingestCard: some View {
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            CardHeader("摄入原文", symbol: "tray.and.arrow.down", trailing: AnyView(
+                Button("刷新预览") {
+                    model.refreshIngestPreview()
+                }
+                .buttonStyle(.pressable)
+                .disabled(model.binaryURL == nil || model.ingestPreviewState == .loading)
+            ))
+
+            ingestContent
+
+            if model.binaryURL != nil, model.ingestPreview != nil {
+                ingestActionRow
+            }
+
+            ingestToggle
+
+            if let result = model.ingestResult {
+                ingestResultSection(result)
+            }
+        }
+        .cardSurface()
+        .animation(DS.Motion.state(reduceMotion), value: model.ingestPreviewState)
+    }
+
+    @ViewBuilder
+    private var ingestContent: some View {
+        if model.binaryURL == nil {
+            Button {
+                model.section = .settings
+            } label: {
+                Label("未找到 sift · 前往设置", systemImage: "gearshape")
+            }
+            .buttonStyle(.pressable)
+        } else {
+            switch model.ingestPreviewState {
+            case .idle:
+                EmptyState(
+                    title: "还没有预览",
+                    detail: "点「刷新预览」只读扫描 raw/ 下待摄入的 Markdown（不调模型、不写盘）。"
+                )
+            case .loading:
+                HStack(spacing: DS.Space.sm) {
+                    ProgressView().controlSize(.small)
+                    Text("正在扫描 raw/ 原文…")
+                        .font(DS.Typo.body)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, DS.Space.md)
+            case .empty:
+                EmptyState(title: IngestCLI.emptyTitle, detail: IngestCLI.emptyDetail)
+            case let .failed(message):
+                HStack(alignment: .top, spacing: DS.Space.sm) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DS.StatusColor.warn)
+                    Text(message)
+                        .font(DS.Typo.body)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, DS.Space.xs)
+            case .loaded:
+                if let response = model.ingestPreview {
+                    ingestLoadedPreview(response)
+                }
+            }
+        }
+    }
+
+    private func ingestLoadedPreview(_ response: IngestResponse) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            Text("待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 未变化 \(response.unchangedCount) 篇跳过")
+                .font(DS.Typo.rowTitle)
+                .fixedSize(horizontal: false, vertical: true)
+
+            let visible = IngestCLI.visibleItems(in: response)
+            VStack(spacing: 0) {
+                ForEach(Array(visible.enumerated()), id: \.offset) { offset, item in
+                    HStack(spacing: DS.Space.sm) {
+                        ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
+                        VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                            Text(item.title)
+                                .font(DS.Typo.rowTitle)
+                                .lineLimit(1)
+                            Text(item.source)
+                                .font(DS.Typo.mono)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .hoverRow()
+                    if offset < visible.count - 1 {
+                        Divider().padding(.leading, DS.Space.sm).opacity(0.35)
+                    }
+                }
+            }
+            .cardSurface(padding: DS.Space.xs)
+
+            let hidden = IngestCLI.hiddenItemCount(in: response)
+            if hidden > 0 {
+                Text("另有 \(hidden) 篇未显示，运行时仍会全部处理")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var ingestActionRow: some View {
+        HStack(spacing: DS.Space.sm) {
+            Button(ingestPrimaryTitle) {
+                model.requestIngestConfirmation()
+            }
+            .buttonStyle(.pressableProminent)
+            .disabled(!model.canRunIngest)
+            .help(model.canRunIngest ? "确认后通过任务队列执行 sift ingest --json" : ingestPrimaryTitle)
+
+            if model.isRunning {
+                Text("当前有任务在运行，结束后再摄入")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var ingestPrimaryTitle: String {
+        let pending = model.ingestPendingCount
+        if pending > 0 {
+            return "摄入 \(pending) 篇原文"
+        }
+        return "没有待摄入的原文（\(model.ingestUnchangedCount) 篇未变化）"
+    }
+
+    private var ingestToggle: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xxs) {
+            Toggle("运行全部时包含原文摄入", isOn: $model.includeIngestInPipeline)
+                .font(DS.Typo.rowTitle)
+            Text("默认关闭。开启后「运行全部」在总结 → 汇总 → 编译之后追加 sift ingest --json；上游全部为空或失败时仍按现有规则跳过后续（含摄入），可在本卡片单独运行摄入。")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func ingestBadgeColor(_ status: IngestStatus) -> Color {
+        switch status {
+        case .new: return .accentColor
+        case .changed: return DS.StatusColor.warn
+        case .unchanged, .unknown: return .secondary
+        }
+    }
+
+    private func ingestBadge(label: String, color: Color) -> some View {
+        Text(label)
+            .font(.system(size: 10.5, weight: .semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+            .fixedSize()
+    }
+
+    private func ingestResultSection(_ result: IngestResponse) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            Divider().opacity(0.55)
+            HStack(spacing: DS.Space.sm) {
+                Text("上次摄入结果")
+                    .font(DS.Typo.rowTitle)
+                if result.failureCount > 0 {
+                    ingestBadge(label: "\(result.failureCount) 篇失败", color: DS.StatusColor.fail)
+                }
+                Spacer(minLength: 0)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(result.items.enumerated()), id: \.offset) { offset, item in
+                    ingestResultRow(item, root: result.root)
+                    if offset < result.items.count - 1 {
+                        Divider().padding(.leading, DS.Space.sm).opacity(0.35)
+                    }
+                }
+            }
+            .cardSurface(padding: DS.Space.xs)
+        }
+    }
+
+    private func ingestResultRow(_ item: IngestItem, root: String) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.sm) {
+                if item.error.isEmpty {
+                    ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
+                } else {
+                    ingestBadge(label: "失败", color: DS.StatusColor.fail)
+                }
+                VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                    Text(item.title)
+                        .font(DS.Typo.rowTitle)
+                        .lineLimit(1)
+                    Text(item.source)
+                        .font(DS.Typo.mono)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
+            if !item.error.isEmpty {
+                Text(IngestCLI.clipSingleLine(item.error))
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(DS.StatusColor.fail)
+                    .lineLimit(1)
+            } else if item.pages.isEmpty, !item.log.isEmpty {
+                Text(IngestCLI.clipSingleLine(item.log))
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if !item.pages.isEmpty {
+                HStack(spacing: DS.Space.xs) {
+                    ForEach(item.pages, id: \.self) { path in
+                        Button {
+                            model.openIngestPage(path)
+                        } label: {
+                            Label(IngestCLI.displayPath(path, root: root), systemImage: "doc.text")
+                                .font(DS.Typo.caption)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.pressable)
+                        .contextMenu {
+                            Button("打开") { model.openIngestPage(path) }
+                            Button("在 Finder 中显示") { model.revealIngestPage(path) }
+                        }
+                        .help(path)
+                    }
+                }
+            }
+        }
+        .hoverRow()
+    }
+
     // MARK: - 等价命令
 
     private var plannedCommands: some View {
@@ -267,13 +541,7 @@ struct SummarizeView: View {
     }
 
     private var plannedText: String {
-        var lines: [String] = []
-        for step in PipelineStep.allCases {
-            for command in model.plannedCommands(for: step, date: model.summarizeDate) {
-                lines.append("sift " + command.arguments.joined(separator: " "))
-            }
-        }
-        return lines.isEmpty ? "（先选来源）" : lines.joined(separator: "\n")
+        model.plannedText(for: model.summarizeDate)
     }
 }
 

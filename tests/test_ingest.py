@@ -520,6 +520,106 @@ def test_ingest_write_failure_reports_item_and_continues_then_retries(
     assert state["raw:raw/articles/b.md"].startswith("sha256:")
 
 
+def test_ingest_empty_raw_contract_message_and_exit_code(tmp_path, monkeypatch, capsys):
+    """锁定客户端依赖的空原文文案：IngestError 文案、无 JSON、stderr 提示、退出 1。"""
+    import os
+    import subprocess
+    import sys
+
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    (tmp_path / "raw" / "articles").mkdir(parents=True, exist_ok=True)
+    expected = "下没有可摄入的 Markdown（articles / clippings / notes / personal）"
+
+    with pytest.raises(wiki_ingest.IngestError) as excinfo:
+        wiki_ingest.ingest(dry_run=True)
+    message = str(excinfo.value)
+    assert expected in message
+    assert (tmp_path / "raw").as_posix() in message
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "ingest", "--dry-run", "--json"])
+    with pytest.raises(SystemExit) as excinfo_cli:
+        cli.main()
+    assert excinfo_cli.value.code == message
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert '"root"' not in captured.out
+    assert "报错原文已写入 " in captured.err
+
+    env = os.environ.copy()
+    completed = subprocess.run(
+        [sys.executable, "-m", "chatsift.cli", "ingest", "--dry-run", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert "没有可摄入的 Markdown（articles / clippings / notes / personal）" in completed.stderr
+
+
+def test_cli_ingest_dry_run_json_contract_and_readonly(tmp_path, monkeypatch, capsys):
+    """锁定 `--dry-run --json` 结构：不调模型、不写 state / 磁盘、不改 raw/ mtime。"""
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC,
+            "b.md": DOC.replace("Git worktree", "Other topic"),
+            "README.md": DOC,
+            ".hidden.md": DOC,
+        },
+    )
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+    state_path = wiki / ".state.json"
+    state_path.write_text('{"sentinel": "raw:raw/articles/a.md"}\n', encoding="utf-8")
+
+    raw_files = sorted((tmp_path / "raw").rglob("*.md"))
+    raw_before = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in raw_files
+    }
+    state_before = (state_path.read_bytes(), state_path.stat().st_mtime_ns)
+    wiki_before = sorted(str(path.relative_to(wiki)) for path in wiki.rglob("*"))
+
+    def boom(*args, **kwargs):
+        raise AssertionError("dry-run 不应调模型")
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", boom)
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "ingest", "--dry-run", "--json"])
+    cli.main()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == {"root", "dry_run", "pages", "items"}
+    assert payload["root"] == str(wiki)
+    assert payload["dry_run"] is True
+    assert payload["pages"] == []
+    assert [item["source"] for item in payload["items"]] == [
+        "raw/articles/a.md",
+        "raw/articles/b.md",
+    ]
+    for item in payload["items"]:
+        assert set(item) == {"source", "title", "status", "pages", "log", "error"}
+        assert item["status"] == "new"
+        assert item["pages"] == []
+        assert item["log"] == ""
+        assert item["error"] == ""
+    assert "prompt" not in payload
+    assert "prompt_chars" not in json.dumps(payload)
+
+    raw_after = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in raw_files
+    }
+    assert raw_after == raw_before
+    assert (state_path.read_bytes(), state_path.stat().st_mtime_ns) == state_before
+    assert sorted(str(path.relative_to(wiki)) for path in wiki.rglob("*")) == wiki_before
+    assert not (tmp_path / "outputs").exists()
+
+
 def test_ingest_all_write_failures_do_not_refresh_index(tmp_path, monkeypatch):
     from chatsift import vault as vault_mod
 
