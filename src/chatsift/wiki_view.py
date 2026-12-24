@@ -20,10 +20,11 @@ GET /api/page?path=  单页原文（Markdown + frontmatter 字段）
 只接受索引里真实存在的相对路径，路径穿越一律 404。
 
 ``/api/graph`` 按 ``WikiIndex`` 的快照签名（根路径 + 全部被索引页面的
-``(relative, mtime_ns, size)``）在每个 ``WikiViewServer`` 实例内缓存一份只读图
+``(relative, mtime_ns, size, sha256)``）在每个 ``WikiViewServer`` 实例内缓存一份只读图
 payload；命中时直接返回首次构建的完整结果，``generated`` 保持首次构建时间
 （语义为“本次图数据构建时间”），不刷新为请求时间。页面增删改或改名后签名变化
-会触发重建；``mtime_ns`` 与大小同时未变的手工改写可能漏失效（已知限制）。
+会触发重建；内容摘要可识别同 ``mtime_ns`` 同大小改写，但命中路径需读取并摘要页面
+字节（不解析、不构建图）。
 """
 
 from __future__ import annotations
@@ -300,7 +301,9 @@ class WikiViewServer(ThreadingHTTPServer):
         self.index = index
         self._graph_builder = graph_builder
         self._graph_lock = threading.Lock()
-        self._graph_signature: tuple[str, tuple[tuple[str, int, int], ...]] | None = None
+        self._graph_signature: tuple[
+            str, tuple[tuple[str, int, int, str], ...]
+        ] | None = None
         self._graph_payload: dict[str, Any] | None = None
         super().__init__((host, port), WikiViewHandler)
 

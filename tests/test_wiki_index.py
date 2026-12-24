@@ -262,7 +262,9 @@ def test_snapshot_uses_mtime_ns_and_size_and_tracks_page_changes(tmp_path):
 
     assert first == index.snapshot()
     assert first[0] == str(root)
-    entries = dict((rel, (mtime, size)) for rel, mtime, size in first[1])
+    entries = dict(
+        (rel, (mtime, size)) for rel, mtime, size, _digest in first[1]
+    )
     assert set(entries) == {
         "concepts/chatsift-hook-driven-summary.md",
         "concepts/minimax-image-generation-adapter.md",
@@ -270,7 +272,8 @@ def test_snapshot_uses_mtime_ns_and_size_and_tracks_page_changes(tmp_path):
     }
     stat = base.stat()
     assert entries["concepts/minimax-image-generation-adapter.md"] == (stat.st_mtime_ns, stat.st_size)
-    assert [rel for rel, _, _ in first[1]] == sorted(entries)
+    assert all(len(digest) == 64 for _, _, _, digest in first[1])
+    assert [rel for rel, _, _, _ in first[1]] == sorted(entries)
 
     # 同长度内容改写 + 显式不同纳秒 mtime：只有 mtime_ns 能察觉变化
     same_size = base.read_text(encoding="utf-8").replace("二段式", "三段式", 1)
@@ -279,7 +282,9 @@ def test_snapshot_uses_mtime_ns_and_size_and_tracks_page_changes(tmp_path):
     os.utime(base, ns=(inner_ns, inner_ns))
     changed = index.snapshot()
     assert changed != first
-    changed_entries = dict((rel, (mtime, size)) for rel, mtime, size in changed[1])
+    changed_entries = dict(
+        (rel, (mtime, size)) for rel, mtime, size, _digest in changed[1]
+    )
     assert changed_entries["concepts/minimax-image-generation-adapter.md"][0] == inner_ns
 
     # 新增 / 删除 / 改名都会改变签名
@@ -287,19 +292,43 @@ def test_snapshot_uses_mtime_ns_and_size_and_tracks_page_changes(tmp_path):
     added.write_text("---\ntitle: CloudKit\ntype: skill\n---\n\n正文\n", encoding="utf-8")
     after_add = index.snapshot()
     assert after_add != changed
-    assert "skills/cloudkit.md" in {rel for rel, _, _ in after_add[1]}
+    assert "skills/cloudkit.md" in {rel for rel, _, _, _ in after_add[1]}
 
     git = root / "skills" / "git-dual-push.md"
     git.unlink()
     after_delete = index.snapshot()
     assert after_delete != after_add
-    assert "skills/git-dual-push.md" not in {rel for rel, _, _ in after_delete[1]}
+    assert "skills/git-dual-push.md" not in {rel for rel, _, _, _ in after_delete[1]}
 
     added.rename(root / "skills" / "cloudkit-renamed.md")
     after_rename = index.snapshot()
     assert after_rename != after_delete
-    rels = {rel for rel, _, _ in after_rename[1]}
+    rels = {rel for rel, _, _, _ in after_rename[1]}
     assert "skills/cloudkit-renamed.md" in rels and "skills/cloudkit.md" not in rels
+
+
+def test_snapshot_detects_rewrite_with_same_mtime_ns_and_size(tmp_path):
+    import os
+
+    root = _build(tmp_path)
+    index = WikiIndex(root)
+    page = root / "concepts" / "minimax-image-generation-adapter.md"
+    before = index.snapshot()
+    original = page.read_text(encoding="utf-8")
+    stat = page.stat()
+
+    rewritten = original.replace("二段式", "三段式", 1)
+    assert len(rewritten.encode("utf-8")) == stat.st_size
+    page.write_text(rewritten, encoding="utf-8")
+    os.utime(page, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert page.stat().st_mtime_ns == stat.st_mtime_ns
+    assert page.stat().st_size == stat.st_size
+
+    after = index.snapshot()
+    assert after != before
+    assert index.refresh_with_signature() == after
+    refreshed = index.get("minimax-image-generation-adapter")
+    assert refreshed is not None and "三段式" in refreshed.body
 
 
 def test_snapshot_ignores_unindexed_and_filtered_files(tmp_path):
@@ -335,11 +364,11 @@ def test_snapshot_is_stable_for_missing_and_empty_roots(tmp_path):
     assert empty.snapshot() == (str(empty_root), ())
 
 
-def test_snapshot_does_not_read_page_bodies(tmp_path, monkeypatch):
+def test_snapshot_does_not_parse_pages(tmp_path, monkeypatch):
     index = WikiIndex(_build(tmp_path))
 
     def fail_load(relative):
-        raise AssertionError(f"snapshot 不应读取正文: {relative}")
+        raise AssertionError(f"snapshot 不应解析页面: {relative}")
 
     monkeypatch.setattr(index, "_load", fail_load)
     _, entries = index.snapshot()
@@ -367,7 +396,7 @@ def test_refresh_and_signature_share_single_zero_body_scan(tmp_path, monkeypatch
     signature = index.refresh_with_signature()
     assert scans == [1]
     assert loads and len(loads) == 3
-    assert signature == index._signature(index._files)
+    assert signature == index._signature(index._files, index._digests)
 
     # 无变化时再用签名刷新只扫描一次且不重读任何页面
     loads.clear()

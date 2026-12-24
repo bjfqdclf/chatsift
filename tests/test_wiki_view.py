@@ -1,6 +1,7 @@
 """wiki_view 测试：图数据三类边、统计与只读 HTTP 端点。"""
 
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -493,6 +494,35 @@ def test_graph_cache_invalidates_on_modify_add_delete_rename(tmp_path):
         assert httpd._graph_signature is not None
 
 
+def test_graph_cache_invalidates_on_same_mtime_ns_and_size_rewrite(tmp_path):
+    calls = []
+    root = _wiki(tmp_path)
+    page = root / "concepts" / "a.md"
+    with _graph_server(WikiIndex(root), _counting_builder(calls)) as (_httpd, base):
+        first = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 1
+
+        stat = page.stat()
+        original = page.read_text(encoding="utf-8")
+        rewritten = original.replace("A 页", "B 页", 1)
+        assert len(rewritten.encode("utf-8")) == stat.st_size
+        page.write_text(rewritten, encoding="utf-8")
+        os.utime(page, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert page.stat().st_mtime_ns == stat.st_mtime_ns
+        assert page.stat().st_size == stat.st_size
+
+        second = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 2
+        assert first != second
+        assert any(node["title"] == "B 页" for node in second["nodes"])
+        assert _without_generated(second) == _without_generated(
+            wiki_view.build_graph(WikiIndex(root))
+        )
+        third = _get_json(base + "/api/graph")[2]
+        assert len(calls) == 2
+        assert third == second
+
+
 def test_graph_cache_ignores_index_log_backups_and_foreign_files(tmp_path):
     calls = []
     root = _wiki(tmp_path)
@@ -643,7 +673,7 @@ def test_graph_request_scans_once_even_on_cache_hit(tmp_path):
 
     assert len(scans) == 2  # 每次请求恰好一次目录 stat 扫描
     assert len(calls) == 1
-    assert index.snapshot() == index._signature(index._files)
+    assert index.snapshot() == index._signature(index._files, index._digests)
 
 
 def test_build_graph_public_still_rebuilds_every_call(tmp_path, monkeypatch):

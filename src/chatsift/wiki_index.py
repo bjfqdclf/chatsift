@@ -23,6 +23,7 @@ frontmatter 至少含 ``title`` / ``type`` / ``updated``，正文用 ``## 一句
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from dataclasses import dataclass
@@ -236,12 +237,13 @@ def _snippet(body: str, needles: list[str], width: int = MAX_SNIPPET_WIDTH) -> s
 
 
 class WikiIndex:
-    """编译层页面的内存索引，按 mtime_ns + size 增量刷新。"""
+    """编译层页面的内存索引，按 mtime_ns + size + 内容摘要增量刷新。"""
 
     def __init__(self, root: Path | None = None):
         self._root = Path(root) if root is not None else None
         self._pages: dict[str, Page] = {}
         self._files: dict[str, tuple[int, int]] = {}
+        self._digests: dict[str, str] = {}
 
     @property
     def root(self) -> Path:
@@ -273,27 +275,57 @@ class WikiIndex:
             found[relative] = (stat.st_mtime_ns, stat.st_size)
         return found
 
-    def _signature(
+    def _digests_for(
         self, found: dict[str, tuple[int, int]]
-    ) -> tuple[str, tuple[tuple[str, int, int], ...]]:
-        """把扫描结果折成只读快照签名：根路径 + 按相对路径排序的文件戳元组。"""
+    ) -> dict[str, str]:
+        """为扫描到的页面读取字节并计算 SHA-256 摘要；读失败的文件从扫描结果剔除。"""
+        digests: dict[str, str] = {}
+        for relative in list(found):
+            try:
+                data = (self.root / relative).read_bytes()
+            except OSError:
+                found.pop(relative, None)
+                continue
+            digests[relative] = hashlib.sha256(data).hexdigest()
+        return digests
+
+    def _signature(
+        self, found: dict[str, tuple[int, int]], digests: dict[str, str]
+    ) -> tuple[str, tuple[tuple[str, int, int, str], ...]]:
+        """把扫描结果折成只读快照签名：根路径 + 按相对路径排序的文件戳与内容摘要。"""
         entries = tuple(
-            (relative, stamp[0], stamp[1]) for relative, stamp in sorted(found.items())
+            (relative, stamp[0], stamp[1], digests[relative])
+            for relative, stamp in sorted(found.items())
         )
         return (str(self.root), entries)
 
-    def snapshot(self) -> tuple[str, tuple[tuple[str, int, int], ...]]:
-        """只读快照签名：仅扫描文件戳，不读正文、不更新索引、不构建图。"""
-        return self._signature(self._scan())
-
-    def refresh_with_signature(self) -> tuple[str, tuple[tuple[str, int, int], ...]]:
-        """刷新索引并返回本次扫描的快照签名；刷新与签名共用同一次目录扫描。"""
+    def _scan_with_digests(
+        self,
+    ) -> tuple[dict[str, tuple[int, int]], dict[str, str]]:
         found = self._scan()
+        digests = self._digests_for(found)
+        return found, digests
+
+    def snapshot(self) -> tuple[str, tuple[tuple[str, int, int, str], ...]]:
+        """只读快照签名：扫描文件戳并摘要页面字节，不解析页面、不更新索引、不构建图。
+
+        摘要用于覆盖同 ``mtime_ns`` 且同大小的手工改写。
+        """
+        found, digests = self._scan_with_digests()
+        return self._signature(found, digests)
+
+    def refresh_with_signature(self) -> tuple[str, tuple[tuple[str, int, int, str], ...]]:
+        """刷新索引并返回本次扫描的快照签名；刷新与签名共用同一次目录扫描与摘要。"""
+        found, digests = self._scan_with_digests()
         for relative in list(self._pages):
             if relative not in found:
                 self._pages.pop(relative, None)
         for relative, stamp in found.items():
-            if self._files.get(relative) == stamp and relative in self._pages:
+            if (
+                self._files.get(relative) == stamp
+                and self._digests.get(relative) == digests[relative]
+                and relative in self._pages
+            ):
                 continue
             page = self._load(relative)
             if page is None:
@@ -301,10 +333,11 @@ class WikiIndex:
             else:
                 self._pages[relative] = page
         self._files = found
-        return self._signature(found)
+        self._digests = digests
+        return self._signature(found, digests)
 
     def refresh(self) -> None:
-        """stat 一遍目录，只重读新增或改动的页面。"""
+        """扫描一遍目录与页面摘要，只重读新增或改动的页面。"""
         self.refresh_with_signature()
 
     def _load(self, relative: str) -> Page | None:
