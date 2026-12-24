@@ -459,13 +459,18 @@ def _dedupe(hits: list[dict[str, object]]) -> list[dict[str, object]]:
     return unique
 
 
-def search(
+def search_detailed(
     query: str,
     *,
     scope: str = "all",
     limit: int = DEFAULT_LIMIT,
-) -> dict[str, object]:
-    """只读搜索并返回 ``{"query", "scope", "hits", "truncated"}``。"""
+) -> tuple[dict[str, object], dict[str, object]]:
+    """只读搜索，返回 ``(payload, meta)``。
+
+    ``payload`` 与 :func:`search` 完全相同；``meta`` 是仅供内部记录器使用的
+    未截断命中元信息 ``{wiki_searched, wiki_hits, daily_hits}``。公开
+    :func:`search` 仍只返回 ``payload``，JSON 契约不变。
+    """
     base = data_root()
     if scope not in SCOPES:
         raise ValueError(f"未知搜索范围：{scope}")
@@ -481,15 +486,22 @@ def search(
         "hits": [],
         "truncated": False,
     }
+    meta: dict[str, object] = {
+        "wiki_searched": False,
+        "wiki_hits": 0,
+        "daily_hits": 0,
+    }
     if not raw_query:
-        return payload
+        return payload, meta
 
     terms, grams, needles = _query_parts(raw_query)
     candidates: list[dict[str, object]] = []
     truncated = False
 
     if scope in ("wiki", "all"):
+        meta["wiki_searched"] = True
         wiki_hits = _search_wiki(raw_query)
+        meta["wiki_hits"] = len(wiki_hits)
         # WikiIndex.search 内部上限为 50（即 MAX_LIMIT）；超过 wanted 即视为截断。
         if len(wiki_hits) > wanted:
             truncated = True
@@ -501,6 +513,7 @@ def search(
         if daily_truncated:
             truncated = True
         daily_hits = _daily_hits(docs, terms, grams)
+        meta["daily_hits"] = len(daily_hits)
         if len(daily_hits) > wanted:
             truncated = True
         daily_docs = {doc.path: doc for doc in docs}
@@ -518,6 +531,17 @@ def search(
             hit["snippet"] = _clip_snippet(_snippet(doc.body, needles))
     payload["hits"] = selected
     payload["truncated"] = bool(truncated)
+    return payload, meta
+
+
+def search(
+    query: str,
+    *,
+    scope: str = "all",
+    limit: int = DEFAULT_LIMIT,
+) -> dict[str, object]:
+    """只读搜索并返回 ``{"query", "scope", "hits", "truncated"}``。"""
+    payload, _ = search_detailed(query, scope=scope, limit=limit)
     return payload
 
 
@@ -556,4 +580,5 @@ __all__ = [
     "clear_cache",
     "render_text",
     "search",
+    "search_detailed",
 ]

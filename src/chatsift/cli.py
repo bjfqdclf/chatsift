@@ -14,6 +14,7 @@ from chatsift import (
     api,
     compile as wiki_compile,
     digest,
+    gap_pilot,
     ingest as wiki_ingest,
     lint as wiki_lint,
     package_version,
@@ -122,13 +123,169 @@ def valid_date(value: str) -> str:
     return value
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"必须是整数，收到：{value}") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"必须是 ≥1 的整数，收到：{value}")
+    return number
+
+
 def cmd_search(args: argparse.Namespace) -> None:
-    """只读搜索 Wiki 与每日笔记；不取公共操作锁、不写知识库。"""
-    payload = search_mod.search(args.query, scope=args.scope, limit=args.limit)
+    """只读搜索 Wiki 与每日笔记；不取公共操作锁、不写知识库。
+
+    本地检索缺口试点默认关闭：只有显式 ``sift gaps enable`` 后才在配置目录
+    记录零命中主题与匿名计数，且任何记录异常都被吞掉，搜索结果 / 输出 / 退出码不变。
+    """
+    if gap_pilot.is_enabled():
+        payload, meta = search_mod.search_detailed(
+            args.query, scope=args.scope, limit=args.limit
+        )
+        try:
+            gap_pilot.record_search(
+                args.query,
+                scope=args.scope,
+                wiki_hits=int(meta.get("wiki_hits", 0)),
+                daily_hits=int(meta.get("daily_hits", 0)),
+            )
+        except Exception:  # noqa: BLE001 - 记录失败绝不能影响搜索
+            pass
+    else:
+        payload = search_mod.search(args.query, scope=args.scope, limit=args.limit)
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
         return
     print(search_mod.render_text(payload))
+
+
+def _gap_error(message: str) -> None:
+    print(style.error(message, stream=sys.stderr), file=sys.stderr)
+    raise SystemExit(1)
+
+
+def cmd_gaps_enable(args: argparse.Namespace) -> None:
+    """显式开启本地检索缺口试点（仅写开关配置）。"""
+    try:
+        cfg = gap_pilot.enable()
+    except (OSError, gap_pilot.GapPilotError, ValueError) as exc:
+        _gap_error(f"无法开启检索缺口试点：{exc}")
+    path = gap_pilot.gap_pilot_dir()
+    print(style.ok("已开启检索缺口试点记录（本地、默认关闭，仅本次显式授权生效）。"))
+    print("将记录：仅 `sift search` 在 Wiki 范围零命中时的规范化主题、上海日期与匿名计数（当日搜索 / 零命中次数）。")
+    print("不记录：原始查询、有命中的查询、结果标题 / 片段、路径、用户 / 会话标识与精确时间。")
+    print(f"本地存储：{path}（位于用户配置目录，不写入知识库、不上传、不联网）")
+    print(f"保留期限：最近 {gap_pilot.RETENTION_DAYS} 天（事件上限 {gap_pilot.MAX_EVENTS} 条 / {gap_pilot.MAX_BYTES // 1024} KiB）。")
+    print("管理方式：`sift gaps status` 查看、`sift gaps disable` 关闭（保留数据）、`sift gaps clear` 清除数据。")
+    print("覆盖范围：只采集 `sift search`（CLI / macOS 客户端）；MCP `wiki_search` 等只读工具不采集。")
+    print(f"启用日期：{cfg.get('enabled_on')}")
+
+
+def cmd_gaps_disable(args: argparse.Namespace) -> None:
+    """关闭本地记录并保留已有数据。"""
+    try:
+        gap_pilot.disable()
+    except (OSError, gap_pilot.GapPilotError, ValueError) as exc:
+        _gap_error(f"无法关闭检索缺口试点：{exc}")
+    print(style.ok("已关闭检索缺口试点记录；已有本地数据保留。"))
+    print("可运行 `sift gaps clear` 删除本地数据，或 `sift gaps enable` 重新开启。")
+
+
+def cmd_gaps_status(args: argparse.Namespace) -> None:
+    """只读显示试点开关与匿名计数（不输出主题文本）。"""
+    data = gap_pilot.status()
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    state = "已开启" if data["enabled"] else "未开启"
+    print(style.title(f"检索缺口试点：{state}"))
+    if data.get("enabled_on"):
+        print(f"启用日期：{data['enabled_on']}")
+    print(f"本地路径：{data['path']}")
+    if not data["events"] and not data["wiki_searches"]:
+        print("本地数据：暂无记录")
+        print("提示：运行 `sift gaps enable` 显式开启；`sift gaps report` 查看候选。")
+        return
+    first = data["first_day"] or "—"
+    last = data["last_day"] or "—"
+    print(f"零命中事件：{data['events']} 条（日期范围 {first} ~ {last}）")
+    print(
+        f"Wiki 搜索：{data['wiki_searches']} 次 · 零命中：{data['wiki_misses']} 次"
+    )
+
+
+def cmd_gaps_report(args: argparse.Namespace) -> None:
+    """离线聚合本地事件并输出缺口候选（只读）。"""
+    try:
+        report = gap_pilot.build_report(
+            min_count=args.min_count, limit=args.limit
+        )
+    except (gap_pilot.GapPilotError, ValueError) as exc:
+        _gap_error(f"生成检索缺口报告失败：{exc}")
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    print(style.title(f"检索缺口试点报告（最近 {report['window_days']} 天）"))
+    rate = float(report["miss_rate"]) * 100
+    print(
+        f"Wiki 搜索 {report['searches']} 次 · 零命中 {report['misses']} 次 · "
+        f"零命中率 {rate:.1f}% · 事件 {report['events']} 条"
+    )
+    topics = report["topics"]
+    if not report["events"]:
+        print(style.dim("最近 14 天没有检索缺口记录（先运行 `sift gaps enable` 并在 `sift search` 中产生零命中）。"))
+        return
+    if not topics:
+        print(
+            style.dim(
+                f"没有出现次数 ≥ {args.min_count} 的候选主题；"
+                "可加 `--min-count 1` 查看全部重复 / 单次主题。"
+            )
+        )
+        return
+    print(f"候选主题（出现次数 ≥ {args.min_count}，最多显示 {len(topics)} 条；按次数 / 最近日期排序）：")
+    for index, entry in enumerate(topics, start=1):
+        scopes = ", ".join(
+            f"{scope}={count}" for scope, count in entry["scopes"].items()
+        )
+        print(
+            f"{index}. {entry['topic']} · {entry['count']} 次 · "
+            f"{entry['first_day']} ~ {entry['last_day']} · "
+            f"仅每日命中 {entry['daily_hit_count']} 次 · scope {scopes}"
+        )
+    print("提示：主题按规范化精确字符串分组（不做同义 / 拼写合并）；确认补页请运行 `sift gaps confirm <主题>`。")
+
+
+def cmd_gaps_clear(args: argparse.Namespace) -> None:
+    """删除本地全部试点数据，保留开关配置与已确认线索。"""
+    try:
+        result = gap_pilot.clear()
+    except (OSError, gap_pilot.GapPilotError) as exc:
+        _gap_error(f"清除试点数据失败：{exc}")
+    if result["deleted_files"] == 0:
+        print(style.dim("已清除试点数据：没有本地数据（删除 0 条）。"))
+        return
+    print(
+        style.ok(
+            f"已清除试点数据：删除 {result['deleted']} 条记录"
+            f"（事件 {result['deleted_events']} 条、计数 {result['deleted_days']} 天、"
+            f"文件 {result['deleted_files']} 个）；开关配置与 raw/notes 线索保留。"
+        )
+    )
+
+
+def cmd_gaps_confirm(args: argparse.Namespace) -> None:
+    """显式确认候选主题，向标准知识库 raw/notes 追加线索文件。"""
+    try:
+        result = gap_pilot.confirm(args.topic)
+    except (OSError, gap_pilot.GapPilotError, ValueError) as exc:
+        _gap_error(f"确认检索缺口线索失败：{exc}")
+    if result["appended"]:
+        print(style.ok(f"已写入检索缺口线索：{result['path']}"))
+    else:
+        print(style.dim(f"线索已存在（未重复追加）：{result['path']}"))
+    print(f"下一步：sift ingest {result['relative']}")
 
 
 def cmd_prompt(args: argparse.Namespace) -> None:
@@ -1772,6 +1929,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_search.set_defaults(func=cmd_search)
 
+    p_gaps = subparsers.add_parser(
+        "gaps", help="检索缺口试点记录（实验性；本地、默认关闭，仅 sift search 采集）"
+    )
+    gaps_sub = p_gaps.add_subparsers(dest="gaps_command", required=True)
+    p_gaps_enable = gaps_sub.add_parser(
+        "enable", help="显式开启本地检索缺口记录（仅写开关配置）"
+    )
+    p_gaps_enable.set_defaults(func=cmd_gaps_enable)
+    p_gaps_disable = gaps_sub.add_parser(
+        "disable", help="关闭记录（保留本地数据）"
+    )
+    p_gaps_disable.set_defaults(func=cmd_gaps_disable)
+    p_gaps_status = gaps_sub.add_parser(
+        "status", help="只读查看开关状态与匿名计数（不输出主题）"
+    )
+    p_gaps_status.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_gaps_status.set_defaults(func=cmd_gaps_status)
+    p_gaps_report = gaps_sub.add_parser(
+        "report", help="离线聚合本地事件，列出重复缺口候选（只读）"
+    )
+    p_gaps_report.add_argument(
+        "--min-count",
+        type=_positive_int,
+        default=gap_pilot.DEFAULT_REPORT_MIN_COUNT,
+        help="候选最少出现次数（≥1），默认 2",
+    )
+    p_gaps_report.add_argument(
+        "--limit",
+        type=int,
+        default=gap_pilot.DEFAULT_REPORT_LIMIT,
+        help=f"最多列出条数，夹到 1–{gap_pilot.MAX_REPORT_LIMIT}，默认 {gap_pilot.DEFAULT_REPORT_LIMIT}",
+    )
+    p_gaps_report.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_gaps_report.set_defaults(func=cmd_gaps_report)
+    p_gaps_clear = gaps_sub.add_parser(
+        "clear", help="删除本地全部试点数据（保留开关配置与 raw/notes 线索）"
+    )
+    p_gaps_clear.set_defaults(func=cmd_gaps_clear)
+    p_gaps_confirm = gaps_sub.add_parser(
+        "confirm", help="确认本地候选主题，追加线索到标准知识库 raw/notes/"
+    )
+    p_gaps_confirm.add_argument("topic", help="已记录的候选主题（规范化后精确匹配）")
+    p_gaps_confirm.set_defaults(func=cmd_gaps_confirm)
+
     p_sum = subparsers.add_parser("summarize", help="立即总结：调 agent 跑完当天对话并写入笔记")
     p_sum.add_argument(
         "--source",
@@ -2270,7 +2471,8 @@ def _log_failure(
     留档本身不能改变退出码，所以这里只做「写文件 + 打一行」，任何异常都吞掉。
     """
     # 搜索是只读隐私入口：失败也不把查询词 / 片段写进 runlog。
-    if args.command == "search":
+    # gaps 是实验性本地试点命令：失败时也不得写知识库（未配置 / 旧布局 / 非候选）。
+    if args.command in ("search", "gaps"):
         return
     code: int | None = 1
     message = ""

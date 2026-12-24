@@ -1446,3 +1446,184 @@ def test_cli_lock_system_error_exits_1_and_logs_failure(tmp_path, monkeypatch, c
     captured = capsys.readouterr()
     assert "无法获取操作锁" in captured.err
     assert runlog.log_path().is_file()
+
+
+# ---------------------------------------------------------------- 检索缺口试点
+
+
+def test_gaps_parser_defaults_and_validation():
+    import pytest
+
+    from chatsift import cli
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["gaps", "enable"])
+    assert args.command == "gaps" and args.gaps_command == "enable"
+    assert args.func.__name__ == "cmd_gaps_enable"
+
+    args = parser.parse_args(["gaps", "status", "--json"])
+    assert args.gaps_command == "status" and args.json is True
+
+    args = parser.parse_args(["gaps", "report", "--min-count", "1", "--limit", "5", "--json"])
+    assert args.min_count == 1 and args.limit == 5 and args.json is True
+
+    error = parser.parse_args(["gaps", "report"])
+    assert error.min_count == 2 and error.limit == 20 and error.json is False
+
+    args = parser.parse_args(["gaps", "confirm", "部署 排查"])
+    assert args.gaps_command == "confirm" and args.topic == "部署 排查"
+
+    for argv in (
+        ["gaps"],
+        ["gaps", "unknown"],
+        ["gaps", "report", "--min-count", "0"],
+        ["gaps", "report", "--min-count", "abc"],
+        ["gaps", "report", "--limit", "abc"],
+        ["gaps", "confirm"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(argv)
+        assert excinfo.value.code == 2
+
+
+def test_gaps_cli_lifecycle_status_report_disable_clear(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, gap_pilot, search as search_mod
+
+    base = _search_fixture(tmp_path, monkeypatch)
+    kb_before = {
+        path.relative_to(base).as_posix(): path.read_bytes()
+        for path in sorted(base.rglob("*"))
+        if path.is_file()
+    }
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "enable"])
+    cli.main()
+    enable_out = capsys.readouterr().out
+    assert "sift search" in enable_out and "MCP" in enable_out
+    assert sorted(p.name for p in gap_pilot.gap_pilot_dir().iterdir()) == ["config.json"]
+    assert gap_pilot.config_path().stat().st_mode & 0o777 == 0o600
+
+    # 开启前后零命中 JSON 输出逐字节一致
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "zzz-gap", "--scope", "wiki", "--json"])
+    cli.main()
+    first = capsys.readouterr().out
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "zzz-gap", "--scope", "wiki", "--json"])
+    cli.main()
+    second = capsys.readouterr().out
+    assert first == second
+    assert set(json.loads(second)) == {"query", "scope", "hits", "truncated"}
+    events = [
+        json.loads(line)
+        for line in gap_pilot.events_path().read_text(encoding="utf-8").splitlines()
+    ]
+    assert [e["topic"] for e in events] == ["zzz-gap", "zzz-gap"]
+
+    # status 不输出主题文本且不写盘
+    before_status = gap_pilot.events_path().read_bytes()
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "status"])
+    cli.main()
+    human = capsys.readouterr().out
+    assert "zzz-gap" not in human and "已开启" in human
+    assert gap_pilot.events_path().read_bytes() == before_status
+
+    # report --json 稳定字段
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "report", "--json"])
+    cli.main()
+    report = json.loads(capsys.readouterr().out)
+    assert set(report) == {"window_days", "events", "searches", "misses", "miss_rate", "topics"}
+    assert report["topics"][0]["topic"] == "zzz-gap"
+    assert report["topics"][0]["count"] == 2
+    assert report["searches"] == 2 and report["misses"] == 2
+    assert report["miss_rate"] == 1.0
+
+    # 确认线索后 disable 保留数据、搜索不再新增
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "confirm", "zzz-gap"])
+    cli.main()
+    confirm_out = capsys.readouterr().out
+    clue = base / "raw" / "notes" / f"search-gaps-{gap_pilot._today().isoformat()}.md"
+    assert str(clue) in confirm_out
+    assert f"sift ingest raw/notes/{clue.name}" in confirm_out
+    assert clue.is_file()
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "disable"])
+    cli.main()
+    assert "已关闭" in capsys.readouterr().out
+    before_events = gap_pilot.events_path().read_bytes()
+    before_daily = gap_pilot.daily_path().read_bytes()
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "zzz-gap", "--scope", "wiki", "--json"])
+    cli.main()
+    capsys.readouterr()
+    assert gap_pilot.events_path().read_bytes() == before_events
+    assert gap_pilot.daily_path().read_bytes() == before_daily
+
+    # clear 保留开关和线索，幂等
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "clear"])
+    cli.main()
+    assert "已清除" in capsys.readouterr().out
+    assert not gap_pilot.events_path().exists()
+    assert not gap_pilot.daily_path().exists()
+    assert gap_pilot.config_path().is_file() and gap_pilot.is_enabled() is False
+    assert clue.is_file()
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "clear"])
+    cli.main()
+    assert "0" in capsys.readouterr().out
+
+    # 默认关闭时知识库完全不变；开启的两次零命中 + confirm 只新增 raw/notes 线索
+    kb_after = {
+        path.relative_to(base).as_posix(): path.read_bytes()
+        for path in sorted(base.rglob("*"))
+        if path.is_file()
+    }
+    clue_rel = clue.relative_to(base).as_posix()
+    assert set(kb_after) - set(kb_before) == {clue_rel}
+    for key, value in kb_before.items():
+        assert kb_after[key] == value
+    assert not (base / "outputs").exists()
+    search_mod.clear_cache()
+
+
+def test_gaps_cli_errors_exit_nonzero_without_runlog(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, gap_pilot, runlog
+
+    base = _search_fixture(tmp_path, monkeypatch)
+    # 非候选确认失败：退出非零、不写知识库 / 失败日志
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "enable"])
+    cli.main()
+    capsys.readouterr()
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "confirm", "not-a-candidate"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code not in (0, None)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "失败" in captured.err
+    assert not (base / "raw" / "notes").exists()
+    assert not runlog.log_path().exists()
+
+    # enable 写盘失败：报错非零
+    monkeypatch.setattr(gap_pilot, "_atomic_write", lambda *a, **k: (_ for _ in ()).throw(OSError("denied")))
+    gap_pilot.config_path().unlink()
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "enable"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code not in (0, None)
+    assert not gap_pilot.is_enabled()
+
+
+def test_search_enabled_while_operation_lock_held_writes_only_pilot(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, gap_pilot, locking, search as search_mod
+
+    base = _search_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "enable"])
+    cli.main()
+    capsys.readouterr()
+    with locking.operation_lock() as acquired:
+        assert acquired is True
+        monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "zzz-locked-gap", "--scope", "wiki", "--json"])
+        cli.main()
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["hits"] == []
+    assert gap_pilot.events_path().is_file()
+    assert not (base / "outputs" / "logs").exists()
+    search_mod.clear_cache()
