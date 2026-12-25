@@ -19,6 +19,9 @@ DIST="$ROOT/dist"
 APP="$DIST/$APP_NAME.app"
 PLIST="$ROOT/Resources/Info.plist"
 
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+bash "$ROOT/scripts/check-version.sh" "$REPO_ROOT"
+
 VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")"
 VOLUME="$APP_NAME $VERSION"
 DMG="$DIST/$APP_NAME-$VERSION.dmg"

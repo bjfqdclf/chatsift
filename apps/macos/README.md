@@ -2,7 +2,7 @@
 
 原生 SwiftUI 客户端：窗口 + 菜单栏常驻，业务全部交给 `sift` 命令行，不重复实现总结 / 编译 / 体检逻辑。
 
-下载安装包：[ChatSift-2.1.0.dmg](https://sift.bjfqdclf.cn/dmg)（约 2.3 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。官网与在线文档：[sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · [客户端文档](https://sift.bjfqdclf.cn/docs/macos.html)。
+下载安装包：[ChatSift-2.1.1.dmg](https://sift.bjfqdclf.cn/dmg)（约 2.3 MB，ad-hoc 签名，首次打开需右键 →「打开」或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`）。官网与在线文档：[sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · [客户端文档](https://sift.bjfqdclf.cn/docs/macos.html)。
 
 ## 能做什么
 
@@ -87,7 +87,7 @@ open dist/ChatSift.app
 
 ## 发布
 
-1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（目前 2.1.0），并与根目录 `pyproject.toml` 的 `version` 同号。
+1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（当前版本以 `pyproject.toml` / `Info.plist` 为准），并与根目录 `pyproject.toml` 的 `version` 同号；`README.md` 与 `apps/macos/README.md` 的当前下载文件名（`ChatSift-<版本>.dmg`）也要同号。`pytest` 会校验 `pyproject.toml`、`Info.plist` 与两份 README 的下载文件名一致；`./scripts/build-dmg.sh` 在打包前会自动校验 `pyproject.toml` 与 `Info.plist` 同号，不一致会直接失败。
 2. 写一版说明：`docs/release/v<版本>.md`。`docs/` 只留本地、不入库，发版时用本地这份文件即可。说明保持简短，只写「更新概要 + 更新内容（简单列更新点）+ 官网」三部分，不写安装步骤、已知限制或实现细节。
 3. 打包并上传：
 
