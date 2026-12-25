@@ -33,6 +33,9 @@ jobs:
       - name: ruff
         run: uv run ruff check src tests
 
+      - name: 版本号校验
+        run: uv run pytest -q tests/test_versions.py
+
       - name: pytest
         run: uv run pytest -q
 

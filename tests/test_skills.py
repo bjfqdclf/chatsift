@@ -106,8 +106,10 @@ def test_render_skill_document_quotes_ambiguous_scalars(tmp_path):
 
 
 def test_list_skills_includes_wiki_lookup():
+    from chatsift import package_version
+
     skill = get_skill(LOOKUP)
-    assert skill.version == "2.1.1"
+    assert skill.version == package_version()
     assert "fragments/flow.md" in skill.body
     assert "fragments/rules.md" in skill.body
 

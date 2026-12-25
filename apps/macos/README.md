@@ -87,8 +87,8 @@ open dist/ChatSift.app
 
 ## 发布
 
-1. 改版本号：`Resources/Info.plist` 的 `CFBundleShortVersionString`（当前版本以 `pyproject.toml` / `Info.plist` 为准），并与根目录 `pyproject.toml` 的 `version` 同号；`README.md` 与 `apps/macos/README.md` 的当前下载文件名（`ChatSift-<版本>.dmg`）也要同号。`pytest` 会校验 `pyproject.toml`、`Info.plist` 与两份 README 的下载文件名一致；`./scripts/build-dmg.sh` 在打包前会自动校验 `pyproject.toml` 与 `Info.plist` 同号，不一致会直接失败。
-2. 写一版说明：`docs/release/v<版本>.md`。`docs/` 只留本地、不入库，发版时用本地这份文件即可。说明保持简短，只写「更新概要 + 更新内容（简单列更新点）+ 官网」三部分，不写安装步骤、已知限制或实现细节。
+1. 改版本号：可在仓库根运行 `./scripts/bump-version.sh <版本>`，一次同步 `pyproject.toml` 的 `version`、`Info.plist` 的 `CFBundleShortVersionString`、`README.md` / `apps/macos/README.md` 的当前下载文件名（`ChatSift-<版本>.dmg`）、内置 skill 版本并执行 `uv lock`（当前版本以 `pyproject.toml` / `Info.plist` 为准，格式为 `X.Y.Z` 或预发布 `X.Y.Z-rc.1`，可带 `+build`；`CFBundleVersion` 构建号仍需按发布流程单独递增）。`pytest` 会校验 `pyproject.toml`、`Info.plist`、`uv.lock` 项目包 `chatsift` 版本与两份 README 下载文件名一致；`./scripts/build-dmg.sh` 在打包前也会校验版本号与 README 引用，不一致会直接失败。
+2. 写一版说明：`docs/release/v<版本>.md`。`docs/` 只留本地、不入库，发版时用本地这份文件即可。说明保持简短，只写「更新概要 + 更新内容（简单列更新点）+ 官网」三部分，不写安装步骤、已知限制或实现细节。写完后可在仓库根运行 `./scripts/check-release.sh` 预检发布说明是否就绪。
 3. 打包并上传：
 
 ```bash
@@ -98,7 +98,7 @@ gh release create v<版本> "dist/ChatSift-<版本>.dmg" \
   --notes-file ../../docs/release/v<版本>.md
 ```
 
-`dist/` 在 `.gitignore` 里，DMG 不进仓库，只挂在 release 附件上。
+`dist/` 在 `.gitignore` 里，DMG 不进仓库，只挂在 release 附件上。打 tag 后、上传附件前可运行 `./scripts/check-release.sh --require-tag`，确认 tag `v<版本>` 指向当前提交且发布说明存在。
 
 附件名必须是 `ChatSift-<版本>.dmg`：app 的更新检查会取 Release 里第一个 `.dmg` 附件，
 再核对包内 `Info.plist` 的版本号与 tag 一致才替换自身（不一致就放弃、打开 DMG 手动装）。
