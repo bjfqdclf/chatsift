@@ -1,7 +1,7 @@
 ---
 name: sift-wiki-ingest
 description: 把 raw/ 里的一篇 Markdown 原文摄入成知识库页面：先判断值不值得沉淀，再按概念 / 实体 / 技能 / 合成写页；输出 JSON，由 sift ingest 校验后写入。
-version: "2.1.0"
+version: "2.1.1"
 ---
 
 # Raw 摄入

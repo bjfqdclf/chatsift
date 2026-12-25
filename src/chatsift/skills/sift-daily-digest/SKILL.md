@@ -1,7 +1,7 @@
 ---
 name: sift-daily-digest
 description: 把某一天多个 agent（claude / codex / opencode 等）的结构化总结合并成两份：DailySiftWiki（问答 / 知识点 / 技能 / 代码 / 决策）与 DailySiftTODO（今日完成 / 待办 / 未解决）。用于 sift digest，输出由程序拆分后写入 Obsidian。
-version: "2.1.0"
+version: "2.1.1"
 ---
 
 # 当日整体总结
