@@ -126,6 +126,27 @@ def render_map(index: WikiIndex | None = None, *, today: date | None = None) -> 
         if len(ordered) > MAX_TAGS:
             lines.append(f"- 其余 {len(ordered) - MAX_TAGS} 个标签省略。")
 
+    projects_by_page = {
+        page.relative: list(page.projects) for page in idx.pages()
+    }
+    project_owners: dict[str, list[dict[str, Any]]] = {}
+    for node in graph["nodes"]:
+        for project in projects_by_page.get(node["id"], []):
+            project_owners.setdefault(project, []).append(node)
+    lines.extend(["", "## 按项目", ""])
+    if not project_owners:
+        lines.append("还没有项目标注。")
+    else:
+        ordered_projects = sorted(
+            project_owners.items(), key=lambda item: (-len(item[1]), item[0].casefold())
+        )
+        for project, members in ordered_projects:
+            links = "、".join(
+                f"[[{node['path'][: -len('.md')]}|{node['title']}]]"
+                for node in sorted(members, key=lambda item: item["path"])
+            )
+            lines.append(f"- **{project}**（{len(members)}）：{links}")
+
     lines.extend(["", "## 孤岛页面", ""])
     if graph["orphans"]:
         for relative in graph["orphans"]:

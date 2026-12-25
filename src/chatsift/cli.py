@@ -18,6 +18,7 @@ from chatsift import (
     ingest as wiki_ingest,
     lint as wiki_lint,
     package_version,
+    projects as projects_mod,
     runlog,
     schedule as schedule_mod,
     search as search_mod,
@@ -147,9 +148,14 @@ def cmd_search(args: argparse.Namespace) -> None:
     记录零命中主题与匿名计数，且任何记录异常都被吞掉，搜索结果 / 输出 / 退出码不变。
     """
     project = getattr(args, "project", None)
+    exclude_projects = getattr(args, "exclude_project", None)
     if gap_pilot.is_enabled():
         payload, meta = search_mod.search_detailed(
-            args.query, scope=args.scope, limit=args.limit, project=project
+            args.query,
+            scope=args.scope,
+            limit=args.limit,
+            project=project,
+            exclude_projects=exclude_projects,
         )
         try:
             gap_pilot.record_search(
@@ -162,12 +168,164 @@ def cmd_search(args: argparse.Namespace) -> None:
             pass
     else:
         payload = search_mod.search(
-            args.query, scope=args.scope, limit=args.limit, project=project
+            args.query,
+            scope=args.scope,
+            limit=args.limit,
+            project=project,
+            exclude_projects=exclude_projects,
         )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
         return
     print(search_mod.render_text(payload))
+
+
+# ---------------------------------------------------------------- 项目治理
+
+
+def cmd_projects_list(args: argparse.Namespace) -> None:
+    """列出全部项目词典（按出现次数降序、名称升序）。"""
+    usage = projects_mod.project_usage()
+    if args.json:
+        print(json.dumps({"projects": usage}, ensure_ascii=False, indent=2))
+        return
+    if not usage:
+        print(style.dim("还没有项目记录。"))
+        return
+    print(style.title(f"项目词典：共 {len(usage)} 个"))
+    for item in usage:
+        print(
+            f"- {item['name']}（{item['count']} 次：Wiki {item['wiki']} · 每日笔记 {item['daily']}）"
+        )
+
+
+def cmd_projects_alias(args: argparse.Namespace) -> None:
+    """维护项目别名表（add / remove / list）。"""
+    action = args.action
+    if action == "list":
+        rows = [
+            {"alias": alias, "canonical": canonical}
+            for alias, canonical in projects_mod.aliases_display()
+        ]
+        if args.json:
+            print(json.dumps({"aliases": rows}, ensure_ascii=False, indent=2))
+            return
+        if not rows:
+            print(style.dim("还没有项目别名。"))
+            return
+        print(style.title(f"项目别名：共 {len(rows)} 条"))
+        for row in rows:
+            print(f"- {row['alias']} → {row['canonical']}")
+        return
+    if action == "add":
+        try:
+            changed = projects_mod.add_alias(args.alias, args.canonical)
+        except (projects_mod.ProjectError, OSError) as exc:
+            raise SystemExit(f"更新项目别名失败：{exc}") from exc
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "action": "alias-add",
+                        "alias": args.alias,
+                        "canonical": args.canonical,
+                        "changed": changed,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
+        print(
+            style.ok(f"已记录别名：{args.alias} → {args.canonical}")
+            if changed
+            else style.dim(f"别名未变化：{args.alias} → {args.canonical}")
+        )
+        return
+    if action == "remove":
+        try:
+            changed = projects_mod.remove_alias(args.alias)
+        except (projects_mod.ProjectError, OSError) as exc:
+            raise SystemExit(f"移除项目别名失败：{exc}") from exc
+        if args.json:
+            print(
+                json.dumps(
+                    {"action": "alias-remove", "alias": args.alias, "changed": changed},
+                    ensure_ascii=False,
+                )
+            )
+            return
+        print(
+            style.ok(f"已移除别名：{args.alias}")
+            if changed
+            else style.dim(f"别名不存在：{args.alias}")
+        )
+        return
+    raise SystemExit(f"未知别名动作：{action}")
+
+
+def _print_maintenance_result(result: projects_mod.ProjectMaintenanceResult, args: argparse.Namespace) -> None:
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return
+    verb = {
+        "rename": "重命名",
+        "backfill": "回填",
+        "normalize": "规范化",
+    }.get(result.action, result.action)
+    prefix = "[dry-run] 将" if result.dry_run else "已"
+    if result.changed:
+        print(style.ok(f"{prefix}{verb} {len(result.changed)} 份文件"))
+    else:
+        print(style.dim(f"没有需要{verb}的文件"))
+    for detail in result.details:
+        before = "、".join(detail.get("before") or []) or "（空）"
+        after = "、".join(detail.get("after") or []) or "（空）"
+        print(style.info(f"  {detail.get('path')}：{before} → {after}"))
+    if result.backup:
+        print(style.dim(f"备份：{result.backup}"))
+
+
+def cmd_projects_rename(args: argparse.Namespace) -> None:
+    """把现有文件里的旧项目名重命名为新名，并记录别名。"""
+    try:
+        result = projects_mod.rename_project(
+            args.old, args.new, dry_run=args.dry_run
+        )
+    except (projects_mod.ProjectError, OSError) as exc:
+        raise SystemExit(f"项目重命名失败：{exc}") from exc
+    _print_maintenance_result(result, args)
+
+
+def cmd_projects_backfill(args: argparse.Namespace) -> None:
+    """按来源汇总 / 来源笔记批量回填旧页面与每日汇总的项目。"""
+    try:
+        result = projects_mod.backfill_projects(
+            dry_run=args.dry_run, scope=args.scope
+        )
+    except (projects_mod.ProjectError, OSError) as exc:
+        raise SystemExit(f"项目回填失败：{exc}") from exc
+    _print_maintenance_result(result, args)
+
+
+def cmd_projects_normalize(args: argparse.Namespace) -> None:
+    """把来源笔记 frontmatter 的 projects 规范化为块列表（仅内容变化才写）。"""
+    try:
+        result = projects_mod.normalize_source_notes(dry_run=args.dry_run)
+    except (projects_mod.ProjectError, OSError) as exc:
+        raise SystemExit(f"来源笔记规范化失败：{exc}") from exc
+    _print_maintenance_result(result, args)
+
+
+def cmd_projects_timeline(args: argparse.Namespace) -> None:
+    """查看某个项目跨 Wiki 与每日笔记的时间线。"""
+    try:
+        payload = projects_mod.project_timeline(args.project, limit=args.limit)
+    except (projects_mod.ProjectError, OSError) as exc:
+        raise SystemExit(f"读取项目时间线失败：{exc}") from exc
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    print(projects_mod.render_timeline(payload))
 
 
 def _gap_error(message: str) -> None:
@@ -1938,10 +2096,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_search.add_argument(
         "--project",
+        action="append",
         type=_project_value,
         default=None,
         metavar="NAME",
-        help="只返回包含该项目名的命中（大小写不敏感精确匹配）",
+        help="只返回包含该项目名的命中（大小写不敏感精确匹配）；可重复指定多个项目（OR）",
+    )
+    p_search.add_argument(
+        "--exclude-project",
+        dest="exclude_project",
+        action="append",
+        type=_project_value,
+        default=None,
+        metavar="NAME",
+        help="排除包含该项目名的命中；可重复指定多个项目",
     )
     p_search.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_search.set_defaults(func=cmd_search)
@@ -1989,6 +2157,70 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gaps_confirm.add_argument("topic", help="已记录的候选主题（规范化后精确匹配）")
     p_gaps_confirm.set_defaults(func=cmd_gaps_confirm)
+
+    p_projects = subparsers.add_parser(
+        "projects", help="查看 / 治理项目元数据：词典、别名、时间线、回填与规范化"
+    )
+    p_projects.set_defaults(func=cmd_projects_list, json=False)
+    projects_sub = p_projects.add_subparsers(dest="projects_command", required=False)
+
+    p_projects_list = projects_sub.add_parser("list", help="列出全部项目词典（按出现次数）")
+    p_projects_list.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_projects_list.set_defaults(func=cmd_projects_list)
+
+    p_projects_timeline = projects_sub.add_parser(
+        "timeline", help="查看某项目跨日期的 Wiki / 每日笔记时间线"
+    )
+    p_projects_timeline.add_argument("project", type=_project_value, help="项目名")
+    p_projects_timeline.add_argument(
+        "--limit", type=int, default=None, help="最多显示条数，默认全部"
+    )
+    p_projects_timeline.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_projects_timeline.set_defaults(func=cmd_projects_timeline)
+
+    p_projects_rename = projects_sub.add_parser(
+        "rename", help="把现有文件里的旧项目名重命名为新名并记录别名"
+    )
+    p_projects_rename.add_argument("old", type=_project_value, help="旧项目名")
+    p_projects_rename.add_argument("new", type=_project_value, help="新项目名")
+    p_projects_rename.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
+    p_projects_rename.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_projects_rename.set_defaults(func=cmd_projects_rename)
+
+    p_projects_backfill = projects_sub.add_parser(
+        "backfill", help="按来源汇总 / 来源笔记批量回填旧页面项目"
+    )
+    p_projects_backfill.add_argument(
+        "--scope",
+        choices=["wiki", "daily", "all"],
+        default="all",
+        help="回填范围：wiki / daily / all，默认 all",
+    )
+    p_projects_backfill.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
+    p_projects_backfill.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_projects_backfill.set_defaults(func=cmd_projects_backfill)
+
+    p_projects_normalize = projects_sub.add_parser(
+        "normalize", help="把来源笔记的项目名规范化重写为块列表"
+    )
+    p_projects_normalize.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
+    p_projects_normalize.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_projects_normalize.set_defaults(func=cmd_projects_normalize)
+
+    p_projects_alias = projects_sub.add_parser("alias", help="维护项目别名（add / remove / list）")
+    alias_sub = p_projects_alias.add_subparsers(dest="action", required=True)
+    p_alias_add = alias_sub.add_parser("add", help="记录别名 → 正式项目名")
+    p_alias_add.add_argument("alias", type=_project_value)
+    p_alias_add.add_argument("canonical", type=_project_value)
+    p_alias_add.add_argument("--json", action="store_true")
+    p_alias_add.set_defaults(func=cmd_projects_alias)
+    p_alias_remove = alias_sub.add_parser("remove", help="移除项目别名")
+    p_alias_remove.add_argument("alias", type=_project_value)
+    p_alias_remove.add_argument("--json", action="store_true")
+    p_alias_remove.set_defaults(func=cmd_projects_alias)
+    p_alias_list = alias_sub.add_parser("list", help="列出项目别名")
+    p_alias_list.add_argument("--json", action="store_true")
+    p_alias_list.set_defaults(func=cmd_projects_alias)
 
     p_sum = subparsers.add_parser("summarize", help="立即总结：调 agent 跑完当天对话并写入笔记")
     p_sum.add_argument(

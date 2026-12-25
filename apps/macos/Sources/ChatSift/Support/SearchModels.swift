@@ -227,6 +227,40 @@ enum SearchCLI {
         try? JSONDecoder().decode(SearchResponse.self, from: data)
     }
 
+    /// 全量项目词典命令：`sift projects list --json`。
+    static let projectListArguments = ["projects", "list", "--json"]
+
+    /// 容错解析项目词典：支持 `{"projects":[{"name":"..."}]}`、`{"projects":["..."]}`
+    /// 以及顶层字符串数组；去掉空串并按大小写不敏感去重保序。
+    static func parseProjectDictionary(_ data: Data) -> [String] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        var rawItems: [Any] = []
+        if let array = root as? [Any] {
+            rawItems = array
+        } else if let object = root as? [String: Any] {
+            rawItems = (object["projects"] as? [Any]) ?? []
+        }
+        var result: [String] = []
+        var seen = Set<String>()
+        for item in rawItems {
+            let raw: String?
+            if let text = item as? String {
+                raw = text
+            } else if let object = item as? [String: Any], let name = object["name"] as? String {
+                raw = name
+            } else {
+                raw = nil
+            }
+            guard let raw else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
     static func errorMessage(stderr: String, stdout: String = "", exitCode: Int32) -> String {
         let raw = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? stdout
@@ -245,21 +279,31 @@ enum SearchCLI {
     }
 }
 
-/// 结果页的项目筛选辅助逻辑：从当前响应命中中收集去重保序的项目选项。
+/// 结果页的项目筛选辅助逻辑：合并当前响应命中与全量项目词典，去重保序。
 enum SearchProjectFilter {
-    static func options(from hits: [SearchHit]) -> [String] {
+    static func options(from hits: [SearchHit], dictionary: [String] = []) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
+        func append(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+            }
+        }
+        for name in dictionary {
+            append(name)
+        }
         for hit in hits {
-            for raw in hit.projects {
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                if seen.insert(trimmed.lowercased()).inserted {
-                    result.append(trimmed)
-                }
+            for project in hit.projects {
+                append(project)
             }
         }
         return result
+    }
+
+    static func merged(_ left: [String], _ right: [String]) -> [String] {
+        options(from: [], dictionary: left + right)
     }
 
     static func matches(_ active: String?, project: String) -> Bool {

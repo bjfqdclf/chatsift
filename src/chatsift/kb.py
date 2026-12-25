@@ -17,6 +17,7 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 from chatsift.config import KB_DIRNAME, home_path, set_home_path, update_env
 from chatsift.vault import Move, compiled_dir, layout, write_texts_atomic
@@ -579,6 +580,20 @@ def render_overview(wiki: Path) -> str:
     if stats.tags:
         lines.extend(["", "## 高频标签", ""])
         lines.extend(f"- `#{tag}`（{count}）" for tag, count in stats.tags[:10])
+    project_pages: dict[str, list[Any]] = {}
+    for page in pages:
+        for project in page.projects:
+            project_pages.setdefault(project, []).append(page)
+    if project_pages:
+        lines.extend(["", "## 按项目", ""])
+        for project, members in sorted(
+            project_pages.items(), key=lambda item: (-len(item[1]), item[0].casefold())
+        ):
+            links = "、".join(
+                f"[[{page.relative[:-3]}|{page.title}]]"
+                for page in sorted(members, key=lambda item: item.relative)
+            )
+            lines.append(f"- **{project}**（{len(members)}）：{links}")
     if isolates:
         lines.extend(["", "## 孤岛页面", ""])
         lines.extend(f"- [[{page.relative[:-3]}|{page.title}]]" for page in isolates[:20])

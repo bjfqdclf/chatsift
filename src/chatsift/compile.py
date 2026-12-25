@@ -30,8 +30,9 @@ from chatsift.digest import (
     _render_qa,
     _render_skills,
 )
-from chatsift.parse import normalize_projects, parse_frontmatter, parse_summary
+from chatsift.parse import parse_frontmatter, parse_summary
 from chatsift.progress import StageFn, notify
+from chatsift.projects import canonicalize_projects
 from chatsift.schemas import SessionSummary
 from chatsift.skills import render_body
 from chatsift.vault import (
@@ -338,7 +339,7 @@ def _summary_projects_for_day(
             text = ""
         if text:
             meta, _ = parse_frontmatter(text)
-            projects = tuple(normalize_projects(meta.get("projects")))
+            projects = tuple(canonicalize_projects(meta.get("projects")))
     cache[day] = projects
     return projects
 
@@ -386,12 +387,12 @@ def _inject_page_projects(
     old_text = snapshot.get(relative)
     if old_text is not None:
         old_meta, _ = parse_frontmatter(old_text)
-        old_projects = normalize_projects(old_meta.get("projects"))
+        old_projects = canonicalize_projects(old_meta.get("projects"))
     meta, _ = parse_frontmatter(content)
     derived: list[str] = []
     for day in _source_days(_page_sources(meta)):
         derived.extend(_summary_projects_for_day(day, cache))
-    merged = normalize_projects([*old_projects, *derived])
+    merged = canonicalize_projects([*old_projects, *derived])
     return _set_projects_frontmatter(content, merged)
 
 
@@ -532,6 +533,31 @@ def _render_index(base: Path, *, today: date | None = None) -> str:
         lines.extend(["", f"## {label}", ""])
         for page in items:
             lines.append(f"- [[{Path(page.relative).stem}]] — {page.title}")
+
+    project_groups: dict[str, list[PageInfo]] = {}
+    unassigned: list[PageInfo] = []
+    for page in pages:
+        meta, _ = parse_frontmatter(page.text)
+        names = canonicalize_projects(meta.get("projects"))
+        if not names:
+            unassigned.append(page)
+            continue
+        for name in names:
+            project_groups.setdefault(name, []).append(page)
+    if project_groups or unassigned:
+        lines.extend(["", "## 按项目", ""])
+        for name, items in sorted(
+            project_groups.items(), key=lambda item: (-len(item[1]), item[0].casefold())
+        ):
+            lines.extend([f"### {name}（{len(items)}）", ""])
+            for page in items:
+                lines.append(f"- [[{Path(page.relative).stem}]] — {page.title}")
+            lines.append("")
+        if unassigned:
+            lines.extend([f"### 未标注项目（{len(unassigned)}）", ""])
+            for page in unassigned:
+                lines.append(f"- [[{Path(page.relative).stem}]] — {page.title}")
+            lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 

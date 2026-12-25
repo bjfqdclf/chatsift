@@ -238,14 +238,22 @@ final class AppModel: ObservableObject {
     @Published var searchScope: SearchScope = .all {
         didSet { if searchScope != oldValue { searchScopeDidChange() } }
     }
-    /// 当前生效的项目筛选；`nil` 表示全部项目。
+    /// 当前生效的项目筛选；`nil` 表示全部项目。跨查询保留并持久化到偏好。
     @Published var searchProject: String? = nil {
         didSet {
-            if normalizedSearchProject(searchProject) != normalizedSearchProject(oldValue) {
-                searchProjectDidChange()
+            let previous = normalizedSearchProject(oldValue)
+            let current = normalizedSearchProject(searchProject)
+            guard current != previous else { return }
+            if let current {
+                defaults.set(current, forKey: Keys.searchProject)
+            } else {
+                defaults.removeObject(forKey: Keys.searchProject)
             }
+            searchProjectDidChange()
         }
     }
+    /// 全量项目词典（`sift projects list --json`），供搜索入口自动补全 / 筛选。
+    @Published private(set) var searchProjectDictionary: [String] = []
     @Published private(set) var searchState: SearchState = .idle
     private var searchDebounceTask: Task<Void, Never>?
     private var searchTimeoutTask: Task<Void, Never>?
@@ -257,6 +265,10 @@ final class AppModel: ObservableObject {
     var searchTimeout: TimeInterval = 10
     /// 搜索子进程执行器；测试可替换为 fake runner。
     var searchRunner: SearchProcessRunning = SearchRunner()
+    /// 项目词典子进程执行器（独立于搜索，避免互相取消）。
+    var projectDictionaryRunner: SearchProcessRunning = SearchRunner()
+    private var projectDictionaryStdout = ""
+    private var projectDictionaryGeneration = 0
     /// 可执行文件定位器；测试可注入返回 nil 模拟未安装。
     var binaryResolver: (String) -> URL? = { SiftLocator.detect(manual: $0) }
     /// 打开 / 在 Finder 显示结果的可注入闭包。
@@ -419,6 +431,7 @@ final class AppModel: ObservableObject {
         static let lastUpdateCheck = "lastUpdateCheckAt"
         static let notificationsEnabled = "notificationsEnabled"
         static let includeIngestInPipeline = "includeIngestInPipeline"
+        static let searchProject = "searchProjectPreference"
     }
 
     /// 单个来源一轮总结的结局。
@@ -476,6 +489,10 @@ final class AppModel: ObservableObject {
         lastUpdateCheckAt = defaults.object(forKey: Keys.lastUpdateCheck) as? Date
         hidesDockIcon = DockIcon.isHidden(in: defaults)
         includeIngestInPipeline = (defaults.object(forKey: Keys.includeIngestInPipeline) as? Bool) ?? false
+        if let saved = defaults.string(forKey: Keys.searchProject) {
+            let trimmed = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+            searchProject = trimmed.isEmpty ? nil : trimmed
+        }
         notifications.onAuthorizationChanged = { [weak self] status in
             self?.notificationAuthorizationStatus = status
         }
@@ -3100,9 +3117,6 @@ final class AppModel: ObservableObject {
     }
 
     private func resetSearch(clearQueryState: Bool) {
-        if clearQueryState, searchProject != nil {
-            searchProject = nil
-        }
         searchTimeoutTask?.cancel()
         searchTimeoutTask = nil
         searchGeneration += 1
@@ -3110,6 +3124,38 @@ final class AppModel: ObservableObject {
         searchStdout = ""
         searchStderr = ""
         if clearQueryState { searchState = .idle }
+    }
+
+    /// 读取全部项目词典（`sift projects list --json`），失败时保留已有列表。
+    func refreshProjectDictionary() {
+        guard let binary = binaryURL else { return }
+        projectDictionaryGeneration += 1
+        let generation = projectDictionaryGeneration
+        projectDictionaryStdout = ""
+        do {
+            try projectDictionaryRunner.start(
+                binary: binary,
+                arguments: SearchCLI.projectListArguments,
+                environment: envForChild,
+                onStdout: { [weak self] chunk in
+                    guard let self, self.projectDictionaryGeneration == generation else { return }
+                    self.projectDictionaryStdout += chunk
+                },
+                onStderr: { _ in },
+                onExit: { [weak self] code in
+                    self?.finishProjectDictionary(generation: generation, exitCode: code)
+                }
+            )
+        } catch {
+            // 词典只是补全辅助；启动失败不影响搜索。
+        }
+    }
+
+    private func finishProjectDictionary(generation: Int, exitCode: Int32) {
+        guard generation == projectDictionaryGeneration, exitCode == 0 else { return }
+        let data = Data(projectDictionaryStdout.utf8)
+        let loaded = SearchCLI.parseProjectDictionary(data)
+        searchProjectDictionary = SearchProjectFilter.merged(searchProjectDictionary, loaded)
     }
 
     private func beginSearch() {
@@ -3197,6 +3243,12 @@ final class AppModel: ObservableObject {
               let response = SearchCLI.parseResponse(data) else {
             searchState = .failed("无法解析搜索结果")
             return
+        }
+        let hitProjects = SearchProjectFilter.options(from: response.hits)
+        if !hitProjects.isEmpty {
+            searchProjectDictionary = SearchProjectFilter.merged(
+                searchProjectDictionary, hitProjects
+            )
         }
         searchState = .loaded(response)
     }
@@ -3342,6 +3394,7 @@ final class AppModel: ObservableObject {
         runner.terminateAll()
         wikiRunner.terminateAll()
         cliRunner.terminateAll()
+        projectDictionaryRunner.terminateAll()
         NSApplication.shared.terminate(nil)
     }
 }

@@ -24,12 +24,12 @@ from threading import Event
 
 from chatsift import api
 from chatsift.parse import (
-    normalize_projects,
     parse_frontmatter,
     parse_summary,
     split_sections,
 )
 from chatsift.progress import StageFn, notify
+from chatsift.projects import canonicalize_projects
 from chatsift.schemas import (
     CodeSnippet,
     DecisionItem,
@@ -297,7 +297,7 @@ def _summary_state(target: date, digest_hash: str, projects: list[str]) -> str:
             return "full"
         if meta.get("input_hash") != digest_hash:
             return "full"
-        if normalize_projects(meta.get("projects")) != projects:
+        if canonicalize_projects(meta.get("projects")) != projects:
             state = "projects"
     return state
 
@@ -483,7 +483,7 @@ def digest(
 
     input_text = build_input(payloads)
     digest_hash = "sha256:" + hashlib.sha256(input_text.encode("utf-8")).hexdigest()
-    projects = normalize_projects(
+    projects = canonicalize_projects(
         [project for _, _, summary in payloads for project in summary.projects]
     )
 

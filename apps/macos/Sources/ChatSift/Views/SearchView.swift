@@ -20,7 +20,10 @@ struct SearchView: View {
     }
 
     private var projectOptions: [String] {
-        SearchProjectFilter.options(from: lastResponse?.hits ?? [])
+        SearchProjectFilter.options(
+            from: lastResponse?.hits ?? [],
+            dictionary: model.searchProjectDictionary
+        )
     }
 
     var body: some View {
@@ -35,6 +38,7 @@ struct SearchView: View {
         .onAppear {
             searchFocused = true
             installKeyMonitor()
+            model.refreshProjectDictionary()
         }
         .onDisappear { removeKeyMonitor() }
         .onChange(of: model.searchQuery) { _, query in

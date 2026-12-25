@@ -120,7 +120,8 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
             "按关键词、标签、页面类型或项目名检索用户的 SiftWiki（概念 / 实体 / 技能 / 合成页）。"
             "返回相对路径、标题、类型、标签、项目、更新日期与命中片段。"
             "不知道有什么页面时先调用它；可用 kind 限定 concept / entity / skill / synthesis，"
-            "可用 project 按项目名精确过滤。"
+            "可用 project 按项目名精确过滤；projects 可传多个项目（任一命中），"
+            "exclude_projects 可排除指定项目。"
         ),
         annotations=READ_ONLY,
     )
@@ -130,8 +131,22 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         kind: str | None = None,
         limit: int = 8,
         project: str | None = None,
+        projects: list[str] | None = None,
+        exclude_projects: list[str] | None = None,
     ) -> str:
-        hits = idx.search(query, tags=tags, kind=kind, limit=limit, project=project)
+        wanted: list[str] = []
+        if project:
+            wanted.append(project)
+        if projects:
+            wanted.extend(projects)
+        hits = idx.search(
+            query,
+            tags=tags,
+            kind=kind,
+            limit=limit,
+            project=wanted or None,
+            exclude_projects=exclude_projects,
+        )
         if not hits:
             return (
                 f"没有找到与「{query}」相关的页面。"

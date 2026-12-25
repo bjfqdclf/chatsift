@@ -573,7 +573,7 @@ struct SearchTests {
         #expect(fake.starts[0].arguments.contains("--project"))
     }
 
-    @Test func clearQueryResetsProjectFilterAndInFlightState() async throws {
+    @Test func clearQueryKeepsProjectFilterPreferenceAcrossQueries() async throws {
         let (model, fake, defaults, suite, home) = try makeModel()
         defer { cleanup(defaults, suite, home) }
         model.searchDebounce = 5
@@ -584,11 +584,69 @@ struct SearchTests {
 
         model.clearSearch()
         #expect(model.searchQuery.isEmpty)
-        #expect(model.searchProject == nil)
+        #expect(model.searchProject == "ChatSift")
         #expect(model.searchState == .idle)
-        let startsBefore = fake.starts.count
-        model.searchProject = "CollectBox"
-        #expect(fake.starts.count == startsBefore)
+
+        // 下一次查询仍带上次保留的项目筛选。
+        model.searchQuery = "next"
+        model.submitSearch()
+        #expect(fake.starts.count == 3)
+        let next = fake.starts[2]
+        #expect(next.arguments.contains("--project"))
+        #expect(next.arguments[next.arguments.firstIndex(of: "--project")! + 1] == "ChatSift")
+
+        // 偏好持久化在 UserDefaults，重建模型后仍保留。
+        let recreated = AppModel(defaults: defaults)
+        #expect(recreated.searchProject == "ChatSift")
+        model.searchProject = nil
+        #expect(defaults.string(forKey: "searchProjectPreference") == nil)
+    }
+
+    @Test func projectDictionaryParsesTolerantlyAndFeedsOptions() {
+        let json = """
+        {"projects":[
+          {"name":"ChatSift","count":3},
+          {"name":"  "},
+          {"name":"CollectBox","count":1},
+          {"name":"chatsift","count":9},
+          {"bad":1}
+        ]}
+        """
+        let parsed = SearchCLI.parseProjectDictionary(Data(json.utf8))
+        #expect(parsed == ["ChatSift", "CollectBox"])
+        #expect(
+            SearchCLI.parseProjectDictionary(Data("{\"projects\":[\"A\",\"b\",\"B\"]}".utf8))
+                == ["A", "b"]
+        )
+        #expect(SearchCLI.parseProjectDictionary(Data("not json".utf8)).isEmpty)
+
+        let hits = [makeHit(path: "/tmp/a.md", projects: ["HitOnly", "CollectBox"])]
+        #expect(
+            SearchProjectFilter.options(from: hits, dictionary: ["ChatSift", "CollectBox"])
+                == ["ChatSift", "CollectBox", "HitOnly"]
+        )
+        #expect(
+            SearchProjectFilter.options(from: hits)
+                == ["HitOnly", "CollectBox"]
+        )
+    }
+
+    @Test func refreshProjectDictionaryLoadsCLIListAndKeepsOnFailure() throws {
+        let (model, _, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        let dictionaryRunner = FakeSearchRunner()
+        model.projectDictionaryRunner = dictionaryRunner
+        model.refreshProjectDictionary()
+        #expect(dictionaryRunner.starts.count == 1)
+        #expect(dictionaryRunner.starts[0].arguments == ["projects", "list", "--json"])
+        dictionaryRunner.starts[0].onStdout("{\"projects\":[{\"name\":\"ChatSift\"}]}")
+        dictionaryRunner.starts[0].onExit(0)
+        #expect(model.searchProjectDictionary == ["ChatSift"])
+
+        // 失败（非零退出）保留已有词典。
+        model.refreshProjectDictionary()
+        dictionaryRunner.starts[1].onExit(1)
+        #expect(model.searchProjectDictionary == ["ChatSift"])
     }
 
     @Test func unsupportedProjectFilterHintOnlyWhenFilteringOldCLI() async throws {

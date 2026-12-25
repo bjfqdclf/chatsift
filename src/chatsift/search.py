@@ -15,11 +15,13 @@ from __future__ import annotations
 import os
 import re
 import stat as stat_mod
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from chatsift.parse import normalize_projects, parse_frontmatter
+from chatsift.parse import parse_frontmatter
+from chatsift.projects import canonicalize_projects, project_filter_keys
 from chatsift.style import dim, info, title as style_title
 from chatsift.vault import data_root, layout, wiki_root
 from chatsift.wiki_index import (
@@ -203,7 +205,7 @@ def _load_daily_doc(
         heading_lower=heading.lower(),
         relative_lower=relative.lower(),
         body_lower=body.lower(),
-        projects=tuple(normalize_projects(meta.get("projects"))),
+        projects=tuple(canonicalize_projects(meta.get("projects"))),
     )
 
 
@@ -386,18 +388,30 @@ def _score_daily(doc: _DailyDoc, terms: list[str], grams: tuple[str, ...]) -> in
     return score
 
 
+def _matches_projects(
+    projects: Iterable[str],
+    wanted_projects: frozenset[str],
+    excluded_projects: frozenset[str] = frozenset(),
+) -> bool:
+    keys = {item.casefold() for item in projects}
+    if wanted_projects and not (keys & wanted_projects):
+        return False
+    if excluded_projects and (keys & excluded_projects):
+        return False
+    return True
+
+
 def _daily_hits(
     docs: list[_DailyDoc],
     terms: list[str],
     grams: tuple[str, ...],
-    project_filter: str = "",
+    wanted_projects: frozenset[str] = frozenset(),
+    excluded_projects: frozenset[str] = frozenset(),
 ) -> list[dict[str, object]]:
     """打分生成候选 hit；片段留到截断后只对最终展示条数生成。"""
     hits: list[dict[str, object]] = []
     for doc in docs:
-        if project_filter and project_filter not in {
-            item.casefold() for item in doc.projects
-        }:
+        if not _matches_projects(doc.projects, wanted_projects, excluded_projects):
             continue
         score = _score_daily(doc, terms, grams)
         if score <= 0:
@@ -431,7 +445,9 @@ def _sort_hits(hits: list[dict[str, object]]) -> list[dict[str, object]]:
 
 
 def _search_wiki(
-    query: str, project: str | None = None
+    query: str,
+    project: str | Iterable[str] | None = None,
+    exclude_projects: str | Iterable[str] | None = None,
 ) -> list[dict[str, object]]:
     root = wiki_root()
     key = str(root)
@@ -439,7 +455,12 @@ def _search_wiki(
     if index is None:
         index = WikiIndex(root)
         _WIKI_INDICES[key] = index
-    raw = index.search(query, limit=MAX_LIMIT, project=project)
+    raw = index.search(
+        query,
+        limit=MAX_LIMIT,
+        project=project,
+        exclude_projects=exclude_projects,
+    )
     hits: list[dict[str, object]] = []
     for hit in raw:
         path = (root / hit.relative).absolute()
@@ -472,20 +493,13 @@ def _dedupe(hits: list[dict[str, object]]) -> list[dict[str, object]]:
     return unique
 
 
-def _project_filter(project: str | None) -> str:
-    """把单值项目筛选项归一化为 casefold 值；空 / 占位词返回空串（不过滤）。"""
-    if not isinstance(project, str):
-        return ""
-    normalized = normalize_projects([project])
-    return normalized[0].casefold() if normalized else ""
-
-
 def search_detailed(
     query: str,
     *,
     scope: str = "all",
     limit: int = DEFAULT_LIMIT,
-    project: str | None = None,
+    project: str | Iterable[str] | None = None,
+    exclude_projects: str | Iterable[str] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """只读搜索，返回 ``(payload, meta)``。
 
@@ -519,11 +533,18 @@ def search_detailed(
     terms, grams, needles = _query_parts(raw_query)
     candidates: list[dict[str, object]] = []
     truncated = False
-    project_filter = _project_filter(project)
+    wanted_projects = project_filter_keys(project)
+    excluded_projects = project_filter_keys(exclude_projects)
 
     if scope in ("wiki", "all"):
         meta["wiki_searched"] = True
-        wiki_hits = _search_wiki(raw_query, project_filter or None)
+        wiki_filter: str | list[str] | None = project if isinstance(project, (str, list, tuple, set)) else None
+        wiki_exclude: str | list[str] | None = (
+            exclude_projects
+            if isinstance(exclude_projects, (str, list, tuple, set))
+            else None
+        )
+        wiki_hits = _search_wiki(raw_query, wiki_filter, wiki_exclude)
         meta["wiki_hits"] = len(wiki_hits)
         # WikiIndex.search 内部上限为 50（即 MAX_LIMIT）；超过 wanted 即视为截断。
         if len(wiki_hits) > wanted:
@@ -535,7 +556,9 @@ def search_detailed(
         docs, daily_truncated = _collect_daily_docs(base)
         if daily_truncated:
             truncated = True
-        daily_hits = _daily_hits(docs, terms, grams, project_filter)
+        daily_hits = _daily_hits(
+            docs, terms, grams, wanted_projects, excluded_projects
+        )
         meta["daily_hits"] = len(daily_hits)
         if len(daily_hits) > wanted:
             truncated = True
@@ -562,10 +585,17 @@ def search(
     *,
     scope: str = "all",
     limit: int = DEFAULT_LIMIT,
-    project: str | None = None,
+    project: str | Iterable[str] | None = None,
+    exclude_projects: str | Iterable[str] | None = None,
 ) -> dict[str, object]:
     """只读搜索并返回 ``{"query", "scope", "hits", "truncated"}``。"""
-    payload, _ = search_detailed(query, scope=scope, limit=limit, project=project)
+    payload, _ = search_detailed(
+        query,
+        scope=scope,
+        limit=limit,
+        project=project,
+        exclude_projects=exclude_projects,
+    )
     return payload
 
 

@@ -1659,14 +1659,24 @@ def test_search_project_parser_and_validation(capsys):
 
     parser = build_parser()
     args = parser.parse_args(["search", "git", "--project", "ChatSift"])
-    assert args.project == "ChatSift"
+    assert args.project == ["ChatSift"]
+    assert args.exclude_project is None
     stripped = parser.parse_args(["search", "git", "--project", "  ChatSift  "])
-    assert stripped.project == "ChatSift"
+    assert stripped.project == ["ChatSift"]
     separated = parser.parse_args(
         ["search", "--json", "--project", "ChatSift", "--", "-dash-query"]
     )
     assert separated.query == "-dash-query"
-    assert separated.project == "ChatSift"
+    assert separated.project == ["ChatSift"]
+    multi = parser.parse_args(
+        [
+            "search", "git",
+            "--project", "ChatSift", "--project", "CollectBox",
+            "--exclude-project", "Other", "--exclude-project", "Legacy",
+        ]
+    )
+    assert multi.project == ["ChatSift", "CollectBox"]
+    assert multi.exclude_project == ["Other", "Legacy"]
 
     for value in ("", "   ", "无", "NONE", "-", "n/a"):
         with pytest.raises(SystemExit) as excinfo:

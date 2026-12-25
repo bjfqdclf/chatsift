@@ -26,11 +26,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from chatsift.parse import normalize_projects, parse_frontmatter
+from chatsift.parse import parse_frontmatter
+from chatsift.projects import canonicalize_projects, project_filter_keys
 from chatsift.vault import compiled_dir
 
 ALLOWED_PREFIXES = ("concepts/", "entities/", "skills/", "synthesis/")
@@ -362,7 +364,7 @@ class WikiIndex:
             text=text,
             body=body,
             links=tuple(link for link in links if link),
-            projects=tuple(normalize_projects(meta.get("projects"))),
+            projects=tuple(canonicalize_projects(meta.get("projects"))),
         )
 
     # -- 查询 ---------------------------------------------------------
@@ -420,9 +422,14 @@ class WikiIndex:
         tags: list[str] | None = None,
         kind: str | None = None,
         limit: int = 8,
-        project: str | None = None,
+        project: str | Iterable[str] | None = None,
+        exclude_projects: str | Iterable[str] | None = None,
     ) -> list[SearchHit]:
-        """词法检索：标签 > 标题 > 路径 > 正文，中文用二元组兜底。"""
+        """词法检索：标签 > 标题 > 路径 > 正文，中文用二元组兜底。
+
+        ``project`` 支持单个名称或名称列表（OR 匹配）；``exclude_projects`` 命中的
+        任何项目会被排除。过滤在打分与 ``limit`` 截断之前执行，按大小写不敏感精确匹配。
+        """
         self.refresh()
         raw = (query or "").strip()
         if not raw:
@@ -433,16 +440,17 @@ class WikiIndex:
         grams = _bigrams(normalized)
         tag_filter = {_norm(tag) for tag in (tags or []) if tag}
         kind_filter = _norm_kind(kind) if kind else ""
-        wanted_projects = normalize_projects([project]) if project else []
-        project_filter = wanted_projects[0].casefold() if wanted_projects else ""
+        wanted_projects = project_filter_keys(project)
+        excluded_projects = project_filter_keys(exclude_projects)
 
         hits: list[SearchHit] = []
         for page in self._pages.values():
             if kind_filter and page.kind != kind_filter:
                 continue
-            if project_filter and project_filter not in {
-                item.casefold() for item in page.projects
-            }:
+            page_projects = {item.casefold() for item in page.projects}
+            if wanted_projects and not (page_projects & wanted_projects):
+                continue
+            if excluded_projects and (page_projects & excluded_projects):
                 continue
             page_tags = {_norm(tag) for tag in page.tags}
             if tag_filter and not (tag_filter & page_tags):
