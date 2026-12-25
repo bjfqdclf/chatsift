@@ -1306,4 +1306,43 @@ struct SearchTests {
         let second = buffer.append(rest) + buffer.flush()
         #expect(second == "文结果")
     }
+
+    @Test func searchDateInputParsingFormattingAndPresets() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 8 * 3600))
+
+        // 2026-12-25 是周五
+        let friday = try #require(SearchDateInput.date(from: "2026-12-25", calendar: calendar))
+        #expect(SearchDateInput.format(friday, calendar: calendar) == "2026-12-25")
+        #expect(SearchDateInput.date(from: "2026-02-30", calendar: calendar) == nil)
+        #expect(SearchDateInput.date(from: "2026-12-5", calendar: calendar) == nil)
+
+        let todayBounds = SearchDateInput.presetBounds(.today, today: friday, calendar: calendar)
+        #expect(todayBounds.from == "2026-12-25")
+        #expect(todayBounds.to == "2026-12-25")
+
+        let weekBounds = SearchDateInput.presetBounds(.thisWeek, today: friday, calendar: calendar)
+        #expect(weekBounds.from == "2026-12-21")
+        #expect(weekBounds.to == "2026-12-25")
+
+        let monthBounds = SearchDateInput.presetBounds(.thisMonth, today: friday, calendar: calendar)
+        #expect(monthBounds.from == "2026-12-01")
+        #expect(monthBounds.to == "2026-12-25")
+    }
+
+    @Test func orderedFacetsPreserveKindOrderAndSortSourcesByCount() {
+        let hits = [
+            SearchHit(scope: "daily", path: "a.md", title: "A", kind: "session", source: "codex", day: "2026-12-25", updated: "", score: 10, snippet: ""),
+            SearchHit(scope: "daily", path: "b.md", title: "B", kind: "session", source: "claude", day: "2026-12-25", updated: "", score: 9, snippet: ""),
+            SearchHit(scope: "daily", path: "c.md", title: "C", kind: "session", source: "claude", day: "2026-12-24", updated: "", score: 8, snippet: ""),
+            SearchHit(scope: "wiki", path: "d.md", title: "D", kind: "concept", source: "", day: "", updated: "2026-12-25", score: 7, snippet: ""),
+        ]
+        let kindFacets = SearchFilterOptions.orderedKindFacets(from: hits)
+        #expect(kindFacets.map(\.key) == ["concept", "session"])
+        #expect(kindFacets.map(\.count) == [1, 3])
+
+        let sourceFacets = SearchFilterOptions.orderedSourceFacets(from: hits)
+        #expect(sourceFacets.map(\.key) == ["claude", "codex"])
+        #expect(sourceFacets.map(\.count) == [2, 1])
+    }
 }

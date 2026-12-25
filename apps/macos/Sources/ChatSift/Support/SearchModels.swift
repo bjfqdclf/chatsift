@@ -254,16 +254,74 @@ enum SearchDateInput {
 
     /// 仅接受真实存在的 `YYYY-MM-DD` 日期（拒绝 `2026-2-1`、`2026-02-30` 等）。
     static func isValid(_ raw: String?, calendar: Calendar = .current) -> Bool {
-        guard let text = normalized(raw), let parsed = components(text) else { return false }
+        date(from: raw, calendar: calendar) != nil
+    }
+
+    /// 将合法的 `YYYY-MM-DD` 字符串解析为本地日历零点 `Date`。
+    static func date(from raw: String?, calendar: Calendar = .current) -> Date? {
+        guard let text = normalized(raw), let parsed = components(text) else { return nil }
         var comps = DateComponents()
         comps.calendar = calendar
         comps.timeZone = calendar.timeZone
         comps.year = parsed.year
         comps.month = parsed.month
         comps.day = parsed.day
-        guard let date = calendar.date(from: comps) else { return false }
+        guard let date = calendar.date(from: comps) else { return nil }
         let back = calendar.dateComponents([.year, .month, .day], from: date)
-        return back.year == parsed.year && back.month == parsed.month && back.day == parsed.day
+        guard back.year == parsed.year && back.month == parsed.month && back.day == parsed.day else {
+            return nil
+        }
+        return date
+    }
+
+    /// 将 `Date` 格式化为 POSIX `yyyy-MM-dd`。
+    static func format(_ date: Date, calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    enum QuickPreset: String, CaseIterable, Identifiable {
+        case today
+        case thisWeek
+        case thisMonth
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .today: "今天"
+            case .thisWeek: "本周"
+            case .thisMonth: "本月"
+            }
+        }
+    }
+
+    /// 计算自定义日期快捷预设的闭区间起止字符串（均不超过今日）。
+    static func presetBounds(
+        _ preset: QuickPreset,
+        today: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (from: String, to: String) {
+        let startOfToday = calendar.startOfDay(for: today)
+        let to = format(startOfToday, calendar: calendar)
+        switch preset {
+        case .today:
+            return (to, to)
+        case .thisWeek:
+            let weekday = calendar.component(.weekday, from: startOfToday)
+            // 以周一为一周起点（weekday: 周日=1, 周一=2 ... 周六=7）
+            let offsetFromMonday = (weekday + 5) % 7
+            let start = calendar.date(byAdding: .day, value: -offsetFromMonday, to: startOfToday) ?? startOfToday
+            return (format(start, calendar: calendar), to)
+        case .thisMonth:
+            let comps = calendar.dateComponents([.year, .month], from: startOfToday)
+            let start = calendar.date(from: comps) ?? startOfToday
+            return (format(start, calendar: calendar), to)
+        }
     }
 }
 
@@ -528,28 +586,48 @@ enum SearchFilterOptions {
         return counts
     }
 
+    /// 按固定阅读顺序返回当前命中的类型分面 `(kind, count)`。
+    static func orderedKindFacets(from hits: [SearchHit]) -> [(key: String, count: Int)] {
+        let counts = kindCounts(from: hits)
+        guard !counts.isEmpty else { return [] }
+        let orderedKeys = allKinds.filter { counts[$0] != nil }
+            + counts.keys.filter { !allKinds.contains($0) }.sorted()
+        return orderedKeys.compactMap { key in
+            guard let count = counts[key], count > 0 else { return nil }
+            return (key: key, count: count)
+        }
+    }
+
+    /// 按命中数降序（同数按字母序）返回当前命中的来源分面 `(source, count)`。
+    static func orderedSourceFacets(from hits: [SearchHit]) -> [(key: String, count: Int)] {
+        let counts = sourceCounts(from: hits)
+        guard !counts.isEmpty else { return [] }
+        let orderedKeys = counts.keys.sorted {
+            let left = counts[$0] ?? 0
+            let right = counts[$1] ?? 0
+            return left == right ? $0 < $1 : left > right
+        }
+        return orderedKeys.compactMap { key in
+            guard let count = counts[key], count > 0 else { return nil }
+            return (key: key, count: count)
+        }
+    }
+
     /// 结果头部展示的分面摘要（按类型 / 来源计数，固定顺序便于阅读）。
     static func facetSummary(from hits: [SearchHit]) -> String {
-        let kindCounts = kindCounts(from: hits)
-        let sourceCounts = sourceCounts(from: hits)
+        let kindFacets = orderedKindFacets(from: hits)
+        let sourceFacets = orderedSourceFacets(from: hits)
         var parts: [String] = []
-        if !kindCounts.isEmpty {
-            let orderedKinds = allKinds.filter { kindCounts[$0] != nil }
-                + kindCounts.keys.filter { !allKinds.contains($0) }.sorted()
+        if !kindFacets.isEmpty {
             parts.append(
                 "类型 "
-                    + orderedKinds.map { "\(SearchKind.label(for: $0)) \(kindCounts[$0] ?? 0)" }
+                    + kindFacets.map { "\(SearchKind.label(for: $0.key)) \($0.count)" }
                     .joined(separator: " / ")
             )
         }
-        if !sourceCounts.isEmpty {
-            let orderedSources = sourceCounts.keys.sorted {
-                let left = sourceCounts[$0] ?? 0
-                let right = sourceCounts[$1] ?? 0
-                return left == right ? $0 < $1 : left > right
-            }
+        if !sourceFacets.isEmpty {
             parts.append(
-                "来源 " + orderedSources.map { "\($0) \(sourceCounts[$0] ?? 0)" }.joined(separator: " / ")
+                "来源 " + sourceFacets.map { "\($0.key) \($0.count)" }.joined(separator: " / ")
             )
         }
         return parts.joined(separator: " · ")
