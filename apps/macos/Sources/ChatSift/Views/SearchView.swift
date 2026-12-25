@@ -8,6 +8,7 @@ struct SearchView: View {
     @State private var selectedIndex: Int?
     @State private var selectionActive = false
     @State private var keyMonitor: Any?
+    @State private var mouseMonitor: Any?
     @State private var lastResponse: SearchResponse?
     @State private var showSaveSearchPrompt = false
     @State private var savedSearchName = ""
@@ -59,19 +60,20 @@ struct SearchView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
-            header
             controlPanel
             content
         }
-        .padding(DS.Space.xl)
+        .padding(.horizontal, DS.Space.xl)
+        .padding(.top, DS.Space.lg)
+        .padding(.bottom, DS.Space.xl)
         .frame(maxWidth: DS.Layout.contentMaxWidth, maxHeight: .infinity, alignment: .topLeading)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             focusedField = .query
-            installKeyMonitor()
+            installEventMonitors()
             model.refreshProjectDictionary()
         }
-        .onDisappear { removeKeyMonitor() }
+        .onDisappear { removeEventMonitors() }
         .onChange(of: model.searchQuery) { _, query in
             resetSelection()
             if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -113,24 +115,10 @@ struct SearchView: View {
         }
     }
 
-    // MARK: - 顶部标题与控制区
-
-    private var header: some View {
-        HStack(spacing: DS.Space.sm) {
-            CardHeader("搜索", symbol: "magnifyingglass")
-            Spacer()
-            HStack(spacing: DS.Space.xs) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 11))
-                Text("本地只读检索 · 不联网、不写库")
-                    .font(DS.Typo.caption)
-            }
-            .foregroundStyle(.secondary)
-        }
-    }
+    // MARK: - 顶部控制区
 
     private var controlPanel: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
+        VStack(alignment: .leading, spacing: DS.Space.sm + 2) {
             searchBar
             filterBar
             if model.searchDateRange == .custom {
@@ -151,11 +139,11 @@ struct SearchView: View {
         return HStack(spacing: DS.Space.sm) {
             HStack(spacing: DS.Space.sm) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(queryFocused ? Color.accentColor : .secondary)
                 TextField("搜索 Wiki 知识页与每日笔记…", text: $model.searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 13))
                     .focused($focusedField, equals: .query)
                     .onSubmit { model.submitSearch() }
                 if model.searchState == .loading {
@@ -181,19 +169,19 @@ struct SearchView: View {
                 }
             }
             .padding(.horizontal, DS.Space.md)
-            .padding(.vertical, 8)
+            .frame(height: 32)
             .background(
-                Color(nsColor: .controlBackgroundColor).opacity(queryFocused ? 1 : 0.78),
-                in: RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                Color(nsColor: .controlBackgroundColor).opacity(queryFocused ? 1 : 0.85),
+                in: RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
             )
             .overlay {
-                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                RoundedRectangle(cornerRadius: DS.Radius.control + 1, style: .continuous)
                     .strokeBorder(
                         queryFocused ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.1),
                         lineWidth: queryFocused ? 1.5 : 1
                     )
             }
-            .shadow(color: queryFocused ? Color.accentColor.opacity(0.12) : .clear, radius: 4, y: 1)
+            .shadow(color: queryFocused ? Color.accentColor.opacity(0.12) : .black.opacity(0.025), radius: queryFocused ? 4 : 1.5, y: 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: queryFocused)
 
             Picker("范围", selection: $model.searchScope) {
@@ -202,6 +190,7 @@ struct SearchView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .controlSize(.large)
             .labelsHidden()
             .frame(width: 224)
             .help("切换搜索范围：全部、仅 Wiki 或仅每日笔记")
@@ -225,7 +214,12 @@ struct SearchView: View {
     private var projectMenu: some View {
         let isActive = activeProject != nil
         let labelText = activeProject.map { "项目：\($0)" } ?? "项目"
-        return Menu {
+        return FilterPillMenu(
+            title: labelText,
+            symbol: "folder",
+            isActive: isActive,
+            maxWidth: 160
+        ) {
             Button {
                 model.searchProject = nil
             } label: {
@@ -250,17 +244,7 @@ struct SearchView: View {
                     }
                 }
             }
-        } label: {
-            FilterPillLabel(
-                title: labelText,
-                symbol: "folder",
-                isActive: isActive,
-                maxWidth: 160
-            )
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .help(activeProject.map { "当前项目筛选：\($0)" } ?? "按项目筛选搜索结果")
         .accessibilityLabel(activeProject.map { "项目筛选：\($0)" } ?? "项目筛选：全部项目")
     }
@@ -293,7 +277,12 @@ struct SearchView: View {
     private var dateMenu: some View {
         let isActive = model.searchDateRange != .all
         let hasError = activeFilters.validationError() != nil
-        return Menu {
+        return FilterPillMenu(
+            title: dateLabel,
+            symbol: "calendar",
+            isActive: isActive,
+            hasWarning: hasError
+        ) {
             ForEach(SearchDateRange.allCases) { range in
                 Button {
                     model.searchDateRange = range
@@ -305,17 +294,7 @@ struct SearchView: View {
                     }
                 }
             }
-        } label: {
-            FilterPillLabel(
-                title: dateLabel,
-                symbol: "calendar",
-                isActive: isActive,
-                hasWarning: hasError
-            )
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .help(dateHelp)
         .accessibilityLabel("时间筛选：\(dateLabel)")
     }
@@ -338,7 +317,14 @@ struct SearchView: View {
         if !excluded.isEmpty {
             helpText += "；已排除：\(excluded.joined(separator: "、"))"
         }
-        return Menu {
+        return FilterPillMenu(
+            title: title,
+            symbol: "person.crop.circle",
+            isActive: !current.isEmpty,
+            excludeCount: excluded.count,
+            isDisabled: wikiDisabled,
+            maxWidth: 145
+        ) {
             Button {
                 model.searchSources = []
             } label: {
@@ -384,20 +370,7 @@ struct SearchView: View {
                     }
                 }
             }
-        } label: {
-            FilterPillLabel(
-                title: title,
-                symbol: "person.crop.circle",
-                isActive: !current.isEmpty,
-                excludeCount: excluded.count,
-                isDisabled: wikiDisabled,
-                maxWidth: 145
-            )
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
-        .disabled(wikiDisabled)
         .help(helpText)
         .accessibilityLabel(
             "来源筛选（仅每日会话，可多选）：\(current.isEmpty ? "全部来源" : current.joined(separator: "、"))"
@@ -422,7 +395,13 @@ struct SearchView: View {
         if !excluded.isEmpty {
             helpText += "；已排除：\(excluded.map { SearchKind.label(for: $0) }.joined(separator: "、"))"
         }
-        return Menu {
+        return FilterPillMenu(
+            title: title,
+            symbol: "tag",
+            isActive: !current.isEmpty,
+            excludeCount: excluded.count,
+            maxWidth: 145
+        ) {
             Button {
                 model.searchKinds = []
             } label: {
@@ -469,18 +448,7 @@ struct SearchView: View {
                     }
                 }
             }
-        } label: {
-            FilterPillLabel(
-                title: title,
-                symbol: "tag",
-                isActive: !current.isEmpty,
-                excludeCount: excluded.count,
-                maxWidth: 145
-            )
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .help(helpText)
         .accessibilityLabel(
             "类型筛选（可多选）：\(current.isEmpty ? "全部类型" : current.map { SearchKind.label(for: $0) }.joined(separator: "、"))"
@@ -491,7 +459,11 @@ struct SearchView: View {
     private var savedSearchMenu: some View {
         let count = model.savedSearches.count
         let title = count > 0 ? "保存的搜索 · \(count)" : "保存的搜索"
-        return Menu {
+        return FilterPillMenu(
+            title: title,
+            symbol: "bookmark",
+            isActive: false
+        ) {
             Button {
                 savedSearchName = ""
                 showSaveSearchPrompt = true
@@ -514,16 +486,7 @@ struct SearchView: View {
                     }
                 }
             }
-        } label: {
-            FilterPillLabel(
-                title: title,
-                symbol: "bookmark",
-                isActive: false
-            )
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .help("保存 / 应用当前项目与日期、来源、类型的筛选组合")
         .accessibilityLabel("保存的搜索：\(count) 条")
     }
@@ -870,6 +833,14 @@ struct SearchView: View {
                     .font(DS.Typo.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 10.5))
+                    Text("本地只读检索 · 不联网、不写库")
+                        .font(.system(size: 11.5))
+                }
+                .foregroundStyle(.tertiary)
+                .padding(.top, 2)
             }
 
             if !model.savedSearches.isEmpty {
@@ -1221,6 +1192,42 @@ struct SearchView: View {
         selectionActive = false
     }
 
+    private func installEventMonitors() {
+        installKeyMonitor()
+        installMouseMonitor()
+    }
+
+    private func removeEventMonitors() {
+        removeKeyMonitor()
+        removeMouseMonitor()
+    }
+
+    private func installMouseMonitor() {
+        guard mouseMonitor == nil else { return }
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            guard model.section == .search else { return event }
+            guard focusedField != nil else { return event }
+            guard let window = event.window,
+                  let editor = window.firstResponder as? NSTextView else {
+                return event
+            }
+            let targetView: NSView = (editor.delegate as? NSView) ?? editor
+            let pointInTarget = targetView.convert(event.locationInWindow, from: nil)
+            if !targetView.bounds.insetBy(dx: -10, dy: -8).contains(pointInTarget) {
+                focusedField = nil
+                window.makeFirstResponder(nil)
+            }
+            return event
+        }
+    }
+
+    private func removeMouseMonitor() {
+        if let mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+        }
+        mouseMonitor = nil
+    }
+
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -1309,9 +1316,9 @@ private enum SearchKindStyle {
     }
 }
 
-// MARK: - 胶囊筛选按钮标签
+// MARK: - 胶囊筛选菜单（原生 Menu 直接承载点击 + 外层胶囊装饰）
 
-private struct FilterPillLabel: View {
+private struct FilterPillMenu<MenuContent: View>: View {
     let title: String
     let symbol: String
     var isActive: Bool = false
@@ -1319,36 +1326,49 @@ private struct FilterPillLabel: View {
     var hasWarning: Bool = false
     var isDisabled: Bool = false
     var maxWidth: CGFloat? = nil
+    @ViewBuilder let menuContent: () -> MenuContent
 
     @State private var hovering = false
 
     private var foreground: Color {
         if hasWarning { return DS.StatusColor.fail }
         if isActive { return Color.accentColor }
-        return Color.primary.opacity(0.85)
+        return Color.primary.opacity(0.88)
     }
 
     private var backgroundColor: Color {
         if hasWarning { return DS.StatusColor.fail.opacity(hovering ? 0.16 : 0.11) }
         if isActive { return Color.accentColor.opacity(hovering ? 0.17 : 0.12) }
-        return Color.primary.opacity(hovering ? 0.085 : 0.048)
+        return Color(nsColor: .controlBackgroundColor).opacity(hovering ? 1 : 0.88)
     }
 
     private var borderColor: Color {
         if hasWarning { return DS.StatusColor.fail.opacity(0.42) }
-        if isActive { return Color.accentColor.opacity(0.36) }
-        return Color.primary.opacity(hovering ? 0.14 : 0.08)
+        if isActive { return Color.accentColor.opacity(0.38) }
+        return Color.primary.opacity(hovering ? 0.18 : 0.1)
     }
 
     var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .medium))
-            Text(title)
-                .font(.system(size: 12, weight: isActive ? .semibold : .medium))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: maxWidth, alignment: .leading)
+        HStack(spacing: 4) {
+            Menu {
+                menuContent()
+            } label: {
+                Label {
+                    Text(title)
+                        .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } icon: {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11, weight: .medium))
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .frame(maxWidth: maxWidth, alignment: .leading)
+            .foregroundStyle(foreground)
+            .tint(foreground)
+
             if excludeCount > 0 {
                 Text("-\(excludeCount)")
                     .font(.system(size: 10, weight: .bold))
@@ -1357,23 +1377,21 @@ private struct FilterPillLabel: View {
                     .padding(.horizontal, 4.5)
                     .padding(.vertical, 1)
                     .background(DS.StatusColor.fail.opacity(0.85), in: Capsule())
+                    .allowsHitTesting(false)
             }
-            Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.secondary)
         }
-        .foregroundStyle(foreground)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
         .background(backgroundColor, in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1)
         }
+        .shadow(color: .black.opacity(isActive || isDisabled ? 0 : 0.03), radius: 1, y: 0.5)
         .opacity(isDisabled ? 0.45 : 1)
-        .contentShape(Rectangle())
         .onHover { hovering = !isDisabled && $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
+        .disabled(isDisabled)
     }
 }
 
