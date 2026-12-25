@@ -41,16 +41,9 @@ struct SummarizeView: View {
             )
         ) {
             Button("取消", role: .cancel) { model.cancelIngestConfirmation() }
-            Button("摄入 \(model.ingestPendingCount) 篇原文") { model.confirmIngest() }
+            Button("摄入 \(model.ingestConfirmationCount) 篇原文") { model.confirmIngest() }
         } message: {
-            Text(
-                """
-                将逐篇调用模型，耗时并消耗额度。
-                raw/ 原文只读，不会被修改、移动或删除。
-                写入前会备份已有页面，并在发现手工改动时跳过该篇。
-                中断影响：可能留下已写入的页面而本批 state 未推进，重跑会再次处理这些原文，不承诺回滚。
-                """
-            )
+            Text(ingestConfirmationMessage)
         }
         .onChange(of: model.showsGuide) { _, shown in
             // 指引浮层打开时收掉月历，别让它浮在指引上面。
@@ -351,25 +344,43 @@ struct SummarizeView: View {
     }
 
     private func ingestLoadedPreview(_ response: IngestResponse) -> some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
-            Text("待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 未变化 \(response.unchangedCount) 篇跳过")
+        let selectionEnabled = model.supportsIngestSelection
+        let visible = IngestCLI.visibleItems(in: response)
+        return VStack(alignment: .leading, spacing: DS.Space.sm) {
+            Text(model.ingestSummaryText)
                 .font(DS.Typo.rowTitle)
                 .fixedSize(horizontal: false, vertical: true)
 
-            let visible = IngestCLI.visibleItems(in: response)
+            if selectionEnabled, model.ingestPendingCount > 0 {
+                ingestSelectionControls
+            }
+
+            if let notice = model.ingestSelectionNotice {
+                Text(notice)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(selectionEnabled ? DS.StatusColor.warn : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(notice)
+            }
+
             VStack(spacing: 0) {
                 ForEach(Array(visible.enumerated()), id: \.offset) { offset, item in
                     HStack(spacing: DS.Space.sm) {
+                        if selectionEnabled {
+                            ingestSelectionControl(item)
+                        }
                         ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
                         VStack(alignment: .leading, spacing: DS.Space.xxs) {
                             Text(item.title)
                                 .font(DS.Typo.rowTitle)
                                 .lineLimit(1)
+                                .help(item.title)
                             Text(item.source)
                                 .font(DS.Typo.mono)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .help(item.source)
                         }
                         Spacer(minLength: 0)
                     }
@@ -381,23 +392,79 @@ struct SummarizeView: View {
             }
             .cardSurface(padding: DS.Space.xs)
 
-            let hidden = IngestCLI.hiddenItemCount(in: response)
-            if hidden > 0 {
-                Text("另有 \(hidden) 篇未显示，运行时仍会全部处理")
+            if let hiddenNotice = model.ingestHiddenNotice {
+                Text(hiddenNotice)
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private var ingestSelectionControls: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DS.Space.sm) {
+                ingestSelectionButtons
+                Spacer(minLength: 0)
+            }
+            ingestSelectionButtons
+        }
+    }
+
+    private var ingestSelectionButtons: some View {
+        HStack(spacing: DS.Space.sm) {
+            Button("全选待摄入") { model.selectAllIngest() }
+                .buttonStyle(.pressable)
+                .disabled(model.ingestSelectsAllPending)
+                .accessibilityLabel("全选待摄入")
+                .help("选中全部 \(model.ingestPendingCount) 篇待摄入原文（含未显示项）")
+            Button("清空") { model.clearIngestSelection() }
+                .buttonStyle(.pressable)
+                .disabled(model.ingestSelectedCount == 0)
+                .accessibilityLabel("清空")
+                .help("清空当前按篇选择")
+            Button("仅选新增") { model.selectOnlyNewIngest() }
+                .buttonStyle(.pressable)
+                .disabled(model.ingestNewCount == 0)
+                .accessibilityLabel("仅选新增")
+                .help("只选中状态为新增的 \(model.ingestNewCount) 篇原文")
+        }
+    }
+
+    @ViewBuilder
+    private func ingestSelectionControl(_ item: IngestItem) -> some View {
+        if item.status.isPending, let path = item.path {
+            let selected = model.ingestSelectedPaths.contains(path)
+            Button {
+                model.toggleIngestSelection(item)
+            } label: {
+                Image(systemName: selected ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("选择原文：\(item.title)，\(item.source)")
+            .accessibilityValue(selected ? "已选中" : "未选中")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help(selected ? "取消选择 \(item.source)" : "选择 \(item.source)")
+        } else {
+            Image(systemName: "square")
+                .foregroundStyle(.tertiary)
+                .frame(width: 18, height: 18)
+                .accessibilityLabel("\(item.title)，\(item.source)，\(item.status.label)，不参与摄入，不会调用模型")
+                .help("\(item.status.label)项不参与摄入，不会调用模型")
         }
     }
 
     private var ingestActionRow: some View {
         HStack(spacing: DS.Space.sm) {
-            Button(ingestPrimaryTitle) {
+            Button(model.ingestPrimaryTitle) {
                 model.requestIngestConfirmation()
             }
             .buttonStyle(.pressableProminent)
             .disabled(!model.canRunIngest)
-            .help(model.canRunIngest ? "确认后通过任务队列执行 sift ingest --json" : ingestPrimaryTitle)
+            .help(model.canRunIngest ? model.ingestPrimaryHelp : model.ingestPrimaryTitle)
 
             if model.isRunning {
                 Text("当前有任务在运行，结束后再摄入")
@@ -408,12 +475,15 @@ struct SummarizeView: View {
         }
     }
 
-    private var ingestPrimaryTitle: String {
-        let pending = model.ingestPendingCount
-        if pending > 0 {
-            return "摄入 \(pending) 篇原文"
-        }
-        return "没有待摄入的原文（\(model.ingestUnchangedCount) 篇未变化）"
+    private var ingestConfirmationMessage: String {
+        let base = """
+        将逐篇调用模型，耗时并消耗额度。
+        raw/ 原文只读，不会被修改、移动或删除。
+        写入前会备份已有页面，并在发现手工改动时跳过该篇。
+        中断影响：可能留下已写入的页面而本批 state 未推进，重跑会再次处理这些原文，不承诺回滚。
+        """
+        guard let selection = model.ingestConfirmationSelectionText else { return base }
+        return selection + "\n" + base
     }
 
     private var ingestToggle: some View {

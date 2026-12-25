@@ -48,6 +48,8 @@ enum IngestStatus: Equatable, Decodable {
 /// `sift ingest --json` 的单篇结果；缺字段按空值降级，`title` 缺失回退 `source`。
 struct IngestItem: Decodable, Equatable {
     var source: String
+    /// 后端返回的解析后原文绝对路径；旧 CLI 缺字段 / 异常值为 nil。
+    var path: String?
     var title: String
     var status: IngestStatus
     var pages: [String]
@@ -55,11 +57,12 @@ struct IngestItem: Decodable, Equatable {
     var error: String
 
     enum CodingKeys: String, CodingKey {
-        case source, title, status, pages, log, error
+        case source, path, title, status, pages, log, error
     }
 
     init(
         source: String,
+        path: String? = nil,
         title: String? = nil,
         status: IngestStatus = .new,
         pages: [String] = [],
@@ -67,6 +70,8 @@ struct IngestItem: Decodable, Equatable {
         error: String = ""
     ) {
         self.source = source
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.path = trimmedPath.isEmpty ? nil : trimmedPath
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.title = trimmedTitle.isEmpty ? source : trimmedTitle
         self.status = status
@@ -79,6 +84,9 @@ struct IngestItem: Decodable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let source = (try? container.decode(String.self, forKey: .source)) ?? ""
         self.source = source
+        let decodedPath = (try? container.decode(String.self, forKey: .path)) ?? ""
+        let trimmedPath = decodedPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        path = trimmedPath.isEmpty ? nil : trimmedPath
         let decodedTitle = (try? container.decode(String.self, forKey: .title)) ?? ""
         let trimmedTitle = decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         title = trimmedTitle.isEmpty ? source : trimmedTitle
@@ -148,6 +156,7 @@ enum IngestPreviewState: Equatable {
 enum IngestCLI {
     static let previewArguments = ["ingest", "--dry-run", "--json"]
     static let runArguments = ["ingest", "--json"]
+    static let maxExplicitPaths = 300
     static let maxErrorLength = 160
     static let resultLimit = 50
 
@@ -157,6 +166,124 @@ enum IngestCLI {
     static let emptyTitle = "raw/ 下暂无可摄入的原文"
     static let emptyDetail = "支持 raw/articles、raw/clippings、raw/notes、raw/personal 下的 Markdown；放入原文后点「刷新预览」。"
     static let emptyErrorNeedle = "没有可摄入的 Markdown"
+    static let legacySelectionNotice = "当前 sift CLI 未返回原文绝对路径，更新 CLI 后可按篇选择；仍可摄入全部"
+    static let maxExplicitPathsNotice = "按篇摄入一次最多 \(maxExplicitPaths) 篇，已保持原选择；可清空后重选，或全选待摄入走全量摄入"
+
+    /// 显式路径参数：空路径保持现有全量命令；非空按传入顺序追加。
+    static func runArguments(paths: [String]) -> [String] {
+        guard !paths.isEmpty else { return ["ingest", "--json"] }
+        return ["ingest", "--json"] + paths
+    }
+
+    /// 可勾选：待摄入状态（new / changed）且带非空绝对路径。
+    static func isSelectable(_ item: IngestItem) -> Bool {
+        item.status.isPending && item.path != nil
+    }
+
+    /// 当前响应是否支持按篇选择；任一待摄入项缺少 path 即整卡降级。
+    static func supportsSelection(in response: IngestResponse) -> Bool {
+        response.items
+            .filter { $0.status.isPending }
+            .allSatisfy { $0.path != nil }
+    }
+
+    static func pendingPaths(in response: IngestResponse) -> [String] {
+        response.items
+            .filter { $0.status.isPending }
+            .compactMap(\.path)
+    }
+
+    /// 按预览顺序展开当前选择中的待摄入绝对路径。
+    static func selectedPendingPaths(
+        in response: IngestResponse,
+        from selectedPaths: Set<String>
+    ) -> [String] {
+        response.items
+            .filter { $0.status.isPending }
+            .compactMap { item in
+                guard let path = item.path, selectedPaths.contains(path) else { return nil }
+                return path
+            }
+    }
+
+    static func hiddenSelectedCount(
+        in response: IngestResponse,
+        selectedPaths: Set<String>
+    ) -> Int {
+        response.items
+            .dropFirst(resultLimit)
+            .filter { $0.status.isPending }
+            .filter { item in item.path.map(selectedPaths.contains) == true }
+            .count
+    }
+
+    /// 全选待摄入不受 300 上限限制；严格子集最多 300 条。
+    static func allowsSelection(count: Int, pendingCount: Int) -> Bool {
+        if count >= pendingCount { return true }
+        return count <= maxExplicitPaths
+    }
+
+    static func summaryText(for response: IngestResponse, selectedCount: Int) -> String {
+        let unselected = max(0, response.pendingCount - selectedCount)
+        return "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 已选 \(selectedCount) 篇，未选待摄入 \(unselected) 篇 · 未变化 \(response.unchangedCount) 篇跳过"
+    }
+
+    static func degradedSummaryText(for response: IngestResponse) -> String {
+        "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 未变化 \(response.unchangedCount) 篇跳过"
+    }
+
+    static func hiddenNotice(
+        hidden: Int,
+        selectedHidden: Int,
+        selectionSupported: Bool
+    ) -> String? {
+        guard hidden > 0 else { return nil }
+        if selectionSupported {
+            return "另有 \(hidden) 篇未显示，其中 \(selectedHidden) 篇已选"
+        }
+        return "另有 \(hidden) 篇未显示，运行时仍会全部处理"
+    }
+
+    static func primaryTitle(
+        pending: Int,
+        unchanged: Int,
+        selected: Int,
+        supportsSelection: Bool
+    ) -> String {
+        if supportsSelection {
+            if pending == 0 {
+                return "没有待摄入的原文（\(unchanged) 篇未变化）"
+            }
+            return selected > 0 ? "摄入 \(selected) 篇原文" : "未选择要摄入的原文"
+        }
+        if pending > 0 { return "摄入 \(pending) 篇原文" }
+        return "没有待摄入的原文（\(unchanged) 篇未变化）"
+    }
+
+    /// 确认弹层中的选择摘要（旧 CLI 降级态返回 nil，维持现有说明）。
+    static func confirmationSelectionText(
+        for response: IngestResponse,
+        selectedPaths: Set<String>,
+        selectionSupported: Bool
+    ) -> String? {
+        guard selectionSupported else { return nil }
+        let selected = selectedPendingPaths(in: response, from: selectedPaths)
+        let unselected = max(0, response.pendingCount - selected.count)
+        let hidden = hiddenItemCount(in: response)
+        let hiddenSelected = hiddenSelectedCount(in: response, selectedPaths: selectedPaths)
+        var parts = [
+            "已选 \(selected.count) 篇，未选待摄入 \(unselected) 篇，未变化 \(response.unchangedCount) 篇跳过。"
+        ]
+        if hidden > 0 {
+            parts.append("另有 \(hidden) 篇未显示，其中 \(hiddenSelected) 篇已选。")
+        }
+        if selected.count >= response.pendingCount {
+            parts.append("将按运行时 raw/ 处理全部待摄入原文（sift ingest --json）。")
+        } else {
+            parts.append("将只摄入已选的 \(selected.count) 篇原文，未选原文保留在 raw/。")
+        }
+        return parts.joined()
+    }
 
     static func parseResponse(_ data: Data) -> IngestResponse? {
         try? JSONDecoder().decode(IngestResponse.self, from: data)

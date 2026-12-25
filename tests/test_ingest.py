@@ -1,6 +1,7 @@
 """sift ingest：raw/ Markdown → wiki 页面。"""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -603,11 +604,14 @@ def test_cli_ingest_dry_run_json_contract_and_readonly(tmp_path, monkeypatch, ca
         "raw/articles/b.md",
     ]
     for item in payload["items"]:
-        assert set(item) == {"source", "title", "status", "pages", "log", "error"}
+        assert set(item) == {"source", "path", "title", "status", "pages", "log", "error"}
+        assert item["path"] == str((tmp_path / "raw" / "articles" / Path(item["source"]).name).resolve())
         assert item["status"] == "new"
         assert item["pages"] == []
         assert item["log"] == ""
         assert item["error"] == ""
+    assert payload["items"][0]["path"] == str((tmp_path / "raw" / "articles" / "a.md").resolve())
+    assert payload["items"][1]["path"] == str((tmp_path / "raw" / "articles" / "b.md").resolve())
     assert "prompt" not in payload
     assert "prompt_chars" not in json.dumps(payload)
 
@@ -923,6 +927,196 @@ def test_ingest_state_failure_keeps_old_state_and_retries(tmp_path, monkeypatch)
     assert saved["old"] == "keep"
     assert saved["raw:raw/articles/git.md"].startswith("sha256:")
     assert not _tmp_files(tmp_path)
+
+
+def test_cli_ingest_json_path_is_data_root_when_wiki_dir_separate(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    kb = tmp_path / "kb"
+    wiki = tmp_path / "elsewhere" / "wiki"
+    monkeypatch.setenv("SIFT_KB_DIR", str(kb))
+    monkeypatch.setenv("SIFT_WIKI_DIR", str(wiki))
+    _write_docs(kb, {"a.md": DOC})
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _output())
+
+    args = cli.build_parser().parse_args(["ingest", "--json"])
+    args.func(args)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["root"] == str(wiki)
+    item = payload["items"][0]
+    assert set(item) == {"source", "path", "title", "status", "pages", "log", "error"}
+    assert item["source"] == "raw/articles/a.md"
+    expected = str((kb / "raw" / "articles" / "a.md").resolve())
+    assert item["path"] == expected
+    assert item["path"].startswith(str(kb.resolve()))
+    assert not item["path"].startswith(str(wiki.resolve()))
+
+
+def test_ingest_explicit_subset_only_processes_selected(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC,
+            "b.md": DOC.replace("Git worktree", "Other topic"),
+            "c.md": DOC.replace("Git worktree", "Third topic"),
+        },
+    )
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        prompt = args[0][0]["content"]
+        if "raw/articles/a.md" in prompt:
+            calls.append("a")
+            return _output([{"path": "concepts/a.md", "content": PAGE}])
+        if "raw/articles/c.md" in prompt:
+            calls.append("c")
+            return _output([{"path": "concepts/c.md", "content": OTHER_PAGE}])
+        calls.append("unexpected")
+        return _output()
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+    result = wiki_ingest.ingest(
+        [
+            tmp_path / "raw" / "articles" / "a.md",
+            tmp_path / "raw" / "articles" / "c.md",
+        ]
+    )
+
+    assert calls == ["a", "c"]
+    assert [item.relative for item in result.items] == [
+        "raw/articles/a.md",
+        "raw/articles/c.md",
+    ]
+    state = _state(tmp_path / "wiki")
+    assert set(state) == {"raw:raw/articles/a.md", "raw:raw/articles/c.md"}
+    assert "raw:raw/articles/b.md" not in state
+    assert (tmp_path / "wiki" / "concepts" / "a.md").is_file()
+    assert (tmp_path / "wiki" / "concepts" / "c.md").is_file()
+    assert not (tmp_path / "wiki" / "concepts" / "b.md").exists()
+
+
+def test_ingest_missing_explicit_path_reports_item_and_continues(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC,
+            "b.md": DOC.replace("Git worktree", "Other topic"),
+        },
+    )
+    missing = tmp_path / "raw" / "articles" / "missing.md"
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        prompt = args[0][0]["content"]
+        if "raw/articles/a.md" in prompt:
+            calls.append("a")
+            return _output([{"path": "concepts/a.md", "content": PAGE}])
+        calls.append("b")
+        return _output([{"path": "concepts/b.md", "content": OTHER_PAGE}])
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+    result = wiki_ingest.ingest(
+        [
+            tmp_path / "raw" / "articles" / "a.md",
+            missing,
+            tmp_path / "raw" / "articles" / "b.md",
+        ]
+    )
+
+    assert calls == ["a", "b"]
+    assert [item.relative for item in result.items] == [
+        "raw/articles/a.md",
+        "raw/articles/missing.md",
+        "raw/articles/b.md",
+    ]
+    assert len(result.errors) == 1
+    failed = result.errors[0]
+    assert failed.source == missing.resolve()
+    assert failed.relative == "raw/articles/missing.md"
+    assert failed.status == "new"
+    assert failed.pages == []
+    assert failed.error.startswith("原文不存在或已移动：")
+    assert "raw/articles/missing.md" in failed.error
+    state = _state(tmp_path / "wiki")
+    assert set(state) == {"raw:raw/articles/a.md", "raw:raw/articles/b.md"}
+    log = (tmp_path / "wiki" / "log.md").read_text(encoding="utf-8")
+    assert "raw/articles/a.md" in log
+    assert "raw/articles/b.md" in log
+    assert "missing.md" not in log
+    payload = json.loads(wiki_ingest.as_json(result))
+    missing_payload = payload["items"][1]
+    assert missing_payload["path"] == str(missing.resolve())
+    assert missing_payload["source"] == "raw/articles/missing.md"
+    assert missing_payload["pages"] == []
+    assert missing_payload["error"] == failed.error
+
+
+def test_ingest_non_markdown_explicit_path_reports_item_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    raw = tmp_path / "raw" / "articles"
+    raw.mkdir(parents=True)
+    note = raw / "note.txt"
+    note.write_text("not markdown", encoding="utf-8")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("失效显式路径不应调模型")
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", boom)
+    result = wiki_ingest.ingest([note])
+
+    assert len(result.items) == 1
+    failed = result.items[0]
+    assert failed.relative == "raw/articles/note.txt"
+    assert failed.status == "new"
+    assert failed.pages == []
+    assert failed.error.startswith("不是 Markdown 文件：")
+    assert "raw/articles/note.txt" in failed.error
+    assert result.pages == []
+    assert not (tmp_path / "wiki").exists()
+
+
+def test_cli_ingest_all_explicit_missing_outputs_json_and_exits_one(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    (tmp_path / "raw" / "articles").mkdir(parents=True)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("全部失效时不应调模型")
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", boom)
+    first = tmp_path / "raw" / "articles" / "gone-a.md"
+    second = tmp_path / "raw" / "articles" / "gone-b.md"
+    args = cli.build_parser().parse_args(["ingest", "--json", str(first), str(second)])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["root"] == str(tmp_path / "wiki")
+    assert payload["pages"] == []
+    assert [item["source"] for item in payload["items"]] == [
+        "raw/articles/gone-a.md",
+        "raw/articles/gone-b.md",
+    ]
+    assert [item["path"] for item in payload["items"]] == [
+        str(first.resolve()),
+        str(second.resolve()),
+    ]
+    for item in payload["items"]:
+        assert item["status"] == "new"
+        assert item["pages"] == []
+        assert item["error"].startswith("原文不存在或已移动：")
+    assert not (tmp_path / "wiki").exists()
 
 
 def test_ingest_no_pages_updates_state_atomically_without_metadata(tmp_path, monkeypatch):

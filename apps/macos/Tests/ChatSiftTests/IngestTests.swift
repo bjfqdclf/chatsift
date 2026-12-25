@@ -151,6 +151,7 @@ struct IngestTests {
 
     private func itemJSON(
         source: String,
+        path: String? = nil,
         title: String,
         status: String,
         pages: [String] = [],
@@ -158,8 +159,9 @@ struct IngestTests {
         error: String = ""
     ) -> String {
         let pagesJSON = pages.map { "\"\($0)\"" }.joined(separator: ",")
+        let pathJSON = path.map { ",\"path\":\"\($0)\"" } ?? ""
         return """
-        {"source":"\(source)","title":"\(title)","status":"\(status)","pages":[\(pagesJSON)],"log":"\(log)","error":"\(error)"}
+        {"source":"\(source)","title":"\(title)","status":"\(status)","pages":[\(pagesJSON)],"log":"\(log)","error":"\(error)"\(pathJSON)}
         """
     }
 
@@ -215,6 +217,81 @@ struct IngestTests {
         #expect(IngestCLI.runArguments == ["ingest", "--json"])
         #expect(IngestCLI.resultLimit == 50)
         #expect(IngestCLI.maxErrorLength == 160)
+        #expect(IngestCLI.maxExplicitPaths == 300)
+    }
+
+    @Test func pathDecodesTolerantlyAndSelectabilityRequiresPendingWithPath() throws {
+        let json = """
+        {
+          "root": "/kb/wiki",
+          "dry_run": true,
+          "pages": [],
+          "items": [
+            {"source": "raw/articles/a.md", "path": "/kb/raw/文章/带 空格 a.md", "title": "A", "status": "new"},
+            {"source": "raw/articles/b.md", "title": "B", "status": "new"},
+            {"source": "raw/articles/c.md", "path": null, "title": "C", "status": "changed"},
+            {"source": "raw/articles/d.md", "path": 123, "title": "D", "status": "changed"},
+            {"source": "raw/articles/e.md", "path": "", "title": "E", "status": "new"},
+            {"source": "raw/articles/f.md", "path": "   ", "title": "F", "status": "new"},
+            {"source": "raw/articles/g.md", "path": "/kb/raw/articles/g.md", "title": "G", "status": "unchanged"},
+            {"source": "raw/articles/h.md", "path": "/kb/raw/articles/h.md", "title": "H", "status": "weird"}
+          ]
+        }
+        """
+        let response = try #require(IngestCLI.parseResponse(json))
+        #expect(response.items.count == 8)
+        #expect(response.items[0].path == "/kb/raw/文章/带 空格 a.md")
+        #expect(response.items[1].path == nil)
+        #expect(response.items[2].path == nil)
+        #expect(response.items[3].path == nil)
+        #expect(response.items[4].path == nil)
+        #expect(response.items[5].path == nil)
+        #expect(response.items[6].path == "/kb/raw/articles/g.md")
+        #expect(response.items[7].path == "/kb/raw/articles/h.md")
+        #expect(IngestCLI.isSelectable(response.items[0]))
+        #expect(!IngestCLI.isSelectable(response.items[1]))
+        #expect(!IngestCLI.isSelectable(response.items[2]))
+        #expect(!IngestCLI.isSelectable(response.items[3]))
+        #expect(!IngestCLI.isSelectable(response.items[6]))
+        #expect(!IngestCLI.isSelectable(response.items[7]))
+        #expect(!IngestCLI.supportsSelection(in: response))
+        #expect(IngestCLI.pendingPaths(in: response) == ["/kb/raw/文章/带 空格 a.md"])
+
+        let valid = IngestResponse(
+            items: [
+                IngestItem(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: .new),
+                IngestItem(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: .changed),
+                IngestItem(source: "raw/articles/c.md", path: "/kb/raw/articles/c.md", title: "C", status: .unchanged)
+            ]
+        )
+        #expect(IngestCLI.supportsSelection(in: valid))
+        #expect(IngestCLI.pendingPaths(in: valid) == ["/kb/raw/articles/a.md", "/kb/raw/articles/b.md"])
+        #expect(IngestCLI.selectedPendingPaths(
+            in: valid,
+            from: ["/kb/raw/articles/b.md", "/kb/raw/articles/a.md", "/kb/raw/articles/c.md"]
+        ) == ["/kb/raw/articles/a.md", "/kb/raw/articles/b.md"])
+        #expect(IngestCLI.isSelectable(valid.items[0]))
+        #expect(IngestCLI.isSelectable(valid.items[1]))
+        #expect(!IngestCLI.isSelectable(valid.items[2]))
+    }
+
+    @Test func runArgumentsPathsPreserveOrderAndLimit() {
+        #expect(IngestCLI.runArguments(paths: []) == IngestCLI.runArguments)
+        #expect(IngestCLI.runArguments(paths: []) == ["ingest", "--json"])
+        let paths = [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/文章/带 空格.md",
+            "/kb/raw/articles/c.md"
+        ]
+        let original = paths
+        #expect(IngestCLI.runArguments(paths: paths) == ["ingest", "--json"] + paths)
+        #expect(paths == original)
+        #expect(IngestCLI.runArguments(paths: [paths[1]]) == ["ingest", "--json", "/kb/raw/文章/带 空格.md"])
+        #expect(IngestCLI.maxExplicitPaths == 300)
+        #expect(IngestCLI.allowsSelection(count: 300, pendingCount: 305))
+        #expect(!IngestCLI.allowsSelection(count: 301, pendingCount: 305))
+        #expect(IngestCLI.allowsSelection(count: 301, pendingCount: 301))
+        #expect(IngestCLI.hiddenNotice(hidden: 0, selectedHidden: 0, selectionSupported: true) == nil)
     }
 
     @Test func errorMessageIsSingleLineBoundedAndPreservesIngestError() {
@@ -732,6 +809,444 @@ struct IngestTests {
         #expect(harness.box.calls.map { $0.first } == ["summarize"])
         #expect(harness.sender.messages.count == 1)
         #expect(harness.sender.messages[0].title == "运行全部已跳过")
+    }
+
+    // MARK: - 按篇勾选（IDEA-0033）
+
+    @Test func previewSelectsAllPendingIncludingHiddenAndResetsOnRefreshFailureCancel() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = (0..<60).map { index -> String in
+            let status: String
+            if index < 49 {
+                status = "new"
+            } else if index == 49 {
+                status = "changed"
+            } else if index == 50 {
+                status = "new"
+            } else {
+                status = "changed"
+            }
+            let source = String(format: "raw/articles/a-%02d.md", index)
+            let path = String(format: "/kb/raw/articles/a-%02d.md", index)
+            return itemJSON(source: source, path: path, title: "A\(index)", status: status)
+        }
+        let expectedPaths = (0..<60).map { String(format: "/kb/raw/articles/a-%02d.md", $0) }
+        try loadPreview(harness, items: items.joined(separator: ","))
+
+        #expect(model.supportsIngestSelection)
+        #expect(model.ingestPendingCount == 60)
+        #expect(model.ingestSelectedCount == 60)
+        #expect(model.ingestSelectedPaths == Set(expectedPaths))
+        #expect(model.ingestSelectedPathsInPreviewOrder == expectedPaths)
+        #expect(model.ingestUnselectedPendingCount == 0)
+        #expect(model.ingestSelectsAllPending)
+        #expect(model.ingestHiddenItemCount == 10)
+        #expect(model.ingestHiddenSelectedCount == 10)
+        #expect(model.ingestSummaryText == "待摄入 60 篇（新增 50 · 有更新 10）· 已选 60 篇，未选待摄入 0 篇 · 未变化 0 篇跳过")
+        #expect(model.ingestHiddenNotice == "另有 10 篇未显示，其中 10 篇已选")
+
+        // 开始刷新立即清空选择与提示。
+        model.refreshIngestPreview()
+        #expect(model.ingestPreviewState == .loading)
+        #expect(model.ingestSelectedPaths.isEmpty)
+        #expect(model.ingestSelectedCount == 0)
+        #expect(model.ingestSelectionNotice == nil)
+
+        // 旧代次回调不得写入选择。
+        let old = try #require(harness.preview.starts.last)
+        model.refreshIngestPreview()
+        let current = try #require(harness.preview.starts.last)
+        old.onStdout(previewJSON(items: items.joined(separator: ",")))
+        old.onExit(0)
+        #expect(model.ingestPreviewState == .loading)
+        #expect(model.ingestSelectedPaths.isEmpty)
+
+        current.onStdout(previewJSON(items: items.joined(separator: ",")))
+        current.onExit(0)
+        #expect(model.ingestPreviewState == .loaded)
+        #expect(model.ingestSelectedCount == 60)
+
+        // 刷新失败后清空，不残留上次选择。
+        model.refreshIngestPreview()
+        let failing = try #require(harness.preview.starts.last)
+        failing.onStderr("模拟失败\n")
+        failing.onExit(1)
+        if case .loaded = model.ingestPreviewState {
+            Issue.record("刷新增失败后不应保持 loaded")
+        }
+        #expect(model.ingestSelectedPaths.isEmpty)
+        #expect(model.ingestSelectedCount == 0)
+        #expect(model.ingestSelectionNotice == nil)
+
+        // 取消 / 离开页面清空选择与提示。
+        try loadPreview(harness, items: items.joined(separator: ","))
+        #expect(model.ingestSelectedCount == 60)
+        model.cancelIngestPreview()
+        #expect(model.ingestSelectedPaths.isEmpty)
+        #expect(model.ingestSelectedCount == 0)
+        #expect(model.ingestSelectionNotice == nil)
+    }
+
+    @Test func selectionLimitRejectsOversizedSubsetAndAllowsFullRestore() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = (0..<305).map { index -> String in
+            let status = index < 301 ? "new" : "changed"
+            let source = String(format: "raw/articles/a-%03d.md", index)
+            let path = String(format: "/kb/raw/articles/a-%03d.md", index)
+            return itemJSON(source: source, path: path, title: "A\(index)", status: status)
+        }
+        try loadPreview(harness, items: items.joined(separator: ","))
+        let previewItems = try #require(model.ingestPreview?.items)
+        #expect(model.supportsIngestSelection)
+        #expect(model.ingestSelectedCount == 305)
+        #expect(model.ingestSelectsAllPending)
+
+        model.clearIngestSelection()
+        #expect(model.ingestSelectedCount == 0)
+        #expect(model.ingestSelectionNotice == nil)
+
+        for index in 0..<300 {
+            model.toggleIngestSelection(previewItems[index])
+        }
+        #expect(model.ingestSelectedCount == 300)
+        #expect(model.ingestSelectionNotice == nil)
+
+        model.toggleIngestSelection(previewItems[300])
+        #expect(model.ingestSelectedCount == 300)
+        #expect(model.ingestSelectionNotice == IngestCLI.maxExplicitPathsNotice)
+        #expect(model.ingestSelectionNotice?.contains("300") == true)
+
+        // 全选待摄入恢复全量模式，不受 300 上限限制并清除提示。
+        model.selectAllIngest()
+        #expect(model.ingestSelectedCount == 305)
+        #expect(model.ingestSelectsAllPending)
+        #expect(model.ingestSelectionNotice == nil)
+
+        // 仅选新增为 301（< 305 的严格子集）且超上限：拒绝并保持原选择。
+        model.selectOnlyNewIngest()
+        #expect(model.ingestSelectedCount == 305)
+        #expect(model.ingestSelectionNotice == IngestCLI.maxExplicitPathsNotice)
+
+        // 从全选取消一项会产生 304 的严格子集，同样拒绝。
+        model.clearIngestSelection()
+        model.selectAllIngest()
+        model.toggleIngestSelection(previewItems[0])
+        #expect(model.ingestSelectedCount == 305)
+        #expect(model.ingestSelectionNotice == IngestCLI.maxExplicitPathsNotice)
+    }
+
+    @Test func shortcutsAndTogglesFollowPendingSelectionRules() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: "changed"),
+            itemJSON(source: "raw/articles/c.md", path: "/kb/raw/articles/c.md", title: "C", status: "new"),
+            itemJSON(source: "raw/articles/d.md", path: "/kb/raw/articles/d.md", title: "D", status: "unchanged")
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+        let previewItems = try #require(model.ingestPreview?.items)
+        #expect(model.supportsIngestSelection)
+        #expect(model.ingestSelectedCount == 3)
+        #expect(model.ingestSelectedPathsInPreviewOrder == [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/articles/b.md",
+            "/kb/raw/articles/c.md"
+        ])
+
+        // 未变化行不可勾选。
+        model.toggleIngestSelection(previewItems[3])
+        #expect(model.ingestSelectedCount == 3)
+        #expect(!model.ingestSelectedPaths.contains("/kb/raw/articles/d.md"))
+
+        model.clearIngestSelection()
+        #expect(model.ingestSelectedCount == 0)
+        #expect(!model.canRunIngest)
+        #expect(model.ingestPrimaryTitle == "未选择要摄入的原文")
+        model.requestIngestConfirmation()
+        #expect(!model.ingestConfirmationPending)
+        #expect(harness.box.calls.isEmpty)
+
+        model.selectAllIngest()
+        #expect(model.ingestSelectedCount == 3)
+        #expect(model.ingestSelectsAllPending)
+
+        model.selectOnlyNewIngest()
+        #expect(model.ingestSelectedPathsInPreviewOrder == [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/articles/c.md"
+        ])
+        #expect(model.ingestSelectedCount == 2)
+        #expect(model.ingestUnselectedPendingCount == 1)
+        #expect(model.ingestPrimaryTitle == "摄入 2 篇原文")
+        #expect(model.ingestConfirmationCount == 2)
+
+        // 勾回最后一项回到全选模式。
+        model.toggleIngestSelection(previewItems[1])
+        #expect(model.ingestSelectedCount == 3)
+        #expect(model.ingestSelectsAllPending)
+
+        model.toggleIngestSelection(previewItems[1])
+        #expect(model.ingestSelectedPathsInPreviewOrder == [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/articles/c.md"
+        ])
+    }
+
+    @Test func allUnchangedWithPathsHasNoSelectionAndDisablesAction() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        try loadPreview(harness, items: itemJSON(
+            source: "raw/articles/a.md",
+            path: "/kb/raw/articles/a.md",
+            title: "A",
+            status: "unchanged"
+        ))
+        #expect(model.supportsIngestSelection)
+        #expect(model.ingestSelectedCount == 0)
+        #expect(!model.canRunIngest)
+        #expect(model.ingestPrimaryTitle == "没有待摄入的原文（1 篇未变化）")
+        #expect(model.ingestHiddenNotice == nil)
+        model.requestIngestConfirmation()
+        #expect(!model.ingestConfirmationPending)
+        #expect(harness.box.calls.isEmpty)
+    }
+
+    @Test func confirmAllPendingUsesPathlessCommandOnce() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: "changed"),
+            itemJSON(source: "raw/articles/c.md", path: "/kb/raw/articles/c.md", title: "C", status: "new")
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+        #expect(model.ingestSelectsAllPending)
+        #expect(model.ingestConfirmationCount == 3)
+        #expect(model.ingestConfirmationSelectionText?.contains("已选 3 篇") == true)
+        #expect(model.ingestConfirmationSelectionText?.contains("未选待摄入 0 篇") == true)
+        #expect(model.ingestConfirmationSelectionText?.contains("将按运行时 raw/ 处理全部待摄入原文") == true)
+
+        model.requestIngestConfirmation()
+        #expect(model.ingestConfirmationPending)
+        let json = previewJSON(dryRun: false, items: itemJSON(
+            source: "raw/articles/a.md",
+            path: "/kb/raw/articles/a.md",
+            title: "A",
+            status: "new",
+            pages: ["/tmp/kb/wiki/concepts/a.md"]
+        ))
+        harness.box.handler = { _ in LaunchResult(code: 0, output: json) }
+        model.confirmIngest()
+        #expect(harness.box.calls.count == 1)
+        #expect(harness.box.calls[0] == ["ingest", "--json"])
+        try await waitUntil { !model.isRunning }
+        #expect(harness.box.calls.count == 1)
+    }
+
+    @Test func confirmSubsetPassesSelectedAbsolutePathsInPreviewOrder() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: "changed"),
+            itemJSON(source: "raw/articles/c.md", path: "/kb/raw/articles/c.md", title: "C", status: "new"),
+            itemJSON(source: "raw/articles/d.md", path: "/kb/raw/articles/d.md", title: "D", status: "unchanged")
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+        let previewItems = try #require(model.ingestPreview?.items)
+        model.toggleIngestSelection(previewItems[1])
+        #expect(model.ingestSelectedPathsInPreviewOrder == [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/articles/c.md"
+        ])
+        #expect(model.ingestSelectedCount == 2)
+        #expect(model.ingestConfirmationSelectionText?.contains("将只摄入已选的 2 篇原文") == true)
+
+        // 取消确认清掉 pending，但保留当前选择且不发命令。
+        model.requestIngestConfirmation()
+        #expect(model.ingestConfirmationPending)
+        model.cancelIngestConfirmation()
+        #expect(!model.ingestConfirmationPending)
+        #expect(harness.box.calls.isEmpty)
+        #expect(model.ingestSelectedCount == 2)
+
+        let json = previewJSON(dryRun: false, items: itemJSON(
+            source: "raw/articles/a.md",
+            path: "/kb/raw/articles/a.md",
+            title: "A",
+            status: "new",
+            pages: ["/tmp/kb/wiki/concepts/a.md"]
+        ))
+        harness.box.handler = { _ in LaunchResult(code: 0, output: json) }
+        model.requestIngestConfirmation()
+        model.confirmIngest()
+        #expect(harness.box.calls == [[
+            "ingest", "--json", "/kb/raw/articles/a.md", "/kb/raw/articles/c.md"
+        ]])
+        try await waitUntil { !model.isRunning }
+        #expect(harness.box.calls.count == 1)
+    }
+
+    @Test func legacyCLIWithoutPathFallsBackToFullMode() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", title: "B", status: "changed")
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+
+        #expect(!model.supportsIngestSelection)
+        #expect(model.ingestSelectionNotice == IngestCLI.legacySelectionNotice)
+        #expect(model.ingestSelectionNotice?.contains("更新 CLI") == true)
+        #expect(model.ingestSelectedCount == 0)
+        #expect(model.canRunIngest)
+        #expect(model.ingestPrimaryTitle == "摄入 2 篇原文")
+        #expect(model.ingestConfirmationCount == 2)
+        #expect(model.ingestConfirmationSelectionText == nil)
+        #expect(model.ingestSummaryText == "待摄入 2 篇（新增 1 · 有更新 1）· 未变化 0 篇跳过")
+
+        model.requestIngestConfirmation()
+        #expect(model.ingestConfirmationPending)
+        harness.box.handler = { _ in LaunchResult(code: 0, output: nil) }
+        model.confirmIngest()
+        #expect(harness.box.calls == [["ingest", "--json"]])
+        try await waitUntil { !model.isRunning }
+        #expect(harness.box.calls.count == 1)
+    }
+
+    @Test func anyPendingItemMissingPathDegradesWholeCard() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", title: "B", status: "changed")
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+        #expect(!model.supportsIngestSelection)
+        #expect(model.ingestSelectionNotice == IngestCLI.legacySelectionNotice)
+        #expect(model.ingestSelectedCount == 0)
+        #expect(model.canRunIngest)
+    }
+
+    @Test func summaryHiddenNoticeAndConfirmationCountsStayConsistent() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = (0..<60).map { index -> String in
+            let status: String
+            if index < 49 {
+                status = "new"
+            } else if index == 49 {
+                status = "changed"
+            } else if index == 50 {
+                status = "new"
+            } else {
+                status = "changed"
+            }
+            let source = String(format: "raw/articles/a-%02d.md", index)
+            let path = String(format: "/kb/raw/articles/a-%02d.md", index)
+            return itemJSON(source: source, path: path, title: "A\(index)", status: status)
+        }.joined(separator: ",")
+        try loadPreview(harness, items: items)
+        #expect(model.ingestHiddenNotice == "另有 10 篇未显示，其中 10 篇已选")
+
+        model.clearIngestSelection()
+        #expect(model.ingestSummaryText == "待摄入 60 篇（新增 50 · 有更新 10）· 已选 0 篇，未选待摄入 60 篇 · 未变化 0 篇跳过")
+        #expect(model.ingestHiddenNotice == "另有 10 篇未显示，其中 0 篇已选")
+        #expect(model.ingestPrimaryTitle == "未选择要摄入的原文")
+
+        model.selectOnlyNewIngest()
+        #expect(model.ingestSelectedCount == 50)
+        #expect(model.ingestHiddenSelectedCount == 1)
+        #expect(model.ingestHiddenNotice == "另有 10 篇未显示，其中 1 篇已选")
+        #expect(model.ingestPrimaryTitle == "摄入 50 篇原文")
+        let confirmation = try #require(model.ingestConfirmationSelectionText)
+        #expect(confirmation.contains("已选 50 篇"))
+        #expect(confirmation.contains("未选待摄入 10 篇"))
+        #expect(confirmation.contains("另有 10 篇未显示，其中 1 篇已选"))
+        #expect(confirmation.contains("将只摄入已选的 50 篇原文"))
+    }
+
+    @Test func partialFailureWithPathsShowsFailureAndSuccess() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: "new"),
+            itemJSON(source: "raw/articles/c.md", path: "/kb/raw/articles/c.md", title: "C", status: "new")
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+        let resultJSON = previewJSON(dryRun: false, items: [
+            itemJSON(
+                source: "raw/articles/a.md",
+                path: "/kb/raw/articles/a.md",
+                title: "A",
+                status: "new",
+                pages: ["/tmp/kb/wiki/concepts/a.md"]
+            ),
+            itemJSON(
+                source: "raw/articles/b.md",
+                path: "/kb/raw/articles/b.md",
+                title: "B",
+                status: "new",
+                pages: ["/tmp/kb/wiki/concepts/b.md"]
+            ),
+            itemJSON(
+                source: "raw/articles/c.md",
+                path: "/kb/raw/articles/c.md",
+                title: "C",
+                status: "new",
+                error: "原文不存在或已移动：raw/articles/c.md"
+            )
+        ].joined(separator: ","))
+        harness.box.handler = { _ in LaunchResult(code: 1, output: resultJSON) }
+        model.requestIngestConfirmation()
+        model.confirmIngest()
+        try await waitUntil { !model.isRunning && model.ingestResult != nil }
+
+        let result = try #require(model.ingestResult)
+        #expect(result.items.count == 3)
+        #expect(result.failureCount == 1)
+        let texts = model.logs.map(\.text)
+        #expect(texts.contains { $0.contains("失败：raw/articles/c.md — 原文不存在或已移动") })
+        #expect(texts.contains { $0.contains("摄入 raw/articles/a.md：写入 1 页") })
+        #expect(texts.contains { $0.contains("摄入 raw/articles/b.md：写入 1 页") })
+        #expect(texts.contains("1 篇失败"))
+        #expect(!texts.contains { $0.contains("\"dry_run\"") || $0.contains("\"items\"") })
+    }
+
+    @Test func runAllIngestIgnoresSelectionState() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: "new")
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+        model.clearIngestSelection()
+        #expect(model.ingestSelectedCount == 0)
+        #expect(!model.canRunIngest)
+        model.includeIngestInPipeline = true
+        harness.box.handler = { _ in LaunchResult(code: 0, output: nil) }
+        model.runPipeline(PipelineStep.allCases)
+        try await waitUntil { !model.isRunning && harness.box.calls.count == 4 }
+        #expect(harness.box.calls.map { $0.first } == ["summarize", "digest", "compile", "ingest"])
+        #expect(harness.box.calls[3] == ["ingest", "--json"])
+        #expect(model.plannedText(for: Date()).hasSuffix("sift ingest --json"))
     }
 
     // MARK: - 结果打开与路径校验

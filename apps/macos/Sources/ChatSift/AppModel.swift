@@ -265,6 +265,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var ingestOpenNotice: String?
     /// 点击主按钮后等待确认弹层的现场。
     @Published private(set) var ingestConfirmationPending = false
+    /// 当前按篇勾选的原文绝对路径（仅在 `.loaded` 且支持选择时有效）。
+    @Published private(set) var ingestSelectedPaths: Set<String> = []
+    /// 选择提示：按篇上限或旧 CLI 缺 `path` 降级说明。
+    @Published private(set) var ingestSelectionNotice: String?
     /// 是否在「运行全部」末尾追加原文摄入；默认关，持久化在 UserDefaults。
     @Published var includeIngestInPipeline: Bool {
         didSet { defaults.set(includeIngestInPipeline, forKey: Keys.includeIngestInPipeline) }
@@ -1458,8 +1462,148 @@ final class AppModel: ObservableObject {
     var ingestNewCount: Int { ingestPreview?.newCount ?? 0 }
     var ingestChangedCount: Int { ingestPreview?.changedCount ?? 0 }
     var ingestUnchangedCount: Int { ingestPreview?.unchangedCount ?? 0 }
+    var ingestHiddenItemCount: Int {
+        ingestPreview.map { IngestCLI.hiddenItemCount(in: $0) } ?? 0
+    }
+    var supportsIngestSelection: Bool {
+        ingestPreview.map { IngestCLI.supportsSelection(in: $0) } ?? false
+    }
+    var ingestSelectedCount: Int {
+        guard let preview = ingestPreview else { return 0 }
+        return IngestCLI.selectedPendingPaths(in: preview, from: ingestSelectedPaths).count
+    }
+    var ingestUnselectedPendingCount: Int {
+        max(0, ingestPendingCount - ingestSelectedCount)
+    }
+    var ingestHiddenSelectedCount: Int {
+        guard let preview = ingestPreview else { return 0 }
+        return IngestCLI.hiddenSelectedCount(in: preview, selectedPaths: ingestSelectedPaths)
+    }
+    var ingestSelectsAllPending: Bool {
+        ingestPendingCount > 0 && ingestSelectedCount == ingestPendingCount
+    }
+    var ingestSelectedPathsInPreviewOrder: [String] {
+        guard let preview = ingestPreview else { return [] }
+        return IngestCLI.selectedPendingPaths(in: preview, from: ingestSelectedPaths)
+    }
+    var ingestSummaryText: String {
+        guard let preview = ingestPreview else { return "" }
+        if supportsIngestSelection {
+            return IngestCLI.summaryText(for: preview, selectedCount: ingestSelectedCount)
+        }
+        return IngestCLI.degradedSummaryText(for: preview)
+    }
+    var ingestHiddenNotice: String? {
+        guard ingestPreview != nil else { return nil }
+        return IngestCLI.hiddenNotice(
+            hidden: ingestHiddenItemCount,
+            selectedHidden: ingestHiddenSelectedCount,
+            selectionSupported: supportsIngestSelection
+        )
+    }
+    var ingestPrimaryTitle: String {
+        IngestCLI.primaryTitle(
+            pending: ingestPendingCount,
+            unchanged: ingestUnchangedCount,
+            selected: ingestSelectedCount,
+            supportsSelection: supportsIngestSelection
+        )
+    }
+    var ingestPrimaryHelp: String {
+        guard canRunIngest else { return ingestPrimaryTitle }
+        guard supportsIngestSelection else {
+            return "确认后通过任务队列执行 sift ingest --json"
+        }
+        if ingestSelectsAllPending {
+            let hidden = ingestHiddenItemCount > 0 ? "（含未显示的 \(ingestHiddenItemCount) 篇）" : ""
+            return "确认后通过任务队列执行 sift ingest --json，摄入全部待摄入\(hidden)"
+        }
+        return "确认后只摄入已选 \(ingestSelectedCount) 篇：sift ingest --json <已选绝对路径>"
+    }
+    var ingestConfirmationCount: Int {
+        supportsIngestSelection ? ingestSelectedCount : ingestPendingCount
+    }
+    var ingestConfirmationSelectionText: String? {
+        guard let preview = ingestPreview else { return nil }
+        return IngestCLI.confirmationSelectionText(
+            for: preview,
+            selectedPaths: ingestSelectedPaths,
+            selectionSupported: supportsIngestSelection
+        )
+    }
     var canRunIngest: Bool {
-        !isRunning && binaryURL != nil && ingestPendingCount > 0
+        guard !isRunning, binaryURL != nil else { return false }
+        if supportsIngestSelection {
+            return ingestSelectedCount > 0
+        }
+        return ingestPendingCount > 0
+    }
+
+    private func resetIngestSelection() {
+        ingestSelectedPaths = []
+        ingestSelectionNotice = nil
+    }
+
+    private func loadIngestSelection(for response: IngestResponse) {
+        if IngestCLI.supportsSelection(in: response) {
+            ingestSelectedPaths = Set(IngestCLI.pendingPaths(in: response))
+            ingestSelectionNotice = nil
+        } else {
+            ingestSelectedPaths = []
+            ingestSelectionNotice = IngestCLI.legacySelectionNotice
+        }
+    }
+
+    /// 应用一次选择变更；严格子集超过上限时保持原选择并提示，全选待摄入不受上限限制。
+    private func applyIngestSelection(_ next: Set<String>) {
+        guard let preview = ingestPreview, supportsIngestSelection else { return }
+        let valid = Set(IngestCLI.pendingPaths(in: preview))
+        let filtered = next.intersection(valid)
+        guard IngestCLI.allowsSelection(
+            count: filtered.count,
+            pendingCount: preview.pendingCount
+        ) else {
+            ingestSelectionNotice = IngestCLI.maxExplicitPathsNotice
+            return
+        }
+        ingestSelectedPaths = filtered
+        ingestSelectionNotice = nil
+    }
+
+    func toggleIngestSelection(_ item: IngestItem) {
+        guard let preview = ingestPreview, supportsIngestSelection else { return }
+        guard item.status.isPending, let path = item.path else { return }
+        guard preview.items.contains(where: { $0.status.isPending && $0.path == path }) else {
+            return
+        }
+        var next = ingestSelectedPaths
+        if next.contains(path) {
+            next.remove(path)
+        } else {
+            next.insert(path)
+        }
+        applyIngestSelection(next)
+    }
+
+    func selectAllIngest() {
+        guard let preview = ingestPreview, supportsIngestSelection else { return }
+        applyIngestSelection(Set(IngestCLI.pendingPaths(in: preview)))
+    }
+
+    func clearIngestSelection() {
+        guard supportsIngestSelection else { return }
+        applyIngestSelection([])
+    }
+
+    func selectOnlyNewIngest() {
+        guard let preview = ingestPreview, supportsIngestSelection else { return }
+        let newPaths = Set(
+            preview.items
+                .filter { $0.status == .new }
+                .compactMap(\.path)
+        )
+        guard !newPaths.isEmpty else { return }
+        applyIngestSelection(newPaths)
     }
 
     /// 预览环境：沿用现有子进程环境并明确关闭颜色与交互输出。
@@ -1479,6 +1623,7 @@ final class AppModel: ObservableObject {
         if !preserveResult { ingestResult = nil }
         ingestOpenNotice = nil
         ingestConfirmationPending = false
+        resetIngestSelection()
         ingestPreviewTimeoutTask?.cancel()
         ingestPreviewTimeoutTask = nil
         ingestPreviewGeneration += 1
@@ -1529,6 +1674,7 @@ final class AppModel: ObservableObject {
         ingestPreviewTimeoutTask = nil
         ingestRunner.terminateAll()
         ingestPreview = nil
+        resetIngestSelection()
         ingestPreviewState = .failed(IngestCLI.timeoutMessage)
     }
 
@@ -1542,6 +1688,7 @@ final class AppModel: ObservableObject {
         ingestPreviewStderr = ""
         guard exitCode == 0 else {
             ingestPreview = nil
+            resetIngestSelection()
             if IngestCLI.isUnsupportedCLI(exitCode: exitCode, stderr: stderr, stdout: stdout) {
                 ingestPreviewState = .failed(IngestCLI.unsupportedMessage)
             } else if IngestCLI.isEmptyResult(stderr: stderr, stdout: stdout) {
@@ -1555,14 +1702,17 @@ final class AppModel: ObservableObject {
         }
         guard let response = IngestCLI.parseResponse(stdout) else {
             ingestPreview = nil
+            resetIngestSelection()
             ingestPreviewState = .failed("无法解析预览结果")
             return
         }
         if response.items.isEmpty {
             ingestPreview = nil
+            resetIngestSelection()
             ingestPreviewState = .empty
         } else {
             ingestPreview = response
+            loadIngestSelection(for: response)
             ingestPreviewState = .loaded
         }
     }
@@ -1576,6 +1726,7 @@ final class AppModel: ObservableObject {
         ingestPreviewStdout = ""
         ingestPreviewStderr = ""
         ingestConfirmationPending = false
+        resetIngestSelection()
         if ingestPreviewState == .loading {
             ingestPreviewState = .idle
         }
@@ -1592,6 +1743,7 @@ final class AppModel: ObservableObject {
     }
 
     /// 确认后仅发一条 `sift ingest --json` 队列命令，沿用现有队列 / busy / 中断 / 通知。
+    /// 全选待摄入或旧 CLI 降级走无路径全量命令；严格子集按预览顺序传已选绝对路径。
     func confirmIngest() {
         guard ingestConfirmationPending else { return }
         ingestConfirmationPending = false
@@ -1607,11 +1759,30 @@ final class AppModel: ObservableObject {
             append("没有待摄入的原文。", kind: .notice)
             return
         }
+        let arguments: [String]
+        if supportsIngestSelection {
+            let paths = ingestSelectedPathsInPreviewOrder
+            guard !paths.isEmpty else {
+                append("未选择要摄入的原文。", kind: .notice)
+                return
+            }
+            if paths.count >= ingestPendingCount {
+                arguments = IngestCLI.runArguments
+            } else {
+                guard paths.count <= IngestCLI.maxExplicitPaths else {
+                    ingestSelectionNotice = IngestCLI.maxExplicitPathsNotice
+                    return
+                }
+                arguments = IngestCLI.runArguments(paths: paths)
+            }
+        } else {
+            arguments = IngestCLI.runArguments
+        }
         notifications.prepareForegroundAuthorizationIfNeeded()
         enqueue([
             PlannedCommand(
                 title: "摄入原文",
-                arguments: IngestCLI.runArguments,
+                arguments: arguments,
                 step: nil
             )
         ])

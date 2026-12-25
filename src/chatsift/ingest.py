@@ -110,31 +110,68 @@ def _relative_to(path: Path, base: Path) -> str | None:
         return None
 
 
-def discover(paths: list[Path] | None = None, *, root: Path | None = None) -> list[Path]:
-    """找出要摄入的 Markdown；显式路径也必须在 ``raw/`` 下。"""
+@dataclass
+class _InvalidExplicitPath:
+    """显式传入但执行时已失效的路径；逐项记为错误，不中断其余原文。"""
+
+    path: Path
+    relative: str
+    error: str
+
+
+def _explicit_invalid(path: Path, base: Path, reason: str) -> _InvalidExplicitPath:
+    resolved = path.expanduser().resolve()
+    if _relative_to(resolved, base) is not None:
+        relative = _relative_to(resolved, base.parent) or _relative_to(resolved, base)
+    else:
+        relative = None
+    shown = relative if relative is not None else str(resolved)
+    return _InvalidExplicitPath(
+        path=resolved,
+        relative=relative or str(resolved),
+        error=f"{reason}：{shown}",
+    )
+
+
+def _discover_entries(
+    paths: list[Path] | None = None, *, root: Path | None = None
+) -> list[Path | _InvalidExplicitPath]:
+    """找出要摄入的 Markdown；显式失效路径逐项保留为错误。"""
     base = Path(root) if root is not None else raw_dir()
-    candidates: list[Path] = []
+    candidates: list[Path | _InvalidExplicitPath] = []
     if paths:
         for raw in paths:
             path = Path(raw).expanduser()
-            if path.is_dir():
-                candidates.extend(sorted(path.rglob("*.md")))
-            elif path.is_file() and path.suffix.lower() == ".md":
-                candidates.append(path)
-        outside = [path for path in candidates if _relative_to(path, base) is None]
-        if outside:
-            raise IngestError(
-                f"只能摄入 raw/ 下的 Markdown：{outside[0]}；先把它放进 {base}"
-            )
+            if path.is_dir() or path.is_file():
+                if _relative_to(path, base) is None:
+                    raise IngestError(
+                        f"只能摄入 raw/ 下的 Markdown：{path}；先把它放进 {base}"
+                    )
+                if path.is_dir():
+                    candidates.extend(sorted(path.rglob("*.md")))
+                elif path.suffix.lower() == ".md":
+                    candidates.append(path)
+                else:
+                    candidates.append(
+                        _explicit_invalid(path, base, "不是 Markdown 文件")
+                    )
+            else:
+                candidates.append(
+                    _explicit_invalid(path, base, "原文不存在或已移动")
+                )
     else:
         for name in INGEST_DIRS:
             folder = base / name
             if folder.is_dir():
                 candidates.extend(sorted(folder.rglob("*.md")))
 
-    found: list[Path] = []
+    found: list[Path | _InvalidExplicitPath] = []
     seen: set[Path] = set()
-    for path in candidates:
+    for entry in candidates:
+        if isinstance(entry, _InvalidExplicitPath):
+            found.append(entry)
+            continue
+        path = entry
         if path.name in SKIP_NAMES or path.name.startswith("."):
             continue
         resolved = path.resolve()
@@ -143,6 +180,15 @@ def discover(paths: list[Path] | None = None, *, root: Path | None = None) -> li
         seen.add(resolved)
         found.append(path)
     return found
+
+
+def discover(paths: list[Path] | None = None, *, root: Path | None = None) -> list[Path]:
+    """找出要摄入的 Markdown；显式路径也必须在 ``raw/`` 下。"""
+    return [
+        entry
+        for entry in _discover_entries(paths, root=root)
+        if isinstance(entry, Path)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -247,8 +293,8 @@ def ingest(
     base = data_root()
     raw = raw_dir()
     wiki = compiled_dir()
-    docs = discover(paths, root=raw)
-    if not docs:
+    entries = _discover_entries(paths, root=raw)
+    if not entries:
         raise IngestError(
             f"{raw} 下没有可摄入的 Markdown（{' / '.join(INGEST_DIRS)}）"
         )
@@ -259,7 +305,20 @@ def ingest(
     target = date.today()
     result = IngestResult(root=wiki, dry_run=dry_run)
 
-    for path in docs:
+    for entry in entries:
+        if isinstance(entry, _InvalidExplicitPath):
+            result.items.append(
+                IngestItem(
+                    source=entry.path,
+                    relative=entry.relative,
+                    title=entry.path.stem or entry.path.name,
+                    digest="",
+                    status="new",
+                    error=entry.error,
+                )
+            )
+            continue
+        path = entry
         relative = _relative_to(path, base)
         if relative is None:  # discover 已挡过，防御性兜底
             continue
@@ -395,6 +454,7 @@ def as_json(result: IngestResult) -> str:
             "items": [
                 {
                     "source": item.relative,
+                    "path": str(item.source.expanduser().resolve()),
                     "title": item.title,
                     "status": item.status,
                     "pages": [str(path) for path in item.pages],
