@@ -90,7 +90,14 @@ def test_tools_are_listed_read_only(tmp_path):
 
     result = anyio.run(run)
     names = {tool.name for tool in result.tools}
-    assert names == {"wiki_search", "wiki_read", "wiki_list", "wiki_links", "wiki_recent"}
+    assert names == {
+        "wiki_search",
+        "wiki_read",
+        "wiki_list",
+        "wiki_links",
+        "wiki_recent",
+        "wiki_ingest_preview",
+    }
     for tool in result.tools:
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is True
@@ -278,3 +285,21 @@ def test_search_date_filter_and_invalid_dates(tmp_path):
         _call(index, "wiki_search", query="git", date_from="2026-12-02", date_to="2026-12-01")
     )
     assert "日期过滤参数无效" in reversed_range
+
+
+def test_wiki_ingest_preview_reuses_read_isolation(tmp_path, monkeypatch):
+    kb = tmp_path / "kb"
+    articles = kb / "raw" / "articles"
+    articles.mkdir(parents=True)
+    (articles / "a.md").write_text("---\ntitle: A\n---\n\n正常原文。\n", encoding="utf-8")
+    (articles / "b.md").write_bytes(b"\xff\xfe\x00bad")
+    monkeypatch.setenv("SIFT_KB_DIR", str(kb))
+    index = WikiIndex(tmp_path / "SiftWiki")
+
+    text = _text(_call(index, "wiki_ingest_preview"))
+
+    assert "共 2 篇，失败 1 篇" in text
+    assert "[新增] `raw/articles/a.md`" in text
+    assert "[失败] `raw/articles/b.md` — 原文不是有效的 UTF-8 编码" in text
+    assert not (kb / "wiki").exists()
+    assert not (kb / "outputs").exists()

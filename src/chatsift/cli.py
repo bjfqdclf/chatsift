@@ -947,6 +947,42 @@ def cmd_compile(args: argparse.Namespace) -> None:
         print(style.dim(f"日志：{result.log}"))
 
 
+def _ingest_progress_printer():
+    """把读取进度事件打到 stderr，避免污染 --json 的 stdout。"""
+
+    def report(event: dict[str, object]) -> None:
+        kind = event.get("event")
+        if kind == "read_start":
+            print(
+                f"[读取 {event.get('index')}/{event.get('total')}] {event.get('relative')}",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif kind == "read_done":
+            if event.get("ok"):
+                print(
+                    f"[读取完成 {event.get('index')}/{event.get('total')}] "
+                    f"{event.get('relative')}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[读取失败 {event.get('index')}/{event.get('total')}] "
+                    f"{event.get('relative')} — {event.get('error')}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif kind == "read_complete":
+            print(
+                f"[读取结束] 共 {event.get('total')} 篇，失败 {event.get('failed')} 篇",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    return report
+
+
 @_locked_model_command
 def cmd_ingest(args: argparse.Namespace) -> None:
     """把 raw/ 里的 Markdown 摄入成 wiki 页面。"""
@@ -958,9 +994,16 @@ def cmd_ingest(args: argparse.Namespace) -> None:
             dry_run=args.dry_run,
             model=args.model,
             timeout=args.timeout,
+            detect_encoding=getattr(args, "detect_encoding", False),
+            read_workers=max(1, getattr(args, "read_workers", wiki_ingest.MAX_READ_WORKERS)),
+            progress=_ingest_progress_printer() if getattr(args, "progress", False) else None,
         )
     except wiki_ingest.IngestError as exc:
         raise SystemExit(str(exc)) from exc
+
+    report_error = getattr(result, "report_error", "")
+    if report_error:
+        print(style.warn(report_error), file=sys.stderr)
 
     if args.json:
         print(wiki_ingest.as_json(result))
@@ -1003,6 +1046,8 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         print(style.warn(f"没有可摄入内容：{len(result.items)} 篇原文读取或处理失败"))
     if result.pages:
         print(style.dim("索引 / 关系 / 图谱已刷新"))
+    if result.report_path is not None:
+        print(style.dim(f"失败报告：{result.report_path}"))
     if result.errors:
         raise SystemExit(1)
 
@@ -2419,6 +2464,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--model", help="覆盖模型；缺省用 sift model 保存的模型")
     p_ingest.add_argument(
         "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
+    )
+    p_ingest.add_argument(
+        "--detect-encoding",
+        action="store_true",
+        help="非 UTF-8 原文尝试按 BOM / UTF-8 / GB18030 / Latin-1 解码（会改变原文语义，默认严格 UTF-8）",
+    )
+    p_ingest.add_argument(
+        "--read-workers",
+        type=int,
+        default=wiki_ingest.MAX_READ_WORKERS,
+        help=f"并行读取原文的线程数，默认 {wiki_ingest.MAX_READ_WORKERS}",
+    )
+    p_ingest.add_argument(
+        "--progress",
+        action="store_true",
+        help="把读取阶段逐篇进度事件输出到 stderr",
     )
     p_ingest.add_argument("--json", action="store_true", help="输出 JSON 结果")
     p_ingest.set_defaults(func=cmd_ingest)

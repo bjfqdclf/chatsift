@@ -1486,4 +1486,48 @@ struct IngestTests {
         #expect(model.ingestConfirmationSelectionText?.contains("另有 2 篇失败") == true)
         #expect(model.ingestSummaryText.contains("失败 2 篇"))
     }
+
+    @Test func failedStatusDecodesAndIsTreatedAsFailure() throws {
+        let failed = IngestItem(
+            source: "raw/articles/a.md",
+            path: "/kb/raw/articles/a.md",
+            title: "A",
+            status: .failed
+        )
+        #expect(failed.isFailed)
+        #expect(!IngestCLI.isSelectable(failed))
+        #expect(failed.failureMessage == "处理失败")
+        let oldFailed = IngestItem(
+            source: "raw/articles/b.md",
+            path: "/kb/raw/articles/b.md",
+            title: "B",
+            status: .new,
+            error: "旧错误"
+        )
+        #expect(oldFailed.isFailed)
+        let ok = IngestItem(
+            source: "raw/articles/c.md",
+            path: "/kb/raw/articles/c.md",
+            title: "C",
+            status: .new
+        )
+        let response = IngestResponse(root: "/kb/wiki", items: [failed, oldFailed, ok])
+        #expect(response.failureCount == 2)
+        #expect(response.pendingCount == 1)
+        #expect(response.newCount == 1)
+        #expect(response.changedCount == 0)
+        #expect(response.unchangedCount == 0)
+        #expect(IngestCLI.summaryLines(for: response).first?.contains("失败：raw/articles/a.md — 处理失败") == true)
+        #expect(IngestStatus(rawValue: "failed").rawValue == "failed")
+        #expect(IngestStatus(rawValue: "failed").label == "失败")
+        #expect(!IngestStatus.failed.isPending)
+
+        let json = """
+        {"root":"/kb/wiki","dry_run":true,"pages":[],"items":[{"source":"raw/articles/x.md","path":"/kb/raw/articles/x.md","title":"X","status":"failed","pages":[],"log":"","error":"读取失败"}]}
+        """
+        let decoded = try #require(IngestCLI.parseResponse(json))
+        #expect(decoded.items.first?.status == .failed)
+        #expect(decoded.failureCount == 1)
+        #expect(decoded.pendingCount == 0)
+    }
 }

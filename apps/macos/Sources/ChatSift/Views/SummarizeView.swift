@@ -391,11 +391,11 @@ struct SummarizeView: View {
                         }
                         .hoverRow()
                         if item.isFailed {
-                            Text(IngestCLI.clipSingleLine(item.error))
+                            Text(IngestCLI.clipSingleLine(item.failureMessage))
                                 .font(DS.Typo.caption)
                                 .foregroundStyle(DS.StatusColor.fail)
                                 .lineLimit(1)
-                                .help(item.error)
+                                .help(item.failureMessage)
                                 .padding(.leading, selectionEnabled ? 26 : 0)
                                 .padding(.bottom, DS.Space.xxs)
                         }
@@ -523,6 +523,7 @@ struct SummarizeView: View {
         case .new: return .accentColor
         case .changed: return DS.StatusColor.warn
         case .unchanged, .unknown: return .secondary
+        case .failed: return DS.StatusColor.fail
         }
     }
 
@@ -568,10 +569,10 @@ struct SummarizeView: View {
     private func ingestResultRow(_ item: IngestItem, root: String) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
             HStack(spacing: DS.Space.sm) {
-                if item.error.isEmpty {
-                    ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
-                } else {
+                if item.isFailed {
                     ingestBadge(label: "失败", color: DS.StatusColor.fail)
+                } else {
+                    ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
                 }
                 VStack(alignment: .leading, spacing: DS.Space.xxs) {
                     Text(item.title)
@@ -585,12 +586,12 @@ struct SummarizeView: View {
                 }
                 Spacer(minLength: 0)
             }
-            if !item.error.isEmpty {
-                Text(IngestCLI.clipSingleLine(item.error))
+            if item.isFailed {
+                Text(IngestCLI.clipSingleLine(item.failureMessage))
                     .font(DS.Typo.caption)
                     .foregroundStyle(DS.StatusColor.fail)
                     .lineLimit(1)
-                    .help(item.error)
+                    .help(item.failureMessage)
             } else if item.pages.isEmpty, !item.log.isEmpty {
                 Text(IngestCLI.clipSingleLine(item.log))
                     .font(DS.Typo.caption)

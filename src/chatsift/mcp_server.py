@@ -21,7 +21,7 @@ from pathlib import Path
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from chatsift import package_version
+from chatsift import ingest as wiki_ingest, package_version
 from chatsift.wiki_index import Page, SearchHit, WikiIndex, wiki_root
 
 SERVER_NAME = "chatsift-wiki"
@@ -252,6 +252,41 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
                 ),
             ]
         )
+
+    @server.tool(
+        name="wiki_ingest_preview",
+        title="只读预览 raw/ 原文摄入",
+        description=(
+            "只读预览 raw/ 下待摄入原文（等价于 sift ingest --dry-run --json），不调模型、不写盘。"
+            "逐篇读取隔离：非 UTF-8、不可读、已删除或过大的原文只作为该篇失败展示，其余照常列出；"
+            "不会修改 raw/、wiki/ 或生成失败报告。"
+        ),
+        annotations=READ_ONLY,
+    )
+    def wiki_ingest_preview(detect_encoding: bool = False) -> str:
+        try:
+            result = wiki_ingest.ingest(
+                dry_run=True,
+                detect_encoding=detect_encoding,
+            )
+        except wiki_ingest.IngestError as exc:
+            return f"无法预览原文摄入：{exc}"
+        if not result.items:
+            return "raw/ 下没有可预览的原文。"
+        labels = {"new": "新增", "changed": "有更新", "unchanged": "未变化"}
+        lines = [
+            f"原文摄入预览：共 {len(result.items)} 篇，"
+            f"失败 {len(result.errors)} 篇（dry-run，不调模型）"
+        ]
+        for item in result.items:
+            if item.error:
+                lines.append(f"- [失败] `{item.relative}` — {item.error}")
+            else:
+                label = labels.get(item.status, item.status)
+                lines.append(
+                    f"- [{label}] `{item.relative}` → 提示词 {item.prompt_chars:,} 字符"
+                )
+        return "\n".join(lines)
 
     # -- 资源 ---------------------------------------------------------
 

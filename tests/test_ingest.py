@@ -1040,7 +1040,7 @@ def test_ingest_missing_explicit_path_reports_item_and_continues(
     failed = result.errors[0]
     assert failed.source == missing.resolve()
     assert failed.relative == "raw/articles/missing.md"
-    assert failed.status == "new"
+    assert failed.status == "failed"
     assert failed.pages == []
     assert failed.error.startswith("原文不存在或已移动：")
     assert "raw/articles/missing.md" in failed.error
@@ -1074,7 +1074,7 @@ def test_ingest_non_markdown_explicit_path_reports_item_error(tmp_path, monkeypa
     assert len(result.items) == 1
     failed = result.items[0]
     assert failed.relative == "raw/articles/note.txt"
-    assert failed.status == "new"
+    assert failed.status == "failed"
     assert failed.pages == []
     assert failed.error.startswith("不是 Markdown 文件：")
     assert "raw/articles/note.txt" in failed.error
@@ -1113,7 +1113,7 @@ def test_cli_ingest_all_explicit_missing_outputs_json_and_exits_one(
         str(second.resolve()),
     ]
     for item in payload["items"]:
-        assert item["status"] == "new"
+        assert item["status"] == "failed"
         assert item["pages"] == []
         assert item["error"].startswith("原文不存在或已移动：")
     assert not (tmp_path / "wiki").exists()
@@ -1226,7 +1226,7 @@ def test_ingest_read_failures_are_isolated_and_continue(tmp_path, monkeypatch):
     assert c.error.startswith("没有权限读取原文：raw/articles/c.md")
     for item, name in ((b, "b"), (c, "c")):
         assert item.title == name
-        assert item.status == "new"
+        assert item.status == "failed"
         assert item.digest == ""
         assert item.pages == []
         assert item.log == ""
@@ -1592,3 +1592,276 @@ def test_ingest_read_failure_mixed_with_model_parse_failure(tmp_path, monkeypatc
     )
     assert "JSON" in payload["items"][1]["error"]
     assert all(item["pages"] == [] for item in payload["items"])
+
+
+# ---------------------------------------------------------------- P1：目录 / 大小 / 编码 / 并行 / 报告
+
+
+def test_ingest_directory_traversal_failure_is_isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"also.md": DOC, "ok.md": DOC.replace("Git worktree", "OK")})
+    bad = tmp_path / "raw" / "articles" / "bad"
+    bad.mkdir()
+    (bad / "b.md").write_text(DOC, encoding="utf-8")
+    real_scandir = wiki_ingest.os.scandir
+
+    def flaky_scandir(path):
+        if Path(path) == bad:
+            raise PermissionError("目录不可读")
+        return real_scandir(path)
+
+    monkeypatch.setattr(wiki_ingest.os, "scandir", flaky_scandir)
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("dry-run 不应调模型")),
+    )
+
+    result = wiki_ingest.ingest(dry_run=True)
+
+    assert [item.relative for item in result.items] == [
+        "raw/articles/also.md",
+        "raw/articles/bad",
+        "raw/articles/ok.md",
+    ]
+    failed = result.items[1]
+    assert failed.status == "failed"
+    assert failed.pages == []
+    assert failed.error.startswith("读取原文目录失败：raw/articles/bad")
+    assert "目录不可读" in failed.error
+    assert len(failed.error) <= wiki_ingest.MAX_READ_ERROR_CHARS
+    assert result.items[0].error == ""
+    assert result.items[2].error == ""
+    assert result.prompt is not None
+    assert not (tmp_path / "wiki").exists()
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_ingest_size_limit_preflight_isolates_large_document(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"a.md": "hi\n", "b.md": "x" * 200})
+    monkeypatch.setattr(wiki_ingest, "MAX_DOC_BYTES", 32)
+    raw_before = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in (tmp_path / "raw").rglob("*.md")
+    }
+
+    result = wiki_ingest.ingest(dry_run=True)
+
+    assert [item.relative for item in result.items] == [
+        "raw/articles/a.md",
+        "raw/articles/b.md",
+    ]
+    assert result.items[0].error == ""
+    failed = result.items[1]
+    assert failed.status == "failed"
+    assert failed.pages == []
+    assert failed.error.startswith("原文超过大小上限：raw/articles/b.md")
+    assert "32 字节" in failed.error
+    assert len(failed.error) <= wiki_ingest.MAX_READ_ERROR_CHARS
+    assert result.prompt is not None
+    assert "hi" in result.prompt
+    assert wiki_ingest.MAX_DOC_BYTES > 0
+    raw_after = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in (tmp_path / "raw").rglob("*.md")
+    }
+    assert raw_after == raw_before
+    assert not (tmp_path / "wiki").exists()
+
+
+def test_ingest_encoding_detection_is_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    raw_file = tmp_path / "raw" / "articles" / "gbk.md"
+    raw_file.parent.mkdir(parents=True)
+    text = "---\ntitle: 中文标题\n---\n\n# 中文标题\n\n正文标记：编码探测。\n"
+    raw_file.write_bytes(text.encode("gbk"))
+    before = (raw_file.read_bytes(), raw_file.stat().st_mtime_ns)
+
+    strict = wiki_ingest.ingest(dry_run=True)
+    assert strict.errors
+    assert strict.errors[0].status == "failed"
+    assert strict.errors[0].error.startswith("原文不是有效的 UTF-8 编码：raw/articles/gbk.md")
+    assert strict.prompt is None
+
+    detected = wiki_ingest.ingest(dry_run=True, detect_encoding=True)
+    assert detected.errors == []
+    assert detected.items[0].status == "new"
+    assert "编码探测" in (detected.prompt or "")
+    assert "中文标题" in (detected.prompt or "")
+    assert (raw_file.read_bytes(), raw_file.stat().st_mtime_ns) == before
+    assert not (tmp_path / "wiki").exists()
+
+
+def test_ingest_parallel_read_preserves_order_and_emits_progress(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(
+        tmp_path,
+        {
+            "a.md": DOC.replace("Git worktree", "A"),
+            "b.md": DOC.replace("Git worktree", "B"),
+            "c.md": DOC.replace("Git worktree", "C"),
+        },
+    )
+    original = wiki_ingest._read_doc_safe
+    barrier = threading.Barrier(3)
+    thread_names = set()
+
+    def parallel_safe(path, relative, *, detect_encoding=False):
+        thread_names.add(threading.current_thread().name)
+        barrier.wait(timeout=5)
+        return original(path, relative, detect_encoding=detect_encoding)
+
+    monkeypatch.setattr(wiki_ingest, "_read_doc_safe", parallel_safe)
+    events = []
+    result = wiki_ingest.ingest(
+        dry_run=True, read_workers=3, progress=events.append
+    )
+
+    assert [item.relative for item in result.items] == [
+        "raw/articles/a.md",
+        "raw/articles/b.md",
+        "raw/articles/c.md",
+    ]
+    assert all(item.error == "" for item in result.items)
+    assert len(thread_names) == 3
+    starts = [event for event in events if event["event"] == "read_start"]
+    dones = [event for event in events if event["event"] == "read_done"]
+    assert [event["index"] for event in starts] == [1, 2, 3]
+    assert sorted(event["index"] for event in dones) == [1, 2, 3]
+    assert all(event["total"] == 3 for event in starts + dones)
+    assert all(event["ok"] is True for event in dones)
+    assert events[-1] == {"event": "read_complete", "total": 3, "failed": 0}
+
+
+def test_cli_ingest_progress_goes_to_stderr_not_json_stdout(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _docs_with_bad_utf8(tmp_path)
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("dry-run 不应调模型")),
+    )
+    args = cli.build_parser().parse_args(["ingest", "--dry-run", "--json", "--progress"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert set(payload) == {"root", "dry_run", "pages", "items"}
+    assert "[读取 1/2]" not in captured.out
+    assert "[读取 1/2]" in captured.err
+    assert "[读取失败" in captured.err
+    assert "原文不是有效的 UTF-8 编码" in captured.err
+    assert "[读取结束]" in captured.err
+
+
+def test_ingest_failure_report_written_only_on_formal_with_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _docs_with_bad_utf8(tmp_path)
+    report = tmp_path / "outputs" / "ingest-failures.md"
+    raw_files = sorted((tmp_path / "raw").rglob("*.md"))
+    raw_before = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in raw_files
+    }
+
+    dry = wiki_ingest.ingest(dry_run=True)
+    assert dry.report_path is None
+    assert not report.exists()
+    assert not (tmp_path / "outputs").exists()
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _output())
+    formal = wiki_ingest.ingest()
+    assert formal.report_path == report
+    assert formal.report_error == ""
+    assert report.is_file()
+    report_text = report.read_text(encoding="utf-8")
+    assert "失败数：1" in report_text
+    assert "raw/articles/b.md" in report_text
+    assert "原文不是有效的 UTF-8 编码" in report_text
+    assert "raw/articles/a.md" not in report_text
+    assert not (tmp_path / "wiki" / "outputs").exists()
+    raw_after = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns) for path in raw_files
+    }
+    assert raw_after == raw_before
+
+    (tmp_path / "raw" / "articles" / "b.md").write_text(
+        DOC.replace("Git worktree", "Other topic"), encoding="utf-8"
+    )
+    clean = wiki_ingest.ingest()
+    assert clean.errors == []
+    assert clean.report_path is None
+    assert not report.exists()
+
+
+def test_ingest_all_read_failures_writes_report_without_wiki(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"a.md": DOC})
+    (tmp_path / "raw" / "articles" / "a.md").write_bytes(b"\xff\xfe\x00bad")
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应调用模型")),
+    )
+
+    result = wiki_ingest.ingest()
+
+    report = tmp_path / "outputs" / "ingest-failures.md"
+    assert result.errors and result.report_path == report
+    assert report.is_file()
+    assert "raw/articles/a.md" in report.read_text(encoding="utf-8")
+    assert not (tmp_path / "wiki").exists()
+
+
+def test_ingest_discovery_includes_file_symlinks_and_isolates_broken_links(
+    tmp_path, monkeypatch
+):
+    import os
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"real.md": DOC})
+    articles = tmp_path / "raw" / "articles"
+    os.symlink(articles / "real.md", articles / "alias.md")
+    os.symlink(articles / "missing.md", articles / "broken.md")
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _output())
+
+    result = wiki_ingest.ingest(dry_run=True)
+
+    assert [item.relative for item in result.items] == [
+        "raw/articles/missing.md",
+        "raw/articles/real.md",
+    ]
+    broken, ok = result.items
+    assert broken.status == "failed"
+    assert broken.error == "原文不存在或已移动：raw/articles/missing.md"
+    assert ok.status == "new"
+    assert ok.error == ""
+    assert "多工作区" in (result.prompt or "")
+
+
+def test_cli_ingest_reports_failure_report_write_error_to_stderr(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"a.md": DOC})
+    (tmp_path / "raw" / "articles" / "a.md").write_bytes(b"\xff\xfe\x00bad")
+
+    def fail_write(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(wiki_ingest, "write_text_atomic", fail_write)
+    args = cli.build_parser().parse_args(["ingest"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "写入失败报告失败：磁盘满" in captured.err
+    assert "失败报告：" not in captured.out
+    assert not (tmp_path / "outputs" / "ingest-failures.md").exists()

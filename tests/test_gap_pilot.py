@@ -1259,7 +1259,14 @@ def test_mcp_read_only_contract_unchanged(tmp_path):
 
     tools, missing = anyio.run(run)
     names = {tool.name for tool in tools.tools}
-    assert names == {"wiki_search", "wiki_read", "wiki_list", "wiki_links", "wiki_recent"}
+    assert names == {
+        "wiki_search",
+        "wiki_read",
+        "wiki_list",
+        "wiki_links",
+        "wiki_recent",
+        "wiki_ingest_preview",
+    }
     for tool in tools.tools:
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is True

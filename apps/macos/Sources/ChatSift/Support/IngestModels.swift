@@ -1,10 +1,11 @@
 import Foundation
 
-/// 原文摄入的逐篇状态：`new` / `changed` / `unchanged`；未知状态按原文展示。
+/// 原文摄入的逐篇状态：`new` / `changed` / `unchanged` / `failed`；未知状态按原文展示。
 enum IngestStatus: Equatable, Decodable {
     case new
     case changed
     case unchanged
+    case failed
     case unknown(String)
 
     init(rawValue: String) {
@@ -12,6 +13,7 @@ enum IngestStatus: Equatable, Decodable {
         case "new": self = .new
         case "changed": self = .changed
         case "unchanged": self = .unchanged
+        case "failed": self = .failed
         default: self = .unknown(rawValue)
         }
     }
@@ -27,6 +29,7 @@ enum IngestStatus: Equatable, Decodable {
         case .new: "new"
         case .changed: "changed"
         case .unchanged: "unchanged"
+        case .failed: "failed"
         case let .unknown(raw): raw
         }
     }
@@ -36,6 +39,7 @@ enum IngestStatus: Equatable, Decodable {
         case .new: "新增"
         case .changed: "有更新"
         case .unchanged: "未变化"
+        case .failed: "失败"
         case let .unknown(raw): raw.isEmpty ? "未知" : raw
         }
     }
@@ -60,7 +64,10 @@ struct IngestItem: Decodable, Equatable {
         case source, path, title, status, pages, log, error
     }
 
-    var isFailed: Bool { !error.isEmpty }
+    /// 新 CLI 用专用 `status == "failed"`；旧 CLI 仅带非空 `error`，两者都按失败处理。
+    var isFailed: Bool { status == .failed || !error.isEmpty }
+
+    var failureMessage: String { error.isEmpty ? "处理失败" : error }
 
     init(
         source: String,
@@ -472,8 +479,8 @@ enum IngestCLI {
     static func summaryLines(for response: IngestResponse) -> [String] {
         var lines: [String] = []
         for item in response.items {
-            if !item.error.isEmpty {
-                let reason = clipSingleLine(item.error, limit: maxErrorLength)
+            if item.isFailed {
+                let reason = clipSingleLine(item.failureMessage, limit: maxErrorLength)
                 lines.append("失败：\(item.source) — \(reason)")
             } else if item.status == .unchanged {
                 lines.append("跳过（未变化）：\(item.source)")
