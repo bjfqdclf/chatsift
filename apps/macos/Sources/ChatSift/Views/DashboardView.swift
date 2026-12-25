@@ -3,6 +3,7 @@ import SwiftUI
 struct DashboardView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var todoExpanded = false
 
     var body: some View {
         ScrollView {
@@ -41,21 +42,37 @@ struct DashboardView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.reload()
         }
-        .task {
-            // 进入页面时 onAppear 已经刷过一次；一直停在总览页就每 60 秒补刷。
-            // 窗口在后台时跳过，切回来 didBecomeActive 会刷新。
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(Self.autoRefreshInterval))
-                guard !Task.isCancelled else { break }
-                if NSApplication.shared.isActive {
-                    model.reload()
-                }
-            }
+        .alert("标记为完成？", isPresented: todoCompletionPresented) {
+            Button("取消", role: .cancel) { model.cancelTodoCompletion() }
+            Button("完成") { model.confirmTodoCompletion() }
+        } message: {
+            Text(todoCompletionMessage)
+        }
+        .alert("待办操作失败", isPresented: todoErrorPresented) {
+            Button("知道了", role: .cancel) { model.todoCompletionError = nil }
+        } message: {
+            Text(model.todoCompletionError ?? "")
         }
     }
 
-    /// 停留在总览页时自动刷新内容库的间隔。
-    static let autoRefreshInterval = 60
+    private var todoCompletionPresented: Binding<Bool> {
+        Binding(
+            get: { model.pendingTodoCompletion != nil },
+            set: { if !$0 { model.cancelTodoCompletion() } }
+        )
+    }
+
+    private var todoCompletionMessage: String {
+        guard let item = model.pendingTodoCompletion?.item else { return "" }
+        return "\(item.day) · \(item.text)\n\n原待办文件会先备份到 .backups/todo，再把这一行改为 - [x]。"
+    }
+
+    private var todoErrorPresented: Binding<Bool> {
+        Binding(
+            get: { model.todoCompletionError != nil },
+            set: { if !$0 { model.todoCompletionError = nil } }
+        )
+    }
 
     private var cliBanner: some View {
         HStack(alignment: .top, spacing: DS.Space.md) {
@@ -153,16 +170,25 @@ struct DashboardView: View {
         .cardSurface(padding: 0)
     }
 
+    private let todoDefaultLimit = 5
+
     private func todoSection(_ todo: TodoOverview) -> some View {
-        let limit = 5
-        let shown = todo.recentItems(limit: limit)
+        let shown = todoExpanded ? todo.items : todo.recentItems(limit: todoDefaultLimit)
+        let filtered = !todo.config.priority.isEmpty || todo.config.highOnly
         return VStack(alignment: .leading, spacing: DS.Space.sm) {
             CardHeader("未完成待办", symbol: "checklist", trailing: AnyView(
                 HStack(spacing: DS.Space.sm) {
+                    if todo.unfilteredCount > todo.openCount {
+                        Text("已筛选 · 共 \(todo.unfilteredCount) 条")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                    }
                     Text("\(todo.openCount) 条")
                         .font(DS.Typo.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                    todoOptionsMenu(todo)
                     Button("查看全部") { model.openAllTodos() }
                         .buttonStyle(.pressable)
                         .help(todo.pageURL == nil ? "打开待办目录" : "打开跨天未完成待办总览")
@@ -170,31 +196,172 @@ struct DashboardView: View {
             ))
             VStack(alignment: .leading, spacing: 0) {
                 if todo.openCount == 0 || shown.isEmpty {
-                    Text("最近 \(todo.windowDays) 天没有未完成待办")
+                    Text(filtered && todo.unfilteredCount > 0
+                         ? "当前筛选下没有未完成待办（共 \(todo.unfilteredCount) 条未显示）"
+                         : "最近 \(todo.windowDays) 天没有未完成待办")
                         .font(DS.Typo.body)
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, DS.Space.sm)
                         .padding(.vertical, DS.Space.md)
+                        .accessibilityLabel(filtered && todo.unfilteredCount > 0
+                                           ? "当前筛选下没有未完成待办"
+                                           : "最近 \(todo.windowDays) 天没有未完成待办")
                 } else {
-                    ForEach(Array(shown.enumerated()), id: \.offset) { index, item in
-                        TodoRow(item: item) { model.openTodoItem(item) }
-                        if index < shown.count - 1 || todo.openCount > shown.count {
-                            Divider().padding(.leading, DS.Space.sm)
+                    if todo.config.groupBy == .day {
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { index, item in
+                            TodoRow(
+                                item: item,
+                                onOpen: { model.openTodoItem(item) },
+                                onComplete: { model.requestCompleteTodo(item) },
+                                onPin: { model.toggleTodoPin(item) }
+                            )
+                            if index < shown.count - 1 {
+                                Divider().padding(.leading, 44)
+                            }
+                        }
+                    } else {
+                        let preview = TodoOverview(
+                            todoRoot: todo.todoRoot,
+                            openCount: shown.count,
+                            windowDays: todo.windowDays,
+                            items: shown,
+                            pageURL: todo.pageURL,
+                            config: todo.config,
+                            unfilteredCount: todo.unfilteredCount
+                        )
+                        ForEach(Array(preview.groupedItems(by: todo.config.groupBy).enumerated()), id: \.element.id) { sectionIndex, section in
+                            if sectionIndex > 0 { Divider() }
+                            Text(section.title)
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, DS.Space.sm)
+                                .padding(.top, DS.Space.sm)
+                                .padding(.bottom, DS.Space.xs)
+                            ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
+                                TodoRow(
+                                    item: item,
+                                    onOpen: { model.openTodoItem(item) },
+                                    onComplete: { model.requestCompleteTodo(item) },
+                                    onPin: { model.toggleTodoPin(item) }
+                                )
+                                if index < section.items.count - 1 {
+                                    Divider().padding(.leading, 44)
+                                }
+                            }
                         }
                     }
-                    if todo.openCount > shown.count {
-                        Text("还有 \(todo.openCount - shown.count) 条，点「查看全部」查看完整列表")
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, DS.Space.sm)
-                            .padding(.vertical, DS.Space.sm)
+                    if todo.openCount > todoDefaultLimit {
+                        Divider().padding(.leading, DS.Space.sm)
+                        HStack(spacing: DS.Space.sm) {
+                            if !todoExpanded {
+                                Text("还有 \(todo.openCount - shown.count) 条，点「展开全部」或「查看全部」")
+                                    .font(DS.Typo.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            Button(todoExpanded ? "收起" : "展开全部（\(todo.openCount) 条）") {
+                                withAnimation(.easeOut(duration: 0.15)) { todoExpanded.toggle() }
+                            }
+                            .buttonStyle(.pressable)
+                            .help(todoExpanded ? "只显示最近 5 条" : "在总览页内联展开全部待办")
+                        }
+                        .padding(.horizontal, DS.Space.sm)
+                        .padding(.vertical, DS.Space.sm)
                     }
                 }
             }
             .cardSurface(padding: DS.Space.sm)
         }
+    }
+
+    @ViewBuilder
+    private func todoOptionsMenu(_ todo: TodoOverview) -> some View {
+        let config = todo.config
+        Menu {
+            Menu("窗口") {
+                ForEach([7, 14, 30], id: \.self) { days in
+                    Button {
+                        model.updateTodoConfig { $0.windowDays = days }
+                    } label: {
+                        if todo.windowDays == days {
+                            Label("最近 \(days) 天", systemImage: "checkmark")
+                        } else {
+                            Text("最近 \(days) 天")
+                        }
+                    }
+                }
+            }
+            Menu("优先级") {
+                Button {
+                    model.updateTodoConfig { $0.priority = ""; $0.highOnly = false }
+                } label: {
+                    if config.priority.isEmpty && !config.highOnly {
+                        Label("全部", systemImage: "checkmark")
+                    } else {
+                        Text("全部")
+                    }
+                }
+                Button {
+                    model.updateTodoConfig { $0.highOnly.toggle(); if $0.highOnly { $0.priority = "" } }
+                } label: {
+                    if config.highOnly {
+                        Label("仅高优先级", systemImage: "checkmark")
+                    } else {
+                        Text("仅高优先级")
+                    }
+                }
+                ForEach(["高", "中", "低"], id: \.self) { priority in
+                    Button {
+                        model.updateTodoConfig { $0.priority = priority; $0.highOnly = false }
+                    } label: {
+                        if config.priority == priority {
+                            Label("只看「\(priority)」", systemImage: "checkmark")
+                        } else {
+                            Text("只看「\(priority)」")
+                        }
+                    }
+                }
+            }
+            Menu("分组") {
+                ForEach(TodoGrouping.allCases) { grouping in
+                    Button {
+                        model.updateTodoConfig { $0.groupBy = grouping }
+                    } label: {
+                        if config.groupBy == grouping {
+                            Label(grouping.title, systemImage: "checkmark")
+                        } else {
+                            Text(grouping.title)
+                        }
+                    }
+                }
+            }
+            Button {
+                model.updateTodoConfig { $0.remind.toggle() }
+            } label: {
+                if config.remind {
+                    Label("每日提醒（已开）", systemImage: "checkmark")
+                } else {
+                    Text("每日提醒")
+                }
+            }
+            Button {
+                model.updateTodoConfig { $0.dedupe.toggle() }
+            } label: {
+                if config.dedupe {
+                    Label("跨天去重（已开）", systemImage: "checkmark")
+                } else {
+                    Text("跨天去重")
+                }
+            }
+        } label: {
+            Label("选项", systemImage: "slider.horizontal.3")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("调整待办窗口、优先级过滤、分组与去重（写入 .chatsift-todo.json）")
+        .accessibilityLabel("待办视图选项")
     }
 
     private var knowledge: some View {
@@ -224,7 +391,9 @@ struct DashboardView: View {
 
 private struct TodoRow: View {
     let item: TodoOverviewItem
-    let action: () -> Void
+    let onOpen: () -> Void
+    let onComplete: () -> Void
+    let onPin: () -> Void
 
     private var priorityColor: Color {
         switch item.priority {
@@ -237,58 +406,93 @@ private struct TodoRow: View {
 
     private var accessibilityText: String {
         var parts = [item.day]
+        if item.pinned { parts.append("已置顶") }
         if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
         if !item.source.isEmpty { parts.append("来源 \(item.source)") }
+        if !item.project.isEmpty { parts.append("项目 \(item.project)") }
         parts.append(item.text)
+        if !item.duplicateDays.isEmpty { parts.append("另见 \(item.duplicateDays.joined(separator: "、"))") }
         return parts.joined(separator: "，")
     }
 
     var body: some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: DS.Space.sm) {
-                VStack(alignment: .leading, spacing: DS.Space.xs) {
-                    HStack(spacing: DS.Space.sm) {
-                        Text(item.day)
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                        if !item.priority.isEmpty {
-                            HStack(spacing: 4) {
-                                StatusDot(color: priorityColor, size: 6)
-                                Text(item.priority)
+        HStack(alignment: .top, spacing: DS.Space.xs) {
+            Button(action: onComplete) {
+                Image(systemName: "circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("标记为完成（会先备份原文件并确认）")
+            .accessibilityLabel("标记完成：\(item.text)")
+            .accessibilityHint("先备份原待办文件，再把这一行改为已完成")
+
+            Button(action: onOpen) {
+                HStack(alignment: .top, spacing: DS.Space.sm) {
+                    VStack(alignment: .leading, spacing: DS.Space.xs) {
+                        HStack(spacing: DS.Space.sm) {
+                            if item.pinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(DS.StatusColor.warn)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(item.day)
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                            if !item.priority.isEmpty {
+                                HStack(spacing: 4) {
+                                    StatusDot(color: priorityColor, size: 6)
+                                    Text(item.priority)
+                                        .font(DS.Typo.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if !item.source.isEmpty {
+                                Text(item.source)
                                     .font(DS.Typo.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                            if !item.project.isEmpty {
+                                Text("项目：\(item.project)")
+                                    .font(DS.Typo.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
                             }
                         }
-                        if !item.source.isEmpty {
-                            Text(item.source)
-                                .font(DS.Typo.caption)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
+                        Text(item.displayText)
+                            .font(DS.Typo.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(item.text)
-                        .font(DS.Typo.body)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: DS.Space.sm)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
                 }
-                Spacer(minLength: DS.Space.sm)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 2)
-                    .accessibilityHidden(true)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .hoverRow()
+            .help("\(item.text)\n原待办：\(item.url.path)")
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(accessibilityText)
+            .accessibilityHint("打开 \(item.day) 的待办笔记")
         }
-        .buttonStyle(.plain)
-        .hoverRow()
-        .help("\(item.text)\n原待办：\(item.url.path)")
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityText)
-        .accessibilityHint("打开原待办文件")
+        .padding(.trailing, DS.Space.xs)
+        .contextMenu {
+            Button(item.pinned ? "取消置顶" : "置顶这条待办") { onPin() }
+            Button("标记为完成…") { onComplete() }
+            Button("打开原待办") { onOpen() }
+        }
     }
 }
 

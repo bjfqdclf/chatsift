@@ -2,6 +2,12 @@ import AppKit
 import Foundation
 import SwiftUI
 
+/// 客户端勾选待办前的确认现场：确认后先备份原文件，再把行改为 `- [x]`。
+struct TodoCompletionRequest: Identifiable, Equatable {
+    let id = UUID()
+    let item: TodoOverviewItem
+}
+
 struct LogEntry: Identifiable, Equatable {
     enum Kind { case command, output, success, failure, notice }
     let id = UUID()
@@ -416,6 +422,10 @@ final class AppModel: ObservableObject {
     /// 测试可替换命令启动器，避免真的起子进程。
     var scheduleCommandLauncher: ((String, [String]) -> Void)?
     private var snapshotSession = UUID()
+    private var vaultMonitor: VaultFileMonitor?
+    private var vaultMonitorRootPath: String?
+    private var vaultMonitorTask: DispatchWorkItem?
+    private var lastTodoReminderDay: String?
     /// 定时任务编辑草稿放在 AppModel：切换页面再回来也不会被重建的视图重置。
     @Published var scheduleTime = "23:30" {
         didSet { if !syncingScheduleDraft && scheduleTime != oldValue { scheduleDraftEdited = true } }
@@ -437,6 +447,10 @@ final class AppModel: ObservableObject {
     let notifications: NotificationCoordinator
     @Published private(set) var notificationsEnabled = true
     @Published private(set) var notificationAuthorizationStatus: NotificationAuthorizationStatus = .notDetermined
+    /// 客户端勾选待办的确认弹窗现场；nil 表示没有待确认项。
+    @Published var pendingTodoCompletion: TodoCompletionRequest?
+    /// 最近一次勾选失败原因（供界面提示 / 测试断言）。
+    @Published var todoCompletionError: String?
     /// 测试可替换子进程执行器；默认走 SiftRunner。
     var runProcessLauncher: ((URL, [String], [String: String], @escaping (String) -> Void, @escaping (Int32) -> Void) throws -> Void)?
     private var taskBatch: TaskNotificationBatch?
@@ -671,8 +685,117 @@ final class AppModel: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self, self.snapshotSession == session else { return }
                 withAnimation(.easeOut(duration: 0.15)) { self.snapshot = snapshot }
+                self.ensureVaultMonitor(for: snapshot.knowledgeRoot)
+                self.maybeNotifyTodoReminder(snapshot)
             }
         }
+    }
+
+    // MARK: - 文件变更监听与待办提醒
+
+    /// 知识库根目录变了就重建 FSEvents 监听；事件做 350ms 抖动合并后重扫快照。
+    @MainActor
+    private func ensureVaultMonitor(for root: URL?) {
+        let path = root?.standardizedFileURL.path
+        guard path != vaultMonitorRootPath else { return }
+        vaultMonitorTask?.cancel()
+        vaultMonitorTask = nil
+        vaultMonitor?.stop()
+        vaultMonitor = nil
+        vaultMonitorRootPath = path
+        guard let path else { return }
+        let monitor = VaultFileMonitor()
+        monitor.start(paths: [path]) { [weak self] in
+            guard let self else { return }
+            self.vaultMonitorTask?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.reload()
+            }
+            self.vaultMonitorTask = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+        vaultMonitor = monitor
+    }
+
+    /// 每个自然日最多发一次未完成待办桌面提醒；只报数量，不放正文。
+    @MainActor
+    private func maybeNotifyTodoReminder(_ snapshot: VaultSnapshot) {
+        guard notificationsEnabled,
+              let overview = snapshot.todoOverview,
+              overview.config.remind,
+              overview.openCount > 0 else { return }
+        let day = snapshot.today
+        guard lastTodoReminderDay != day else { return }
+        lastTodoReminderDay = day
+        let highCount = overview.items.filter { $0.priority == "高" }.count
+        notifications.sendTodoReminder(day: day, openCount: overview.openCount, highCount: highCount)
+    }
+
+    /// 当前待办配置；没有待办目录时返回 nil。
+    func currentTodoConfig() -> TodoConfig? {
+        guard let root = snapshot.todoOverview?.todoRoot else { return nil }
+        return TodoConfig.load(todoRoot: root)
+    }
+
+    /// 从总览页 / 菜单栏修改待办配置并原子写回 `.chatsift-todo.json`，随后重扫。
+    func updateTodoConfig(_ mutate: (inout TodoConfig) -> Void) {
+        guard let root = snapshot.todoOverview?.todoRoot else { return }
+        var config = TodoConfig.load(todoRoot: root)
+        mutate(&config)
+        config.windowDays = max(1, min(config.windowDays, 366))
+        config.windows = Array(Set(config.windows.filter { (1...366).contains($0) })).sorted()
+        do {
+            try config.save(todoRoot: root)
+            reload()
+        } catch {
+            todoCompletionError = "保存待办配置失败：\(error.localizedDescription)"
+            append("保存待办配置失败：\(error.localizedDescription)", kind: .failure)
+        }
+    }
+
+    /// 切换一条待办的置顶状态（写入 `.chatsift-todo.json` 的 pinned 列表）。
+    func toggleTodoPin(_ item: TodoOverviewItem) {
+        let key = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        updateTodoConfig { config in
+            if let index = config.pinned.firstIndex(of: key) {
+                config.pinned.remove(at: index)
+            } else {
+                config.pinned.append(key)
+            }
+        }
+    }
+
+    /// 点击客户端待办复选框：先进入确认，不直接写盘。
+    func requestCompleteTodo(_ item: TodoOverviewItem) {
+        pendingTodoCompletion = TodoCompletionRequest(item: item)
+    }
+
+    func cancelTodoCompletion() {
+        pendingTodoCompletion = nil
+    }
+
+    /// 用户确认后：备份原文件 → 把匹配行改为 `- [x]` → 重扫快照。
+    func confirmTodoCompletion() {
+        guard let request = pendingTodoCompletion else { return }
+        pendingTodoCompletion = nil
+        let root = snapshot.todoOverview?.todoRoot ?? request.item.url.deletingLastPathComponent()
+        do {
+            try TodoCompleter.complete(item: request.item, todoRoot: root)
+            todoCompletionError = nil
+            append("已标记待办完成：\(request.item.day) · \(request.item.text)", kind: .notice)
+            reload()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            todoCompletionError = message
+            append("标记待办完成失败：\(message)", kind: .failure)
+        }
+    }
+
+    /// 浏览器 / 菜单栏勾选后重新扫描当前快照，保持界面即时更新。
+    func reloadTodoSnapshot() {
+        reload()
     }
 
     /// 后台跑一次 `sift --version`，回来只在入口没被换掉时写回。
@@ -3021,6 +3144,8 @@ final class AppModel: ObservableObject {
             refreshSchedule()
         case .activity:
             openSection(.activity)
+        case .todo:
+            openSection(.dashboard)
         }
     }
 

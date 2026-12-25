@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -44,7 +45,10 @@ META_FILES = {
     "overview.md",
     "QUESTIONS.md",
     "TODO.md",
+    "REVIEW.md",
 }
+TODO_PAGE_PATTERN = re.compile(r"^TODO-\d+\.md$")
+TODO_STALE_DAYS = 7
 # sources/ 是输入侧来源页，本来就不参与检索；templates/ 是骨架
 SKIP_DIRS = (".backups", "templates", "sources")
 
@@ -181,7 +185,7 @@ def _check_misplaced(root: Path) -> list[Issue]:
     issues: list[Issue] = []
     for path in sorted(root.rglob("*.md")):
         relative = path.relative_to(root).as_posix()
-        if relative in META_FILES:
+        if relative in META_FILES or TODO_PAGE_PATTERN.match(relative):
             continue
         if relative.startswith(ALLOWED_PREFIXES):
             continue
@@ -196,6 +200,31 @@ def _check_misplaced(root: Path) -> list[Issue]:
             )
         )
     return issues
+
+
+
+def _check_todo_freshness(root: Path, today: date) -> list[Issue]:
+    """提示过期的 `TODO.md`（P1）：超过 7 天未刷新时给出 info，不改页面。"""
+    page = root / "TODO.md"
+    if not page.is_file():
+        return []
+    try:
+        text = page.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    meta, _ = parse_frontmatter(text)
+    updated = _parse_day(str(meta.get("updated") or ""))
+    if updated is not None and (today - updated).days <= TODO_STALE_DAYS:
+        return []
+    days_text = f"{(today - updated).days} 天" if updated is not None else "未知天数"
+    return [
+        Issue(
+            INFO,
+            "todo.stale",
+            "TODO.md",
+            f"待办总览已过期（{days_text}未刷新），运行 sift todo build 或 sift compile 更新",
+        )
+    ]
 
 
 def collect(
@@ -224,6 +253,7 @@ def collect(
 
     issues.extend(_check_duplicate_titles(pages))
     issues.extend(_check_misplaced(base))
+    issues.extend(_check_todo_freshness(base, anchor))
 
     issues.sort(key=lambda issue: (LEVEL_ORDER[issue.level], issue.page, issue.code))
     candidates = (

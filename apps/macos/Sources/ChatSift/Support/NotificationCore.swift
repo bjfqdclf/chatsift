@@ -6,6 +6,7 @@ import Foundation
 enum NotificationDestination: String, Equatable {
     case schedule
     case activity
+    case todo
 
     static let userInfoKey = "destination"
 
@@ -337,6 +338,28 @@ enum NotificationMessageBuilder {
             title: "\(safeName)\(statusWord)",
             body: safeBody,
             destination: .activity
+        )
+    }
+
+    /// 待办提醒：只在存在未完成待办时调用；只报数量，不放待办正文，避免通知泄露隐私。
+    static func todoReminder(day: String, openCount: Int, highCount: Int) -> NotificationMessage? {
+        guard openCount > 0 else { return nil }
+        let safeDay = NotificationSanitizer.sanitize(day, maxLength: 20)
+        let title = NotificationSanitizer.sanitize("未完成待办 \(openCount) 条", maxLength: 60)
+        var parts: [String] = []
+        if !safeDay.isEmpty { parts.append(safeDay) }
+        if highCount > 0 { parts.append("高优先级 \(highCount) 条") }
+        parts.append("点击查看总览")
+        let body = NotificationSanitizer.sanitize(
+            parts.joined(separator: " · "),
+            maxLength: 140
+        )
+        guard !title.isEmpty, !body.isEmpty else { return nil }
+        return NotificationMessage(
+            identifier: "todo-\(safeDay)-\(openCount)-\(highCount)",
+            title: title,
+            body: body,
+            destination: .todo
         )
     }
 

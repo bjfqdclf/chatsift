@@ -577,8 +577,8 @@ def _refresh_metadata(
 ) -> list[Path]:
     """按批渲染并原子替换派生元数据（``root`` 为编译层目录）。
 
-    正常 ``compile`` / ``ingest`` 刷新 ``index/map/overview/QUESTIONS/TODO``；
-    ``compile`` skipped 分支只刷新 ``map/overview/QUESTIONS/TODO``，不写 ``index``。
+    正常 ``compile`` / ``ingest`` 刷新 ``index/map/overview/QUESTIONS/TODO/REVIEW``
+    （以及配置的多窗口 `TODO-<N>.md`）；``compile`` skipped 分支不写 ``index``。
     全部文本渲染完成后再调用 ``write_texts_atomic``；任一目标失败整批恢复写前内容。
     """
     todo = todo_summary_path(target).parent
@@ -588,7 +588,7 @@ def _refresh_metadata(
     items[root / "map.md"] = wiki_map.render_map(WikiIndex(root))
     items[root / "overview.md"] = kb.render_overview(root)
     items[root / "QUESTIONS.md"] = kb.render_questions(todo)
-    items[root / "TODO.md"] = kb.render_todo_overview(todo, root)
+    items.update(kb.render_todo_pages(todo, root))
     return write_texts_atomic(items)
 
 

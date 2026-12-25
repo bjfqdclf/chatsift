@@ -289,3 +289,279 @@ struct TodoOverviewTests {
         #expect(opened.count == 3 && samePath(opened[2], todo))
     }
 }
+
+@Suite("待办 P1")
+struct TodoOverviewP1Tests {
+    @Test func configRoundtripAndInvalidFallback() throws {
+        let root = try makeTempDir("config")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let todo = root.appendingPathComponent("raw/todo", isDirectory: true)
+        try FileManager.default.createDirectory(at: todo, withIntermediateDirectories: true)
+
+        var config = TodoConfig()
+        #expect(config.windowDays == 14 && config.groupBy == .day && !config.remind)
+        config.windowDays = 30
+        config.windows = [7, 30]
+        config.priority = "高"
+        config.highOnly = false
+        config.groupBy = .week
+        config.dedupe = true
+        config.title = "我的待办"
+        config.pinned = ["置顶事项"]
+        config.review = true
+        config.remind = true
+        try config.save(todoRoot: todo)
+        #expect(TodoConfig.configURL(for: todo).path == root.appendingPathComponent(".chatsift-todo.json").path)
+        #expect(TodoConfig.load(todoRoot: todo) == config)
+
+        // 非法值回退默认，未知分组回退 day
+        let parsed = TodoConfig.from(dictionary: [
+            "window_days": 0,
+            "windows": [7, 7, 999, "x"],
+            "priority": "  高  ",
+            "high_only": true,
+            "group_by": "bad",
+            "dedupe": 1,
+            "title": "  ",
+            "pinned": [" a ", "a", ""],
+            "review": false,
+            "remind": true,
+        ])
+        #expect(parsed.windowDays == 14)
+        #expect(parsed.windows == [7])
+        #expect(parsed.priority == "高")
+        #expect(parsed.highOnly)
+        #expect(parsed.groupBy == .day)
+        #expect(parsed.dedupe)
+        #expect(parsed.title == TodoConfig.defaultTitle)
+        #expect(parsed.pinned == ["a"])
+        #expect(parsed.remind)
+
+        let configURL = TodoConfig.configURL(for: todo)
+        try "{broken".write(to: configURL, atomically: true, encoding: .utf8)
+        #expect(TodoConfig.load(todoRoot: todo) == TodoConfig())
+    }
+
+    @Test func scanAppliesFiltersDedupePinsAndProject() throws {
+        let root = try makeTempDir("p1scan")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let todo = root.appendingPathComponent("raw/todo", isDirectory: true)
+        try writeTodoFile(
+            todo.appendingPathComponent("2026-12-25.md"),
+            """
+            ## 待办
+
+            - [ ] 重复事项｜优先级：低｜来源：codex｜项目：ChatSift
+            - [ ] 今日高优｜优先级：高｜来源：claude｜项目：ChatSift
+            """
+        )
+        try writeTodoFile(
+            todo.appendingPathComponent("2026-12-24.md"),
+            "## 待办\n\n- [ ] 重复事项｜优先级：中｜来源：codex\n- [ ] 昨天中优｜优先级：中\n"
+        )
+        try writeTodoFile(
+            todo.appendingPathComponent("2026-11-30.md"),
+            "## 待办\n\n- [ ] 三十天内\n"
+        )
+
+        var config = TodoConfig()
+        config.windowDays = 30
+        config.highOnly = true
+        let high = try #require(TodoScanner.scan(todoRoot: todo, wikiRoot: nil, today: todoToday, config: config))
+        #expect(high.items.map(\.text) == ["今日高优"])
+        #expect(high.items.first?.project == "ChatSift")
+        #expect(high.unfilteredCount == 5 && high.openCount == 1)
+
+        config = TodoConfig()
+        config.windowDays = 30
+        config.highOnly = false
+        config.dedupe = true
+        config.pinned = ["昨天中优"]
+        let deduped = try #require(TodoScanner.scan(todoRoot: todo, wikiRoot: nil, today: todoToday, config: config))
+        #expect(deduped.items.map(\.text) == ["昨天中优", "重复事项", "今日高优", "三十天内"])
+        #expect(deduped.items[0].pinned && !deduped.items[1].pinned)
+        let repeated = try #require(deduped.items.first { $0.text == "重复事项" })
+        #expect(repeated.day == "2026-12-25")
+        #expect(repeated.duplicateDays == ["2026-12-24"])
+        #expect(repeated.source == "codex")
+        #expect(repeated.project == "ChatSift")
+    }
+
+    @Test func groupingByWeekMonthSourceAndProject() throws {
+        let root = try makeTempDir("group")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let todo = root.appendingPathComponent("raw/todo", isDirectory: true)
+        try writeTodoFile(
+            todo.appendingPathComponent("2026-12-25.md"),
+            "## 待办\n\n- [ ] 置顶｜来源：claude｜项目：ChatSift\n- [ ] 第十四天｜来源：codex\n"
+        )
+        try writeTodoFile(
+            todo.appendingPathComponent("2026-12-01.md"),
+            "## 待办\n\n- [ ] 月初｜项目：ChatSift\n"
+        )
+        try writeTodoFile(
+            todo.appendingPathComponent("2026-12-24.md"),
+            "## 待办\n\n- [ ] 昨天\n"
+        )
+        var config = TodoConfig()
+        config.windowDays = 30
+        config.pinned = ["置顶"]
+        let overview = try #require(TodoScanner.scan(todoRoot: todo, wikiRoot: nil, today: todoToday, config: config))
+
+        let byWeek = overview.groupedItems(by: .week)
+        #expect(byWeek.first?.title == "置顶")
+        #expect(byWeek.dropFirst().map(\.title) == ["2026-W52", "2026-W49"])
+        #expect(TodoOverviewItem(day: "2026-12-25", text: "a", priority: "", source: "", url: todo).displayText == "a")
+
+        let byMonth = overview.groupedItems(by: .month)
+        #expect(byMonth.dropFirst().map(\.title) == ["2026-12"])
+
+        let bySource = overview.groupedItems(by: .source)
+        #expect(bySource.map(\.title) == ["置顶", "codex", "未标注来源"])
+
+        let byProject = overview.groupedItems(by: .project)
+        #expect(byProject.map(\.title) == ["置顶", "未标注项目", "ChatSift"])
+    }
+
+    @Test func completerBacksUpAndWritesOnlyMatchingLine() throws {
+        let root = try makeTempDir("complete")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let todo = root.appendingPathComponent("raw/todo", isDirectory: true)
+        let target = todo.appendingPathComponent("2026-12-25.md")
+        let original = """
+        ## 待办
+
+        - [ ] 重复事项｜优先级：低｜来源：codex
+        - [ ] 今日高优｜优先级：高｜项目：ChatSift
+        """
+        try writeTodoFile(target, original)
+
+        let stamp = Date(timeIntervalSince1970: 1_797_000_000)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stampText = formatter.string(from: stamp)
+
+        try TodoCompleter.complete(todoRoot: todo, day: "2026-12-25", text: "重复事项", now: stamp)
+        let updated = try String(contentsOf: target, encoding: .utf8)
+        #expect(updated.contains("- [x] 重复事项｜优先级：低｜来源：codex"))
+        #expect(updated.contains("- [ ] 今日高优｜优先级：高｜项目：ChatSift"))
+        let backup = root.appendingPathComponent(".backups/todo/\(stampText)/raw/todo/2026-12-25.md")
+        #expect(try String(contentsOf: backup, encoding: .utf8) == original)
+
+        do {
+            try TodoCompleter.complete(todoRoot: todo, day: "2026-12-25", text: "重复事项", now: stamp)
+            Issue.record("已完成的待办不应再次匹配")
+        } catch let error as TodoCompletionError {
+            #expect(error == .notFound(day: "2026-12-25", text: "重复事项"))
+        }
+        do {
+            try TodoCompleter.complete(todoRoot: todo, day: "2026/12/25", text: "今日高优")
+            Issue.record("非法日期应失败")
+        } catch let error as TodoCompletionError {
+            #expect(error == .invalidDay("2026/12/25"))
+        }
+        do {
+            try TodoCompleter.complete(todoRoot: todo, day: "2026-12-23", text: "不存在")
+            Issue.record("缺失文件应失败")
+        } catch is TodoCompletionError {
+            // expected
+        }
+    }
+
+    @Test func todoReminderIsCountOnlyAndOptIn() {
+        #expect(NotificationMessageBuilder.todoReminder(day: "2026-12-25", openCount: 0, highCount: 0) == nil)
+        let message = NotificationMessageBuilder.todoReminder(
+            day: "2026-12-25",
+            openCount: 3,
+            highCount: 1
+        )
+        #expect(message?.title == "未完成待办 3 条")
+        #expect(message?.destination == .todo)
+        #expect(message?.body.contains("2026-12-25") == true)
+        #expect(message?.body.contains("高优先级 1 条") == true)
+        #expect(message?.body.contains("待办正文") == false)
+        #expect(TodoConfig().remind == false)
+    }
+
+    @Test @MainActor func appModelUpdatesConfigPinsAndCompletesTodo() async throws {
+        let root = try makeTempDir("p1model")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let knowledge = root.appendingPathComponent("chatsift-knowledge", isDirectory: true)
+        let todo = knowledge.appendingPathComponent("raw/todo", isDirectory: true)
+        let itemURL = todo.appendingPathComponent("\(SiftDate.today).md")
+        try writeTodoFile(itemURL, "## 待办\n\n- [ ] 勾选我\n")
+
+        let suite = "ChatSiftTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(root.path, forKey: "siftHomeOverride")
+        let model = AppModel(defaults: defaults)
+        model.binaryResolver = { _ in nil }
+        model.noteOpener = { _ in }
+
+        model.reload()
+        let deadline = Date().addingTimeInterval(3)
+        while model.snapshot.todoOverview == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let first = try #require(model.snapshot.todoOverview?.items.first)
+
+        model.updateTodoConfig { config in
+            config.windowDays = 30
+            config.groupBy = .project
+            config.remind = true
+        }
+        let configDeadline = Date().addingTimeInterval(3)
+        while model.snapshot.todoOverview?.windowDays != 30 && Date() < configDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let saved = TodoConfig.load(todoRoot: todo)
+        #expect(saved.windowDays == 30 && saved.groupBy == .project && saved.remind)
+
+        model.requestCompleteTodo(first)
+        #expect(model.pendingTodoCompletion != nil)
+        model.cancelTodoCompletion()
+        #expect(model.pendingTodoCompletion == nil)
+        #expect(try String(contentsOf: itemURL, encoding: .utf8).contains("- [ ] 勾选我"))
+
+        model.requestCompleteTodo(first)
+        model.confirmTodoCompletion()
+        #expect(model.pendingTodoCompletion == nil)
+        #expect(model.todoCompletionError == nil)
+        #expect(try String(contentsOf: itemURL, encoding: .utf8).contains("- [x] 勾选我"))
+        let backupRoot = knowledge.appendingPathComponent(".backups/todo", isDirectory: true)
+        let backups = FileManager.default.enumerator(at: backupRoot, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
+        #expect(backups.contains { $0.lastPathComponent == "\(SiftDate.today).md" })
+
+        let afterDeadline = Date().addingTimeInterval(3)
+        while (model.snapshot.todoOverview?.openCount ?? -1) != 0 && Date() < afterDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.snapshot.todoOverview?.openCount == 0)
+    }
+
+    @Test @MainActor func vaultFileMonitorNotifiesOnChangesAndStops() async throws {
+        let root = try makeTempDir("monitor")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let monitor = VaultFileMonitor()
+        var fired = false
+        monitor.start(paths: [root.path], latency: 0.1) { fired = true }
+        #expect(monitor.isRunning)
+        #expect(monitor.watchedPaths == [root.path])
+        try await Task.sleep(for: .milliseconds(150))
+        try "change".write(
+            to: root.appendingPathComponent("TODO.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let deadline = Date().addingTimeInterval(3)
+        while !fired && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        #expect(fired)
+        monitor.stop()
+        #expect(!monitor.isRunning)
+        #expect(monitor.watchedPaths.isEmpty)
+    }
+}

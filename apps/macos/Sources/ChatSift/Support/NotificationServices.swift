@@ -231,6 +231,19 @@ final class NotificationCoordinator {
         }
     }
 
+    // MARK: 待办提醒
+
+    /// 发送一次未完成待办提醒；是否去重由调用方（AppModel）按日控制。
+    func sendTodoReminder(day: String, openCount: Int, highCount: Int) {
+        guard isEnabled,
+              let message = NotificationMessageBuilder.todoReminder(
+                  day: day,
+                  openCount: openCount,
+                  highCount: highCount
+              ) else { return }
+        deliver(message) { _ in }
+    }
+
     // MARK: 定时任务通知
 
     /// 启动水位：登记当前已有摘要但不补发通知。

@@ -60,6 +60,36 @@ struct MenuBarContent: View {
             model.reload()
             model.refreshSchedule()
         }
+        .alert("标记为完成？", isPresented: todoCompletionPresented) {
+            Button("取消", role: .cancel) { model.cancelTodoCompletion() }
+            Button("完成") { model.confirmTodoCompletion() }
+        } message: {
+            Text(todoCompletionMessage)
+        }
+        .alert("待办操作失败", isPresented: todoErrorPresented) {
+            Button("知道了", role: .cancel) { model.todoCompletionError = nil }
+        } message: {
+            Text(model.todoCompletionError ?? "")
+        }
+    }
+
+    private var todoCompletionPresented: Binding<Bool> {
+        Binding(
+            get: { model.pendingTodoCompletion != nil },
+            set: { if !$0 { model.cancelTodoCompletion() } }
+        )
+    }
+
+    private var todoCompletionMessage: String {
+        guard let item = model.pendingTodoCompletion?.item else { return "" }
+        return "\(item.day) · \(item.text)\n\n原待办文件会先备份到 .backups/todo，再把这一行改为 - [x]。"
+    }
+
+    private var todoErrorPresented: Binding<Bool> {
+        Binding(
+            get: { model.todoCompletionError != nil },
+            set: { if !$0 { model.todoCompletionError = nil } }
+        )
     }
 
     // MARK: - 顶部品牌与主窗口入口
@@ -459,11 +489,16 @@ struct MenuBarContent: View {
             }
             if !shown.isEmpty {
                 VStack(spacing: 2) {
-                    ForEach(Array(shown.enumerated()), id: \.offset) { _, item in
-                        TodoMenuBarRow(item: item) {
-                            model.openTodoItem(item)
-                            dismiss()
-                        }
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { _, item in
+                        TodoMenuBarRow(
+                            item: item,
+                            onOpen: {
+                                model.openTodoItem(item)
+                                dismiss()
+                            },
+                            onComplete: { model.requestCompleteTodo(item) },
+                            onPin: { model.toggleTodoPin(item) }
+                        )
                     }
                 }
                 .padding(4)
@@ -614,7 +649,9 @@ private struct SummarizeTriggerButton: View {
 /// 菜单栏未完成待办行：显示日期、可选优先级与最多 2 行文本，点击只读跳转到源待办。
 private struct TodoMenuBarRow: View {
     let item: TodoOverviewItem
-    let action: () -> Void
+    let onOpen: () -> Void
+    let onComplete: () -> Void
+    let onPin: () -> Void
 
     @State private var hovering = false
 
@@ -631,63 +668,81 @@ private struct TodoMenuBarRow: View {
         var parts = [item.day]
         if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
         if !item.source.isEmpty { parts.append("来源 \(item.source)") }
+        if !item.project.isEmpty { parts.append("项目 \(item.project)") }
         parts.append(item.text)
         return parts.joined(separator: "，")
     }
 
     var body: some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: DS.Space.sm) {
-                Image(systemName: "checklist")
-                    .font(.system(size: 12))
+        HStack(alignment: .top, spacing: 2) {
+            Button(action: onComplete) {
+                Image(systemName: "circle")
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 1.5) {
-                    HStack(spacing: 5) {
-                        Text(item.day)
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        if !item.priority.isEmpty {
-                            StatusDot(color: priorityColor, size: 5.5)
-                            Text(item.priority)
-                                .font(.system(size: 10.5))
+                    .frame(width: 22, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("标记为完成（先备份并确认）")
+            .accessibilityLabel("标记完成：\(item.text)")
+
+            Button(action: onOpen) {
+                HStack(alignment: .top, spacing: DS.Space.sm) {
+                    Image(systemName: item.pinned ? "pin.fill" : "checklist")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        HStack(spacing: 5) {
+                            Text(item.day)
+                                .font(.system(size: 10.5).monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            if !item.priority.isEmpty {
+                                StatusDot(color: priorityColor, size: 5.5)
+                                Text(item.priority)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !item.source.isEmpty {
+                                Text(item.source)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
                         }
-                        if !item.source.isEmpty {
-                            Text(item.source)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
+                        Text(item.displayText)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(item.text)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 2)
-                    .accessibilityHidden(true)
+                .padding(.horizontal, DS.Space.sm)
+                .padding(.vertical, 5)
+                .background {
+                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                        .fill(Color.primary.opacity(hovering ? 0.07 : 0))
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, DS.Space.sm)
-            .padding(.vertical, 5)
-            .background {
-                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                    .fill(Color.primary.opacity(hovering ? 0.07 : 0))
-            }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help("\(item.text)\n原待办：\(item.url.path)")
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(accessibilityText)
+            .accessibilityHint("打开 \(item.day) 的待办笔记")
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help("\(item.text)\n原待办：\(item.url.path)")
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityText)
-        .accessibilityHint("打开原待办文件")
+        .contextMenu {
+            Button(item.pinned ? "取消置顶" : "置顶这条待办") { onPin() }
+            Button("标记为完成…") { onComplete() }
+        }
     }
 }
 

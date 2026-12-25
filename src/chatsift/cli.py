@@ -16,6 +16,7 @@ from chatsift import (
     digest,
     gap_pilot,
     ingest as wiki_ingest,
+    kb,
     lint as wiki_lint,
     package_version,
     projects as projects_mod,
@@ -56,7 +57,7 @@ from chatsift.locking import (
 from chatsift.parse import normalize_projects, parse_summary
 from chatsift.progress import Spinner, spin
 from chatsift.skills import install, list_skills, render_body, render_skill_document
-from chatsift.vault import daily_dir, migrate_flat_notes, note_path, write_daily_summary
+from chatsift.vault import daily_dir, layout, migrate_flat_notes, note_path, write_daily_summary
 
 TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_SKILL = "sift-daily-summary"
@@ -238,6 +239,255 @@ def cmd_search(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------- 项目治理
+
+
+def _todo_context(args: argparse.Namespace):
+    root = vault_path()
+    todo = root / layout().todo
+    settings = kb.load_todo_settings(todo)
+    anchor = date.fromisoformat(args.today) if getattr(args, "today", None) else date.today()
+    days = getattr(args, "days", None)
+    priority = getattr(args, "priority", None)
+    high_only = getattr(args, "high_only", None)
+    group_by = getattr(args, "group_by", None)
+    dedupe = getattr(args, "dedupe", None)
+    settings = kb.TodoSettings(
+        window_days=days if days is not None else settings.window_days,
+        windows=settings.windows,
+        priority=priority.strip() if priority is not None else settings.priority,
+        high_only=settings.high_only if high_only is None else bool(high_only),
+        group_by=group_by or settings.group_by,
+        dedupe=settings.dedupe if dedupe is None else bool(dedupe),
+        title=settings.title,
+        pinned=settings.pinned,
+        review=settings.review,
+        remind=settings.remind,
+    )
+    items = kb.scan_open_todos(
+        todo,
+        today=anchor,
+        days=settings.window_days,
+        priority=settings.priority,
+        high_only=settings.high_only,
+        dedupe=settings.dedupe,
+        pinned=settings.pinned,
+    )
+    return root, todo, settings, anchor, items
+
+
+def _todo_grouped(items, group_by):
+    """按置顶 / 日期 / 周 / 月 / 来源 / 项目聚合待办，供 CLI 与文本输出共用。"""
+    groups = {}
+    pinned_items = [item for item in items if item.pinned]
+    rest = [item for item in items if not item.pinned]
+    if pinned_items:
+        groups["置顶"] = pinned_items
+    for item in rest:
+        if group_by == "source":
+            label = item.source or "未标注来源"
+        elif group_by == "project":
+            label = item.project or "未标注项目"
+        elif group_by in ("week", "month"):
+            label = kb._todo_period_label(item.day, group_by)
+        else:
+            label = item.day
+        groups.setdefault(label, []).append(item)
+    return groups
+
+
+def cmd_todo_list(args: argparse.Namespace) -> None:
+    """只读列出窗口内未完成待办，支持筛选 / 分组 / JSON（P1）。"""
+    root, todo, settings, anchor, items = _todo_context(args)
+    groups = _todo_grouped(items, settings.group_by)
+    if args.json:
+        payload = {
+            "date": anchor.isoformat(),
+            "todo_root": str(todo),
+            "window_days": settings.window_days,
+            "priority": settings.priority,
+            "high_only": settings.high_only,
+            "group_by": settings.group_by,
+            "dedupe": settings.dedupe,
+            "pinned": list(settings.pinned),
+            "review": settings.review,
+            "remind": settings.remind,
+            "open_count": len(items),
+            "items": [
+                {
+                    "day": item.day,
+                    "text": item.text,
+                    "priority": item.priority,
+                    "source": item.source,
+                    "project": item.project,
+                    "pinned": item.pinned,
+                    "duplicate_days": list(item.duplicate_days),
+                    "file": str(item.file),
+                }
+                for item in items
+            ],
+            "groups": {
+                label: [item.text for item in members] for label, members in groups.items()
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    print(f"未完成待办 {len(items)} 条（最近 {settings.window_days} 天，{anchor.isoformat()}）")
+    for label, members in groups.items():
+        print(f"\n[{label}]")
+        for item in members:
+            meta = []
+            if item.priority:
+                meta.append(f"优先级：{item.priority}")
+            if item.source:
+                meta.append(f"来源：{item.source}")
+            if item.project:
+                meta.append(f"项目：{item.project}")
+            suffix = ("｜" + "｜".join(meta)) if meta else ""
+            seen = f"，另见：{'、'.join(item.duplicate_days)}" if item.duplicate_days else ""
+            print(f"- [ ] {item.text}{suffix}（{item.day}{seen}）")
+
+
+def cmd_todo_config(args: argparse.Namespace) -> None:
+    """读取或更新待办配置（`.chatsift-todo.json`，P1）。"""
+    root = vault_path()
+    todo = root / layout().todo
+    settings = kb.load_todo_settings(todo)
+    changed = False
+    if args.days is not None:
+        settings = kb.TodoSettings(**{**settings.as_dict(), "window_days": args.days})
+        changed = True
+    if args.windows is not None:
+        parts = [part.strip() for part in args.windows.split(",") if part.strip()]
+        if not parts:
+            raise SystemExit("sift todo config: --windows 需要逗号分隔的天数，如 7,14,30")
+        windows = []
+        for part in parts:
+            try:
+                number = int(part)
+            except ValueError as exc:
+                raise SystemExit(f"sift todo config: 窗口天数必须是整数：{part}") from exc
+            if number < 1 or number > 366:
+                raise SystemExit(f"sift todo config: 窗口天数需在 1–366：{part}")
+            if number not in windows:
+                windows.append(number)
+        settings = kb.TodoSettings(**{**settings.as_dict(), "windows": tuple(windows)})
+        changed = True
+    if args.priority is not None:
+        priority = "" if args.priority.strip().lower() in ("", "clear", "none", "all") else args.priority.strip()
+        settings = kb.TodoSettings(**{**settings.as_dict(), "priority": priority})
+        changed = True
+    if args.high_only is not None:
+        settings = kb.TodoSettings(**{**settings.as_dict(), "high_only": args.high_only})
+        changed = True
+    if args.group_by is not None:
+        if args.group_by not in kb.TODO_GROUPINGS:
+            raise SystemExit("sift todo config: --group-by 只能是 day / week / month / source / project")
+        settings = kb.TodoSettings(**{**settings.as_dict(), "group_by": args.group_by})
+        changed = True
+    if args.dedupe is not None:
+        settings = kb.TodoSettings(**{**settings.as_dict(), "dedupe": args.dedupe})
+        changed = True
+    if getattr(args, "review", None) is not None:
+        settings = kb.TodoSettings(**{**settings.as_dict(), "review": args.review})
+        changed = True
+    if getattr(args, "remind", None) is not None:
+        settings = kb.TodoSettings(**{**settings.as_dict(), "remind": args.remind})
+        changed = True
+    if args.title is not None:
+        title = args.title.strip() or kb.TODO_TITLE
+        settings = kb.TodoSettings(**{**settings.as_dict(), "title": title})
+        changed = True
+    if args.pin is not None:
+        text = args.pin.strip()
+        if text and text not in settings.pinned:
+            settings = kb.TodoSettings(**{**settings.as_dict(), "pinned": (*settings.pinned, text)})
+            changed = True
+    if args.unpin is not None:
+        text = args.unpin.strip()
+        pinned = tuple(item for item in settings.pinned if item != text)
+        if pinned != settings.pinned:
+            settings = kb.TodoSettings(**{**settings.as_dict(), "pinned": pinned})
+            changed = True
+    if changed:
+        kb.save_todo_settings(root, settings)
+    payload = settings.as_dict()
+    payload["config_file"] = str(root / kb.TODO_SETTINGS_FILE)
+    payload["changed"] = changed
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    print(f"配置文件：{payload['config_file']}" + ("（已更新）" if changed else ""))
+    print(f"窗口天数：{settings.window_days}；多窗口：{','.join(str(x) for x in settings.windows) or '无'}")
+    print(f"优先级过滤：{settings.priority or '全部'}{'（仅高优）' if settings.high_only else ''}")
+    print(f"分组：{settings.group_by}；跨天去重：{'开' if settings.dedupe else '关'}；标题：{settings.title}")
+    print(f"联合总览 REVIEW.md：{'开' if settings.review else '关'}")
+    print(f"客户端每日提醒：{'开' if settings.remind else '关'}")
+    print(f"置顶：{len(settings.pinned)} 条" + (f"（{'；'.join(settings.pinned)}）" if settings.pinned else ""))
+
+
+def cmd_todo_pin(args: argparse.Namespace) -> None:
+    root = vault_path()
+    settings = kb.load_todo_settings(root / layout().todo)
+    text = args.text.strip()
+    if not text:
+        raise SystemExit("sift todo pin: 待办文本不能为空")
+    pinned = list(settings.pinned)
+    if args.action == "pin":
+        if text not in pinned:
+            pinned.append(text)
+    else:
+        pinned = [item for item in pinned if item != text]
+    updated = kb.TodoSettings(**{**settings.as_dict(), "pinned": tuple(pinned)})
+    kb.save_todo_settings(root, updated)
+    if args.json:
+        print(json.dumps(updated.as_dict(), ensure_ascii=False))
+        return
+    print(f"已{'置顶' if args.action == 'pin' else '取消置顶'}：{text}")
+
+
+def cmd_todo_build(args: argparse.Namespace) -> None:
+    """立即重建 wiki/TODO.md（及多窗口页 / REVIEW.md），不调模型。"""
+    root = vault_path()
+    todo = root / layout().todo
+    wiki = root / layout().wiki
+    anchor = date.fromisoformat(args.today) if args.today else date.today()
+    settings = kb.load_todo_settings(todo)
+    if getattr(args, "review", False):
+        settings = kb.TodoSettings(**{**settings.as_dict(), "review": True})
+    written = kb.write_todo_overview(wiki, todo, today=anchor, settings=settings)
+    payload = {
+        "path": str(written),
+        "pages": sorted(path.name for path in wiki.glob("TODO*.md")),
+        "review": str(wiki / "REVIEW.md"),
+        "review_generated": (wiki / "REVIEW.md").is_file(),
+        "date": anchor.isoformat(),
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    print(f"已重建待办总览：{written}")
+    extra = [name for name in payload["pages"] if name != "TODO.md"]
+    if extra:
+        print(f"多窗口页：{'、'.join(extra)}")
+    if payload["review_generated"]:
+        print(f"联合总览：{wiki / 'REVIEW.md'}")
+
+
+def cmd_todo_complete(args: argparse.Namespace) -> None:
+    """把指定待办勾选为完成（写前备份，原子替换原文件）。"""
+    root = vault_path()
+    todo = root / layout().todo
+    if args.dry_run:
+        print(f"将把 {args.day} 的待办标记为完成：{args.text}")
+        return
+    try:
+        path = kb.complete_open_todo(todo, args.day, args.text)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"sift todo complete: {exc}") from exc
+    if args.json:
+        print(json.dumps({"path": str(path), "day": args.day, "text": args.text}, ensure_ascii=False))
+        return
+    print(f"已勾选完成（已备份原文件）：{path}")
 
 
 def cmd_projects_list(args: argparse.Namespace) -> None:
@@ -2300,6 +2550,99 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_search.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_search.set_defaults(func=cmd_search)
+
+    p_todo = subparsers.add_parser(
+        "todo", help="跨天未完成待办：列表 / 配置 / 置顶 / 重建（只读或本地，不调模型）"
+    )
+    p_todo.set_defaults(
+        func=cmd_todo_list,
+        json=False,
+        days=None,
+        priority=None,
+        high_only=None,
+        group_by=None,
+        dedupe=None,
+        today=None,
+    )
+    todo_sub = p_todo.add_subparsers(dest="todo_command")
+
+    p_todo_list = todo_sub.add_parser("list", help="列出窗口内未完成待办（默认）")
+    p_todo_list.add_argument("--days", type=_positive_int, default=None, help="窗口天数，默认读配置（14）")
+    p_todo_list.add_argument("--priority", default=None, help="只看指定优先级，如 高 / 中 / 低")
+    p_todo_list.add_argument(
+        "--high-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="只显示高优先级",
+    )
+    p_todo_list.add_argument("--group-by", choices=list(kb.TODO_GROUPINGS), default=None, help="分组：day / week / month / source / project")
+    p_todo_list.add_argument(
+        "--dedupe",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="跨天去重（保留最新一天）",
+    )
+    p_todo_list.add_argument("--today", type=valid_date, default=None, help="基准日期 YYYY-MM-DD，默认今天")
+    p_todo_list.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_list.set_defaults(func=cmd_todo_list)
+
+    p_todo_config = todo_sub.add_parser("config", help="查看或更新待办配置（不传修改项即只读显示）")
+    p_todo_config.add_argument("--days", type=_positive_int, default=None, help="主窗口天数（写入 frontmatter 的 window_days）")
+    p_todo_config.add_argument("--windows", default=None, help="多窗口天数，逗号分隔，如 7,14,30；生成 TODO-<N>.md")
+    p_todo_config.add_argument("--priority", default=None, help="优先级过滤；clear 清空")
+    p_todo_config.add_argument(
+        "--high-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="只显示高优先级",
+    )
+    p_todo_config.add_argument("--group-by", choices=list(kb.TODO_GROUPINGS), default=None, help="分组方式")
+    p_todo_config.add_argument(
+        "--dedupe",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="跨天去重",
+    )
+    p_todo_config.add_argument("--title", default=None, help="生成页自定义标题")
+    p_todo_config.add_argument(
+        "--review",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="同时生成 wiki/REVIEW.md（待办与问题联合总览）",
+    )
+    p_todo_config.add_argument(
+        "--remind",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="客户端每日弹一次未完成待办桌面提醒（只报数量）",
+    )
+    p_todo_config.add_argument("--pin", default=None, help="置顶一条待办（按文本匹配）")
+    p_todo_config.add_argument("--unpin", default=None, help="取消置顶一条待办")
+    p_todo_config.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_config.set_defaults(func=cmd_todo_config)
+
+    p_todo_pin = todo_sub.add_parser("pin", help="置顶一条待办（按文本匹配）")
+    p_todo_pin.add_argument("text", help="待办事项文本")
+    p_todo_pin.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_pin.set_defaults(func=cmd_todo_pin, action="pin")
+
+    p_todo_unpin = todo_sub.add_parser("unpin", help="取消置顶一条待办")
+    p_todo_unpin.add_argument("text", help="待办事项文本")
+    p_todo_unpin.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_unpin.set_defaults(func=cmd_todo_pin, action="unpin")
+
+    p_todo_build = todo_sub.add_parser("build", help="立即重建 wiki/TODO.md（及多窗口页 / REVIEW.md）")
+    p_todo_build.add_argument("--today", type=valid_date, default=None, help="基准日期 YYYY-MM-DD，默认今天")
+    p_todo_build.add_argument("--review", action="store_true", help="本次一并生成 REVIEW.md（不写入配置）")
+    p_todo_build.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_build.set_defaults(func=cmd_todo_build)
+
+    p_todo_complete = todo_sub.add_parser("complete", help="勾选一条待办为完成（写前备份原文件）")
+    p_todo_complete.add_argument("day", help="待办日期 YYYY-MM-DD")
+    p_todo_complete.add_argument("text", help="待办事项文本")
+    p_todo_complete.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
+    p_todo_complete.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_complete.set_defaults(func=cmd_todo_complete)
 
     p_gaps = subparsers.add_parser(
         "gaps", help="检索缺口试点记录（实验性；本地、默认关闭，仅 sift search 采集）"

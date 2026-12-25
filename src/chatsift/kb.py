@@ -12,10 +12,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,10 @@ PENDING_HEADING = re.compile(r"^##\s+.*(未解决|待确认)")
 TODO_WINDOW_DAYS = 14
 TODO_DAY_FILE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\.md$")
 TODO_PLACEHOLDERS = ("（暂无）", "无")
+TODO_SETTINGS_FILE = ".chatsift-todo.json"
+TODO_TITLE = "跨天未完成待办"
+TODO_GROUPINGS = ("day", "week", "month", "source", "project")
+REVIEW_TITLE = "待办与问题总览"
 
 README = """# chatsift-knowledge
 
@@ -300,7 +305,82 @@ updated: {{date}}
 
 - 
 """,
+    "todo-dataview.md": r"""---
+title: "跨天未完成待办（Dataview 模板）"
+type: note
+tags: [todo]
+created: {{date}}
+updated: {{date}}
+---
+
+# 跨天未完成待办（Dataview）
+
+> 需要在 Obsidian 安装 Dataview 插件并开启 DataviewJS。下面只读扫描 `raw/todo/`（旧布局 `DailySiftTODO/`）
+> 最近 14 天 `## 待办` 小节里未勾选的 `- [ ]` 条目，不写回原文件；原文件勾选 `- [x]` 后自动消失。
+
+```dataviewjs
+const days = 14;
+const today = dv.date("today");
+const start = today.minus({ days: days - 1 });
+const root = app.vault.getAbstractFileByPath("raw/todo") ?? app.vault.getAbstractFileByPath("DailySiftTODO");
+if (!root) {
+  dv.paragraph(`没有找到待办目录（raw/todo/ 或 DailySiftTODO/）。`);
+} else {
+  const rows = [];
+  for (const file of app.vault.getFolderByPath(root.path)?.children ?? []) {
+    if (!(file instanceof TFile) || file.extension !== "md") continue;
+    const day = file.basename;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    const date = dv.date(day);
+    if (!date || date < start || date > today) continue;
+    const text = await app.vault.read(file);
+    let inside = false;
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith("## ")) { inside = line.trim() === "## 待办"; continue; }
+      const match = inside ? line.match(/^- \[ \]\s+(.*)$/) : null;
+      if (!match) continue;
+      const parts = match[1].split("｜");
+      const title = parts[0].trim();
+      if (!title || title === "无" || title === "（暂无）") continue;
+      const fields = parts.slice(1).map((p) => p.trim());
+      const priority = fields.find((p) => /^优先级[:：]/.test(p))?.replace(/^优先级[:：]\s*/, "") ?? "";
+      const source = fields.find((p) => /^来源[:：]/.test(p))?.replace(/^来源[:：]\s*/, "") ?? "";
+      const project = fields.find((p) => /^项目[:：]/.test(p))?.replace(/^项目[:：]\s*/, "") ?? "";
+      rows.push([day, title, priority, source, project]);
+    }
+  }
+  rows.sort((a, b) => b[0].localeCompare(a[0]));
+  dv.table(["日期", "待办", "优先级", "来源", "项目"], rows);
 }
+```
+""",
+}
+
+
+@dataclass(frozen=True)
+class TodoSettings:
+    """`wiki/TODO.md` 与客户端共用的可配置项（P1）。
+
+    配置文件存放在数据根 `.chatsift-todo.json`（新布局知识库根 / 旧布局库根），
+    缺省或字段非法时回退到默认值，保持 P0 行为不变。
+    """
+
+    window_days: int = TODO_WINDOW_DAYS
+    windows: tuple[int, ...] = ()
+    priority: str = ""
+    high_only: bool = False
+    group_by: str = "day"
+    dedupe: bool = False
+    title: str = TODO_TITLE
+    pinned: tuple[str, ...] = ()
+    review: bool = False
+    remind: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["windows"] = list(self.windows)
+        payload["pinned"] = list(self.pinned)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -312,6 +392,9 @@ class OpenTodo:
     priority: str
     source: str
     file: Path
+    project: str = ""
+    pinned: bool = False
+    duplicate_days: tuple[str, ...] = ()
 
 
 @dataclass
@@ -529,6 +612,154 @@ def migrate(old: Path, root: Path, *, dry_run: bool = False) -> tuple[list[Move]
 # ---------------------------------------------------------------------------
 
 
+def todo_config_root(todo: Path) -> Path:
+    """由待办目录推断数据根（新布局 `<kb>/raw/todo`，旧布局 `<vault>/DailySiftTODO`）。"""
+    path = Path(todo)
+    if path.parent.name == "raw":
+        return path.parent.parent
+    return path.parent
+
+
+def _valid_window(value: Any, *, default: int = TODO_WINDOW_DAYS) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if number < 1 or number > 366:
+        return default
+    return number
+
+
+def _valid_windows(value: Any) -> tuple[int, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    result: list[int] = []
+    for item in value:
+        number = _valid_window(item, default=0)
+        if number and number not in result:
+            result.append(number)
+    return tuple(result)
+
+
+def _valid_pinned(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    result: list[str] = []
+    for item in value:
+        text = str(item).strip()
+        if text and text not in result:
+            result.append(text)
+    return tuple(result)
+
+
+def _valid_bool(value: Any) -> bool:
+    """只接受真正的布尔值（或 0/1），避免 `"false"` 这类字符串被当成真。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    return False
+
+
+def todo_settings_from_dict(data: dict[str, Any] | None) -> TodoSettings:
+    """把 JSON 字典规范化为 `TodoSettings`；非法值按默认回退，不抛异常。"""
+    if not isinstance(data, dict):
+        return TodoSettings()
+    raw_group = data.get("group_by")
+    group_by = raw_group.strip().lower() if isinstance(raw_group, str) else "day"
+    if group_by not in TODO_GROUPINGS:
+        group_by = "day"
+    raw_title = data.get("title")
+    title = raw_title.strip() if isinstance(raw_title, str) else ""
+    if not title:
+        title = TODO_TITLE
+    raw_priority = data.get("priority")
+    priority = raw_priority.strip() if isinstance(raw_priority, str) else ""
+    return TodoSettings(
+        window_days=_valid_window(data.get("window_days")),
+        windows=_valid_windows(data.get("windows")),
+        priority=priority,
+        high_only=_valid_bool(data.get("high_only")),
+        group_by=group_by,
+        dedupe=_valid_bool(data.get("dedupe")),
+        title=title,
+        pinned=_valid_pinned(data.get("pinned")),
+        review=_valid_bool(data.get("review")),
+        remind=_valid_bool(data.get("remind")),
+    )
+
+
+def load_todo_settings(todo: Path) -> TodoSettings:
+    """只读加载待办配置；文件缺失 / 损坏时回退默认值。"""
+    path = todo_config_root(todo) / TODO_SETTINGS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return TodoSettings()
+    return todo_settings_from_dict(data)
+
+
+def save_todo_settings(root: Path, settings: TodoSettings) -> Path:
+    """把待办配置原子写入数据根 `.chatsift-todo.json`。"""
+    target = Path(root) / TODO_SETTINGS_FILE
+    text = json.dumps(settings.as_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    return write_text_atomic(target, text)
+
+
+def filter_open_todos(
+    items: list[OpenTodo],
+    *,
+    priority: str = "",
+    high_only: bool = False,
+    dedupe: bool = False,
+    pinned: tuple[str, ...] | list[str] = (),
+) -> list[OpenTodo]:
+    """按优先级过滤、跨天去重并标记 / 置顶固定待办（保持输入顺序）。"""
+    pinned_list = [str(item).strip() for item in pinned if str(item).strip()]
+    filtered = list(items)
+    if priority:
+        wanted = priority.strip()
+        filtered = [item for item in filtered if item.priority == wanted]
+    if high_only:
+        filtered = [item for item in filtered if item.priority == "高"]
+    if dedupe:
+        positions: dict[str, int] = {}
+        unique: list[OpenTodo] = []
+        for item in filtered:
+            key = item.text.strip()
+            if key in positions:
+                index = positions[key]
+                existing = unique[index]
+                merged = replace(
+                    existing,
+                    priority=existing.priority or item.priority,
+                    source=existing.source or item.source,
+                    project=existing.project or item.project,
+                    duplicate_days=tuple(
+                        dict.fromkeys((*existing.duplicate_days, item.day))
+                    ),
+                )
+                unique[index] = merged
+                continue
+            positions[key] = len(unique)
+            unique.append(item)
+        filtered = unique
+    if pinned_list:
+        order = {text: index for index, text in enumerate(pinned_list)}
+        marked = [
+            replace(item, pinned=True) if item.text in order else item
+            for item in filtered
+        ]
+        marked.sort(
+            key=lambda item: (
+                0 if item.pinned else 1,
+                order.get(item.text, 0) if item.pinned else 0,
+            )
+        )
+        filtered = marked
+    return filtered
+
+
 def _scan_pending(todo: Path) -> list[tuple[str, str]]:
     """从待办页的「未解决 / 待确认」小节里收集开放问题。"""
     pending: list[tuple[str, str]] = []
@@ -580,17 +811,20 @@ def _todo_heading(line: str) -> str | None:
     return rest.strip()
 
 
-def _todo_fields(rest: str) -> tuple[str, str]:
-    """从 `｜` 切出的后续段里取首个 优先级 / 来源 字段。"""
+def _todo_fields(rest: list[str]) -> tuple[str, str, str]:
+    """从 `｜` 切出的后续段里取首个 优先级 / 来源 / 项目 字段。"""
     priority: str | None = None
     source: str | None = None
+    project: str | None = None
     for part in rest:
         segment = part.strip()
         if priority is None and segment.startswith(("优先级：", "优先级:")):
             priority = segment[len("优先级：") :].strip()
         if source is None and segment.startswith(("来源：", "来源:")):
             source = segment[len("来源：") :].strip()
-    return priority or "", source or ""
+        if project is None and segment.startswith(("项目：", "项目:")):
+            project = segment[len("项目：") :].strip()
+    return priority or "", source or "", project or ""
 
 
 def _parse_open_todos(text: str, day: str, path: Path) -> list[OpenTodo]:
@@ -626,19 +860,39 @@ def _parse_open_todos(text: str, day: str, path: Path) -> list[OpenTodo]:
         item_text = parts[0].strip()
         if not item_text or item_text in TODO_PLACEHOLDERS:
             continue
-        priority, source = _todo_fields(parts[1:])
-        items.append(OpenTodo(day=day, text=item_text, priority=priority, source=source, file=path))
+        priority, source, project = _todo_fields(parts[1:])
+        items.append(
+            OpenTodo(
+                day=day,
+                text=item_text,
+                priority=priority,
+                source=source,
+                file=path,
+                project=project,
+            )
+        )
     return items
 
 
-def scan_open_todos(todo: Path, *, today: date | None = None) -> list[OpenTodo]:
+def scan_open_todos(
+    todo: Path,
+    *,
+    today: date | None = None,
+    days: int = TODO_WINDOW_DAYS,
+    priority: str = "",
+    high_only: bool = False,
+    dedupe: bool = False,
+    pinned: tuple[str, ...] | list[str] = (),
+) -> list[OpenTodo]:
     """只读扫描待办目录直接子文件，收集窗口内 ``## 待办`` 的未勾选条目。
 
-    窗口为闭区间 ``[today - 13 天, today]``；按日期倒序、同日保持原行序；
+    窗口为闭区间 ``[today - (days - 1) 天, today]``；按日期倒序、同日保持原行序；
     跳过坏文件 / 坏编码 / 符号链接 / 非法日期文件名，不改原文件。
+    可选的优先级过滤、跨天去重与置顶（P1）不改变默认结果。
     """
     anchor = today or date.today()
-    start = anchor - timedelta(days=TODO_WINDOW_DAYS - 1)
+    window = _valid_window(days)
+    start = anchor - timedelta(days=window - 1)
     root = Path(todo)
     try:
         if not root.is_dir():
@@ -673,7 +927,13 @@ def scan_open_todos(todo: Path, *, today: date | None = None) -> list[OpenTodo]:
         except (OSError, UnicodeDecodeError):
             continue
         found.extend(_parse_open_todos(text, day_value.isoformat(), path))
-    return found
+    return filter_open_todos(
+        found,
+        priority=priority,
+        high_only=high_only,
+        dedupe=dedupe,
+        pinned=pinned,
+    )
 
 
 def _relative_link(target: Path, base: Path) -> str:
@@ -681,28 +941,120 @@ def _relative_link(target: Path, base: Path) -> str:
     return Path(os.path.relpath(Path(target), Path(base))).as_posix()
 
 
-def render_todo_overview(todo: Path, wiki: Path, *, today: date | None = None) -> str:
-    """生成 ``wiki/TODO.md``：最近 14 天未勾选待办总览（只读派生元数据）。"""
+def _todo_entry(item: OpenTodo, wiki_dir: Path, *, include_day: bool = False) -> str:
+    entry = f"- [ ] {item.text}"
+    if item.priority:
+        entry += f"｜优先级：{item.priority}"
+    if item.source:
+        entry += f"｜来源：{item.source}"
+    if item.project:
+        entry += f"｜项目：{item.project}"
+    if include_day:
+        entry += f"｜日期：{item.day}"
+    if item.duplicate_days:
+        entry += f"｜另见：{'、'.join(item.duplicate_days)}"
+    entry += f"｜[原待办]({_relative_link(item.file, wiki_dir)})"
+    return entry
+
+
+def _todo_period_label(day: str, group_by: str) -> str:
+    """把日期归入 ISO 周（``YYYY-Www``）或月份（``YYYY-MM``）。"""
+    try:
+        value = date.fromisoformat(day)
+    except ValueError:
+        return day
+    if group_by == "month":
+        return value.strftime("%Y-%m")
+    year, week, _ = value.isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def _render_todo_groups(
+    items: list[OpenTodo], wiki_dir: Path, *, group_by: str
+) -> list[str]:
+    """按置顶 / 日期 / 来源 / 项目分组渲染条目。"""
+    lines: list[str] = []
+    pinned_items = [item for item in items if item.pinned]
+    rest = [item for item in items if not item.pinned]
+    if pinned_items:
+        lines.extend(["", "## 置顶", ""])
+        lines.extend(_todo_entry(item, wiki_dir, include_day=True) for item in pinned_items)
+    if group_by == "source":
+        groups: dict[str, list[OpenTodo]] = {}
+        for item in rest:
+            groups.setdefault(item.source or "未标注来源", []).append(item)
+        for label, members in groups.items():
+            lines.extend(["", f"## 来源：{label}", ""])
+            lines.extend(_todo_entry(item, wiki_dir, include_day=True) for item in members)
+        return lines
+    if group_by == "project":
+        groups = {}
+        for item in rest:
+            groups.setdefault(item.project or "未标注项目", []).append(item)
+        for label, members in groups.items():
+            lines.extend(["", f"## 项目：{label}", ""])
+            lines.extend(_todo_entry(item, wiki_dir, include_day=True) for item in members)
+        return lines
+    if group_by in ("week", "month"):
+        groups = {}
+        for item in rest:
+            groups.setdefault(_todo_period_label(item.day, group_by), []).append(item)
+        for label, members in groups.items():
+            lines.extend(["", f"## {label}", ""])
+            lines.extend(_todo_entry(item, wiki_dir, include_day=True) for item in members)
+        return lines
+    current_day: str | None = None
+    for item in rest:
+        if item.day != current_day:
+            current_day = item.day
+            lines.extend(["", f"## {item.day}", ""])
+        lines.append(_todo_entry(item, wiki_dir))
+    return lines
+
+
+def render_todo_overview(
+    todo: Path,
+    wiki: Path,
+    *,
+    today: date | None = None,
+    settings: TodoSettings | None = None,
+    days: int | None = None,
+    title: str | None = None,
+    group_by: str | None = None,
+) -> str:
+    """生成 ``wiki/TODO.md``：最近 N 天未勾选待办总览（只读派生元数据）。"""
     anchor = today or date.today()
-    start = anchor - timedelta(days=TODO_WINDOW_DAYS - 1)
-    items = scan_open_todos(todo, today=anchor)
+    cfg = settings or load_todo_settings(todo)
+    window = _valid_window(days if days is not None else cfg.window_days)
+    heading = (title or cfg.title or TODO_TITLE).strip() or TODO_TITLE
+    grouping = group_by if group_by in TODO_GROUPINGS else cfg.group_by
+    start = anchor - timedelta(days=window - 1)
+    items = scan_open_todos(
+        todo,
+        today=anchor,
+        days=window,
+        priority=cfg.priority,
+        high_only=cfg.high_only,
+        dedupe=cfg.dedupe,
+        pinned=cfg.pinned,
+    )
     wiki_dir = Path(wiki)
     lines = [
         "---",
-        "title: 跨天未完成待办",
+        f"title: {heading}",
         "type: wiki-todo",
         f"updated: {anchor.isoformat()}",
-        f"window_days: {TODO_WINDOW_DAYS}",
+        f"window_days: {window}",
         f"open_count: {len(items)}",
         "---",
         "",
-        "# 跨天未完成待办",
+        f"# {heading}",
         "",
     ]
     if not items:
         lines.extend(
             [
-                f"最近 {TODO_WINDOW_DAYS} 天（{start.isoformat()} ~ {anchor.isoformat()}）"
+                f"最近 {window} 天（{start.isoformat()} ~ {anchor.isoformat()}）"
                 "没有未完成的待办。",
                 "",
                 "只读汇总：回原待办页勾选 `- [x]` 后下次刷新移除。",
@@ -711,30 +1063,192 @@ def render_todo_overview(todo: Path, wiki: Path, *, today: date | None = None) -
         return "\n".join(lines) + "\n"
 
     lines.append(
-        f"最近 {TODO_WINDOW_DAYS} 天（{start.isoformat()} ~ {anchor.isoformat()}）"
+        f"最近 {window} 天（{start.isoformat()} ~ {anchor.isoformat()}）"
         f"未勾选待办共 {len(items)} 条（只读汇总，回原待办页勾选 `- [x]` 后下次刷新移除）。"
     )
-    current_day: str | None = None
-    for item in items:
-        if item.day != current_day:
-            current_day = item.day
-            lines.extend(["", f"## {item.day}", ""])
-        entry = f"- [ ] {item.text}"
-        if item.priority:
-            entry += f"｜优先级：{item.priority}"
-        if item.source:
-            entry += f"｜来源：{item.source}"
-        entry += f"｜[原待办]({_relative_link(item.file, wiki_dir)})"
-        lines.append(entry)
+    lines.extend(_render_todo_groups(items, wiki_dir, group_by=grouping))
     return "\n".join(lines) + "\n"
 
 
-def write_todo_overview(wiki: Path, todo: Path, *, today: date | None = None) -> Path:
-    """渲染并单文件原子替换 ``wiki/TODO.md``，返回写入路径。"""
+def render_review_overview(
+    todo: Path,
+    wiki: Path,
+    *,
+    today: date | None = None,
+    settings: TodoSettings | None = None,
+) -> str:
+    """生成 ``wiki/REVIEW.md``：`QUESTIONS.md` 与 `TODO.md` 的联合只读总览。"""
+    anchor = today or date.today()
+    cfg = settings or load_todo_settings(todo)
+    window = _valid_window(cfg.window_days)
     wiki_dir = Path(wiki)
-    target = wiki_dir / "TODO.md"
-    text = render_todo_overview(todo, wiki_dir, today=today)
-    return write_text_atomic(target, text)
+    items = scan_open_todos(
+        todo,
+        today=anchor,
+        days=window,
+        priority=cfg.priority,
+        high_only=cfg.high_only,
+        dedupe=cfg.dedupe,
+        pinned=cfg.pinned,
+    )
+    pending = _scan_pending(todo)
+    lines = [
+        "---",
+        f"title: {REVIEW_TITLE}",
+        "type: wiki-review",
+        f"updated: {anchor.isoformat()}",
+        f"todo_open_count: {len(items)}",
+        f"pending_count: {len(pending)}",
+        "---",
+        "",
+        f"# {REVIEW_TITLE}",
+        "",
+        f"- [跨天未完成待办](TODO.md)（{len(items)} 条，最近 {window} 天）",
+        f"- [开放问题](QUESTIONS.md)（{len(pending)} 条）",
+    ]
+    if items:
+        lines.extend(["", "## 未完成待办", ""])
+        for item in items:
+            detail = ""
+            if item.priority:
+                detail += f"｜优先级：{item.priority}"
+            if item.project:
+                detail += f"｜项目：{item.project}"
+            if item.duplicate_days:
+                detail += f"｜另见：{'、'.join(item.duplicate_days)}"
+            lines.append(
+                f"- [ ] {item.day} · {item.text}"
+                + detail
+                + f"｜[原待办]({_relative_link(item.file, wiki_dir)})"
+            )
+    else:
+        lines.extend(["", f"最近 {window} 天没有未完成的待办。"])
+    if pending:
+        lines.extend(["", "## 待解决", ""])
+        lines.extend(f"- {text}（来源：`{stem}`）" for stem, text in pending)
+    else:
+        lines.extend(["", "当前没有未解决条目。"])
+    return "\n".join(lines) + "\n"
+
+
+def render_todo_pages(
+    todo: Path,
+    wiki: Path,
+    *,
+    today: date | None = None,
+    settings: TodoSettings | None = None,
+) -> dict[Path, str]:
+    """渲染主 ``TODO.md``、额外窗口页 ``TODO-<N>.md`` 与联合总览 ``REVIEW.md``。"""
+    anchor = today or date.today()
+    cfg = settings or load_todo_settings(todo)
+    wiki_dir = Path(wiki)
+    kwargs: dict[str, Any] = {}
+    if settings is not None:
+        kwargs["settings"] = cfg
+    pages: dict[Path, str] = {
+        wiki_dir / "TODO.md": render_todo_overview(
+            todo, wiki_dir, today=anchor, **kwargs
+        )
+    }
+    for window in cfg.windows:
+        pages[wiki_dir / f"TODO-{window}.md"] = render_todo_overview(
+            todo, wiki_dir, today=anchor, days=window, **kwargs
+        )
+    if cfg.review:
+        pages[wiki_dir / "REVIEW.md"] = render_review_overview(
+            todo, wiki_dir, today=anchor, **kwargs
+        )
+    return pages
+
+
+def write_todo_overview(
+    wiki: Path,
+    todo: Path,
+    *,
+    today: date | None = None,
+    settings: TodoSettings | None = None,
+) -> Path:
+    """渲染并批量原子替换 ``TODO.md`` / 多窗口页 / ``REVIEW.md``，返回主页面路径。"""
+    wiki_dir = Path(wiki)
+    pages = render_todo_pages(todo, wiki_dir, today=today, settings=settings)
+    write_texts_atomic(pages)
+    return wiki_dir / "TODO.md"
+
+
+def complete_open_todo(
+    todo: Path,
+    day: str,
+    text: str,
+    *,
+    now: datetime | None = None,
+) -> Path:
+    """把指定日期待办里的第一条匹配未完成行改为 ``- [x]``（写前备份，原子替换）。
+
+    只在 ``## 待办`` 小节内匹配行首 ``- [ ]`` 且首段文本完全相同的行；
+    备份写到数据根 ``.backups/todo/<时间戳>/<相对路径>``。返回被修改的原文件路径。
+    """
+    todo_root = Path(todo)
+    if not TODO_DAY_FILE.match(f"{day}.md"):
+        raise ValueError(f"日期格式应为 YYYY-MM-DD，收到：{day}")
+    try:
+        date.fromisoformat(day)
+    except ValueError as exc:
+        raise ValueError(f"非法日期：{day}") from exc
+    path = todo_root / f"{day}.md"
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise FileNotFoundError(f"待办文件不存在：{path}")
+        original = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"待办文件不是合法 UTF-8：{path}") from exc
+    lines = original.splitlines(keepends=True)
+    inside = False
+    fence: str | None = None
+    changed = False
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        stripped = line.strip()
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith("```"):
+            fence = "```"
+            continue
+        if stripped.startswith("~~~"):
+            fence = "~~~"
+            continue
+        heading = _todo_heading(line)
+        if heading is not None:
+            inside = heading == "待办"
+            continue
+        if not inside or not line.startswith("- [ ]"):
+            continue
+        after = line[len("- [ ]") :]
+        if not after[:1].isspace():
+            continue
+        body = line[len("- [ ] ") :] if line.startswith("- [ ] ") else after.lstrip()
+        if body.split("｜")[0].strip() != text.strip():
+            continue
+        ending = raw[len(line) :]
+        lines[index] = "- [x]" + line[len("- [ ]") :] + ending
+        changed = True
+        break
+    if not changed:
+        raise ValueError(f"未找到未完成待办：{day}｜{text}")
+    root = todo_config_root(todo_root)
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    backup_root = root / ".backups" / "todo"
+    folder = backup_root / stamp
+    suffix = 2
+    while folder.exists():
+        folder = backup_root / f"{stamp}-{suffix}"
+        suffix += 1
+    backup = folder / "raw" / "todo" / path.name if todo_root.parent.name == "raw" else folder / path.parent.name / path.name
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(path, backup)
+    write_text_atomic(path, "".join(lines))
+    return path
 
 
 def render_overview(wiki: Path) -> str:
@@ -790,29 +1304,23 @@ def render_overview(wiki: Path) -> str:
 
 
 def write_meta(wiki: Path, todo: Path, *, today: date | None = None) -> list[Path]:
-    """重写 ``overview.md`` / ``QUESTIONS.md`` / ``TODO.md``（只读统计，不碰页面）。
+    """重写 ``overview.md`` / ``QUESTIONS.md`` / ``TODO.md`` / ``REVIEW.md``（只读统计，不碰页面）。
 
-    先渲染三份文本，再批量原子替换；任一项失败整批回滚（恢复旧字节或删除新建
-    文件），渲染失败不触碰磁盘。
+    先渲染全部文本（含配置的多窗口 ``TODO-<N>.md``），再批量原子替换；任一项失败
+    整批回滚（恢复旧字节或删除新建文件），渲染失败不触碰磁盘。
     """
     wiki_dir = Path(wiki)
     overview = wiki_dir / "overview.md"
     questions = wiki_dir / "QUESTIONS.md"
-    todo_page = wiki_dir / "TODO.md"
     overview_text = render_overview(wiki_dir)
     questions_text = render_questions(todo)
-    todo_text = render_todo_overview(todo, wiki_dir, today=today)
-    return write_texts_atomic(
-        {
-            overview: overview_text,
-            questions: questions_text,
-            todo_page: todo_text,
-        }
-    )
+    texts: dict[Path, str] = {overview: overview_text, questions: questions_text}
+    texts.update(render_todo_pages(todo, wiki_dir, today=today))
+    return write_texts_atomic(texts)
 
 
 def write_generated(root: Path) -> list[Path]:
-    """重写 index / overview / QUESTIONS / TODO，并刷新关系块与结构图（``root`` = 知识库根）。"""
+    """重写 index / overview / QUESTIONS / TODO / REVIEW 等，并刷新关系块与结构图（``root`` = 知识库根）。"""
     from chatsift import wiki_link, wiki_map
     from chatsift.compile import write_index
 

@@ -97,6 +97,7 @@ def test_tools_are_listed_read_only(tmp_path):
         "wiki_links",
         "wiki_recent",
         "wiki_ingest_preview",
+        "sift_todo_list",
     }
     for tool in result.tools:
         assert tool.annotations is not None
@@ -303,3 +304,52 @@ def test_wiki_ingest_preview_reuses_read_isolation(tmp_path, monkeypatch):
     assert "[失败] `raw/articles/b.md` — 原文不是有效的 UTF-8 编码" in text
     assert not (kb / "wiki").exists()
     assert not (kb / "outputs").exists()
+
+
+def test_sift_todo_list_tool_and_resource(tmp_path):
+    index = _build_index(tmp_path)
+    todo = tmp_path / "raw" / "todo"
+    todo.mkdir(parents=True)
+    today = date.today()
+    (todo / f"{today.isoformat()}.md").write_text(
+        "## 待办\n\n- [ ] 今天要做｜优先级：高｜来源：claude｜项目：ChatSift\n"
+        "- [ ] 重复事项｜优先级：低\n",
+        encoding="utf-8",
+    )
+    (todo / f"{(today - timedelta(days=1)).isoformat()}.md").write_text(
+        "## 待办\n\n- [ ] 重复事项｜优先级：低｜来源：codex\n", encoding="utf-8"
+    )
+
+    everything = _text(_call(index, "sift_todo_list"))
+    assert "未完成待办共 3 条" in everything
+    assert "今天要做" in everything
+
+    high = _text(_call(index, "sift_todo_list", high_only=True))
+    assert "今天要做" in high and "重复事项" not in high
+
+    deduped = _text(_call(index, "sift_todo_list", dedupe=True))
+    assert "未完成待办共 2 条" in deduped
+    assert "另见：" in deduped
+    assert deduped.count("重复事项") == 1
+
+    by_source = _text(_call(index, "sift_todo_list", group_by="source"))
+    assert "## claude" in by_source and "## codex" in by_source
+
+    by_project = _text(_call(index, "sift_todo_list", group_by="project"))
+    assert "## ChatSift" in by_project and "未标注项目" in by_project
+
+    by_week = _text(_call(index, "sift_todo_list", group_by="week"))
+    assert "## " in by_week and "今天要做" in by_week
+    by_month = _text(_call(index, "sift_todo_list", group_by="month"))
+    assert today.strftime("%Y-%m") in by_month
+
+    invalid = _text(_call(index, "sift_todo_list", group_by="bad"))
+    assert "day / week / month / source / project" in invalid
+
+    async def read_todo_resource():
+        async with Client(create_server(index)) as client:
+            return await client.read_resource("sifttodo://list")
+
+    resource = anyio.run(read_todo_resource)
+    text = "\n".join(item.text for item in resource.contents)
+    assert "未完成待办" in text

@@ -21,7 +21,7 @@ from pathlib import Path
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from chatsift import ingest as wiki_ingest, package_version
+from chatsift import ingest as wiki_ingest, kb, package_version
 from chatsift.wiki_index import Page, SearchHit, WikiIndex, wiki_root
 
 SERVER_NAME = "chatsift-wiki"
@@ -94,6 +94,22 @@ def _not_found(ref: str) -> str:
 # ---------------------------------------------------------------------------
 # 服务器
 # ---------------------------------------------------------------------------
+
+
+def _todo_mcp_line(item, *, with_day: bool = False) -> str:
+    parts = [f"- [ ] {item.text}"]
+    if item.priority:
+        parts.append(f"优先级：{item.priority}")
+    if item.source:
+        parts.append(f"来源：{item.source}")
+    if item.project:
+        parts.append(f"项目：{item.project}")
+    if with_day:
+        parts.append(f"日期：{item.day}")
+    if item.duplicate_days:
+        parts.append(f"另见：{'、'.join(item.duplicate_days)}")
+    parts.append(f"[原待办]({item.file.as_posix()})")
+    return "｜".join(parts)
 
 
 def create_server(index: WikiIndex | None = None) -> MCPServer:
@@ -288,6 +304,86 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
                 )
         return "\n".join(lines)
 
+    @server.tool(
+        name="sift_todo_list",
+        title="列出跨天未完成待办",
+        description=(
+            "只读列出最近窗口内（默认 14 天，可配置）未勾选的跨天待办（等价于 sift todo list）。"
+            "可传 days 覆盖窗口、priority 过滤优先级、high_only 只看高优、group_by 按 day / week / month / source / project 分组、"
+            "dedupe 跨天去重；不修改 raw/ 待办文件，不调模型。"
+        ),
+        annotations=READ_ONLY,
+    )
+    def sift_todo_list(
+        days: int | None = None,
+        priority: str | None = None,
+        high_only: bool | None = None,
+        group_by: str | None = None,
+        dedupe: bool | None = None,
+    ) -> str:
+        root = idx.root
+        base = root.parent if root.name in ("wiki", "SiftWiki") else root
+        todo = base / "raw" / "todo"
+        if not todo.is_dir():
+            legacy = base / "DailySiftTODO"
+            if legacy.is_dir():
+                todo = legacy
+        settings = kb.load_todo_settings(todo)
+        window = days if days is not None else settings.window_days
+        if window < 1 or window > 366:
+            return "窗口天数需在 1–366 之间。"
+        effective_priority = priority.strip() if priority is not None else settings.priority
+        effective_high = settings.high_only if high_only is None else high_only
+        effective_group = group_by or settings.group_by
+        if effective_group not in kb.TODO_GROUPINGS:
+            return "group_by 只能是 day / week / month / source / project。"
+        effective_dedupe = settings.dedupe if dedupe is None else dedupe
+        items = kb.scan_open_todos(
+            todo,
+            days=window,
+            priority=effective_priority,
+            high_only=effective_high,
+            dedupe=effective_dedupe,
+            pinned=settings.pinned,
+        )
+        if not items:
+            return f"最近 {window} 天没有未完成的待办。"
+        lines = [f"最近 {window} 天未完成待办共 {len(items)} 条（按 {effective_group} 分组）："]
+        if effective_group != "day":
+            groups: dict[str, list] = {}
+            for item in items:
+                if effective_group == "source":
+                    label = item.source or "未标注来源"
+                elif effective_group == "project":
+                    label = item.project or "未标注项目"
+                else:
+                    label = kb._todo_period_label(item.day, effective_group)
+                groups.setdefault(label, []).append(item)
+            pinned = [item for item in items if item.pinned]
+            if pinned:
+                lines.append("## 置顶")
+                lines.extend(_todo_mcp_line(item, with_day=True) for item in pinned)
+            for label, members in groups.items():
+                rest = [item for item in members if not item.pinned]
+                if not rest:
+                    continue
+                lines.append(f"## {label}")
+                for item in rest:
+                    lines.append(_todo_mcp_line(item, with_day=True))
+        else:
+            pinned = [item for item in items if item.pinned]
+            rest = [item for item in items if not item.pinned]
+            if pinned:
+                lines.append("## 置顶")
+                lines.extend(_todo_mcp_line(item, with_day=True) for item in pinned)
+            current = None
+            for item in rest:
+                if item.day != current:
+                    current = item.day
+                    lines.append(f"## {item.day}")
+                lines.append(_todo_mcp_line(item))
+        return "\n".join(lines)
+
     # -- 资源 ---------------------------------------------------------
 
     @server.resource(
@@ -318,6 +414,15 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
             lines.extend(["", f"## {label}", ""])
             lines.extend(_format_page_line(page) for page in pages)
         return "\n".join(lines).rstrip()
+
+    @server.resource(
+        "sifttodo://list",
+        name="跨天未完成待办",
+        description="最近窗口内未勾选待办列表，等价于 sift todo list 的只读版本。",
+        mime_type="text/markdown",
+    )
+    def todo_list_resource() -> str:
+        return sift_todo_list()
 
     # -- 提示 ---------------------------------------------------------
 

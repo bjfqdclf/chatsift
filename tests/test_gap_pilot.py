@@ -1266,6 +1266,7 @@ def test_mcp_read_only_contract_unchanged(tmp_path):
         "wiki_links",
         "wiki_recent",
         "wiki_ingest_preview",
+        "sift_todo_list",
     }
     for tool in tools.tools:
         assert tool.annotations is not None
