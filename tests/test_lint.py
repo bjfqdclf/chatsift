@@ -292,3 +292,21 @@ def test_cli_wiki_lint_near_duplicates_prints_and_writes_section(
     assert "依据：" in out
     report = (tmp_path / "outputs" / "lint.md").read_text(encoding="utf-8")
     assert "近义重复候选" in report
+
+
+def test_collect_ignores_generated_todo_page(tmp_path):
+    root = _wiki(tmp_path)
+    (root / "TODO.md").write_text(
+        "---\ntitle: 跨天未完成待办\ntype: wiki-todo\nupdated: 2026-12-05\n"
+        "window_days: 14\nopen_count: 0\n---\n\n# 跨天未完成待办\n",
+        encoding="utf-8",
+    )
+
+    result = wiki_lint.collect(root, today=TODAY)
+
+    assert result.pages == 6
+    assert "notes/misplaced.md" in {issue.page for issue in result.issues}
+    assert all(
+        not (issue.code == "file.misplaced" and issue.page == "TODO.md")
+        for issue in result.issues
+    )

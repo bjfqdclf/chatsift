@@ -35,6 +35,9 @@ struct MenuBarContent: View {
             }
             quickGrid
             todaySection
+            if let todo = model.snapshot.todoOverview, todo.openCount > 0 {
+                todoSection(todo)
+            }
             Divider().opacity(0.45)
             utilityRows
             Divider().opacity(0.45)
@@ -431,6 +434,47 @@ struct MenuBarContent: View {
         }
     }
 
+    // MARK: - 未完成待办
+
+    private func todoSection(_ todo: TodoOverview) -> some View {
+        let shown = todo.recentItems(limit: 3)
+        return VStack(alignment: .leading, spacing: DS.Space.xs + 2) {
+            HStack(spacing: DS.Space.xs) {
+                Text("未完成待办")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("\(todo.openCount) 条")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+                Button {
+                    model.openAllTodos()
+                    dismiss()
+                } label: {
+                    Label("查看全部", systemImage: "checklist")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.pressable)
+                .help(todo.pageURL == nil ? "在访达中打开待办目录" : "打开跨天未完成待办总览")
+            }
+            if !shown.isEmpty {
+                VStack(spacing: 2) {
+                    ForEach(Array(shown.enumerated()), id: \.offset) { _, item in
+                        TodoMenuBarRow(item: item) {
+                            model.openTodoItem(item)
+                            dismiss()
+                        }
+                    }
+                }
+                .padding(4)
+                .background {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .fill(Color.primary.opacity(0.035))
+                }
+            }
+        }
+    }
+
     // MARK: - 维护与设置
 
     private var utilityRows: some View {
@@ -564,6 +608,86 @@ private struct SummarizeTriggerButton: View {
         .disabled(disabled)
         .onHover { hovering = $0 }
         .accessibilityLabel("立即总结今天")
+    }
+}
+
+/// 菜单栏未完成待办行：显示日期、可选优先级与最多 2 行文本，点击只读跳转到源待办。
+private struct TodoMenuBarRow: View {
+    let item: TodoOverviewItem
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    private var priorityColor: Color {
+        switch item.priority {
+        case "高": DS.StatusColor.fail
+        case "中": DS.StatusColor.warn
+        case "低": DS.StatusColor.ok
+        default: DS.StatusColor.idle
+        }
+    }
+
+    private var accessibilityText: String {
+        var parts = [item.day]
+        if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
+        if !item.source.isEmpty { parts.append("来源 \(item.source)") }
+        parts.append(item.text)
+        return parts.joined(separator: "，")
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: DS.Space.sm) {
+                Image(systemName: "checklist")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 5) {
+                        Text(item.day)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if !item.priority.isEmpty {
+                            StatusDot(color: priorityColor, size: 5.5)
+                            Text(item.priority)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        if !item.source.isEmpty {
+                            Text(item.source)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(item.text)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, DS.Space.sm)
+            .padding(.vertical, 5)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .fill(Color.primary.opacity(hovering ? 0.07 : 0))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("\(item.text)\n原待办：\(item.url.path)")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityHint("打开原待办文件")
     }
 }
 

@@ -57,6 +57,7 @@ def test_init_writes_home_config_and_generated_pages(tmp_path, monkeypatch):
     assert (root / "wiki" / "index.md").is_file()
     assert (root / "wiki" / "overview.md").is_file()
     assert (root / "wiki" / "QUESTIONS.md").is_file()
+    assert (root / "wiki" / "TODO.md").is_file()
     assert (root / "wiki" / "map.md").is_file()
     assert config.vault_path() == root
 
@@ -208,11 +209,13 @@ def test_write_meta_success_content_and_order(tmp_path):
 
     written = kb.write_meta(wiki, todo)
 
-    assert written == [wiki / "overview.md", wiki / "QUESTIONS.md"]
+    assert written == [wiki / "overview.md", wiki / "QUESTIONS.md", wiki / "TODO.md"]
     assert _read(written[0]) == kb.render_overview(wiki)
     assert _read(written[1]) == kb.render_questions(todo)
+    assert _read(written[2]) == kb.render_todo_overview(todo, wiki)
     assert "页面：1" in _read(written[0])
     assert "问题 A" in _read(written[1])
+    assert "open_count:" in _read(written[2])
     assert not _tmp_files(tmp_path)
 
 
@@ -222,8 +225,10 @@ def test_write_meta_second_replace_failure_rolls_back_existing(tmp_path, monkeyp
     wiki, todo = _seed_wiki(tmp_path)
     overview = wiki / "overview.md"
     questions = wiki / "QUESTIONS.md"
+    todo_page = wiki / "TODO.md"
     overview.write_text("旧 overview\n", encoding="utf-8")
     questions.write_text("旧 QUESTIONS\n", encoding="utf-8")
+    todo_page.write_text("旧 TODO\n", encoding="utf-8")
     original_replace = vault_mod.os.replace
     calls = {"count": 0}
 
@@ -241,6 +246,36 @@ def test_write_meta_second_replace_failure_rolls_back_existing(tmp_path, monkeyp
     assert str(questions) in str(caught.value)
     assert _read(overview) == "旧 overview\n"
     assert _read(questions) == "旧 QUESTIONS\n"
+    assert _read(todo_page) == "旧 TODO\n"
+    assert not _tmp_files(tmp_path)
+
+
+def test_write_meta_third_replace_failure_rolls_back_existing(tmp_path, monkeypatch):
+    from chatsift import vault as vault_mod
+
+    wiki, todo = _seed_wiki(tmp_path)
+    overview = wiki / "overview.md"
+    questions = wiki / "QUESTIONS.md"
+    todo_page = wiki / "TODO.md"
+    overview.write_text("旧 overview\n", encoding="utf-8")
+    questions.write_text("旧 QUESTIONS\n", encoding="utf-8")
+    todo_page.write_text("旧 TODO\n", encoding="utf-8")
+    original_replace = vault_mod.os.replace
+
+    def flaky_replace(source, destination):
+        if destination == todo_page:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(vault_mod.os, "replace", flaky_replace)
+
+    with pytest.raises(OSError, match="模拟替换失败") as caught:
+        kb.write_meta(wiki, todo)
+
+    assert str(todo_page) in str(caught.value)
+    assert _read(overview) == "旧 overview\n"
+    assert _read(questions) == "旧 QUESTIONS\n"
+    assert _read(todo_page) == "旧 TODO\n"
     assert not _tmp_files(tmp_path)
 
 
@@ -263,6 +298,7 @@ def test_write_meta_second_replace_failure_deletes_new_files(tmp_path, monkeypat
 
     assert not (wiki / "overview.md").exists()
     assert not questions.exists()
+    assert not (wiki / "TODO.md").exists()
     assert not _tmp_files(tmp_path)
 
 
@@ -281,6 +317,30 @@ def test_write_meta_render_failure_does_not_touch_disk(tmp_path, monkeypatch):
 
     assert _read(overview) == "旧 overview\n"
     assert not (wiki / "QUESTIONS.md").exists()
+    assert not (wiki / "TODO.md").exists()
+    assert not _tmp_files(tmp_path)
+
+
+def test_write_meta_todo_render_failure_does_not_touch_disk(tmp_path, monkeypatch):
+    wiki, todo = _seed_wiki(tmp_path)
+    overview = wiki / "overview.md"
+    overview.write_text("旧 overview\n", encoding="utf-8")
+    questions = wiki / "QUESTIONS.md"
+    questions.write_text("旧 QUESTIONS\n", encoding="utf-8")
+    todo_page = wiki / "TODO.md"
+    todo_page.write_text("旧 TODO\n", encoding="utf-8")
+
+    def fail_todo(todo_path, wiki_path, *, today=None):
+        raise RuntimeError("模拟 TODO 渲染失败")
+
+    monkeypatch.setattr(kb, "render_todo_overview", fail_todo)
+
+    with pytest.raises(RuntimeError, match="模拟 TODO 渲染失败"):
+        kb.write_meta(wiki, todo)
+
+    assert _read(overview) == "旧 overview\n"
+    assert _read(questions) == "旧 QUESTIONS\n"
+    assert _read(todo_page) == "旧 TODO\n"
     assert not _tmp_files(tmp_path)
 
 
@@ -300,13 +360,18 @@ def test_write_generated_order_and_failure_path(tmp_path, monkeypatch):
         wiki / "index.md",
         wiki / "overview.md",
         wiki / "QUESTIONS.md",
+        wiki / "TODO.md",
         wiki / "map.md",
     ]
     assert "共 1 页" in _read(wiki / "index.md")
     assert "flowchart LR" in _read(wiki / "map.md")
+    todo_page = wiki / "TODO.md"
+    assert todo_page.is_file()
+    old_todo = todo_page.read_text(encoding="utf-8")
 
     old_overview.write_text("旧 overview\n", encoding="utf-8")
     old_map.write_text("旧 map\n", encoding="utf-8")
+    old_todo_bytes = todo_page.read_bytes()
     original_replace = vault_mod.os.replace
 
     def flaky_replace(source, destination):
@@ -322,4 +387,228 @@ def test_write_generated_order_and_failure_path(tmp_path, monkeypatch):
     assert str(old_overview) in str(caught.value)
     assert _read(old_overview) == "旧 overview\n"
     assert _read(old_map) == "旧 map\n"
+    assert todo_page.read_bytes() == old_todo_bytes
+    assert not _tmp_files(tmp_path)
+    assert old_todo  # 初次生成非空
+
+
+# ---------------------------------------------------------------- 跨天未完成待办（IDEA-0022）
+
+TODAY = __import__("datetime").date(2026, 12, 25)
+
+
+def _seed_todo_window(base):
+    todo = base / "raw" / "todo"
+    todo.mkdir(parents=True, exist_ok=True)
+    (todo / "2026-12-25.md").write_text(
+        "\n".join(
+            [
+                "## 今日完成",
+                "",
+                "- [ ] 今日完成里的不收集",
+                "",
+                "## 待办",
+                "",
+                "- [ ] 未完成｜来源：刚合入｜优先级：高",
+                "- [x] 已完成",
+                "- [X] 大写完成",
+                "- [-] 横线标记",
+                "  - [ ] 缩进不算",
+                "* [ ] 星号不算",
+                "- [ ]紧贴不算",
+                "- [ ] 无字段",
+                "- [ ] 半角字段｜来源:codex｜优先级: 低",
+                "- [ ] 多字段｜来源：a｜优先级：高｜来源：b｜优先级：低",
+                "- [ ] 空值字段｜优先级：｜来源：",
+                "- [ ] （暂无）",
+                "- [ ] 无",
+                "- [ ] ｜来源：空文本",
+                "- [ ]\t制表符缩进",
+                "```text",
+                "## 今日完成",
+                "- [ ] 围栏里不算",
+                "```",
+                "- [ ] 围栏后仍收集",
+                "~~~",
+                "- [ ] 波浪围栏里不算",
+                "~~~",
+                "",
+                "## 未解决 / 待确认",
+                "",
+                "- [ ] 其他小节不算",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (todo / "2026-12-24.md").write_text(
+        "## 待办\n\n- [ ] 昨天第二条\n- [ ] 昨天第一条\n", encoding="utf-8"
+    )
+    (todo / "2026-12-12.md").write_text(
+        "## 待办\n\n- [ ] 边界日\n", encoding="utf-8"
+    )
+    (todo / "2026-12-11.md").write_text("## 待办\n\n- [ ] 太早\n", encoding="utf-8")
+    (todo / "2026-12-26.md").write_text("## 待办\n\n- [ ] 未来\n", encoding="utf-8")
+    (todo / "bad.md").write_text("## 待办\n\n- [ ] 文件名不对\n", encoding="utf-8")
+    (todo / "_summary.md").write_text("## 待办\n\n- [ ] 下划线\n", encoding="utf-8")
+    (todo / "notes.md").write_text("## 待办\n\n- [ ] 说明\n", encoding="utf-8")
+    (todo / "2026-02-30.md").write_text("## 待办\n\n- [ ] 非法日期\n", encoding="utf-8")
+    (todo / ".2026-12-20.md").write_text("## 待办\n\n- [ ] 隐藏\n", encoding="utf-8")
+    (todo / "2026-12-20.md").mkdir()
+    (todo / "2026-12-21.md").write_bytes(b"\xff\xfe\x00bad utf8")
+    target = todo / "2026-12-24.md"
+    (todo / "2026-12-19.md").symlink_to(target)
+    return todo
+
+
+def test_scan_open_todos_window_rules_fields_and_order(tmp_path):
+    todo = _seed_todo_window(tmp_path)
+    before = {
+        path.name: path.read_bytes()
+        for path in todo.iterdir()
+        if path.is_file() and not path.is_symlink()
+    }
+
+    items = kb.scan_open_todos(todo, today=TODAY)
+
+    assert [(item.day, item.text) for item in items] == [
+        ("2026-12-25", "未完成"),
+        ("2026-12-25", "无字段"),
+        ("2026-12-25", "半角字段"),
+        ("2026-12-25", "多字段"),
+        ("2026-12-25", "空值字段"),
+        ("2026-12-25", "制表符缩进"),
+        ("2026-12-25", "围栏后仍收集"),
+        ("2026-12-24", "昨天第二条"),
+        ("2026-12-24", "昨天第一条"),
+        ("2026-12-12", "边界日"),
+    ]
+    first = items[0]
+    assert first.priority == "高" and first.source == "刚合入"
+    assert first.file == todo / "2026-12-25.md"
+    assert items[1].priority == "" and items[1].source == ""
+    assert items[2].priority == "低" and items[2].source == "codex"
+    assert items[3].priority == "高" and items[3].source == "a"
+    assert items[4].priority == "" and items[4].source == ""
+    # 不跨天去重：同一事项在不同日期各保留
+    assert items[0].text == "未完成"
+    # 夹具原文件字节在扫描前后不变
+    after = {
+        path.name: path.read_bytes()
+        for path in todo.iterdir()
+        if path.is_file() and not path.is_symlink()
+    }
+    assert after == before
+
+
+def test_render_todo_overview_content_links_and_determinism(tmp_path):
+    todo = _seed_todo_window(tmp_path)
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+    before = {
+        path.name: path.read_bytes()
+        for path in todo.iterdir()
+        if path.is_file() and not path.is_symlink()
+    }
+
+    text = kb.render_todo_overview(todo, wiki, today=TODAY)
+    again = kb.render_todo_overview(todo, wiki, today=TODAY)
+
+    assert text == again
+    assert "\r" not in text and text.endswith("\n") and not text.endswith("\n\n")
+    assert str(tmp_path) not in text
+    assert "title: 跨天未完成待办\n" in text
+    assert "type: wiki-todo\n" in text
+    assert "updated: 2026-12-25\n" in text
+    assert "window_days: 14\n" in text
+    assert "open_count: 10\n" in text
+    assert "2026-12-12 ~ 2026-12-25" in text
+    assert "# 跨天未完成待办" in text
+    assert text.index("## 2026-12-25") < text.index("## 2026-12-24")
+    assert text.index("## 2026-12-24") < text.index("## 2026-12-12")
+    assert "- [ ] 未完成｜优先级：高｜来源：刚合入｜[原待办](../raw/todo/2026-12-25.md)" in text
+    assert "- [ ] 无字段｜[原待办](../raw/todo/2026-12-25.md)" in text
+    assert "- [ ] 半角字段｜优先级：低｜来源：codex｜[原待办](../raw/todo/2026-12-25.md)" in text
+    assert "围栏里不算" not in text and "其他小节不算" not in text
+    assert "已完成" not in text
+    after = {
+        path.name: path.read_bytes()
+        for path in todo.iterdir()
+        if path.is_file() and not path.is_symlink()
+    }
+    assert after == before
+
+
+def test_render_todo_overview_legacy_links_and_empty_state(tmp_path):
+    legacy = tmp_path / "legacy"
+    todo = legacy / "DailySiftTODO"
+    todo.mkdir(parents=True)
+    file = todo / "2026-12-25.md"
+    file.write_text("## 待办\n\n- [ ] 老布局待办\n", encoding="utf-8")
+    wiki = legacy / "SiftWiki"
+    wiki.mkdir()
+    text = kb.render_todo_overview(todo, wiki, today=TODAY)
+    assert "open_count: 1\n" in text
+    assert "- [ ] 老布局待办｜[原待办](../DailySiftTODO/2026-12-25.md)" in text
+
+    file.write_text("## 待办\n\n- [x] 已勾选\n", encoding="utf-8")
+    empty = kb.render_todo_overview(todo, wiki, today=TODAY)
+    assert "open_count: 0\n" in empty
+    assert "window_days: 14\n" in empty
+    assert "没有未完成的待办" in empty
+    assert "## 2026-" not in empty
+
+    missing = kb.render_todo_overview(tmp_path / "missing", wiki, today=TODAY)
+    assert missing == kb.render_todo_overview(tmp_path / "missing", wiki, today=TODAY)
+    assert "open_count: 0\n" in missing
+    assert "没有未完成的待办" in missing
+
+
+def test_render_todo_overview_reflects_checked_changes(tmp_path):
+    todo = tmp_path / "raw" / "todo"
+    todo.mkdir(parents=True)
+    file = todo / "2026-12-25.md"
+    file.write_text(
+        "## 待办\n\n- [ ] 事项 A\n- [ ] 事项 B\n", encoding="utf-8"
+    )
+    wiki = tmp_path / "wiki"
+    first = kb.render_todo_overview(todo, wiki, today=TODAY)
+    assert "open_count: 2\n" in first and "事项 A" in first and "事项 B" in first
+
+    file.write_text("## 待办\n\n- [x] 事项 A\n- [ ] 事项 B\n", encoding="utf-8")
+    second = kb.render_todo_overview(todo, wiki, today=TODAY)
+    assert "open_count: 1\n" in second
+    assert "事项 A" not in second and "事项 B" in second
+
+
+def test_write_todo_overview_writes_atomically_and_keeps_old_on_failure(
+    tmp_path, monkeypatch
+):
+    from chatsift import vault as vault_mod
+
+    todo = tmp_path / "raw" / "todo"
+    todo.mkdir(parents=True)
+    (todo / "2026-12-25.md").write_text("## 待办\n\n- [ ] 事项\n", encoding="utf-8")
+    wiki = tmp_path / "wiki"
+    target = wiki / "TODO.md"
+
+    written = kb.write_todo_overview(wiki, todo, today=TODAY)
+    assert written == target
+    assert target.read_text(encoding="utf-8") == kb.render_todo_overview(
+        todo, wiki, today=TODAY
+    )
+    assert not _tmp_files(tmp_path)
+
+    old = target.read_bytes()
+    original_replace = vault_mod.os.replace
+
+    def flaky(source, destination):
+        if destination == target:
+            raise OSError("模拟替换失败")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(vault_mod.os, "replace", flaky)
+    with pytest.raises(OSError, match="模拟替换失败"):
+        kb.write_todo_overview(wiki, todo, today=TODAY)
+    assert target.read_bytes() == old
     assert not _tmp_files(tmp_path)

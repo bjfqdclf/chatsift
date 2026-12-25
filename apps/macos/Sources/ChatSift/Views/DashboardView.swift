@@ -28,6 +28,9 @@ struct DashboardView: View {
                     }
                     .cardSurface(padding: DS.Space.sm)
                 }
+                if let todo = model.snapshot.todoOverview {
+                    todoSection(todo)
+                }
                 knowledge
             }
             .padding(DS.Space.xl)
@@ -150,6 +153,50 @@ struct DashboardView: View {
         .cardSurface(padding: 0)
     }
 
+    private func todoSection(_ todo: TodoOverview) -> some View {
+        let limit = 5
+        let shown = todo.recentItems(limit: limit)
+        return VStack(alignment: .leading, spacing: DS.Space.sm) {
+            CardHeader("未完成待办", symbol: "checklist", trailing: AnyView(
+                HStack(spacing: DS.Space.sm) {
+                    Text("\(todo.openCount) 条")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Button("查看全部") { model.openAllTodos() }
+                        .buttonStyle(.pressable)
+                        .help(todo.pageURL == nil ? "打开待办目录" : "打开跨天未完成待办总览")
+                }
+            ))
+            VStack(alignment: .leading, spacing: 0) {
+                if todo.openCount == 0 || shown.isEmpty {
+                    Text("最近 \(todo.windowDays) 天没有未完成待办")
+                        .font(DS.Typo.body)
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, DS.Space.sm)
+                        .padding(.vertical, DS.Space.md)
+                } else {
+                    ForEach(Array(shown.enumerated()), id: \.offset) { index, item in
+                        TodoRow(item: item) { model.openTodoItem(item) }
+                        if index < shown.count - 1 || todo.openCount > shown.count {
+                            Divider().padding(.leading, DS.Space.sm)
+                        }
+                    }
+                    if todo.openCount > shown.count {
+                        Text("还有 \(todo.openCount - shown.count) 条，点「查看全部」查看完整列表")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, DS.Space.sm)
+                            .padding(.vertical, DS.Space.sm)
+                    }
+                }
+            }
+            .cardSurface(padding: DS.Space.sm)
+        }
+    }
+
     private var knowledge: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
             CardHeader("知识库", symbol: "externaldrive")
@@ -172,6 +219,76 @@ struct DashboardView: View {
             }
             .cardSurface()
         }
+    }
+}
+
+private struct TodoRow: View {
+    let item: TodoOverviewItem
+    let action: () -> Void
+
+    private var priorityColor: Color {
+        switch item.priority {
+        case "高": DS.StatusColor.fail
+        case "中": DS.StatusColor.warn
+        case "低": DS.StatusColor.ok
+        default: DS.StatusColor.idle
+        }
+    }
+
+    private var accessibilityText: String {
+        var parts = [item.day]
+        if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
+        if !item.source.isEmpty { parts.append("来源 \(item.source)") }
+        parts.append(item.text)
+        return parts.joined(separator: "，")
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: DS.Space.sm) {
+                VStack(alignment: .leading, spacing: DS.Space.xs) {
+                    HStack(spacing: DS.Space.sm) {
+                        Text(item.day)
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        if !item.priority.isEmpty {
+                            HStack(spacing: 4) {
+                                StatusDot(color: priorityColor, size: 6)
+                                Text(item.priority)
+                                    .font(DS.Typo.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if !item.source.isEmpty {
+                            Text(item.source)
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(item.text)
+                        .font(DS.Typo.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: DS.Space.sm)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverRow()
+        .help("\(item.text)\n原待办：\(item.url.path)")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityHint("打开原待办文件")
     }
 }
 

@@ -12,15 +12,22 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from chatsift.config import KB_DIRNAME, home_path, set_home_path, update_env
-from chatsift.vault import Move, compiled_dir, layout, write_texts_atomic
+from chatsift.vault import (
+    Move,
+    compiled_dir,
+    layout,
+    write_text_atomic,
+    write_texts_atomic,
+)
 
 RAW_DIRS = ("articles", "clippings", "images", "pdfs", "notes", "personal", "sessions", "todo")
 WIKI_DIRS = ("concepts", "entities", "skills", "synthesis", "sources", "templates")
@@ -31,6 +38,9 @@ MANAGED_END = "<!-- sift:kb:end -->"
 BACKUP_DIRNAME = ".chatsift-migrate-backups"
 
 PENDING_HEADING = re.compile(r"^##\s+.*(未解决|待确认)")
+TODO_WINDOW_DAYS = 14
+TODO_DAY_FILE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\.md$")
+TODO_PLACEHOLDERS = ("（暂无）", "无")
 
 README = """# chatsift-knowledge
 
@@ -293,6 +303,17 @@ updated: {{date}}
 }
 
 
+@dataclass(frozen=True)
+class OpenTodo:
+    """一条跨天未完成的待办：原日期、事项文本、优先级、来源与原文件。"""
+
+    day: str
+    text: str
+    priority: str
+    source: str
+    file: Path
+
+
 @dataclass
 class InitPlan:
     """一次建库计划：要建的目录与要写的文件。"""
@@ -548,6 +569,174 @@ def render_questions(todo: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _todo_heading(line: str) -> str | None:
+    """二级标题文本：`##` 后必须有空白，且不能是三级标题。"""
+    stripped = line.strip()
+    if not stripped.startswith("##") or stripped.startswith("###"):
+        return None
+    rest = stripped[2:]
+    if not rest or not rest[0].isspace():
+        return None
+    return rest.strip()
+
+
+def _todo_fields(rest: str) -> tuple[str, str]:
+    """从 `｜` 切出的后续段里取首个 优先级 / 来源 字段。"""
+    priority: str | None = None
+    source: str | None = None
+    for part in rest:
+        segment = part.strip()
+        if priority is None and segment.startswith(("优先级：", "优先级:")):
+            priority = segment[len("优先级：") :].strip()
+        if source is None and segment.startswith(("来源：", "来源:")):
+            source = segment[len("来源：") :].strip()
+    return priority or "", source or ""
+
+
+def _parse_open_todos(text: str, day: str, path: Path) -> list[OpenTodo]:
+    items: list[OpenTodo] = []
+    inside = False
+    fence: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith("```"):
+            fence = "```"
+            continue
+        if stripped.startswith("~~~"):
+            fence = "~~~"
+            continue
+
+        heading = _todo_heading(line)
+        if heading is not None:
+            inside = heading == "待办"
+            continue
+        if not inside:
+            continue
+        if not line.startswith("- [ ]"):
+            continue
+        after = line[len("- [ ]") :]
+        if not after[:1].isspace():
+            continue
+        body = line[len("- [ ] ") :] if line.startswith("- [ ] ") else after.lstrip()
+        parts = body.split("｜")
+        item_text = parts[0].strip()
+        if not item_text or item_text in TODO_PLACEHOLDERS:
+            continue
+        priority, source = _todo_fields(parts[1:])
+        items.append(OpenTodo(day=day, text=item_text, priority=priority, source=source, file=path))
+    return items
+
+
+def scan_open_todos(todo: Path, *, today: date | None = None) -> list[OpenTodo]:
+    """只读扫描待办目录直接子文件，收集窗口内 ``## 待办`` 的未勾选条目。
+
+    窗口为闭区间 ``[today - 13 天, today]``；按日期倒序、同日保持原行序；
+    跳过坏文件 / 坏编码 / 符号链接 / 非法日期文件名，不改原文件。
+    """
+    anchor = today or date.today()
+    start = anchor - timedelta(days=TODO_WINDOW_DAYS - 1)
+    root = Path(todo)
+    try:
+        if not root.is_dir():
+            return []
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+
+    dated: list[tuple[date, Path]] = []
+    for path in entries:
+        name = path.name
+        if name.startswith(".") or not TODO_DAY_FILE.match(name):
+            continue
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+        except OSError:
+            continue
+        try:
+            day_value = date.fromisoformat(name[:-3])
+        except ValueError:
+            continue
+        if day_value < start or day_value > anchor:
+            continue
+        dated.append((day_value, path))
+
+    dated.sort(key=lambda item: item[0], reverse=True)
+    found: list[OpenTodo] = []
+    for day_value, path in dated:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        found.extend(_parse_open_todos(text, day_value.isoformat(), path))
+    return found
+
+
+def _relative_link(target: Path, base: Path) -> str:
+    """从生成页所在目录到待办文件的相对 POSIX 路径。"""
+    return Path(os.path.relpath(Path(target), Path(base))).as_posix()
+
+
+def render_todo_overview(todo: Path, wiki: Path, *, today: date | None = None) -> str:
+    """生成 ``wiki/TODO.md``：最近 14 天未勾选待办总览（只读派生元数据）。"""
+    anchor = today or date.today()
+    start = anchor - timedelta(days=TODO_WINDOW_DAYS - 1)
+    items = scan_open_todos(todo, today=anchor)
+    wiki_dir = Path(wiki)
+    lines = [
+        "---",
+        "title: 跨天未完成待办",
+        "type: wiki-todo",
+        f"updated: {anchor.isoformat()}",
+        f"window_days: {TODO_WINDOW_DAYS}",
+        f"open_count: {len(items)}",
+        "---",
+        "",
+        "# 跨天未完成待办",
+        "",
+    ]
+    if not items:
+        lines.extend(
+            [
+                f"最近 {TODO_WINDOW_DAYS} 天（{start.isoformat()} ~ {anchor.isoformat()}）"
+                "没有未完成的待办。",
+                "",
+                "只读汇总：回原待办页勾选 `- [x]` 后下次刷新移除。",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    lines.append(
+        f"最近 {TODO_WINDOW_DAYS} 天（{start.isoformat()} ~ {anchor.isoformat()}）"
+        f"未勾选待办共 {len(items)} 条（只读汇总，回原待办页勾选 `- [x]` 后下次刷新移除）。"
+    )
+    current_day: str | None = None
+    for item in items:
+        if item.day != current_day:
+            current_day = item.day
+            lines.extend(["", f"## {item.day}", ""])
+        entry = f"- [ ] {item.text}"
+        if item.priority:
+            entry += f"｜优先级：{item.priority}"
+        if item.source:
+            entry += f"｜来源：{item.source}"
+        entry += f"｜[原待办]({_relative_link(item.file, wiki_dir)})"
+        lines.append(entry)
+    return "\n".join(lines) + "\n"
+
+
+def write_todo_overview(wiki: Path, todo: Path, *, today: date | None = None) -> Path:
+    """渲染并单文件原子替换 ``wiki/TODO.md``，返回写入路径。"""
+    wiki_dir = Path(wiki)
+    target = wiki_dir / "TODO.md"
+    text = render_todo_overview(todo, wiki_dir, today=today)
+    return write_text_atomic(target, text)
+
+
 def render_overview(wiki: Path) -> str:
     """生成 ``wiki/overview.md``：页数 / 标签 / 最近更新（``wiki`` 是编译层目录）。"""
     from chatsift.wiki_index import WikiIndex
@@ -600,23 +789,30 @@ def render_overview(wiki: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_meta(wiki: Path, todo: Path) -> list[Path]:
-    """重写 ``overview.md`` / ``QUESTIONS.md``（只读统计，不碰页面）。
+def write_meta(wiki: Path, todo: Path, *, today: date | None = None) -> list[Path]:
+    """重写 ``overview.md`` / ``QUESTIONS.md`` / ``TODO.md``（只读统计，不碰页面）。
 
-    先渲染两份文本，再批量原子替换；任一项失败整批回滚（恢复旧字节或删除新建
+    先渲染三份文本，再批量原子替换；任一项失败整批回滚（恢复旧字节或删除新建
     文件），渲染失败不触碰磁盘。
     """
-    overview = Path(wiki) / "overview.md"
-    questions = Path(wiki) / "QUESTIONS.md"
-    overview_text = render_overview(wiki)
+    wiki_dir = Path(wiki)
+    overview = wiki_dir / "overview.md"
+    questions = wiki_dir / "QUESTIONS.md"
+    todo_page = wiki_dir / "TODO.md"
+    overview_text = render_overview(wiki_dir)
     questions_text = render_questions(todo)
+    todo_text = render_todo_overview(todo, wiki_dir, today=today)
     return write_texts_atomic(
-        {overview: overview_text, questions: questions_text}
+        {
+            overview: overview_text,
+            questions: questions_text,
+            todo_page: todo_text,
+        }
     )
 
 
 def write_generated(root: Path) -> list[Path]:
-    """重写 index / overview / QUESTIONS，并刷新关系块与结构图（``root`` = 知识库根）。"""
+    """重写 index / overview / QUESTIONS / TODO，并刷新关系块与结构图（``root`` = 知识库根）。"""
     from chatsift import wiki_link, wiki_map
     from chatsift.compile import write_index
 

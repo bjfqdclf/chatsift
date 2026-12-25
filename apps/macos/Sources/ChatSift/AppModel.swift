@@ -3259,6 +3259,21 @@ final class AppModel: ObservableObject {
         noteOpener(note.url)
     }
 
+    /// 打开一条未完成待办的源文件（只读跳转，不修改勾选状态）。
+    func openTodoItem(_ item: TodoOverviewItem) {
+        noteOpener(item.url)
+    }
+
+    /// 查看全部未完成待办：生成页存在则打开它，否则打开待办目录。
+    func openAllTodos() {
+        guard let overview = snapshot.todoOverview else { return }
+        if let page = overview.pageURL {
+            noteOpener(page)
+        } else {
+            noteOpener(overview.todoRoot)
+        }
+    }
+
     /// 测试可注入配置目录与打开动作，默认跟随进程环境并用系统默认方式打开。
     var configDirectoryProvider: () -> SiftConfigDirectory = { .current }
     var configTargetOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }

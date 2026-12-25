@@ -22,7 +22,7 @@ from datetime import date
 from pathlib import Path
 from threading import Event
 
-from chatsift import api
+from chatsift import api, kb
 from chatsift.parse import (
     parse_frontmatter,
     parse_summary,
@@ -43,6 +43,7 @@ from chatsift.schemas import (
 from chatsift.skills import render_body
 from chatsift.vault import (
     backup_digest,
+    compiled_dir,
     data_root,
     day_dir,
     todo_summary_path,
@@ -446,6 +447,14 @@ def _detect_conflicts(
     )
 
 
+def _refresh_todo_overview(todo: Path) -> None:
+    """汇总写入成功后刷新编译层 TODO.md；失败不回滚两份汇总。"""
+    try:
+        kb.write_todo_overview(compiled_dir(), todo)
+    except OSError as exc:
+        raise DigestError(f"刷新待办总览失败：{exc}") from exc
+
+
 def digest(
     target: date,
     *,
@@ -529,6 +538,7 @@ def digest(
                 )
             except OSError as exc:
                 raise DigestError(f"写入汇总失败：{exc}") from exc
+            _refresh_todo_overview(todo_path.parent)
             result.projects_updated = True
             result.wiki_path = wiki_path
             result.todo_path = todo_path
@@ -568,6 +578,7 @@ def digest(
         wiki_path, todo_path = write_digest(target, wiki_markdown, todo_markdown)
     except OSError as exc:
         raise DigestError(f"写入汇总失败：{exc}") from exc
+    _refresh_todo_overview(todo_summary_path(target).parent)
 
     result.wiki_path = wiki_path
     result.todo_path = todo_path

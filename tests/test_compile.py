@@ -255,6 +255,31 @@ def test_compile_refreshes_index(vault, monkeypatch):
     assert "- [[git-worktree]] — Git worktree" in index
 
 
+def test_compile_refreshes_todo_overview_on_normal_and_skipped(vault, monkeypatch):
+    from datetime import date
+
+    today = date.today()
+    todo = vault / "DailySiftTODO" / f"{today.isoformat()}.md"
+    todo.parent.mkdir(parents=True, exist_ok=True)
+    todo.write_text("## 待办\n\n- [ ] 编译期间的待办｜优先级：高\n", encoding="utf-8")
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    page = vault / "SiftWiki" / "TODO.md"
+    text = page.read_text(encoding="utf-8")
+    assert "open_count: 1\n" in text
+    assert "编译期间的待办" in text
+    assert "../DailySiftTODO/" in text
+
+    todo.write_text("## 待办\n\n- [x] 编译期间的待办｜优先级：高\n", encoding="utf-8")
+    skipped = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert skipped.skipped
+    refreshed = page.read_text(encoding="utf-8")
+    assert "open_count: 0\n" in refreshed
+    assert "编译期间的待办" not in refreshed
+
+
 def test_write_index_lists_both_types(vault):
     root = vault / "SiftWiki"
     (root / "concepts").mkdir(parents=True)
@@ -729,7 +754,7 @@ def _fail_replace_for(vault_mod, failed_target):
 
 def _seed_old_metadata(wiki):
     old = {}
-    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md"):
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "TODO.md"):
         data = f"旧 {name} 内容\n".encode("utf-8")
         (wiki / name).write_bytes(data)
         old[name] = data
@@ -780,7 +805,7 @@ def test_save_state_replace_failure_keeps_old_and_cleans_tmp(vault, monkeypatch)
     assert not _tmp_files(vault)
 
 
-@pytest.mark.parametrize("failed_name", ["map.md", "overview.md", "QUESTIONS.md"])
+@pytest.mark.parametrize("failed_name", ["map.md", "overview.md", "QUESTIONS.md", "TODO.md"])
 def test_compile_normal_metadata_batch_failure_rolls_back_all_and_retries(
     vault, monkeypatch, failed_name
 ):
@@ -969,7 +994,7 @@ def test_compile_normal_state_failure_keeps_old_state_and_retries(vault, monkeyp
     assert not _tmp_files(vault)
 
 
-@pytest.mark.parametrize("failed_name", ["map.md", "overview.md", "QUESTIONS.md"])
+@pytest.mark.parametrize("failed_name", ["map.md", "overview.md", "QUESTIONS.md", "TODO.md"])
 def test_compile_skipped_metadata_batch_failure_rolls_back_and_retries(
     vault, monkeypatch, failed_name
 ):
@@ -1001,13 +1026,13 @@ def test_compile_skipped_metadata_batch_failure_rolls_back_and_retries(
     assert marker.read_text(encoding="utf-8") == "历史备份\n"
     assert not _tmp_files(vault)
 
-    # 解除故障后重跑走 skipped：只刷新 map/overview/QUESTIONS，不写 index
+    # 解除故障后重跑走 skipped：只刷新 map/overview/QUESTIONS/TODO，不写 index
     monkeypatch.setattr(vault_mod.os, "replace", original)
     result = wiki_compile.compile_wiki(date(2026, 11, 30))
 
     assert result.skipped
     assert (wiki / "index.md").read_bytes() == old_index
-    for name in ("map.md", "overview.md", "QUESTIONS.md"):
+    for name in ("map.md", "overview.md", "QUESTIONS.md", "TODO.md"):
         assert (wiki / name).read_bytes() != old_meta[name]
     assert state.read_bytes() == old_state
     assert marker.read_text(encoding="utf-8") == "历史备份\n"
@@ -1046,7 +1071,7 @@ def test_compile_skipped_refresh_failure_wraps_and_retries(vault, monkeypatch):
 
     assert result.skipped
     assert (wiki / "index.md").read_bytes() == old_meta["index.md"]
-    for name in ("map.md", "overview.md", "QUESTIONS.md"):
+    for name in ("map.md", "overview.md", "QUESTIONS.md", "TODO.md"):
         assert (wiki / name).read_bytes() != old_meta[name]
     assert not _tmp_files(vault)
 
@@ -1074,7 +1099,7 @@ def test_compile_empty_pages_state_failure_keeps_old_and_retries(vault, monkeypa
 
     assert str(state) in str(caught.value)
     assert state.read_bytes() == old_state
-    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "TODO.md", "log.md"):
         assert not (wiki / name).exists()
     assert not _tmp_files(vault)
 
@@ -1085,7 +1110,7 @@ def test_compile_empty_pages_state_failure_keeps_old_and_retries(vault, monkeypa
     saved = _manual_state(vault)
     assert saved["old"] == "keep"
     assert saved["2026-11-30"].startswith("sha256:")
-    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "TODO.md", "log.md"):
         assert not (wiki / name).exists()
     assert not _tmp_files(vault)
 

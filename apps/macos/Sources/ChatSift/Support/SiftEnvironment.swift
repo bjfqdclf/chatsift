@@ -45,6 +45,8 @@ struct VaultSnapshot: Equatable {
     var todayNotes: [String: NoteInfo] = [:]
     var latestNotes: [String: NoteInfo] = [:]
     var totalNotes: Int = 0
+    /// 最近 14 天未完成待办（只读扫描；待办目录缺失 / 列举失败时为 nil）。
+    var todoOverview: TodoOverview? = nil
 
     var hasKnowledgeRoot: Bool { knowledgeRoot != nil }
 

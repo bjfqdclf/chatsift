@@ -37,7 +37,14 @@ LEVEL_ORDER = {level: position for position, level in enumerate(LEVELS)}
 REPORT_NAME = "lint.md"
 STALE_DAYS = 180
 ALLOWED_TYPES = {"concept", "entity", "skill", "synthesis"}
-META_FILES = {"index.md", "log.md", "map.md", "overview.md", "QUESTIONS.md"}
+META_FILES = {
+    "index.md",
+    "log.md",
+    "map.md",
+    "overview.md",
+    "QUESTIONS.md",
+    "TODO.md",
+}
 # sources/ 是输入侧来源页，本来就不参与检索；templates/ 是骨架
 SKIP_DIRS = (".backups", "templates", "sources")
 

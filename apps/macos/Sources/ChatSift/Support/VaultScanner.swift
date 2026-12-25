@@ -32,6 +32,29 @@ enum VaultScanner {
         return nil
     }
 
+    /// 新布局 `raw/todo/` 优先，旧布局 `DailySiftTODO/` 兜底。
+    static func todoRoot(knowledgeRoot: URL) -> URL? {
+        let fm = FileManager.default
+        let modern = knowledgeRoot.appendingPathComponent("raw/todo")
+        if fm.fileExists(atPath: modern.path) { return modern }
+        let legacy = knowledgeRoot.appendingPathComponent("DailySiftTODO")
+        if fm.fileExists(atPath: legacy.path) { return legacy }
+        return nil
+    }
+
+    /// 编译层目录：`SIFT_WIKI_DIR` > `wiki/` > `SiftWiki/`，只用于定位 `TODO.md` 总览页。
+    static func wikiRoot(knowledgeRoot: URL, env: [String: String]) -> URL? {
+        if let custom = env["SIFT_WIKI_DIR"], !custom.isEmpty {
+            return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+        }
+        let fm = FileManager.default
+        let modern = knowledgeRoot.appendingPathComponent("wiki")
+        if fm.fileExists(atPath: modern.path) { return modern }
+        let legacy = knowledgeRoot.appendingPathComponent("SiftWiki")
+        if fm.fileExists(atPath: legacy.path) { return legacy }
+        return nil
+    }
+
     static func scan(env: [String: String]) -> VaultSnapshot {
         let today = SiftDate.today
         guard let root = knowledgeRoot(env: env) else {
@@ -39,6 +62,10 @@ enum VaultScanner {
         }
         let daily = dailyRoot(knowledgeRoot: root)
         var snapshot = VaultSnapshot(knowledgeRoot: root, dailyRoot: daily, today: today)
+        if let todo = todoRoot(knowledgeRoot: root) {
+            let wiki = wikiRoot(knowledgeRoot: root, env: env)
+            snapshot.todoOverview = TodoScanner.scan(todoRoot: todo, wikiRoot: wiki, today: today)
+        }
         guard let daily else { return snapshot }
 
         let fm = FileManager.default

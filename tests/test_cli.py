@@ -602,7 +602,10 @@ def test_pipeline_skip_compile_only_digests(tmp_path, monkeypatch, capsys):
 
     assert "汇总：" in capsys.readouterr().out
     assert (tmp_path / "DailySiftWiki" / "2026-11-30.md").is_file()
-    assert not (tmp_path / "SiftWiki").exists()
+    todo_page = tmp_path / "SiftWiki" / "TODO.md"
+    assert todo_page.is_file()
+    assert "open_count: 0\n" in todo_page.read_text(encoding="utf-8")
+    assert not (tmp_path / "SiftWiki" / "concepts").exists()
 
 
 def test_pipeline_reports_skip_on_second_run(tmp_path, monkeypatch, capsys):

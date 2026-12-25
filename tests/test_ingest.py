@@ -102,6 +102,29 @@ def test_ingest_writes_pages_and_records_state(tmp_path, monkeypatch):
     assert state["raw:raw/articles/git.md"].startswith("sha256:")
 
 
+def test_ingest_refreshes_todo_overview(tmp_path, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _kb(tmp_path)
+    todo = tmp_path / "raw" / "todo"
+    todo.mkdir(parents=True)
+    day = date.today().isoformat()
+    (todo / f"{day}.md").write_text(
+        "## 待办\n\n- [ ] 摄入时的待办｜来源：claude｜优先级：中\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _output())
+
+    wiki_ingest.ingest()
+
+    text = (tmp_path / "wiki" / "TODO.md").read_text(encoding="utf-8")
+    assert "open_count: 1\n" in text
+    assert "摄入时的待办" in text
+    assert f"../raw/todo/{day}.md" in text
+    questions = (tmp_path / "wiki" / "QUESTIONS.md").read_text(encoding="utf-8")
+    assert "摄入时的待办" not in questions
+
+
 def test_ingest_skips_unchanged_without_calling_model(tmp_path, monkeypatch):
     monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
     _kb(tmp_path)
@@ -748,7 +771,7 @@ def _fail_replace_for(vault_mod, failed_target):
 
 def _seed_old_metadata(wiki):
     old = {}
-    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md"):
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "TODO.md"):
         data = f"旧 {name} 内容\n".encode("utf-8")
         (wiki / name).write_bytes(data)
         old[name] = data
@@ -1133,7 +1156,7 @@ def test_ingest_no_pages_updates_state_atomically_without_metadata(tmp_path, mon
     wiki = tmp_path / "wiki"
     assert result.pages == []
     assert _state(wiki)["raw:raw/articles/git.md"].startswith("sha256:")
-    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "TODO.md", "log.md"):
         assert not (wiki / name).exists()
     assert not _tmp_files(tmp_path)
 
@@ -1161,7 +1184,7 @@ def test_ingest_no_pages_state_failure_keeps_old_state(tmp_path, monkeypatch):
 
     assert str(state) in str(caught.value)
     assert state.read_bytes() == old_state
-    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
+    for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "TODO.md", "log.md"):
         assert not (wiki / name).exists()
     assert not _tmp_files(tmp_path)
 

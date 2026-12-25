@@ -195,6 +195,7 @@ def test_digest_dry_run_does_not_call_model(vault, monkeypatch):
     result = digest.digest(date(2026, 11, 30), dry_run=True)
     assert result.prompt and "# 当日整体总结" in result.prompt
     assert not (vault / "DailySiftWiki").exists()
+    assert not (vault / "SiftWiki" / "TODO.md").exists()
 
 
 def test_digest_without_notes_raises(vault):
@@ -313,6 +314,7 @@ def test_digest_abort_skips_write(vault, monkeypatch):
 
     assert not (vault / "DailySiftWiki").exists()
     assert not (vault / "DailySiftTODO").exists()
+    assert not (vault / "SiftWiki" / "TODO.md").exists()
 
 
 def _hash_line(markdown: str) -> str:
@@ -340,6 +342,7 @@ def test_digest_conflict_on_modified_source_note(vault, monkeypatch):
     assert "未写盘" in message and "重跑" in message
     assert not (vault / "DailySiftWiki").exists()
     assert not (vault / "DailySiftTODO").exists()
+    assert not (vault / "SiftWiki" / "TODO.md").exists()
     assert not (vault / ".backups").exists()
     assert not any("写盘" in stage for stage in stages)
 
@@ -361,6 +364,7 @@ def test_digest_conflict_on_added_source_note(vault, monkeypatch):
     assert "Daily/2026-11-30/codex.md（新增）" in str(caught.value)
     assert not (vault / "DailySiftWiki").exists()
     assert not (vault / "DailySiftTODO").exists()
+    assert not (vault / "SiftWiki" / "TODO.md").exists()
 
 
 def test_digest_conflict_on_deleted_source_note(vault, monkeypatch):
@@ -380,6 +384,7 @@ def test_digest_conflict_on_deleted_source_note(vault, monkeypatch):
     assert "Daily/2026-11-30/claude.md（已删除）" in str(caught.value)
     assert not (vault / "DailySiftWiki").exists()
     assert not (vault / "DailySiftTODO").exists()
+    assert not (vault / "SiftWiki" / "TODO.md").exists()
 
 
 def test_digest_conflict_on_modified_target_summary(vault, monkeypatch):
@@ -452,6 +457,7 @@ def test_digest_conflict_on_same_name_new_target(vault, monkeypatch):
     assert "DailySiftWiki/2026-11-30.md（同名新建）" in str(caught.value)
     assert wiki_path.read_text(encoding="utf-8") == manual
     assert not (vault / "DailySiftTODO").exists()
+    assert not (vault / "SiftWiki" / "TODO.md").exists()
     assert not (vault / ".backups").exists()
 
 
@@ -775,3 +781,132 @@ def test_digest_backfills_missing_projects_and_calls_model_on_hash_change(
     assert not full.skipped
     assert full.projects_updated is False
     assert calls == [1, 1]
+
+
+def _today_todo(vault, text="## 待办\n\n- [ ] 汇总期间的待办｜来源：刚合入｜优先级：高\n"):
+    from datetime import date
+
+    folder = vault / "DailySiftTODO"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{date.today().isoformat()}.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_digest_refreshes_todo_page_and_skip_keeps_it_untouched(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    _write_note(vault, "codex", "做了 B")
+    todo_source = _today_todo(vault)
+    old_source = todo_source.read_bytes()
+    calls: list[int] = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    digest.digest(date(2026, 11, 30))
+    page = vault / "SiftWiki" / "TODO.md"
+    text = page.read_text(encoding="utf-8")
+    assert "open_count: 1\n" in text
+    assert "汇总期间的待办" in text
+    assert "优先级：高" in text and "来源：刚合入" in text
+    assert f"../DailySiftTODO/{date.today().isoformat()}.md" in text
+    assert calls == [1]
+    old_bytes = page.read_bytes()
+    old_mtime = page.stat().st_mtime_ns
+
+    skipped = digest.digest(date(2026, 11, 30))
+    assert skipped.skipped is True
+    assert page.read_bytes() == old_bytes
+    assert page.stat().st_mtime_ns == old_mtime
+    assert calls == [1]
+
+    forced = digest.digest(date(2026, 11, 30), force=True)
+    assert forced.skipped is False
+    assert page.is_file() and calls == [1, 1]
+    # 原待办文件不被回写
+    assert todo_source.read_bytes() == old_source
+
+
+def test_digest_projects_refresh_also_refreshes_todo_without_model_call(
+    vault, monkeypatch
+):
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+    calls: list[int] = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+    digest.digest(date(2026, 11, 30))
+    page = vault / "SiftWiki" / "TODO.md"
+    assert "open_count: 0\n" in page.read_text(encoding="utf-8")
+
+    _today_todo(vault)
+    note.write_text(
+        note.read_text(encoding="utf-8").replace(
+            "schema: 2\n", "schema: 2\nprojects:\n  - chatsift\n", 1
+        ),
+        encoding="utf-8",
+    )
+    updated = digest.digest(date(2026, 11, 30))
+
+    assert updated.projects_updated is True
+    assert calls == [1]
+    assert "open_count: 1\n" in page.read_text(encoding="utf-8")
+    assert "汇总期间的待办" in page.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["full", "projects"])
+def test_digest_todo_refresh_failure_keeps_two_summaries(vault, monkeypatch, mode):
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    old_todo_page = None
+    if mode == "projects":
+        digest.digest(date(2026, 11, 30))
+        old_todo_page = (vault / "SiftWiki" / "TODO.md").read_bytes()
+        note.write_text(
+            note.read_text(encoding="utf-8").replace(
+                "schema: 2\n", "schema: 2\nprojects:\n  - chatsift\n", 1
+            ),
+            encoding="utf-8",
+        )
+
+    from chatsift import kb
+
+    def fail_write(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(kb, "write_todo_overview", fail_write)
+
+    with pytest.raises(DigestError, match="刷新待办总览失败：磁盘满"):
+        digest.digest(date(2026, 11, 30))
+
+    wiki_path = vault / "DailySiftWiki" / f"{DAY}.md"
+    todo_path = vault / "DailySiftTODO" / f"{DAY}.md"
+    assert wiki_path.is_file() and todo_path.is_file()
+    assert "kind: daily-wiki" in wiki_path.read_text(encoding="utf-8")
+    assert "kind: daily-todo" in todo_path.read_text(encoding="utf-8")
+    page = vault / "SiftWiki" / "TODO.md"
+    if mode == "projects":
+        assert "projects:\n  - chatsift\ninput_hash:" in wiki_path.read_text(encoding="utf-8")
+        assert page.read_bytes() == old_todo_page
+    else:
+        assert not page.exists()
+
+
+def test_digest_without_notes_does_not_create_todo_page(vault):
+    from datetime import date
+
+    with pytest.raises(DigestError, match="没有可汇总"):
+        digest.digest(date(2026, 11, 30))
+    assert not (vault / "SiftWiki" / "TODO.md").exists()
