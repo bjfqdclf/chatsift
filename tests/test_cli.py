@@ -1627,3 +1627,180 @@ def test_search_enabled_while_operation_lock_held_writes_only_pilot(tmp_path, mo
     assert gap_pilot.events_path().is_file()
     assert not (base / "outputs" / "logs").exists()
     search_mod.clear_cache()
+
+
+def _add_projects_fixture(tmp_path, monkeypatch):
+    base = _search_fixture(tmp_path, monkeypatch)
+    wiki = base / "wiki" / "concepts" / "git-worktree.md"
+    text = wiki.read_text(encoding="utf-8")
+    wiki.write_text(
+        text.replace("---\n", "---\nprojects:\n  - ChatSift\n", 1),
+        encoding="utf-8",
+    )
+    todo = base / "raw" / "todo" / "2026-12-02.md"
+    todo.write_text(
+        "---\nprojects: [CollectBox]\n---\n\n"
+        "# 2026-12-02 待办\n\n- [ ] 搜索 git 配置\n",
+        encoding="utf-8",
+    )
+    plain = base / "raw" / "todo" / "2026-12-04.md"
+    plain.write_text("# 2026-12-04 待办\n\nplainword 普通待办\n", encoding="utf-8")
+    dash = base / "raw" / "todo" / "2026-12-05.md"
+    dash.write_text(
+        "---\nprojects: [ChatSift]\n---\n\n-dashword 待办\n", encoding="utf-8"
+    )
+    return base
+
+
+def test_search_project_parser_and_validation(capsys):
+    import pytest
+
+    from chatsift.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["search", "git", "--project", "ChatSift"])
+    assert args.project == "ChatSift"
+    stripped = parser.parse_args(["search", "git", "--project", "  ChatSift  "])
+    assert stripped.project == "ChatSift"
+    separated = parser.parse_args(
+        ["search", "--json", "--project", "ChatSift", "--", "-dash-query"]
+    )
+    assert separated.query == "-dash-query"
+    assert separated.project == "ChatSift"
+
+    for value in ("", "   ", "无", "NONE", "-", "n/a"):
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(["search", "git", "--project", value])
+        assert excinfo.value.code == 2
+        assert "项目名无效" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["search", "git", "--project"])
+    assert excinfo.value.code == 2
+
+
+def test_search_cli_project_filter_json_text_and_dash_query(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, search as search_mod
+
+    _add_projects_fixture(tmp_path, monkeypatch)
+
+    # 无项目筛选项时旧输出不出现项目字段外的文本变化
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "plainword"])
+    monkeypatch.setenv("NO_COLOR", "1")
+    cli.main()
+    plain_out = capsys.readouterr().out
+    assert "plainword" in plain_out and "项目：" not in plain_out
+
+    monkeypatch.setattr(
+        cli.sys, "argv", ["sift", "search", "git", "--project", "chatsift", "--json"]
+    )
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == {"query", "scope", "hits", "truncated"}
+    assert payload["query"] == "git"
+    assert payload["scope"] == "all"
+    assert len(payload["hits"]) == 1
+    assert payload["hits"][0]["scope"] == "wiki"
+    assert payload["hits"][0]["projects"] == ["ChatSift"]
+
+    monkeypatch.setattr(
+        cli.sys, "argv", ["sift", "search", "git", "--project", "CollectBox", "--json"]
+    )
+    cli.main()
+    box = json.loads(capsys.readouterr().out)
+    assert len(box["hits"]) == 1
+    assert box["hits"][0]["kind"] == "todo"
+    assert box["hits"][0]["projects"] == ["CollectBox"]
+
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git", "--project", "ChatSift"])
+    cli.main()
+    human = capsys.readouterr().out
+    assert "项目：ChatSift" in human
+    assert "项目：CollectBox" not in human
+
+    # -- 后的前导 - 查询配合 --project 正常解析
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["sift", "search", "--json", "--project", "ChatSift", "--", "-dashword"],
+    )
+    cli.main()
+    dash = json.loads(capsys.readouterr().out)
+    assert dash["query"] == "-dashword"
+    assert len(dash["hits"]) == 1
+    assert dash["hits"][0]["projects"] == ["ChatSift"]
+
+    # 无命中仍退出码 0、JSON 四键
+    monkeypatch.setattr(
+        cli.sys, "argv", ["sift", "search", "git", "--project", "不存在", "--json"]
+    )
+    cli.main()
+    empty = json.loads(capsys.readouterr().out)
+    assert set(empty) == {"query", "scope", "hits", "truncated"}
+    assert empty["hits"] == [] and empty["truncated"] is False
+    search_mod.clear_cache()
+
+
+def test_search_cli_invalid_project_exits_2(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, search as search_mod
+
+    _search_fixture(tmp_path, monkeypatch)
+    for value in ("  ", "无", "none"):
+        monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "git", "--project", value])
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main()
+        assert excinfo.value.code == 2
+        captured = capsys.readouterr()
+        assert "项目名无效" in captured.err
+    search_mod.clear_cache()
+
+
+def test_search_cli_gap_pilot_uses_filtered_counts_and_never_records_project(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, gap_pilot, search as search_mod
+
+    base = _add_projects_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "enable"])
+    cli.main()
+    capsys.readouterr()
+
+    # 未过滤时 git 有 wiki 命中；按 CollectBox 过滤后 wiki 命中为 0，应记为缺口
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["sift", "search", "git", "--scope", "wiki", "--project", "CollectBox", "--json"],
+    )
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["hits"] == []
+    events_text = gap_pilot.events_path().read_text(encoding="utf-8")
+    daily_text = gap_pilot.daily_path().read_text(encoding="utf-8")
+    assert "CollectBox" not in events_text
+    assert "CollectBox" not in daily_text
+    assert "CollectBox" not in gap_pilot.config_path().read_text(encoding="utf-8")
+    events = [json.loads(line) for line in events_text.splitlines()]
+    assert len(events) == 1 and events[0]["topic"] == "git"
+    status = gap_pilot.status()
+    assert status["wiki_searches"] == 1 and status["wiki_misses"] == 1
+
+    # 过滤后仍有 wiki 命中：计入搜索但不计缺口，不新增事件
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["sift", "search", "git", "--scope", "wiki", "--project", "ChatSift", "--json"],
+    )
+    cli.main()
+    matched = json.loads(capsys.readouterr().out)
+    assert len(matched["hits"]) == 1
+    events_after = gap_pilot.events_path().read_text(encoding="utf-8")
+    assert "ChatSift" not in events_after
+    assert len(events_after.splitlines()) == 1
+    assert gap_pilot.status()["wiki_searches"] == 2
+    assert gap_pilot.status()["wiki_misses"] == 1
+    assert not (base / "outputs" / "logs").exists()
+    search_mod.clear_cache()

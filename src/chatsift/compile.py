@@ -30,7 +30,7 @@ from chatsift.digest import (
     _render_qa,
     _render_skills,
 )
-from chatsift.parse import parse_frontmatter, parse_summary
+from chatsift.parse import normalize_projects, parse_frontmatter, parse_summary
 from chatsift.progress import StageFn, notify
 from chatsift.schemas import SessionSummary
 from chatsift.skills import render_body
@@ -293,6 +293,106 @@ def _validate_content(relative: str, content: object) -> str:
         if not meta.get(key):
             raise CompileError(f"页面 frontmatter 缺少 {key}：{relative}")
     return text + "\n"
+
+
+_DATE_TOKEN_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+
+
+def _page_sources(meta: dict[str, object]) -> list[str]:
+    raw = meta.get("sources")
+    if isinstance(raw, (list, tuple)):
+        return [item for item in raw if isinstance(item, str)]
+    if isinstance(raw, str) and raw.strip():
+        return [part.strip() for part in re.split(r"[,，]", raw) if part.strip()]
+    return []
+
+
+def _source_days(sources: list[str]) -> list[date]:
+    """从 sources 路径中提取合法 YYYY-MM-DD 日期，按出现顺序去重。"""
+    days: list[date] = []
+    seen: set[date] = set()
+    for source in sources:
+        for match in _DATE_TOKEN_RE.finditer(source):
+            try:
+                day = date.fromisoformat(match.group(1))
+            except ValueError:
+                continue
+            if day not in seen:
+                seen.add(day)
+                days.append(day)
+            break
+    return days
+
+
+def _summary_projects_for_day(
+    day: date, cache: dict[date, tuple[str, ...]]
+) -> tuple[str, ...]:
+    if day in cache:
+        return cache[day]
+    projects: tuple[str, ...] = ()
+    path = wiki_summary_path(day)
+    if path.is_file():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        if text:
+            meta, _ = parse_frontmatter(text)
+            projects = tuple(normalize_projects(meta.get("projects")))
+    cache[day] = projects
+    return projects
+
+
+def _set_projects_frontmatter(content: str, projects: list[str]) -> str:
+    """替换或移除 frontmatter 里的 projects；为空时移除该键。"""
+    trailing = "\n" if content.endswith("\n") else ""
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return content
+    end = next(
+        (index for index in range(1, len(lines)) if lines[index].strip() == "---"),
+        None,
+    )
+    if end is None:
+        return content
+    out = [lines[0]]
+    index = 1
+    while index < end:
+        if re.match(r"^projects\s*:", lines[index]):
+            index += 1
+            while index < end and (
+                lines[index].startswith((" ", "\t"))
+                or lines[index].startswith("- ")
+            ):
+                index += 1
+            continue
+        out.append(lines[index])
+        index += 1
+    if projects:
+        out.append("projects:")
+        out.extend(f"  - {project}" for project in projects)
+    out.extend(lines[end:])
+    return "\n".join(out) + trailing
+
+
+def _inject_page_projects(
+    relative: str,
+    content: str,
+    snapshot: dict[str, str],
+    cache: dict[date, tuple[str, ...]],
+) -> str:
+    """旧页已有项目在前 + sources 指向的当天汇总项目在后，合并去重；忽略模型自填。"""
+    old_projects: list[str] = []
+    old_text = snapshot.get(relative)
+    if old_text is not None:
+        old_meta, _ = parse_frontmatter(old_text)
+        old_projects = normalize_projects(old_meta.get("projects"))
+    meta, _ = parse_frontmatter(content)
+    derived: list[str] = []
+    for day in _source_days(_page_sources(meta)):
+        derived.extend(_summary_projects_for_day(day, cache))
+    merged = normalize_projects([*old_projects, *derived])
+    return _set_projects_frontmatter(content, merged)
 
 
 def parse_output(text: str) -> tuple[dict[str, str], str]:
@@ -565,11 +665,16 @@ def compile_wiki(
         # 不备份、不写盘、不落成功哈希，现有备份保持不变；重跑时按最新页面重新生成
         raise CompileConflictError(conflicts)
 
+    project_cache: dict[date, tuple[str, ...]] = {}
+    prepared = {
+        relative: _inject_page_projects(relative, content, snapshot, project_cache)
+        for relative, content in compiled.items()
+    }
     notify(on_stage, f"校验通过：{len(compiled)} 页，备份旧版本并写盘…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     _backup(root, list(compiled), stamp)
     try:
-        result.pages = write_compiled_pages(compiled, wiki_root=root)
+        result.pages = write_compiled_pages(prepared, wiki_root=root)
     except OSError as exc:
         raise CompileError(f"写入页面失败：{exc}") from exc
     try:

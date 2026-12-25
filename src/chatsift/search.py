@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from chatsift.parse import parse_frontmatter
+from chatsift.parse import normalize_projects, parse_frontmatter
 from chatsift.style import dim, info, title as style_title
 from chatsift.vault import data_root, layout, wiki_root
 from chatsift.wiki_index import (
@@ -70,6 +70,7 @@ class _DailyDoc:
     heading_lower: str
     relative_lower: str
     body_lower: str
+    projects: tuple[str, ...] = ()
 
 
 # path(绝对路径字符串) -> (mtime_ns, size, _DailyDoc)
@@ -202,6 +203,7 @@ def _load_daily_doc(
         heading_lower=heading.lower(),
         relative_lower=relative.lower(),
         body_lower=body.lower(),
+        projects=tuple(normalize_projects(meta.get("projects"))),
     )
 
 
@@ -385,11 +387,18 @@ def _score_daily(doc: _DailyDoc, terms: list[str], grams: tuple[str, ...]) -> in
 
 
 def _daily_hits(
-    docs: list[_DailyDoc], terms: list[str], grams: tuple[str, ...]
+    docs: list[_DailyDoc],
+    terms: list[str],
+    grams: tuple[str, ...],
+    project_filter: str = "",
 ) -> list[dict[str, object]]:
     """打分生成候选 hit；片段留到截断后只对最终展示条数生成。"""
     hits: list[dict[str, object]] = []
     for doc in docs:
+        if project_filter and project_filter not in {
+            item.casefold() for item in doc.projects
+        }:
+            continue
         score = _score_daily(doc, terms, grams)
         if score <= 0:
             continue
@@ -404,6 +413,7 @@ def _daily_hits(
                 "updated": doc.updated,
                 "score": score,
                 "snippet": "",
+                "projects": list(doc.projects),
             }
         )
     return hits
@@ -420,14 +430,16 @@ def _sort_hits(hits: list[dict[str, object]]) -> list[dict[str, object]]:
     return ordered
 
 
-def _search_wiki(query: str) -> list[dict[str, object]]:
+def _search_wiki(
+    query: str, project: str | None = None
+) -> list[dict[str, object]]:
     root = wiki_root()
     key = str(root)
     index = _WIKI_INDICES.get(key)
     if index is None:
         index = WikiIndex(root)
         _WIKI_INDICES[key] = index
-    raw = index.search(query, limit=MAX_LIMIT)
+    raw = index.search(query, limit=MAX_LIMIT, project=project)
     hits: list[dict[str, object]] = []
     for hit in raw:
         path = (root / hit.relative).absolute()
@@ -442,6 +454,7 @@ def _search_wiki(query: str) -> list[dict[str, object]]:
                 "updated": hit.updated,
                 "score": int(hit.score),
                 "snippet": _clip_snippet(hit.snippet),
+                "projects": list(hit.projects),
             }
         )
     return hits
@@ -459,11 +472,20 @@ def _dedupe(hits: list[dict[str, object]]) -> list[dict[str, object]]:
     return unique
 
 
+def _project_filter(project: str | None) -> str:
+    """把单值项目筛选项归一化为 casefold 值；空 / 占位词返回空串（不过滤）。"""
+    if not isinstance(project, str):
+        return ""
+    normalized = normalize_projects([project])
+    return normalized[0].casefold() if normalized else ""
+
+
 def search_detailed(
     query: str,
     *,
     scope: str = "all",
     limit: int = DEFAULT_LIMIT,
+    project: str | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """只读搜索，返回 ``(payload, meta)``。
 
@@ -497,10 +519,11 @@ def search_detailed(
     terms, grams, needles = _query_parts(raw_query)
     candidates: list[dict[str, object]] = []
     truncated = False
+    project_filter = _project_filter(project)
 
     if scope in ("wiki", "all"):
         meta["wiki_searched"] = True
-        wiki_hits = _search_wiki(raw_query)
+        wiki_hits = _search_wiki(raw_query, project_filter or None)
         meta["wiki_hits"] = len(wiki_hits)
         # WikiIndex.search 内部上限为 50（即 MAX_LIMIT）；超过 wanted 即视为截断。
         if len(wiki_hits) > wanted:
@@ -512,7 +535,7 @@ def search_detailed(
         docs, daily_truncated = _collect_daily_docs(base)
         if daily_truncated:
             truncated = True
-        daily_hits = _daily_hits(docs, terms, grams)
+        daily_hits = _daily_hits(docs, terms, grams, project_filter)
         meta["daily_hits"] = len(daily_hits)
         if len(daily_hits) > wanted:
             truncated = True
@@ -539,9 +562,10 @@ def search(
     *,
     scope: str = "all",
     limit: int = DEFAULT_LIMIT,
+    project: str | None = None,
 ) -> dict[str, object]:
     """只读搜索并返回 ``{"query", "scope", "hits", "truncated"}``。"""
-    payload, _ = search_detailed(query, scope=scope, limit=limit)
+    payload, _ = search_detailed(query, scope=scope, limit=limit, project=project)
     return payload
 
 
@@ -564,6 +588,9 @@ def render_text(payload: dict[str, object]) -> str:
         line = (
             f"{index}. [{label}] {hit.get('title', '')} · {day} · {hit.get('path', '')}"
         )
+        projects = hit.get("projects") or []
+        if isinstance(projects, (list, tuple)) and projects:
+            line += " · 项目：" + "、".join(str(project) for project in projects)
         lines.append(info(line))
         snippet = str(hit.get("snippet") or "")
         if snippet:

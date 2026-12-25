@@ -62,9 +62,15 @@ def _tags_text(tags: tuple[str, ...]) -> str:
 
 
 def _format_hit(rank: int, hit: SearchHit) -> str:
+    meta = (
+        f"   {hit.kind} · {_tags_text(hit.tags)} · 更新 {hit.updated or '未知'}"
+        f" · 匹配度 {hit.score}"
+    )
+    if hit.projects:
+        meta += " · 项目：" + "、".join(hit.projects)
     lines = [
         f"{rank}. `{hit.relative}` — {hit.title}",
-        f"   {hit.kind} · {_tags_text(hit.tags)} · 更新 {hit.updated or '未知'} · 匹配度 {hit.score}",
+        meta,
     ]
     if hit.snippet:
         lines.append(f"   {hit.snippet}")
@@ -111,9 +117,10 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         name="wiki_search",
         title="检索 SiftWiki",
         description=(
-            "按关键词、标签或页面类型检索用户的 SiftWiki（概念 / 实体 / 技能 / 合成页）。"
-            "返回相对路径、标题、类型、标签、更新日期与命中片段。"
-            "不知道有什么页面时先调用它；可用 kind 限定 concept / entity / skill / synthesis。"
+            "按关键词、标签、页面类型或项目名检索用户的 SiftWiki（概念 / 实体 / 技能 / 合成页）。"
+            "返回相对路径、标题、类型、标签、项目、更新日期与命中片段。"
+            "不知道有什么页面时先调用它；可用 kind 限定 concept / entity / skill / synthesis，"
+            "可用 project 按项目名精确过滤。"
         ),
         annotations=READ_ONLY,
     )
@@ -122,8 +129,9 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         tags: list[str] | None = None,
         kind: str | None = None,
         limit: int = 8,
+        project: str | None = None,
     ) -> str:
-        hits = idx.search(query, tags=tags, kind=kind, limit=limit)
+        hits = idx.search(query, tags=tags, kind=kind, limit=limit, project=project)
         if not hits:
             return (
                 f"没有找到与「{query}」相关的页面。"

@@ -99,6 +99,7 @@ def test_wiki_scope_fields_and_isolation(tmp_path, monkeypatch):
         "updated",
         "score",
         "snippet",
+        "projects",
     }
     assert hit["scope"] == "wiki"
     assert hit["kind"] == "concept"
@@ -190,6 +191,7 @@ def test_daily_scope_parses_three_kinds_and_fields(tmp_path, monkeypatch):
             "updated",
             "score",
             "snippet",
+            "projects",
         }
         assert "\n" not in hit["snippet"]
         assert len(hit["snippet"]) <= 160
@@ -590,3 +592,159 @@ def test_render_text_outputs_header_rows_and_no_result(tmp_path, monkeypatch, ca
     text = search_mod.render_text(empty)
     assert "没有找到与「不存在的词zzz」相关的内容。" in text
     assert "\x1b[" not in text
+
+
+def _project_layout(base: Path):
+    _write(
+        base / "wiki" / "concepts" / "wiki-chat.md",
+        "---\ntitle: ChatSift Wiki\ntype: concept\nprojects:\n  - ChatSift\nupdated: 2026-12-05\n---\n\n"
+        "sharedproject wiki 内容。\n",
+    )
+    _write(
+        base / "wiki" / "concepts" / "wiki-box.md",
+        "---\ntitle: CollectBox Wiki\ntype: concept\nprojects:\n  - CollectBox\nupdated: 2026-12-05\n---\n\n"
+        "sharedproject wiki 内容。\n",
+    )
+    _write(
+        base / "wiki" / "concepts" / "wiki-none.md",
+        "---\ntitle: 无项目 Wiki\ntype: concept\nupdated: 2026-12-05\n---\n\n"
+        "sharedproject wiki 内容。\n",
+    )
+    _write(
+        base / "wiki" / "sources" / "2026-12-01.md",
+        "---\ntitle: 12 月 1 日汇总\nprojects: [无]\nupdated: 2026-12-01\n---\n\n"
+        "sharedproject 日汇总。\n",
+    )
+    _write(
+        base / "raw" / "todo" / "2026-12-02.md",
+        "---\nprojects:\n  - ChatSift\nupdated: 2026-12-02\n---\n\n"
+        "# 今日待办\n\nsharedproject 待办。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-01" / "claude.md",
+        "---\ntitle: Claude 会话\nprojects: [CollectBox]\nupdated: 2026-12-02\n---\n\n"
+        "sharedproject 会话。\n",
+    )
+
+
+def test_projects_filter_all_scopes_meta_and_limit(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _project_layout(base)
+
+    unfiltered = search_mod.search("sharedproject", scope="all", limit=50)
+    assert set(unfiltered) == {"query", "scope", "hits", "truncated"}
+    by_path = {Path(hit["path"]).name: hit for hit in unfiltered["hits"]}
+    assert by_path["wiki-chat.md"]["projects"] == ["ChatSift"]
+    assert by_path["wiki-box.md"]["projects"] == ["CollectBox"]
+    assert by_path["wiki-none.md"]["projects"] == []
+    assert by_path["2026-12-02.md"]["projects"] == ["ChatSift"]
+    source_hits = [
+        hit
+        for hit in unfiltered["hits"]
+        if hit["kind"] == "daily-source"
+    ]
+    assert len(source_hits) == 1 and source_hits[0]["projects"] == []
+    session_hits = [hit for hit in unfiltered["hits"] if hit["kind"] == "session"]
+    assert len(session_hits) == 1 and session_hits[0]["projects"] == ["CollectBox"]
+
+    payload, meta = search_mod.search_detailed(
+        "sharedproject", scope="all", limit=50, project="chatsift"
+    )
+    assert set(payload) == {"query", "scope", "hits", "truncated"}
+    assert {hit["kind"] for hit in payload["hits"]} == {"concept", "todo"}
+    assert all(hit["projects"] == ["ChatSift"] for hit in payload["hits"])
+    assert meta == {"wiki_searched": True, "wiki_hits": 1, "daily_hits": 1}
+
+    wiki_only = search_mod.search("sharedproject", scope="wiki", project="CHATSIFT")
+    assert [Path(hit["path"]).name for hit in wiki_only["hits"]] == ["wiki-chat.md"]
+    assert wiki_only["hits"][0]["projects"] == ["ChatSift"]
+    daily_only = search_mod.search("sharedproject", scope="daily", project="collectbox")
+    assert [Path(hit["path"]).name for hit in daily_only["hits"]] == ["claude.md"]
+    assert daily_only["hits"][0]["projects"] == ["CollectBox"]
+
+    missing, missing_meta = search_mod.search_detailed(
+        "sharedproject", scope="all", limit=1, project="不存在"
+    )
+    assert missing["hits"] == []
+    assert missing["truncated"] is False
+    assert missing_meta == {"wiki_searched": True, "wiki_hits": 0, "daily_hits": 0}
+
+    # 占位词 / 空白项目在库层按未过滤处理
+    for neutral in ("", "  ", "无", "none", "n/a"):
+        neutral_payload = search_mod.search("sharedproject", scope="all", limit=50, project=neutral)
+        assert len(neutral_payload["hits"]) == len(unfiltered["hits"])
+    assert search_mod.search("   ", project="ChatSift") == {
+        "query": "",
+        "scope": "all",
+        "hits": [],
+        "truncated": False,
+    }
+
+
+def test_projects_filter_before_limit_truncation_and_cache_refresh(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    for index in range(3):
+        _write(
+            base / "wiki" / "concepts" / f"hot-{index}.md",
+            f"---\ntitle: 热门 filterword {index}\ntype: concept\nprojects: [Other]\n"
+            "updated: 2026-12-05\n---\n\nfilterword filterword\n",
+        )
+    _write(
+        base / "wiki" / "concepts" / "target.md",
+        "---\ntitle: 目标\ntype: concept\nprojects: [ChatSift]\nupdated: 2026-12-01\n---\n\n"
+        "filterword\n",
+    )
+    top = search_mod.search("filterword", scope="wiki", limit=1)
+    assert top["truncated"] is True
+    assert Path(top["hits"][0]["path"]).name != "target.md"
+    filtered = search_mod.search("filterword", scope="wiki", limit=1, project="ChatSift")
+    assert [Path(hit["path"]).name for hit in filtered["hits"]] == ["target.md"]
+    assert filtered["truncated"] is False
+    # 仅剩 2 条过滤后候选而 limit=1 才标记 truncated
+    _write(
+        base / "wiki" / "concepts" / "target-2.md",
+        "---\ntitle: 目标二\ntype: concept\nprojects: [ChatSift]\nupdated: 2026-12-02\n---\n\n"
+        "filterword\n",
+    )
+    truncated = search_mod.search("filterword", scope="wiki", limit=1, project="ChatSift")
+    assert len(truncated["hits"]) == 1 and truncated["truncated"] is True
+
+    # 每日文档项目随 (mtime_ns, size) 缓存刷新
+    todo = _write(
+        base / "raw" / "todo" / "2026-12-03.md",
+        "---\nprojects: [ChatSift]\n---\n\ncacheproj 待办\n",
+    )
+    first = search_mod.search("cacheproj", scope="daily", project="ChatSift")
+    assert len(first["hits"]) == 1 and first["hits"][0]["projects"] == ["ChatSift"]
+    assert search_mod.search("cacheproj", scope="daily", project="CollectBox")["hits"] == []
+    todo.write_text(
+        "---\nprojects: [CollectBox]\n---\n\ncacheproj 待办内容变长了\n", encoding="utf-8"
+    )
+    assert search_mod.search("cacheproj", scope="daily", project="ChatSift")["hits"] == []
+    changed = search_mod.search("cacheproj", scope="daily", project="CollectBox")
+    assert len(changed["hits"]) == 1 and changed["hits"][0]["projects"] == ["CollectBox"]
+
+    # SIFT_WIKI_DIR 覆盖下过滤仍生效
+    separate = tmp_path / "external-wiki"
+    _write(
+        separate / "concepts" / "ext.md",
+        "---\ntitle: 外部页\ntype: skill\nprojects: [ChatSift]\n---\n\nexternalproj\n",
+    )
+    monkeypatch.setenv("SIFT_WIKI_DIR", str(separate))
+    search_mod.clear_cache()
+    override = search_mod.search("externalproj", scope="wiki", project="chatsift")
+    assert [Path(hit["path"]).name for hit in override["hits"]] == ["ext.md"]
+
+
+def test_render_text_shows_projects_only_when_nonempty(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _project_layout(base)
+    monkeypatch.setenv("NO_COLOR", "1")
+    payload = search_mod.search("sharedproject", scope="wiki", limit=50)
+    text = search_mod.render_text(payload)
+    assert "项目：ChatSift" in text
+    assert "项目：CollectBox" in text
+    no_project = search_mod.search("sharedproject", scope="wiki", project="无", limit=50)
+    assert no_project["hits"]
+    none_line = next(line for line in text.splitlines() if "wiki-none.md" in line)
+    assert "项目：" not in none_line

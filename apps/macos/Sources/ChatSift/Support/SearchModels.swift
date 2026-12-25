@@ -28,8 +28,90 @@ struct SearchHit: Decodable, Equatable, Identifiable {
     var updated: String
     var score: Int
     var snippet: String
+    /// 命中页 / 每日笔记的项目名（保留服务端原始写法与顺序）；旧 JSON 缺失时为 `[]`。
+    var projects: [String]
 
     var id: String { path }
+
+    enum CodingKeys: String, CodingKey {
+        case scope, path, title, kind, source, day, updated, score, snippet, projects
+    }
+
+    init(
+        scope: String,
+        path: String,
+        title: String,
+        kind: String,
+        source: String,
+        day: String,
+        updated: String,
+        score: Int,
+        snippet: String,
+        projects: [String] = []
+    ) {
+        self.scope = scope
+        self.path = path
+        self.title = title
+        self.kind = kind
+        self.source = source
+        self.day = day
+        self.updated = updated
+        self.score = score
+        self.snippet = snippet
+        self.projects = projects
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        scope = try container.decode(String.self, forKey: .scope)
+        path = try container.decode(String.self, forKey: .path)
+        title = try container.decode(String.self, forKey: .title)
+        kind = try container.decode(String.self, forKey: .kind)
+        source = try container.decode(String.self, forKey: .source)
+        day = try container.decode(String.self, forKey: .day)
+        updated = try container.decode(String.self, forKey: .updated)
+        score = try container.decode(Int.self, forKey: .score)
+        snippet = try container.decode(String.self, forKey: .snippet)
+        if let decoded = try? container.decodeIfPresent(SearchProjectList.self, forKey: .projects) {
+            projects = decoded.values
+        } else {
+            projects = []
+        }
+    }
+}
+
+/// 容错解析 `projects`：非数组 / null / 缺失 → 空列表；数组内只保留非空字符串。
+private struct SearchProjectList: Decodable {
+    var values: [String]
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var result: [String] = []
+        while !container.isAtEnd {
+            let raw = try container.decode(SearchProjectValue.self)
+            if case let .string(value) = raw {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    result.append(value)
+                }
+            }
+        }
+        values = result
+    }
+}
+
+private enum SearchProjectValue: Decodable {
+    case string(String)
+    case other
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else {
+            self = .other
+        }
+    }
 }
 
 /// `sift search --json` 顶层结构；`truncated` 缺省为 false。
@@ -109,8 +191,36 @@ enum SearchCLI {
     static let resultLimit = 20
     static let maxErrorLength = 160
 
-    static func arguments(scope: SearchScope, query: String) -> [String] {
-        ["search", "--json", "--scope", scope.rawValue, "--limit", String(resultLimit), "--", query]
+    static func arguments(
+        scope: SearchScope,
+        query: String,
+        project: String? = nil
+    ) -> [String] {
+        var arguments = [
+            "search", "--json", "--scope", scope.rawValue, "--limit", String(resultLimit),
+        ]
+        if let project {
+            let trimmed = project.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                arguments.append(contentsOf: ["--project", trimmed])
+            }
+        }
+        arguments.append(contentsOf: ["--", query])
+        return arguments
+    }
+
+    /// 旧 CLI 不识别 `--project`：退出码 2 且输出带 argparse 解析错误特征。
+    static func isUnsupportedProjectFilter(
+        exitCode: Int32,
+        stderr: String,
+        stdout: String
+    ) -> Bool {
+        guard exitCode == 2 else { return false }
+        let text = (stderr + "\n" + stdout).lowercased()
+        let features = [
+            "unrecognized", "invalid", "usage", "unknown option", "no such option",
+        ]
+        return features.contains { text.contains($0) }
     }
 
     static func parseResponse(_ data: Data) -> SearchResponse? {
@@ -132,6 +242,31 @@ enum SearchCLI {
             ? String(singleLine.prefix(maxErrorLength)) + "…"
             : singleLine
         return "搜索失败：\(clipped)"
+    }
+}
+
+/// 结果页的项目筛选辅助逻辑：从当前响应命中中收集去重保序的项目选项。
+enum SearchProjectFilter {
+    static func options(from hits: [SearchHit]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for hit in hits {
+            for raw in hit.projects {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if seen.insert(trimmed.lowercased()).inserted {
+                    result.append(trimmed)
+                }
+            }
+        }
+        return result
+    }
+
+    static func matches(_ active: String?, project: String) -> Bool {
+        guard let active else { return false }
+        let left = active.trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !left.isEmpty && left.lowercased() == right.lowercased()
     }
 }
 

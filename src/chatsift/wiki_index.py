@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from chatsift.parse import parse_frontmatter
+from chatsift.parse import normalize_projects, parse_frontmatter
 from chatsift.vault import compiled_dir
 
 ALLOWED_PREFIXES = ("concepts/", "entities/", "skills/", "synthesis/")
@@ -103,6 +103,7 @@ class Page:
     text: str
     body: str
     links: tuple[str, ...]
+    projects: tuple[str, ...] = ()
 
     @property
     def stem(self) -> str:
@@ -124,6 +125,7 @@ class SearchHit:
     updated: str
     score: int
     snippet: str
+    projects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -360,6 +362,7 @@ class WikiIndex:
             text=text,
             body=body,
             links=tuple(link for link in links if link),
+            projects=tuple(normalize_projects(meta.get("projects"))),
         )
 
     # -- 查询 ---------------------------------------------------------
@@ -417,6 +420,7 @@ class WikiIndex:
         tags: list[str] | None = None,
         kind: str | None = None,
         limit: int = 8,
+        project: str | None = None,
     ) -> list[SearchHit]:
         """词法检索：标签 > 标题 > 路径 > 正文，中文用二元组兜底。"""
         self.refresh()
@@ -429,10 +433,16 @@ class WikiIndex:
         grams = _bigrams(normalized)
         tag_filter = {_norm(tag) for tag in (tags or []) if tag}
         kind_filter = _norm_kind(kind) if kind else ""
+        wanted_projects = normalize_projects([project]) if project else []
+        project_filter = wanted_projects[0].casefold() if wanted_projects else ""
 
         hits: list[SearchHit] = []
         for page in self._pages.values():
             if kind_filter and page.kind != kind_filter:
+                continue
+            if project_filter and project_filter not in {
+                item.casefold() for item in page.projects
+            }:
                 continue
             page_tags = {_norm(tag) for tag in page.tags}
             if tag_filter and not (tag_filter & page_tags):
@@ -475,6 +485,7 @@ class WikiIndex:
                     updated=page.updated,
                     score=score,
                     snippet=_snippet(page.body, [normalized, *terms, *grams]),
+                    projects=page.projects,
                 )
             )
 

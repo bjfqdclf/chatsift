@@ -239,3 +239,73 @@ schema: 2
     assert qa[0].answer == "因为编译期常量会内联"
     assert qa[0].basis == ""
     assert qa[0].tags == []
+
+
+def test_normalize_projects_filters_placeholders_dedupes_and_preserves_first_spelling():
+    from chatsift.parse import normalize_projects
+
+    assert normalize_projects(["chatsift", "CollectBox"]) == ["chatsift", "CollectBox"]
+    assert normalize_projects(["  chatsift ", "ChatSift", "COLLECTBOX", "CollectBox"]) == [
+        "chatsift",
+        "COLLECTBOX",
+    ]
+    assert normalize_projects(
+        ["无", "  chatsift ", "chatsift", "CollectBox", "collectbox", "", "  ", None, 123]
+    ) == ["chatsift", "CollectBox"]
+    assert normalize_projects(
+        ["无", "空", "略", "未标注", "unknown", "None", "NULL", "N/A", "na", "-", "—"]
+    ) == []
+    assert normalize_projects('  "quoted  name" , second，  third  ') == [
+        "quoted name",
+        "second",
+        "third",
+    ]
+    assert normalize_projects("A，B") == ["A", "B"]
+    assert normalize_projects("  Single   Name  ") == ["Single Name"]
+    assert normalize_projects(("A", "a", "B")) == ["A", "B"]
+    assert normalize_projects(None) == []
+    assert normalize_projects(123) == []
+
+
+def test_parse_summary_uses_normalized_projects_and_keeps_old_frontmatter_shape():
+    from chatsift.parse import parse_frontmatter
+
+    placeholder = """---
+date: 2026-12-01
+source: claude
+schema: 2
+projects: 无
+---
+
+## 今日完成
+- 完成：做了 A｜产出：无｜验证：测试
+"""
+    meta, _ = parse_frontmatter(placeholder)
+    assert meta["projects"] == "无"
+    assert parse_summary(placeholder).projects == []
+
+    inline = """---
+date: 2026-12-01
+source: codex
+schema: 2
+projects: [无, "  chatsift ", chatsift, CollectBox, collectbox]
+tags: [daily, codex]
+---
+
+## 今日完成
+- 完成：做了 B｜产出：无｜验证：测试
+"""
+    meta, _ = parse_frontmatter(inline)
+    assert meta["projects"] == ["无", "  chatsift ", "chatsift", "CollectBox", "collectbox"]
+    assert meta["tags"] == ["daily", "codex"]
+    summary = parse_summary(inline)
+    assert summary.projects == ["chatsift", "CollectBox"]
+    assert summary.tags == ["daily", "codex"]
+
+    missing = """---
+date: 2026-12-01
+source: gemini
+schema: 2
+---
+"""
+    assert parse_summary(missing).projects == []

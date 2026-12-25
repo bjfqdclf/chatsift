@@ -23,7 +23,12 @@ from pathlib import Path
 from threading import Event
 
 from chatsift import api
-from chatsift.parse import parse_frontmatter, parse_summary, split_sections
+from chatsift.parse import (
+    normalize_projects,
+    parse_frontmatter,
+    parse_summary,
+    split_sections,
+)
 from chatsift.progress import StageFn, notify
 from chatsift.schemas import (
     CodeSnippet,
@@ -43,6 +48,7 @@ from chatsift.vault import (
     todo_summary_path,
     wiki_summary_path,
     write_digest,
+    write_texts_atomic,
 )
 
 SKILL_NAME = "sift-daily-digest"
@@ -82,6 +88,8 @@ class DigestResult:
     input_chars: int = 0
     output_chars: int = 0
     prompt: str | None = None
+    projects: list[str] = field(default_factory=list)
+    projects_updated: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +261,8 @@ def _render_document(
     sources: list[str],
     input_hash: str,
     body: str,
+    *,
+    projects: list[str] | None = None,
 ) -> str:
     lines = [
         "---",
@@ -263,6 +273,11 @@ def _render_document(
         "sources:",
     ]
     lines.extend(f"  - {source}" for source in sources)
+    if projects:
+        lines.append("projects:")
+        lines.extend(f"  - {project}" for project in projects)
+    else:
+        lines.append("projects: []")
     lines.append(f"input_hash: {input_hash}")
     lines.append("---")
     lines.append("")
@@ -270,18 +285,76 @@ def _render_document(
     return "\n".join(lines)
 
 
-def _already_done(target: date, digest_hash: str) -> bool:
-    """两份文件都在、且 input_hash 与本次一致，才算已完成。"""
+def _summary_state(target: date, digest_hash: str, projects: list[str]) -> str:
+    """比较两份目标汇总与本次输入 / 项目：``skip`` / ``projects`` / ``full``。"""
+    state = "skip"
     for path in (wiki_summary_path(target), todo_summary_path(target)):
         if not path.is_file():
-            return False
+            return "full"
         try:
             meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
-        except OSError:
-            return False
+        except (OSError, UnicodeDecodeError):
+            return "full"
         if meta.get("input_hash") != digest_hash:
-            return False
-    return True
+            return "full"
+        if normalize_projects(meta.get("projects")) != projects:
+            state = "projects"
+    return state
+
+
+def _already_done(
+    target: date, digest_hash: str, projects: list[str] | None = None
+) -> bool:
+    """两份文件都在、且 input_hash 与归一化项目均与本次一致，才算已完成。"""
+    return _summary_state(target, digest_hash, list(projects or [])) == "skip"
+
+
+def _replace_projects(markdown: str, projects: list[str]) -> str:
+    """只替换 / 插入 frontmatter 的 ``projects``，其余字段与正文原样保留。"""
+    lines = markdown.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return markdown
+    end = next(
+        (index for index in range(1, len(lines)) if lines[index].strip() == "---"),
+        None,
+    )
+    if end is None:
+        return markdown
+
+    block = (
+        ["projects:", *(f"  - {project}" for project in projects)]
+        if projects
+        else ["projects: []"]
+    )
+    out = [lines[0]]
+    index = 1
+    replaced = False
+    while index < end:
+        if not replaced and lines[index].startswith("projects:"):
+            index += 1
+            while index < end and (
+                lines[index].startswith((" ", "\t"))
+                or lines[index].startswith("- ")
+            ):
+                index += 1
+            out.extend(block)
+            replaced = True
+            continue
+        out.append(lines[index])
+        index += 1
+    if not replaced:
+        insert_at = next(
+            (
+                position
+                for position in range(1, len(out))
+                if out[position].startswith("input_hash:")
+            ),
+            len(out),
+        )
+        out[insert_at:insert_at] = block
+    out.extend(lines[end:])
+    trailing = "\n" if markdown.endswith("\n") else ""
+    return "\n".join(out) + trailing
 
 
 # ---------------------------------------------------------------------------
@@ -410,9 +483,18 @@ def digest(
 
     input_text = build_input(payloads)
     digest_hash = "sha256:" + hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+    projects = normalize_projects(
+        [project for _, _, summary in payloads for project in summary.projects]
+    )
 
-    result = DigestResult(date=target, sources=sources, input_chars=len(input_text))
-    if not force and _already_done(target, digest_hash):
+    result = DigestResult(
+        date=target,
+        sources=sources,
+        input_chars=len(input_text),
+        projects=projects,
+    )
+    state = "full" if force else _summary_state(target, digest_hash, projects)
+    if state == "skip":
         result.skipped = True
         result.wiki_path = wiki_summary_path(target)
         result.todo_path = todo_summary_path(target)
@@ -426,6 +508,32 @@ def digest(
 
     wiki_path = wiki_summary_path(target)
     todo_path = todo_summary_path(target)
+    if state == "projects":
+        try:
+            wiki_old = wiki_path.read_text(encoding="utf-8")
+            todo_old = todo_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            state = "full"
+        else:
+            notify(on_stage, f"仅刷新项目元数据（{'、'.join(projects) or '空'}），不调模型")
+            try:
+                backup_digest([wiki_path, todo_path])
+            except OSError as exc:
+                raise DigestError(f"备份旧汇总失败：{exc}") from exc
+            try:
+                write_texts_atomic(
+                    {
+                        wiki_path: _replace_projects(wiki_old, projects),
+                        todo_path: _replace_projects(todo_old, projects),
+                    }
+                )
+            except OSError as exc:
+                raise DigestError(f"写入汇总失败：{exc}") from exc
+            result.projects_updated = True
+            result.wiki_path = wiki_path
+            result.todo_path = todo_path
+            return result
+
     target_snapshot = {path: _snapshot_target(path) for path in (wiki_path, todo_path)}
     notify(on_stage, f"合并 {len(sources)} 个来源：素材 {len(input_text):,} 字符，等模型返回…")
     try:
@@ -446,8 +554,12 @@ def digest(
     if conflicts:
         raise DigestConflictError(conflicts)
     notify(on_stage, "拆分 WIKI / TODO 两段，备份旧汇总并写盘…")
-    wiki_markdown = _render_document("daily-wiki", target, sources, digest_hash, wiki_body)
-    todo_markdown = _render_document("daily-todo", target, sources, digest_hash, todo_body)
+    wiki_markdown = _render_document(
+        "daily-wiki", target, sources, digest_hash, wiki_body, projects=projects
+    )
+    todo_markdown = _render_document(
+        "daily-todo", target, sources, digest_hash, todo_body, projects=projects
+    )
     try:
         backup_digest([wiki_path, todo_path])
     except OSError as exc:

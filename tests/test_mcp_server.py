@@ -180,3 +180,55 @@ def test_empty_wiki_is_friendly(tmp_path):
     assert _text(_call(index, "wiki_list")).startswith("没有匹配的页面")
     assert "未找到页面" in _text(_call(index, "wiki_read", path="x"))
     assert "没有更新过页面" in _text(_call(index, "wiki_recent"))
+
+
+def test_search_projects_display_and_filter(tmp_path):
+    index = _build_index(tmp_path)
+    root = index.root
+    (root / "concepts" / "project-chat.md").write_text(
+        "---\ntitle: ChatSift 项目页\ntype: concept\nprojects:\n  - ChatSift\n---\n\nprojecttoken 内容\n",
+        encoding="utf-8",
+    )
+    (root / "skills" / "project-box.md").write_text(
+        "---\ntitle: CollectBox 项目页\ntype: skill\nprojects:\n  - CollectBox\n---\n\nprojecttoken 内容\n",
+        encoding="utf-8",
+    )
+    (root / "concepts" / "project-none.md").write_text(
+        "---\ntitle: 无项目页\ntype: concept\n---\n\nprojecttoken 内容\n",
+        encoding="utf-8",
+    )
+
+    all_hits = _text(_call(index, "wiki_search", query="projecttoken"))
+    assert "project-chat.md" in all_hits and "project-box.md" in all_hits
+    assert "项目：ChatSift" in all_hits
+    assert "项目：CollectBox" in all_hits
+    none_line = next(line for line in all_hits.splitlines() if "project-none.md" in line)
+    assert "项目：" not in none_line
+
+    filtered = _text(
+        _call(index, "wiki_search", query="projecttoken", project="chatsift")
+    )
+    assert "project-chat.md" in filtered
+    assert "project-box.md" not in filtered
+    assert "project-none.md" not in filtered
+    assert "项目：ChatSift" in filtered
+
+    unknown = _text(
+        _call(index, "wiki_search", query="projecttoken", project="不存在")
+    )
+    assert "没有找到与「projecttoken」相关的页面。" in unknown
+
+    no_project_result = _text(_call(index, "wiki_search", query="只有一句话"))
+    assert "lonely.md" in no_project_result
+    assert "项目：" not in no_project_result
+
+    async def check_description():
+        async with Client(create_server(index)) as client:
+            tools = await client.list_tools()
+            search_tool = next(tool for tool in tools.tools if tool.name == "wiki_search")
+            return search_tool
+
+    tool = anyio.run(check_description)
+    assert "项目" in (tool.description or "")
+    properties = (tool.input_schema or {}).get("properties", {})
+    assert "project" in properties

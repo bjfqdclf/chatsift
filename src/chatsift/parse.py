@@ -55,6 +55,49 @@ def _strip_quotes(value: str) -> str:
     return value
 
 
+_PLACEHOLDER_PROJECTS = frozenset(
+    {"无", "空", "略", "未标注", "unknown", "none", "null", "n/a", "na", "-", "—"}
+)
+_PROJECT_SPLIT_RE = re.compile(r"[,，]")
+
+
+def _clean_project_name(value: str) -> str:
+    text = value.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return re.sub(r"\s+", " ", text)
+
+
+def normalize_projects(value: object) -> list[str]:
+    """把 frontmatter / 来源里的 projects 归一化为去重保序的字符串列表。
+
+    接受列表 / 元组 / 字符串（字符串按中英文逗号分隔）；去掉首尾空白、折叠
+    内部连续空白、去掉包裹引号，过滤空串与占位词，按 casefold 去重并保留
+    首次出现时的原始写法与顺序。非字符串元素与无法识别的输入按空处理。
+    """
+    if isinstance(value, str):
+        raw_items: list[object] = _PROJECT_SPLIT_RE.split(value)
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        return []
+
+    projects: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if not isinstance(raw, str):
+            continue
+        name = _clean_project_name(raw)
+        if not name:
+            continue
+        key = name.casefold()
+        if key in _PLACEHOLDER_PROJECTS or key in seen:
+            continue
+        seen.add(key)
+        projects.append(name)
+    return projects
+
+
 def parse_frontmatter(markdown: str) -> tuple[dict[str, object], str]:
     """解析顶层 frontmatter，支持 ``key: value`` 与 ``key:`` 后跟 ``- item`` 的列表。"""
     if not markdown.startswith("---"):
@@ -400,7 +443,7 @@ def parse_summary(markdown: str, raw_path: str | None = None) -> SessionSummary:
         "source": str(meta.get("source") or "unknown"),
         "schema_version": _schema_version(meta.get("schema")),
         "tags": list(meta.get("tags") or []),
-        "projects": list(meta.get("projects") or []),
+        "projects": normalize_projects(meta.get("projects")),
         "raw_path": raw_path,
     }
 

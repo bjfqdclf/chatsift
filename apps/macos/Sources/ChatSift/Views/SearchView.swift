@@ -13,6 +13,16 @@ struct SearchView: View {
         model.searchState.response?.hits ?? []
     }
 
+    private var activeProject: String? {
+        guard let value = model.searchProject?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    private var projectOptions: [String] {
+        SearchProjectFilter.options(from: lastResponse?.hits ?? [])
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             header
@@ -34,6 +44,7 @@ struct SearchView: View {
             }
         }
         .onChange(of: model.searchScope) { _, _ in resetSelection() }
+        .onChange(of: model.searchProject) { _, _ in resetSelection() }
         .onChange(of: model.searchState) { _, state in
             switch state {
             case let .loaded(response):
@@ -103,6 +114,59 @@ struct SearchView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 230)
+
+            projectMenu
+        }
+    }
+
+    private var projectMenu: some View {
+        HStack(spacing: DS.Space.xs) {
+            Menu {
+                Button {
+                    model.searchProject = nil
+                } label: {
+                    if activeProject == nil {
+                        Label("全部项目", systemImage: "checkmark")
+                    } else {
+                        Text("全部项目")
+                    }
+                }
+                let options = projectOptions
+                if !options.isEmpty {
+                    Divider()
+                }
+                ForEach(options, id: \.self) { project in
+                    Button {
+                        model.searchProject = project
+                    } label: {
+                        if SearchProjectFilter.matches(activeProject, project: project) {
+                            Label(project, systemImage: "checkmark")
+                        } else {
+                            Text(project)
+                        }
+                    }
+                }
+            } label: {
+                Label(activeProject.map { "项目：\($0)" } ?? "全部项目", systemImage: "folder")
+                    .font(DS.Typo.caption)
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("按项目筛选搜索结果")
+            .accessibilityLabel(activeProject.map { "项目筛选：\($0)" } ?? "项目筛选：全部项目")
+
+            if activeProject != nil {
+                Button {
+                    model.searchProject = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("清除项目筛选")
+                .accessibilityLabel("清除项目筛选")
+            }
         }
     }
 
@@ -142,11 +206,20 @@ struct SearchView: View {
             ) { model.submitSearch() }
         case let .loaded(response):
             if response.hits.isEmpty {
-                placeholder(
-                    symbol: "tray",
-                    title: "没有找到相关内容",
-                    detail: "换个关键词，或切换搜索范围再试。"
-                )
+                if let active = activeProject {
+                    placeholder(
+                        symbol: "tray",
+                        title: "没有找到相关内容",
+                        detail: "当前按项目「\(active)」筛选；可清除筛选或换个关键词再试。",
+                        actionTitle: "清除项目筛选"
+                    ) { model.searchProject = nil }
+                } else {
+                    placeholder(
+                        symbol: "tray",
+                        title: "没有找到相关内容",
+                        detail: "换个关键词，或切换搜索范围再试。"
+                    )
+                }
             } else {
                 resultList(response)
             }
@@ -191,6 +264,22 @@ struct SearchView: View {
                     Text("最多显示 \(SearchCLI.resultLimit) 条，可缩小关键词")
                         .font(DS.Typo.caption)
                         .foregroundStyle(.orange)
+                }
+                if let active = activeProject {
+                    Text("项目：\(active)")
+                        .font(DS.Typo.caption)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                        .help("当前只显示该项目下的命中")
+                        .accessibilityLabel("当前项目筛选：\(active)")
+                    Button("清除筛选") { model.searchProject = nil }
+                        .buttonStyle(.plain)
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(Color.accentColor)
+                        .help("清除项目筛选")
+                        .accessibilityLabel("清除项目筛选")
                 }
                 Spacer()
                 Text("↑↓ 选择 · 回车打开 · Esc 清空")
@@ -339,6 +428,9 @@ private struct SearchResultRow: View {
                     .accessibilityLabel("在 Finder 中显示")
                 }
             }
+            if !hit.projects.isEmpty {
+                projectTags
+            }
             if !hit.snippet.isEmpty {
                 highlightedSnippet
                     .font(DS.Typo.body)
@@ -371,6 +463,40 @@ private struct SearchResultRow: View {
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+
+    private var projectTags: some View {
+        let visible = Array(hit.projects.prefix(4))
+        let hidden = Array(hit.projects.dropFirst(4))
+        return HStack(spacing: DS.Space.xs) {
+            Image(systemName: "folder")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+            ForEach(Array(visible.enumerated()), id: \.offset) { _, project in
+                Text(project)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.secondary)
+                    .help("项目：\(project)")
+                    .accessibilityLabel("项目 \(project)")
+            }
+            if !hidden.isEmpty {
+                let more = hidden.joined(separator: "、")
+                Text("+\(hidden.count)")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.secondary)
+                    .help("更多项目：\(more)")
+                    .accessibilityLabel("更多项目：\(more)")
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private var highlightedSnippet: Text {

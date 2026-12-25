@@ -224,6 +224,94 @@ struct SearchTests {
         #expect(AppSection.maintenance.contains(.search) == false)
     }
 
+    private func makeHit(path: String = "/tmp/a.md", projects: [String] = []) -> SearchHit {
+        SearchHit(
+            scope: "wiki",
+            path: path,
+            title: "Hit",
+            kind: "concept",
+            source: "",
+            day: "",
+            updated: "2026-12-05",
+            score: 1,
+            snippet: "",
+            projects: projects
+        )
+    }
+
+    @Test func decodeProjectsToleratesMissingNullNonArrayAndMixedTypes() throws {
+        let json = """
+        {
+          "query": "git",
+          "scope": "all",
+          "hits": [
+            {"scope":"wiki","path":"/tmp/a.md","title":"A","kind":"concept","source":"","day":"","updated":"2026-12-05","score":1,"snippet":"","projects":["ChatSift","CollectBox"]},
+            {"scope":"wiki","path":"/tmp/b.md","title":"B","kind":"concept","source":"","day":"","updated":"2026-12-05","score":1,"snippet":""},
+            {"scope":"wiki","path":"/tmp/c.md","title":"C","kind":"concept","source":"","day":"","updated":"2026-12-05","score":1,"snippet":"","projects":null},
+            {"scope":"wiki","path":"/tmp/d.md","title":"D","kind":"concept","source":"","day":"","updated":"2026-12-05","score":1,"snippet":"","projects":123},
+            {"scope":"wiki","path":"/tmp/e.md","title":"E","kind":"concept","source":"","day":"","updated":"2026-12-05","score":1,"snippet":"","projects":"ChatSift"},
+            {"scope":"wiki","path":"/tmp/f.md","title":"F","kind":"concept","source":"","day":"","updated":"2026-12-05","score":1,"snippet":"","projects":["ChatSift",123,"","  ",null,{"x":1},["nested"],"CollectBox"]}
+          ]
+        }
+        """
+        let response = try #require(SearchCLI.parseResponse(Data(json.utf8)))
+        #expect(response.hits.count == 6)
+        #expect(response.hits[0].projects == ["ChatSift", "CollectBox"])
+        #expect(response.hits[1].projects.isEmpty)
+        #expect(response.hits[2].projects.isEmpty)
+        #expect(response.hits[3].projects.isEmpty)
+        #expect(response.hits[4].projects.isEmpty)
+        #expect(response.hits[5].projects == ["ChatSift", "CollectBox"])
+    }
+
+    @Test func argumentsIncludeProjectBeforeSeparatorAndKeepQueryAfter() {
+        #expect(
+            SearchCLI.arguments(scope: .wiki, query: "-dash 词", project: "ChatSift")
+                == [
+                    "search", "--json", "--scope", "wiki", "--limit", "20",
+                    "--project", "ChatSift", "--", "-dash 词",
+                ]
+        )
+        let legacy = ["search", "--json", "--scope", "all", "--limit", "20", "--", "git"]
+        #expect(SearchCLI.arguments(scope: .all, query: "git", project: nil) == legacy)
+        #expect(SearchCLI.arguments(scope: .all, query: "git", project: "   ") == legacy)
+        #expect(SearchCLI.arguments(scope: .all, query: "git") == legacy)
+
+        #expect(SearchCLI.isUnsupportedProjectFilter(
+            exitCode: 2,
+            stderr: "usage: sift search\nsift search: error: unrecognized arguments: --project ChatSift",
+            stdout: ""
+        ))
+        #expect(SearchCLI.isUnsupportedProjectFilter(
+            exitCode: 2,
+            stderr: "",
+            stdout: "error: invalid choice"
+        ))
+        #expect(!SearchCLI.isUnsupportedProjectFilter(
+            exitCode: 1,
+            stderr: "unrecognized arguments",
+            stdout: ""
+        ))
+        #expect(!SearchCLI.isUnsupportedProjectFilter(
+            exitCode: 2,
+            stderr: "permission denied",
+            stdout: ""
+        ))
+    }
+
+    @Test func projectFilterOptionsDedupeAndMatchCaseInsensitively() {
+        let hits = [
+            makeHit(path: "/tmp/a.md", projects: ["ChatSift", "CollectBox"]),
+            makeHit(path: "/tmp/b.md", projects: ["chatsift", "  ", "", "Manual"]),
+            makeHit(path: "/tmp/c.md", projects: []),
+        ]
+        #expect(SearchProjectFilter.options(from: hits) == ["ChatSift", "CollectBox", "Manual"])
+        #expect(SearchProjectFilter.matches("chatsift", project: "ChatSift"))
+        #expect(!SearchProjectFilter.matches(nil, project: "ChatSift"))
+        #expect(!SearchProjectFilter.matches("  ", project: "ChatSift"))
+        #expect(SearchProjectFilter.options(from: []).isEmpty)
+    }
+
     // MARK: - AppModel 行为
 
     @Test func debounceThenLoadAndKeepMainQueueIdle() async throws {
@@ -434,6 +522,136 @@ struct SearchTests {
         model.cancelSearchWork()
         try await Task.sleep(nanoseconds: 120_000_000)
         #expect(fake.starts.count == starts)
+    }
+
+    @Test func projectChangeTriggersImmediateFilteredSearchAndDropsStale() async throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        model.submitSearch()
+        #expect(fake.starts.count == 1)
+        let first = fake.starts[0]
+        #expect(!first.arguments.contains("--project"))
+
+        let terminationsBefore = fake.terminateCount
+        model.searchProject = "ChatSift"
+        #expect(fake.starts.count == 2)
+        #expect(fake.terminateCount > terminationsBefore)
+        let filtered = fake.starts[1]
+        #expect(
+            filtered.arguments
+                == ["search", "--json", "--scope", "all", "--limit", "20", "--project", "ChatSift", "--", "git"]
+        )
+
+        first.onStdout(successJSON(query: "git", title: "旧结果"))
+        first.onExit(0)
+        #expect(model.searchState.isLoading)
+        #expect(model.searchState.response == nil)
+
+        filtered.onStdout(successJSON(query: "git", title: "筛选结果"))
+        filtered.onExit(0)
+        let response = try #require(model.searchState.response)
+        #expect(response.hits.first?.title == "筛选结果")
+
+        model.searchProject = "CollectBox"
+        #expect(fake.starts.count == 3)
+        #expect(fake.starts[2].arguments.contains("--project"))
+        #expect(fake.starts[2].arguments[fake.starts[2].arguments.firstIndex(of: "--project")! + 1] == "CollectBox")
+    }
+
+    @Test func projectChangeCancelsPendingDebounceAndStartsImmediately() async throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        #expect(fake.starts.isEmpty)
+
+        model.searchProject = "ChatSift"
+        #expect(fake.starts.count == 1)
+        #expect(fake.starts[0].arguments.last == "git")
+        #expect(fake.starts[0].arguments.contains("--project"))
+    }
+
+    @Test func clearQueryResetsProjectFilterAndInFlightState() async throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        model.submitSearch()
+        model.searchProject = "ChatSift"
+        #expect(fake.starts.count == 2)
+
+        model.clearSearch()
+        #expect(model.searchQuery.isEmpty)
+        #expect(model.searchProject == nil)
+        #expect(model.searchState == .idle)
+        let startsBefore = fake.starts.count
+        model.searchProject = "CollectBox"
+        #expect(fake.starts.count == startsBefore)
+    }
+
+    @Test func unsupportedProjectFilterHintOnlyWhenFilteringOldCLI() async throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        model.submitSearch()
+        let noProject = try #require(fake.starts.first)
+        noProject.onStderr("usage: sift search\nsift search: error: unrecognized arguments: --project ChatSift\n")
+        noProject.onExit(2)
+        guard case let .failed(plainMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(plainMessage.hasPrefix("搜索失败"))
+        #expect(!plainMessage.contains("不支持按项目筛选"))
+
+        model.searchProject = "ChatSift"
+        #expect(fake.starts.count == 2)
+        let filtered = fake.starts[1]
+        filtered.onStderr("usage: sift search\nsift search: error: unrecognized arguments: --project ChatSift\n")
+        filtered.onExit(2)
+        guard case let .failed(upgradeMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(upgradeMessage == "当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
+        #expect(fake.starts.count == 2)
+
+        // stdout 中的解析错误特征同样识别；其他错误保持原逻辑
+        model.searchProject = "CollectBox"
+        #expect(fake.starts.count == 3)
+        let stdoutFailure = fake.starts[2]
+        stdoutFailure.onStdout("error: invalid choice: --project\n")
+        stdoutFailure.onExit(2)
+        guard case let .failed(stdoutMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(stdoutMessage == "当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
+
+        model.searchProject = "Other"
+        #expect(fake.starts.count == 4)
+        let otherCode = fake.starts[3]
+        otherCode.onStderr("unrecognized arguments: --project")
+        otherCode.onExit(1)
+        guard case let .failed(codeMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(codeMessage != "当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
+
+        model.searchProject = "Other2"
+        #expect(fake.starts.count == 5)
+        let otherError = fake.starts[4]
+        otherError.onStderr("permission denied")
+        otherError.onExit(2)
+        guard case let .failed(errorMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(errorMessage != "当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
     }
 
     @Test func UTF8StreamBufferHandlesSplitMultibyteCharacter() {

@@ -1088,3 +1088,227 @@ def test_compile_empty_pages_state_failure_keeps_old_and_retries(vault, monkeypa
     for name in ("index.md", "map.md", "overview.md", "QUESTIONS.md", "log.md"):
         assert not (wiki / name).exists()
     assert not _tmp_files(vault)
+
+
+def _summary_with_projects(projects_block):
+    return DIGEST.replace("schema: 2\n", f"schema: 2\n{projects_block}\n", 1)
+
+
+def _page_with_project_fields(title, sources, projects_block=""):
+    text = PAGE.replace("title: Git worktree", f"title: {title}")
+    text = text.replace("  - DailySiftWiki/2026-11-30.md", f"  - {sources}")
+    if projects_block:
+        text = text.replace("updated:", f"{projects_block}\nupdated:", 1)
+    return text
+
+
+def test_compile_inherits_projects_from_source_day_summaries(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift.parse import parse_frontmatter
+
+    (vault / "DailySiftWiki" / f"{DAY}.md").write_text(
+        _summary_with_projects("projects:\n  - chatsift\n  - CollectBox\n  - 无"),
+        encoding="utf-8",
+    )
+    pages = [
+        {
+            "path": "concepts/from-legacy.md",
+            "content": _page_with_project_fields("旧汇总来源", "DailySiftWiki/2026-11-30.md"),
+        },
+        {
+            "path": "concepts/from-knowledge.md",
+            "content": _page_with_project_fields("新布局来源", "wiki/sources/2026-11-30.md"),
+        },
+        {
+            "path": "concepts/from-session.md",
+            "content": _page_with_project_fields(
+                "会话路径来源", "Daily/2026-11-30/claude.md"
+            ),
+        },
+    ]
+    calls = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return _output(pages=pages)
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fake_chat)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert not result.skipped
+    assert calls == [1]
+
+    for name in ("from-legacy.md", "from-knowledge.md", "from-session.md"):
+        path = vault / "SiftWiki" / "concepts" / name
+        text = path.read_text(encoding="utf-8")
+        meta, body = parse_frontmatter(text)
+        assert meta["projects"] == ["chatsift", "CollectBox"]
+        assert "projects:\n  - chatsift\n  - CollectBox\n" in text
+        assert "## 一句话" in body and "多工作区。" in body
+
+
+def test_compile_keeps_old_page_projects_and_ignores_model_projects(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift.parse import parse_frontmatter
+
+    (vault / "DailySiftWiki" / f"{DAY}.md").write_text(
+        _summary_with_projects("projects:\n  - chatsift\n  - CollectBox"),
+        encoding="utf-8",
+    )
+    old_page = _page_with_project_fields(
+        "旧页", "DailySiftWiki/2026-11-30.md", "projects:\n  - Manual\n  - chatsift"
+    ).replace("updated: 2026-11-30", "updated: 2026-11-29")
+    target = vault / "SiftWiki" / "concepts" / "existing.md"
+    target.parent.mkdir(parents=True)
+    target.write_text(old_page, encoding="utf-8")
+
+    model_with_guess = _page_with_project_fields(
+        "旧页", "DailySiftWiki/2026-11-30.md", "projects: [Guess]"
+    )
+    clean_model = _page_with_project_fields(
+        "无来源页", "notes/no-date.md", "projects:\n  - Fake"
+    )
+    monkeypatch.setattr(
+        wiki_compile.api,
+        "chat",
+        lambda *a, **k: _output(
+            pages=[
+                {"path": "concepts/existing.md", "content": model_with_guess},
+                {"path": "concepts/clean.md", "content": clean_model},
+            ]
+        ),
+    )
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    text = target.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(text)
+    assert meta["projects"] == ["Manual", "chatsift", "CollectBox"]
+    assert "Guess" not in text
+    assert text.count("projects:") == 1
+    assert meta["title"] == "旧页"
+    assert meta["type"] == "concept"
+    assert meta["tags"] == ["git"]
+    assert meta["sources"] == ["DailySiftWiki/2026-11-30.md"]
+    assert "## 一句话" in body
+
+    clean_path = vault / "SiftWiki" / "concepts" / "clean.md"
+    clean_text = clean_path.read_text(encoding="utf-8")
+    clean_meta, _ = parse_frontmatter(clean_text)
+    assert "projects" not in clean_meta
+    assert "projects" not in clean_text
+    assert "Fake" not in clean_text
+
+
+def test_compile_ignores_placeholder_missing_and_invalid_source_dates(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift.parse import parse_frontmatter
+
+    (vault / "DailySiftWiki" / f"{DAY}.md").write_text(
+        _summary_with_projects("projects: [无, none, ' ']"),
+        encoding="utf-8",
+    )
+    pages = [
+        {
+            "path": "concepts/placeholder.md",
+            "content": _page_with_project_fields("占位", "DailySiftWiki/2026-11-30.md"),
+        },
+        {
+            "path": "concepts/missing.md",
+            "content": _page_with_project_fields("缺失", "wiki/sources/2099-01-01.md"),
+        },
+        {
+            "path": "concepts/invalid.md",
+            "content": _page_with_project_fields("非法日期", "DailySiftWiki/2026-02-30.md"),
+        },
+        {
+            "path": "concepts/nodate.md",
+            "content": _page_with_project_fields("无日期", "notes/foo.md"),
+        },
+    ]
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output(pages=pages)
+    )
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert len(result.pages) == 4
+    for name in ("placeholder.md", "missing.md", "invalid.md", "nodate.md"):
+        text = (vault / "SiftWiki" / "concepts" / name).read_text(encoding="utf-8")
+        meta, _ = parse_frontmatter(text)
+        assert "projects" not in meta
+        assert "projects" not in text
+
+
+def test_compile_caches_summary_projects_per_day_and_skip_dry_run_do_not_inject(
+    vault, monkeypatch
+):
+    from datetime import date
+
+    from chatsift.parse import parse_frontmatter
+
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output()
+    )
+    wiki_compile.compile_wiki(date(2026, 11, 30))
+    page = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    initial = page.read_text(encoding="utf-8")
+    assert "projects" not in initial
+
+    # 汇总项目变化但条目不变：编译 skipped，历史页不被回填
+    (vault / "DailySiftWiki" / f"{DAY}.md").write_text(
+        _summary_with_projects("projects:\n  - chatsift"), encoding="utf-8"
+    )
+    calls = []
+
+    def fail_chat(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("skipped 不应调模型")
+
+    monkeypatch.setattr(wiki_compile.api, "chat", fail_chat)
+    skipped = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert skipped.skipped is True
+    assert calls == []
+    assert page.read_text(encoding="utf-8") == initial
+
+    # 强制重编译：批内同日汇总只读一次（另加主流程固定读取的两次）
+    pages = [
+        {
+            "path": f"concepts/cache-{index}.md",
+            "content": _page_with_project_fields(
+                f"缓存页 {index}", "DailySiftWiki/2026-11-30.md"
+            ),
+        }
+        for index in range(3)
+    ]
+    monkeypatch.setattr(
+        wiki_compile.api, "chat", lambda *a, **k: _output(pages=pages)
+    )
+    real_summary_path = wiki_compile.wiki_summary_path
+    calls_by_day: list[date] = []
+
+    def counting_summary_path(target, **kwargs):
+        calls_by_day.append(target)
+        return real_summary_path(target, **kwargs)
+
+    monkeypatch.setattr(wiki_compile, "wiki_summary_path", counting_summary_path)
+    wiki_compile.compile_wiki(date(2026, 11, 30), force=True)
+    assert calls_by_day.count(date(2026, 11, 30)) == 3
+    for index in range(3):
+        text = (vault / "SiftWiki" / "concepts" / f"cache-{index}.md").read_text(
+            encoding="utf-8"
+        )
+        meta, _ = parse_frontmatter(text)
+        assert meta["projects"] == ["chatsift"]
+
+    # dry_run 不写页面、不调模型、不注入
+    before = {
+        path: path.read_bytes()
+        for path in (vault / "SiftWiki" / "concepts").glob("*.md")
+    }
+    dry = wiki_compile.compile_wiki(date(2026, 11, 30), dry_run=True, force=True)
+    assert dry.prompt and dry.pages == []
+    after = {
+        path: path.read_bytes()
+        for path in (vault / "SiftWiki" / "concepts").glob("*.md")
+    }
+    assert before == after

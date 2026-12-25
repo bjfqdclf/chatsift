@@ -52,7 +52,7 @@ from chatsift.locking import (
     OperationLockError,
     operation_lock,
 )
-from chatsift.parse import parse_summary
+from chatsift.parse import normalize_projects, parse_summary
 from chatsift.progress import Spinner, spin
 from chatsift.skills import install, list_skills, render_body, render_skill_document
 from chatsift.vault import daily_dir, migrate_flat_notes, note_path, write_daily_summary
@@ -133,15 +133,23 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _project_value(value: str) -> str:
+    normalized = normalize_projects([value])
+    if not normalized:
+        raise argparse.ArgumentTypeError("项目名无效：不能为空、纯空白或占位词")
+    return normalized[0]
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     """只读搜索 Wiki 与每日笔记；不取公共操作锁、不写知识库。
 
     本地检索缺口试点默认关闭：只有显式 ``sift gaps enable`` 后才在配置目录
     记录零命中主题与匿名计数，且任何记录异常都被吞掉，搜索结果 / 输出 / 退出码不变。
     """
+    project = getattr(args, "project", None)
     if gap_pilot.is_enabled():
         payload, meta = search_mod.search_detailed(
-            args.query, scope=args.scope, limit=args.limit
+            args.query, scope=args.scope, limit=args.limit, project=project
         )
         try:
             gap_pilot.record_search(
@@ -153,7 +161,9 @@ def cmd_search(args: argparse.Namespace) -> None:
         except Exception:  # noqa: BLE001 - 记录失败绝不能影响搜索
             pass
     else:
-        payload = search_mod.search(args.query, scope=args.scope, limit=args.limit)
+        payload = search_mod.search(
+            args.query, scope=args.scope, limit=args.limit, project=project
+        )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
         return
@@ -1925,6 +1935,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=search_mod.DEFAULT_LIMIT,
         help=f"返回条数上限，夹到 1–{search_mod.MAX_LIMIT}，默认 {search_mod.DEFAULT_LIMIT}",
+    )
+    p_search.add_argument(
+        "--project",
+        type=_project_value,
+        default=None,
+        metavar="NAME",
+        help="只返回包含该项目名的命中（大小写不敏感精确匹配）",
     )
     p_search.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_search.set_defaults(func=cmd_search)

@@ -430,3 +430,97 @@ def test_indexes_entities_and_synthesis(tmp_path):
     assert stats.entities == 1
     assert stats.syntheses == 1
     assert stats.kind_text() == "实体 1 / 合成 1"
+
+
+def _write_projects_page(root, relative, *, title, projects_line, body):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    projects = f"projects:\n{projects_line}\n" if projects_line else ""
+    path.write_text(
+        "---\n"
+        f"title: {title}\n"
+        "type: concept\n"
+        f"{projects}"
+        "updated: 2026-12-05\n"
+        "---\n\n"
+        f"{body}\n",
+        encoding="utf-8",
+    )
+
+
+def test_search_projects_exposed_and_filtered_before_limit(tmp_path):
+    root = tmp_path / "SiftWiki"
+    _write_projects_page(
+        root,
+        "concepts/a.md",
+        title="Alpha 页",
+        projects_line="  - ChatSift\n  - 无",
+        body="共享关键词 lowscore",
+    )
+    _write_projects_page(
+        root,
+        "concepts/b.md",
+        title="Beta 页",
+        projects_line="  - CollectBox",
+        body="共享关键词",
+    )
+    _write_projects_page(
+        root,
+        "concepts/c.md",
+        title="Gamma 页",
+        projects_line="",
+        body="共享关键词",
+    )
+    index = WikiIndex(root)
+
+    pages = {page.relative: page for page in index.pages()}
+    assert pages["concepts/a.md"].projects == ("ChatSift",)
+    assert pages["concepts/b.md"].projects == ("CollectBox",)
+    assert pages["concepts/c.md"].projects == ()
+
+    unfiltered = index.search("共享关键词", limit=10)
+    assert {hit.relative for hit in unfiltered} == {
+        "concepts/a.md",
+        "concepts/b.md",
+        "concepts/c.md",
+    }
+    by_relative = {hit.relative: hit for hit in unfiltered}
+    assert by_relative["concepts/a.md"].projects == ("ChatSift",)
+    assert by_relative["concepts/c.md"].projects == ()
+
+    matched = index.search("共享关键词", project="chatsift")
+    assert [hit.relative for hit in matched] == ["concepts/a.md"]
+    assert matched[0].projects == ("ChatSift",)
+    assert [hit.relative for hit in index.search("共享关键词", project="COLLECTBOX")] == [
+        "concepts/b.md"
+    ]
+    assert index.search("共享关键词", project="不存在") == []
+    for neutral in ("", "   ", "无", "none", None):
+        assert {hit.relative for hit in index.search("共享关键词", project=neutral, limit=10)} == {
+            "concepts/a.md",
+            "concepts/b.md",
+            "concepts/c.md",
+        }
+
+    # 过滤发生在打分截断之前：高分项目页占满 limit=1 时仍能筛到目标项目
+    for index_no in range(3):
+        _write_projects_page(
+            root,
+            f"concepts/top-{index_no}.md",
+            title=f"热门 truncword {index_no}",
+            projects_line="  - Other",
+            body="truncword truncword",
+        )
+    _write_projects_page(
+        root,
+        "concepts/low-target.md",
+        title="低分目标",
+        projects_line="  - ChatSift",
+        body="truncword",
+    )
+    fresh = WikiIndex(root)
+    top_unfiltered = fresh.search("truncword", limit=1)
+    assert top_unfiltered and top_unfiltered[0].relative != "concepts/low-target.md"
+    filtered = fresh.search("truncword", limit=1, project="chatsift")
+    assert [hit.relative for hit in filtered] == ["concepts/low-target.md"]
+    assert filtered[0].projects == ("ChatSift",)

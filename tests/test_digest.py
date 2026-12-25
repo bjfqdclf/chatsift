@@ -585,3 +585,193 @@ def test_digest_knowledge_layout_backup_paths(tmp_path, monkeypatch):
     assert (backups[0] / "raw" / "todo" / f"{DAY}.md").read_text(
         encoding="utf-8"
     ) == old_todo
+
+
+def _write_project_note(root, source, done, projects_block=""):
+    folder = root / "Daily" / DAY
+    folder.mkdir(parents=True, exist_ok=True)
+    text = NOTE.format(source=source, done=done)
+    if projects_block:
+        text = text.replace("schema: 2\n", f"schema: 2\n{projects_block}\n", 1)
+    path = folder / f"{source}.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_digest_merges_projects_in_source_order_and_stable_on_force(vault, monkeypatch):
+    from datetime import date
+
+    _write_project_note(vault, "claude", "做了 A", "projects:\n  - chatsift\n  - 无")
+    _write_project_note(
+        vault, "codex", "做了 B", "projects:\n  - CollectBox\n  - CHATSIFT"
+    )
+    calls: list[int] = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+
+    first = digest.digest(date(2026, 11, 30))
+    assert not first.skipped
+    assert first.projects == ["chatsift", "CollectBox"]
+    wiki_text = first.wiki_path.read_text(encoding="utf-8")
+    todo_text = first.todo_path.read_text(encoding="utf-8")
+    expected_block = "projects:\n  - chatsift\n  - CollectBox\ninput_hash:"
+    assert expected_block in wiki_text
+    assert expected_block in todo_text
+    from chatsift.parse import parse_frontmatter
+
+    for path in (first.wiki_path, first.todo_path):
+        meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+        assert meta["projects"] == ["chatsift", "CollectBox"]
+    assert calls == [1]
+
+    # 无变化重跑：零模型调用、零写盘、跳过
+    wiki_bytes = first.wiki_path.read_bytes()
+    todo_bytes = first.todo_path.read_bytes()
+    second = digest.digest(date(2026, 11, 30))
+    assert second.skipped is True
+    assert second.projects == ["chatsift", "CollectBox"]
+    assert second.projects_updated is False
+    assert calls == [1]
+    assert first.wiki_path.read_bytes() == wiki_bytes
+    assert first.todo_path.read_bytes() == todo_bytes
+
+    # --force 重新完整汇总，项目顺序与字段一致
+    forced = digest.digest(date(2026, 11, 30), force=True)
+    assert not forced.skipped
+    assert forced.projects == ["chatsift", "CollectBox"]
+    assert calls == [1, 1]
+    for path in (forced.wiki_path, forced.todo_path):
+        meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+        assert meta["projects"] == ["chatsift", "CollectBox"]
+
+
+def test_digest_all_empty_projects_writes_empty_list(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift.parse import parse_frontmatter
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+
+    result = digest.digest(date(2026, 11, 30))
+    assert result.projects == []
+    for path in (result.wiki_path, result.todo_path):
+        text = path.read_text(encoding="utf-8")
+        assert "projects: []\n" in text
+        meta, _ = parse_frontmatter(text)
+        assert meta["projects"] == []
+
+
+def test_digest_refreshes_projects_locally_with_backup_and_zero_model_calls(
+    vault, monkeypatch
+):
+    from datetime import date
+
+
+    note = _write_note(vault, "claude", "做了 A")
+    calls: list[int] = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+    first = digest.digest(date(2026, 11, 30))
+    assert calls == [1]
+    old_wiki = first.wiki_path.read_text(encoding="utf-8")
+    old_todo = first.todo_path.read_text(encoding="utf-8")
+    assert "projects: []" in old_wiki and "projects: []" in old_todo
+    backup_root = vault / ".backups" / "digest"
+
+    # 只改来源笔记的项目元数据：模型输入不变，input_hash 不变
+    note.write_text(
+        note.read_text(encoding="utf-8").replace(
+            "schema: 2\n", "schema: 2\nprojects:\n  - chatsift\n  - CollectBox\n", 1
+        ),
+        encoding="utf-8",
+    )
+
+    # dry-run 不写盘、不调模型、不备份
+    dry = digest.digest(date(2026, 11, 30), dry_run=True)
+    assert dry.prompt and not dry.skipped and dry.projects_updated is False
+    assert dry.projects == ["chatsift", "CollectBox"]
+    assert calls == [1]
+    assert first.wiki_path.read_text(encoding="utf-8") == old_wiki
+    assert first.todo_path.read_text(encoding="utf-8") == old_todo
+    assert not backup_root.exists()
+
+    updated = digest.digest(date(2026, 11, 30))
+    assert not updated.skipped
+    assert updated.projects_updated is True
+    assert updated.projects == ["chatsift", "CollectBox"]
+    assert calls == [1]
+
+    block = "projects:\n  - chatsift\n  - CollectBox"
+    new_wiki = first.wiki_path.read_text(encoding="utf-8")
+    new_todo = first.todo_path.read_text(encoding="utf-8")
+    assert new_wiki.replace(block, "projects: []") == old_wiki
+    assert new_todo.replace(block, "projects: []") == old_todo
+
+    backups = sorted(backup_root.iterdir())
+    assert len(backups) == 1
+    backed_wiki = backups[0] / "DailySiftWiki" / f"{DAY}.md"
+    backed_todo = backups[0] / "DailySiftTODO" / f"{DAY}.md"
+    assert backed_wiki.read_text(encoding="utf-8") == old_wiki
+    assert backed_todo.read_text(encoding="utf-8") == old_todo
+
+    # 再次运行：项目一致则跳过且零调用
+    again = digest.digest(date(2026, 11, 30))
+    assert again.skipped is True and again.projects_updated is False
+    assert calls == [1]
+
+
+def test_digest_backfills_missing_projects_and_calls_model_on_hash_change(
+    vault, monkeypatch
+):
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+    calls: list[int] = []
+
+    def fake_chat(*args, **kwargs):
+        calls.append(1)
+        return OUTPUT
+
+    monkeypatch.setattr(digest.api, "chat", fake_chat)
+    first = digest.digest(date(2026, 11, 30))
+    assert calls == [1]
+
+    # 模拟旧汇总：手工删掉 frontmatter 的 projects 行
+    for path in (first.wiki_path, first.todo_path):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        path.write_text(
+            "\n".join(line for line in lines if line.strip() != "projects: []") + "\n",
+            encoding="utf-8",
+        )
+    note.write_text(
+        note.read_text(encoding="utf-8").replace(
+            "schema: 2\n", "schema: 2\nprojects:\n  - chatsift\n", 1
+        ),
+        encoding="utf-8",
+    )
+    backfilled = digest.digest(date(2026, 11, 30))
+    assert not backfilled.skipped
+    assert backfilled.projects_updated is True
+    assert calls == [1]
+    for path in (first.wiki_path, first.todo_path):
+        text = path.read_text(encoding="utf-8")
+        assert "projects:\n  - chatsift\ninput_hash:" in text
+
+    # input_hash 变化才走完整模型流程
+    note.write_text(
+        note.read_text(encoding="utf-8").replace("做了 A", "做了 B"),
+        encoding="utf-8",
+    )
+    full = digest.digest(date(2026, 11, 30))
+    assert not full.skipped
+    assert full.projects_updated is False
+    assert calls == [1, 1]

@@ -238,6 +238,14 @@ final class AppModel: ObservableObject {
     @Published var searchScope: SearchScope = .all {
         didSet { if searchScope != oldValue { searchScopeDidChange() } }
     }
+    /// 当前生效的项目筛选；`nil` 表示全部项目。
+    @Published var searchProject: String? = nil {
+        didSet {
+            if normalizedSearchProject(searchProject) != normalizedSearchProject(oldValue) {
+                searchProjectDidChange()
+            }
+        }
+    }
     @Published private(set) var searchState: SearchState = .idle
     private var searchDebounceTask: Task<Void, Never>?
     private var searchTimeoutTask: Task<Void, Never>?
@@ -3018,6 +3026,16 @@ final class AppModel: ObservableObject {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func normalizedSearchProject(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var trimmedSearchProject: String? {
+        normalizedSearchProject(searchProject)
+    }
+
     private func searchQueryDidChange() {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
@@ -3051,6 +3069,13 @@ final class AppModel: ObservableObject {
         beginSearch()
     }
 
+    private func searchProjectDidChange() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        guard !trimmedSearchQuery.isEmpty else { return }
+        beginSearch()
+    }
+
     /// 回车立即搜索（跳过 300ms 防抖）。
     func submitSearch() {
         searchDebounceTask?.cancel()
@@ -3075,6 +3100,9 @@ final class AppModel: ObservableObject {
     }
 
     private func resetSearch(clearQueryState: Bool) {
+        if clearQueryState, searchProject != nil {
+            searchProject = nil
+        }
         searchTimeoutTask?.cancel()
         searchTimeoutTask = nil
         searchGeneration += 1
@@ -3104,7 +3132,11 @@ final class AppModel: ObservableObject {
             return
         }
         searchState = .loading
-        let arguments = SearchCLI.arguments(scope: searchScope, query: query)
+        let arguments = SearchCLI.arguments(
+            scope: searchScope,
+            query: query,
+            project: trimmedSearchProject
+        )
         do {
             try searchRunner.start(
                 binary: binary,
@@ -3147,6 +3179,15 @@ final class AppModel: ObservableObject {
         searchTimeoutTask?.cancel()
         searchTimeoutTask = nil
         guard exitCode == 0 else {
+            if trimmedSearchProject != nil,
+               SearchCLI.isUnsupportedProjectFilter(
+                   exitCode: exitCode,
+                   stderr: searchStderr,
+                   stdout: searchStdout
+               ) {
+                searchState = .failed("当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
+                return
+            }
             searchState = .failed(
                 SearchCLI.errorMessage(stderr: searchStderr, stdout: searchStdout, exitCode: exitCode)
             )
