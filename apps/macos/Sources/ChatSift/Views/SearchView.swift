@@ -19,6 +19,18 @@ struct SearchView: View {
         return value
     }
 
+    private var activeFilters: SearchFilters {
+        SearchFilters(
+            dateRange: model.searchDateRange,
+            source: model.searchSource,
+            kind: model.searchKind
+        )
+    }
+
+    private var filterSummary: String {
+        SearchFilterOptions.summaryText(for: activeFilters)
+    }
+
     private var projectOptions: [String] {
         SearchProjectFilter.options(
             from: lastResponse?.hits ?? [],
@@ -30,6 +42,7 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             header
             searchBar
+            filterBar
             content
         }
         .padding(DS.Space.xl)
@@ -49,6 +62,9 @@ struct SearchView: View {
         }
         .onChange(of: model.searchScope) { _, _ in resetSelection() }
         .onChange(of: model.searchProject) { _, _ in resetSelection() }
+        .onChange(of: model.searchDateRange) { _, _ in resetSelection() }
+        .onChange(of: model.searchSource) { _, _ in resetSelection() }
+        .onChange(of: model.searchKind) { _, _ in resetSelection() }
         .onChange(of: model.searchState) { _, state in
             switch state {
             case let .loaded(response):
@@ -174,6 +190,153 @@ struct SearchView: View {
         }
     }
 
+    private var filterBar: some View {
+        HStack(spacing: DS.Space.sm) {
+            dateMenu
+            sourceMenu
+            kindMenu
+            if activeFilters.hasFacetFilters {
+                Button {
+                    model.clearSearchFilters()
+                } label: {
+                    Label("清除筛选", systemImage: "xmark.circle")
+                        .font(DS.Typo.caption)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .help("清除日期、来源与类型筛选（保留项目筛选）")
+                .accessibilityLabel("清除日期、来源与类型筛选")
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var dateLabel: String {
+        model.searchDateRange == .all ? "全部时间" : model.searchDateRange.title
+    }
+
+    private var dateHelp: String {
+        guard let bounds = model.searchDateRange.bounds(today: Date(), calendar: .current) else {
+            return "全部时间（不按日期过滤）"
+        }
+        return "\(model.searchDateRange.title)：\(bounds.from) ~ \(bounds.to)（含首尾；每日笔记按记录日期，Wiki 按更新日期）"
+    }
+
+    private var dateMenu: some View {
+        Menu {
+            ForEach(SearchDateRange.allCases) { range in
+                Button {
+                    model.searchDateRange = range
+                } label: {
+                    if model.searchDateRange == range {
+                        Label(range.title, systemImage: "checkmark")
+                    } else {
+                        Text(range.title)
+                    }
+                }
+            }
+        } label: {
+            Label(dateLabel, systemImage: "calendar")
+                .font(DS.Typo.caption)
+                .lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
+        .help(dateHelp)
+        .accessibilityLabel("时间筛选：\(dateLabel)")
+    }
+
+    private var sourceMenu: some View {
+        let options = SearchFilterOptions.sources(from: lastResponse?.hits ?? [])
+        let current = activeFilters.normalizedSource
+        let wikiDisabled = model.searchScope == .wiki
+        let helpText = wikiDisabled
+            ? "Wiki 页面没有来源信息；来源筛选仅匹配每日会话"
+            : "按每日会话来源筛选（仅匹配每日会话；Wiki / 日汇总 / 待办无来源信息）"
+        return HStack(spacing: DS.Space.xs) {
+            Menu {
+                Button {
+                    model.searchSource = nil
+                } label: {
+                    if current == nil {
+                        Label("全部来源", systemImage: "checkmark")
+                    } else {
+                        Text("全部来源")
+                    }
+                }
+                Divider()
+                ForEach(options, id: \.self) { source in
+                    Button {
+                        model.searchSource = source
+                    } label: {
+                        if let current, current.lowercased() == source.lowercased() {
+                            Label(source, systemImage: "checkmark")
+                        } else {
+                            Text(source)
+                        }
+                    }
+                }
+            } label: {
+                Label(current.map { "来源：\($0)（每日会话）" } ?? "全部来源（每日会话）", systemImage: "person.crop.circle")
+                    .font(DS.Typo.caption)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(wikiDisabled)
+            .help(helpText)
+            .accessibilityLabel("来源筛选（仅每日会话）：\(current ?? "全部来源")")
+            if wikiDisabled {
+                Text("Wiki 页面没有来源信息")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help("Wiki 页面没有来源信息，切换到全部或每日笔记后可按来源筛选")
+            }
+        }
+    }
+
+    private var kindMenu: some View {
+        let options = SearchFilterOptions.kinds(for: model.searchScope)
+        let current = activeFilters.normalizedKind
+        let currentLabel = current.map { SearchKind.label(for: $0) } ?? "全部类型"
+        return Menu {
+            Button {
+                model.searchKind = nil
+            } label: {
+                if current == nil {
+                    Label("全部类型", systemImage: "checkmark")
+                } else {
+                    Text("全部类型")
+                }
+            }
+            Divider()
+            ForEach(options, id: \.self) { kind in
+                Button {
+                    model.searchKind = kind
+                } label: {
+                    let label = SearchKind.label(for: kind)
+                    if current?.lowercased() == kind.lowercased() {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
+                }
+            }
+        } label: {
+            Label("类型：\(currentLabel)", systemImage: "tag")
+                .font(DS.Typo.caption)
+                .lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("按命中类型筛选（选项随当前范围变化）")
+        .accessibilityLabel("类型筛选：\(currentLabel)")
+    }
+
     @ViewBuilder
     private var content: some View {
         switch model.searchState {
@@ -210,13 +373,19 @@ struct SearchView: View {
             ) { model.submitSearch() }
         case let .loaded(response):
             if response.hits.isEmpty {
-                if let active = activeProject {
+                if SearchFilterOptions.hasActiveFilters(activeFilters, project: activeProject) {
+                    let detailParts = filterSummary.isEmpty
+                        ? "当前按项目「\(activeProject ?? "")」筛选"
+                        : [
+                            activeProject.map { "当前按项目「\($0)」筛选" },
+                            filterSummary.isEmpty ? nil : "当前筛选：\(filterSummary)",
+                        ].compactMap { $0 }.joined(separator: "；")
                     placeholder(
                         symbol: "tray",
                         title: "没有找到相关内容",
-                        detail: "当前按项目「\(active)」筛选；可清除筛选或换个关键词再试。",
-                        actionTitle: "清除项目筛选"
-                    ) { model.searchProject = nil }
+                        detail: "\(detailParts)；可清除筛选或换个关键词再试。",
+                        actionTitle: "清除筛选"
+                    ) { model.clearAllSearchFilters() }
                 } else {
                     placeholder(
                         symbol: "tray",
@@ -265,9 +434,10 @@ struct SearchView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 if response.truncated {
-                    Text("最多显示 \(SearchCLI.resultLimit) 条，可缩小关键词")
+                    Text("最多显示 \(SearchCLI.resultLimit) 条，可缩小关键词或使用筛选缩小范围")
                         .font(DS.Typo.caption)
                         .foregroundStyle(.orange)
+                        .help("结果超过 \(SearchCLI.resultLimit) 条上限；可缩小关键词，或按时间 / 来源 / 类型 / 项目缩小范围")
                 }
                 if let active = activeProject {
                     Text("项目：\(active)")
@@ -278,12 +448,35 @@ struct SearchView: View {
                         .foregroundStyle(Color.accentColor)
                         .help("当前只显示该项目下的命中")
                         .accessibilityLabel("当前项目筛选：\(active)")
-                    Button("清除筛选") { model.searchProject = nil }
-                        .buttonStyle(.plain)
+                }
+                if !filterSummary.isEmpty {
+                    Text(filterSummary)
                         .font(DS.Typo.caption)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
                         .foregroundStyle(Color.accentColor)
-                        .help("清除项目筛选")
-                        .accessibilityLabel("清除项目筛选")
+                        .help(filterSummary)
+                        .accessibilityLabel("当前筛选：\(filterSummary)")
+                }
+                if SearchFilterOptions.hasActiveFilters(activeFilters, project: activeProject) {
+                    if activeFilters.hasFacetFilters {
+                        Button("清除筛选") { model.clearAllSearchFilters() }
+                            .buttonStyle(.plain)
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(Color.accentColor)
+                            .help("清除日期、来源、类型与项目筛选")
+                            .accessibilityLabel("清除全部筛选")
+                    } else {
+                        Button("清除筛选") { model.searchProject = nil }
+                            .buttonStyle(.plain)
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(Color.accentColor)
+                            .help("清除项目筛选")
+                            .accessibilityLabel("清除项目筛选")
+                    }
                 }
                 Spacer()
                 Text("↑↓ 选择 · 回车打开 · Esc 清空")

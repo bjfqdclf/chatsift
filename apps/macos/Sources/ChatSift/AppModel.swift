@@ -249,9 +249,36 @@ final class AppModel: ObservableObject {
             } else {
                 defaults.removeObject(forKey: Keys.searchProject)
             }
-            searchProjectDidChange()
+            if !isBatchUpdatingSearchFilters {
+                searchProjectDidChange()
+            }
         }
     }
+    /// 日期 / 来源 / 类型筛选：仅在内存中保留，不写入 UserDefaults。
+    @Published var searchDateRange: SearchDateRange = .all {
+        didSet {
+            if searchDateRange != oldValue, !isBatchUpdatingSearchFilters {
+                searchFiltersDidChange()
+            }
+        }
+    }
+    @Published var searchSource: String? = nil {
+        didSet {
+            guard normalizedSearchSource(oldValue) != normalizedSearchSource(searchSource) else { return }
+            if !isBatchUpdatingSearchFilters {
+                searchFiltersDidChange()
+            }
+        }
+    }
+    @Published var searchKind: String? = nil {
+        didSet {
+            guard normalizedSearchKind(oldValue) != normalizedSearchKind(searchKind) else { return }
+            if !isBatchUpdatingSearchFilters {
+                searchFiltersDidChange()
+            }
+        }
+    }
+    private var isBatchUpdatingSearchFilters = false
     /// 全量项目词典（`sift projects list --json`），供搜索入口自动补全 / 筛选。
     @Published private(set) var searchProjectDictionary: [String] = []
     @Published private(set) var searchState: SearchState = .idle
@@ -263,6 +290,9 @@ final class AppModel: ObservableObject {
     /// 输入防抖与超时；测试可调小。
     var searchDebounce: TimeInterval = 0.3
     var searchTimeout: TimeInterval = 10
+    /// 日期窗口基准（测试可注入固定日期 / 日历）。
+    var searchToday: () -> Date = { Date() }
+    var searchCalendar: Calendar = .current
     /// 搜索子进程执行器；测试可替换为 fake runner。
     var searchRunner: SearchProcessRunning = SearchRunner()
     /// 项目词典子进程执行器（独立于搜索，避免互相取消）。
@@ -3053,6 +3083,26 @@ final class AppModel: ObservableObject {
         normalizedSearchProject(searchProject)
     }
 
+    private func normalizedSearchSource(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func normalizedSearchKind(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var currentSearchFilters: SearchFilters {
+        SearchFilters(
+            dateRange: searchDateRange,
+            source: normalizedSearchSource(searchSource),
+            kind: normalizedSearchKind(searchKind)
+        )
+    }
+
     private func searchQueryDidChange() {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
@@ -3082,11 +3132,55 @@ final class AppModel: ObservableObject {
     private func searchScopeDidChange() {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
+        let wasBatchUpdating = isBatchUpdatingSearchFilters
+        isBatchUpdatingSearchFilters = true
+        if searchScope == .wiki {
+            searchSource = nil
+        }
+        if let kind = normalizedSearchKind(searchKind),
+           !SearchFilterOptions.kinds(for: searchScope).contains(kind.lowercased()) {
+            searchKind = nil
+        }
+        isBatchUpdatingSearchFilters = wasBatchUpdating
         guard !trimmedSearchQuery.isEmpty else { return }
         beginSearch()
     }
 
     private func searchProjectDidChange() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        guard !trimmedSearchQuery.isEmpty else { return }
+        beginSearch()
+    }
+
+    private func searchFiltersDidChange() {
+        guard !isBatchUpdatingSearchFilters else { return }
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        guard !trimmedSearchQuery.isEmpty else { return }
+        beginSearch()
+    }
+
+    /// 清空日期 / 来源 / 类型三项（保留项目筛选）。
+    func clearSearchFilters() {
+        guard currentSearchFilters.hasFacetFilters else { return }
+        isBatchUpdatingSearchFilters = true
+        searchDateRange = .all
+        searchSource = nil
+        searchKind = nil
+        isBatchUpdatingSearchFilters = false
+        searchFiltersDidChange()
+    }
+
+    /// 清空全部筛选（日期 / 来源 / 类型 + 项目），供无结果一键清除入口使用。
+    func clearAllSearchFilters() {
+        guard currentSearchFilters.hasFacetFilters || trimmedSearchProject != nil else { return }
+        isBatchUpdatingSearchFilters = true
+        searchDateRange = .all
+        searchSource = nil
+        searchKind = nil
+        searchProject = nil
+        isBatchUpdatingSearchFilters = false
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
         guard !trimmedSearchQuery.isEmpty else { return }
@@ -3181,7 +3275,10 @@ final class AppModel: ObservableObject {
         let arguments = SearchCLI.arguments(
             scope: searchScope,
             query: query,
-            project: trimmedSearchProject
+            project: trimmedSearchProject,
+            filters: currentSearchFilters,
+            today: searchToday(),
+            calendar: searchCalendar
         )
         do {
             try searchRunner.start(
@@ -3225,12 +3322,18 @@ final class AppModel: ObservableObject {
         searchTimeoutTask?.cancel()
         searchTimeoutTask = nil
         guard exitCode == 0 else {
-            if trimmedSearchProject != nil,
-               SearchCLI.isUnsupportedProjectFilter(
-                   exitCode: exitCode,
-                   stderr: searchStderr,
-                   stdout: searchStdout
-               ) {
+            let parseFailure = SearchCLI.isArgumentParseError(
+                exitCode: exitCode,
+                stderr: searchStderr,
+                stdout: searchStdout
+            )
+            if parseFailure, currentSearchFilters.hasFacetFilters {
+                searchState = .failed(
+                    "当前 sift CLI 不支持日期、来源或类型筛选，请更新 CLI 或清除筛选"
+                )
+                return
+            }
+            if parseFailure, trimmedSearchProject != nil {
                 searchState = .failed("当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
                 return
             }

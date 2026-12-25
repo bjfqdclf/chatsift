@@ -30,7 +30,9 @@ from chatsift.wiki_index import (
     WikiIndex,
     _bigrams,
     _norm,
+    _norm_kind,
     _snippet,
+    resolve_date_range,
 )
 
 # 限额常量集中定义，便于测试 monkeypatch。
@@ -42,6 +44,16 @@ MAX_SNIPPET_CHARS = 160
 
 SCOPES = ("wiki", "daily", "all")
 SCOPE_LABELS = {"wiki": "Wiki", "daily": "每日笔记", "all": "全部"}
+SEARCH_KINDS = (
+    "concept",
+    "entity",
+    "skill",
+    "synthesis",
+    "session",
+    "todo",
+    "daily-source",
+)
+WIKI_KINDS = ("concept", "entity", "skill", "synthesis")
 
 TYPE_LABELS = {
     **KIND_LABELS,
@@ -388,6 +400,62 @@ def _score_daily(doc: _DailyDoc, terms: list[str], grams: tuple[str, ...]) -> in
     return score
 
 
+def normalize_search_kind(value: str | None) -> str | None:
+    """规范化搜索类型：7 个规范值（大小写不敏感）+ WikiIndex 别名；空为不过滤。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    lowered = text.casefold()
+    if lowered in ("session", "todo", "daily-source"):
+        return lowered
+    normalized = _norm_kind(text)
+    if normalized in WIKI_KINDS:
+        return normalized
+    raise ValueError(f"未知搜索类型：{value}")
+
+
+def normalize_search_source(value: str | None) -> str | None:
+    """规范化来源过滤：去首尾空白 + casefold；空 / 纯空白视为未过滤。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text.casefold()
+
+
+def _matches_daily_filters(
+    doc: _DailyDoc,
+    date_from: date | None,
+    date_to: date | None,
+    source_key: str | None,
+    kind_key: str | None,
+) -> bool:
+    """每日文档过滤：日期取 ``day``；来源仅匹配 ``kind == "session"``。"""
+    if kind_key is not None and doc.kind != kind_key:
+        return False
+    if source_key is not None:
+        if doc.kind != "session":
+            return False
+        if doc.source.strip().casefold() != source_key:
+            return False
+    if date_from is not None or date_to is not None:
+        day_text = doc.day.strip()
+        if not _DATE_DIR_RE.match(day_text):
+            return False
+        try:
+            day_value = date.fromisoformat(day_text)
+        except ValueError:
+            return False
+        if date_from is not None and day_value < date_from:
+            return False
+        if date_to is not None and day_value > date_to:
+            return False
+    return True
+
+
 def _matches_projects(
     projects: Iterable[str],
     wanted_projects: frozenset[str],
@@ -407,10 +475,16 @@ def _daily_hits(
     grams: tuple[str, ...],
     wanted_projects: frozenset[str] = frozenset(),
     excluded_projects: frozenset[str] = frozenset(),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    source_key: str | None = None,
+    kind_key: str | None = None,
 ) -> list[dict[str, object]]:
-    """打分生成候选 hit；片段留到截断后只对最终展示条数生成。"""
+    """先过滤再打分生成候选 hit；片段留到截断后只对最终展示条数生成。"""
     hits: list[dict[str, object]] = []
     for doc in docs:
+        if not _matches_daily_filters(doc, date_from, date_to, source_key, kind_key):
+            continue
         if not _matches_projects(doc.projects, wanted_projects, excluded_projects):
             continue
         score = _score_daily(doc, terms, grams)
@@ -448,7 +522,12 @@ def _search_wiki(
     query: str,
     project: str | Iterable[str] | None = None,
     exclude_projects: str | Iterable[str] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    kind_key: str | None = None,
 ) -> list[dict[str, object]]:
+    if kind_key is not None and kind_key not in WIKI_KINDS:
+        return []
     root = wiki_root()
     key = str(root)
     index = _WIKI_INDICES.get(key)
@@ -460,6 +539,9 @@ def _search_wiki(
         limit=MAX_LIMIT,
         project=project,
         exclude_projects=exclude_projects,
+        date_from=date_from,
+        date_to=date_to,
+        kind=kind_key,
     )
     hits: list[dict[str, object]] = []
     for hit in raw:
@@ -500,16 +582,27 @@ def search_detailed(
     limit: int = DEFAULT_LIMIT,
     project: str | Iterable[str] | None = None,
     exclude_projects: str | Iterable[str] | None = None,
+    date_from: str | date | None = None,
+    date_to: str | date | None = None,
+    source: str | None = None,
+    kind: str | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """只读搜索，返回 ``(payload, meta)``。
 
     ``payload`` 与 :func:`search` 完全相同；``meta`` 是仅供内部记录器使用的
     未截断命中元信息 ``{wiki_searched, wiki_hits, daily_hits}``。公开
     :func:`search` 仍只返回 ``payload``，JSON 契约不变。
+
+    ``date_from`` / ``date_to`` 为闭区间（每日取 ``day``，Wiki 取 ``updated``）；
+    ``source`` 仅匹配每日会话；``kind`` 支持 7 个规范类型与 WikiIndex 别名；
+    所有条件与项目筛选为 AND，且在打分 / 截断前生效。
     """
     base = data_root()
     if scope not in SCOPES:
         raise ValueError(f"未知搜索范围：{scope}")
+    start, end = resolve_date_range(date_from, date_to)
+    kind_key = normalize_search_kind(kind)
+    source_key = normalize_search_source(source)
     raw_query = (query or "").strip()
     try:
         wanted = int(limit)
@@ -544,7 +637,16 @@ def search_detailed(
             if isinstance(exclude_projects, (str, list, tuple, set))
             else None
         )
-        wiki_hits = _search_wiki(raw_query, wiki_filter, wiki_exclude)
+        wiki_hits: list[dict[str, object]] = []
+        if source_key is None:
+            wiki_hits = _search_wiki(
+                raw_query,
+                wiki_filter,
+                wiki_exclude,
+                date_from=start,
+                date_to=end,
+                kind_key=kind_key,
+            )
         meta["wiki_hits"] = len(wiki_hits)
         # WikiIndex.search 内部上限为 50（即 MAX_LIMIT）；超过 wanted 即视为截断。
         if len(wiki_hits) > wanted:
@@ -557,7 +659,15 @@ def search_detailed(
         if daily_truncated:
             truncated = True
         daily_hits = _daily_hits(
-            docs, terms, grams, wanted_projects, excluded_projects
+            docs,
+            terms,
+            grams,
+            wanted_projects,
+            excluded_projects,
+            date_from=start,
+            date_to=end,
+            source_key=source_key,
+            kind_key=kind_key,
         )
         meta["daily_hits"] = len(daily_hits)
         if len(daily_hits) > wanted:
@@ -587,6 +697,10 @@ def search(
     limit: int = DEFAULT_LIMIT,
     project: str | Iterable[str] | None = None,
     exclude_projects: str | Iterable[str] | None = None,
+    date_from: str | date | None = None,
+    date_to: str | date | None = None,
+    source: str | None = None,
+    kind: str | None = None,
 ) -> dict[str, object]:
     """只读搜索并返回 ``{"query", "scope", "hits", "truncated"}``。"""
     payload, _ = search_detailed(
@@ -595,6 +709,10 @@ def search(
         limit=limit,
         project=project,
         exclude_projects=exclude_projects,
+        date_from=date_from,
+        date_to=date_to,
+        source=source,
+        kind=kind,
     )
     return payload
 

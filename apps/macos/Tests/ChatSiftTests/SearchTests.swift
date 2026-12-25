@@ -712,6 +712,375 @@ struct SearchTests {
         #expect(errorMessage != "当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
     }
 
+    // MARK: - IDEA-0035 日期 / 来源 / 类型筛选（FR-07～FR-09）
+
+    private func fixedCalendar() -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    private func fixedDate(_ year: Int, _ month: Int, _ day: Int, calendar: Calendar) -> Date {
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = 12
+        return calendar.date(from: components)!
+    }
+
+    @Test func searchDateRangeBoundsAndArguments() throws {
+        let calendar = fixedCalendar()
+        let today = fixedDate(2026, 12, 25, calendar: calendar)
+        #expect(SearchDateRange.all.bounds(today: today, calendar: calendar) == nil)
+        let week = try #require(SearchDateRange.last7Days.bounds(today: today, calendar: calendar))
+        #expect(week.from == "2026-12-19")
+        #expect(week.to == "2026-12-25")
+        let month = try #require(SearchDateRange.last30Days.bounds(today: today, calendar: calendar))
+        #expect(month.from == "2026-11-26")
+        #expect(month.to == "2026-12-25")
+
+        let newYear = fixedDate(2026, 1, 2, calendar: calendar)
+        let crossYear = try #require(SearchDateRange.last7Days.bounds(today: newYear, calendar: calendar))
+        #expect(crossYear.from == "2025-12-27")
+        #expect(crossYear.to == "2026-01-02")
+
+        let leap = fixedDate(2024, 3, 1, calendar: calendar)
+        let leapWeek = try #require(SearchDateRange.last7Days.bounds(today: leap, calendar: calendar))
+        #expect(leapWeek.from == "2024-02-24")
+        #expect(leapWeek.to == "2024-03-01")
+
+        #expect(SearchDateRange.all.title == "全部时间")
+        #expect(SearchDateRange.last7Days.title == "最近 7 天")
+        #expect(SearchDateRange.last30Days.title == "最近 30 天")
+
+        let legacy = ["search", "--json", "--scope", "all", "--limit", "20", "--", "git"]
+        #expect(SearchCLI.arguments(scope: .all, query: "git", today: today, calendar: calendar) == legacy)
+        #expect(
+            SearchCLI.arguments(
+                scope: .all, query: "git", project: "ChatSift", filters: SearchFilters(),
+                today: today, calendar: calendar
+            )
+                == [
+                    "search", "--json", "--scope", "all", "--limit", "20",
+                    "--project", "ChatSift", "--", "git",
+                ]
+        )
+        #expect(
+            SearchCLI.arguments(
+                scope: .all, query: "git",
+                filters: SearchFilters(dateRange: .last7Days),
+                today: today, calendar: calendar
+            )
+                == [
+                    "search", "--json", "--scope", "all", "--limit", "20",
+                    "--from", "2026-12-19", "--to", "2026-12-25", "--", "git",
+                ]
+        )
+        #expect(
+            SearchCLI.arguments(
+                scope: .all, query: "git",
+                filters: SearchFilters(dateRange: .last30Days),
+                today: today, calendar: calendar
+            )
+                == [
+                    "search", "--json", "--scope", "all", "--limit", "20",
+                    "--from", "2026-11-26", "--to", "2026-12-25", "--", "git",
+                ]
+        )
+        let combined = SearchFilters(dateRange: .last7Days, source: "  codex  ", kind: "session")
+        #expect(
+            SearchCLI.arguments(
+                scope: .all, query: "-dash 词", project: "ChatSift", filters: combined,
+                today: today, calendar: calendar
+            )
+                == [
+                    "search", "--json", "--scope", "all", "--limit", "20",
+                    "--project", "ChatSift",
+                    "--from", "2026-12-19", "--to", "2026-12-25",
+                    "--source", "codex", "--kind", "session",
+                    "--", "-dash 词",
+                ]
+        )
+        let blankSource = SearchFilters(dateRange: .all, source: "   ", kind: nil)
+        #expect(
+            SearchCLI.arguments(scope: .all, query: "git", filters: blankSource, today: today, calendar: calendar)
+                == legacy
+        )
+        #expect(!blankSource.hasFacetFilters)
+    }
+
+    @Test func searchFilterOptionsKindsSourcesAndSummary() {
+        #expect(SearchFilterOptions.kinds(for: .all) == [
+            "concept", "entity", "skill", "synthesis", "session", "todo", "daily-source",
+        ])
+        #expect(SearchFilterOptions.kinds(for: .wiki) == ["concept", "entity", "skill", "synthesis"])
+        #expect(SearchFilterOptions.kinds(for: .daily) == ["session", "todo", "daily-source"])
+        #expect(SearchFilterOptions.kinds(for: .all).map { SearchKind.label(for: $0) } == [
+            "概念", "实体", "技能", "合成", "每日笔记", "待办", "日汇总",
+        ])
+        #expect(SearchFilterOptions.kinds(for: .wiki).count == 4)
+        #expect(SearchFilterOptions.kinds(for: .daily).count == 3)
+
+        let hits = [
+            makeHit(path: "/tmp/a.md"),
+            SearchHit(
+                scope: "daily", path: "/tmp/b.md", title: "B", kind: "session",
+                source: "  Codex ", day: "2026-12-01", updated: "2026-12-01",
+                score: 1, snippet: ""
+            ),
+            SearchHit(
+                scope: "daily", path: "/tmp/c.md", title: "C", kind: "session",
+                source: "custom", day: "2026-12-01", updated: "2026-12-01",
+                score: 1, snippet: ""
+            ),
+            SearchHit(
+                scope: "daily", path: "/tmp/d.md", title: "D", kind: "session",
+                source: "CODEX", day: "2026-12-01", updated: "2026-12-01",
+                score: 1, snippet: ""
+            ),
+            SearchHit(
+                scope: "daily", path: "/tmp/e.md", title: "E", kind: "session",
+                source: "  ", day: "2026-12-01", updated: "2026-12-01",
+                score: 1, snippet: ""
+            ),
+        ]
+        #expect(SearchFilterOptions.sources(from: hits) == ["claude", "codex", "opencode", "gemini", "custom"])
+        #expect(SearchFilterOptions.sources(from: []) == ["claude", "codex", "opencode", "gemini"])
+
+        let empty = SearchFilters()
+        #expect(!empty.hasFacetFilters)
+        #expect(SearchFilterOptions.summaryText(for: empty).isEmpty)
+        #expect(!SearchFilterOptions.hasActiveFilters(empty, project: "  "))
+        #expect(SearchFilterOptions.hasActiveFilters(empty, project: "ChatSift"))
+
+        let calendar = fixedCalendar()
+        let today = fixedDate(2026, 12, 25, calendar: calendar)
+        #expect(SearchFilters(dateRange: .last7Days).hasFacetFilters)
+        #expect(SearchFilters(source: "codex").hasFacetFilters)
+        #expect(SearchFilters(kind: "todo").hasFacetFilters)
+        #expect(!SearchFilters(source: "  ", kind: " ").hasFacetFilters)
+
+        let combo = SearchFilters(dateRange: .last7Days, source: "codex", kind: "todo")
+        let summary = SearchFilterOptions.summaryText(for: combo, today: today, calendar: calendar)
+        #expect(summary.contains("最近 7 天"))
+        #expect(summary.contains("2026-12-19 ~ 2026-12-25"))
+        #expect(summary.contains("来源：codex"))
+        #expect(summary.contains("仅每日会话"))
+        #expect(summary.contains("类型：待办"))
+        #expect(!SearchFilterOptions.summaryText(for: SearchFilters(kind: "concept")).contains("时间"))
+    }
+
+    @Test func facetFilterChangeImmediatelySearchesTerminatesOldAndDropsStale() async throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        let calendar = fixedCalendar()
+        let today = fixedDate(2026, 12, 25, calendar: calendar)
+        model.searchToday = { today }
+        model.searchCalendar = calendar
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        model.submitSearch()
+        #expect(fake.starts.count == 1)
+        let old = fake.starts[0]
+        #expect(!old.arguments.contains("--from"))
+
+        let terminationsBefore = fake.terminateCount
+        model.searchDateRange = .last7Days
+        #expect(fake.starts.count == 2)
+        #expect(fake.terminateCount > terminationsBefore)
+        #expect(fake.starts[1].arguments.contains("--from"))
+        #expect(fake.starts[1].arguments.contains("2026-12-19"))
+        #expect(fake.starts[1].arguments.contains("2026-12-25"))
+        old.onStdout(successJSON(query: "git", title: "旧结果"))
+        old.onExit(0)
+        #expect(model.searchState.isLoading)
+        #expect(model.searchState.response == nil)
+
+        model.searchSource = "  codex  "
+        #expect(fake.starts.count == 3)
+        #expect(fake.starts[2].arguments.contains("--source"))
+        #expect(fake.starts[2].arguments[fake.starts[2].arguments.firstIndex(of: "--source")! + 1] == "codex")
+        model.searchKind = "session"
+        #expect(fake.starts.count == 4)
+        #expect(fake.starts[3].arguments.contains("--kind"))
+
+        let current = fake.starts[3]
+        current.onStdout(successJSON(query: "git", title: "筛选结果"))
+        current.onExit(0)
+        let response = try #require(model.searchState.response)
+        #expect(response.hits.first?.title == "筛选结果")
+        #expect(fake.starts.count == 4)
+    }
+
+    @Test func facetFilterChangeWithEmptyQueryDoesNotStartProcess() throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        model.searchDateRange = .last30Days
+        model.searchSource = "codex"
+        model.searchKind = "todo"
+        #expect(fake.starts.isEmpty)
+        #expect(model.searchState == .idle)
+    }
+
+    @Test func scopeChangeClearsConflictingFiltersAndStartsOnce() throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        model.submitSearch()
+        model.searchSource = "codex"
+        model.searchKind = "todo"
+        let before = fake.starts.count
+        model.searchScope = .wiki
+        #expect(fake.starts.count == before + 1)
+        #expect(model.searchSource == nil)
+        #expect(model.searchKind == nil)
+        #expect(!fake.starts.last!.arguments.contains("--source"))
+        #expect(!fake.starts.last!.arguments.contains("--kind"))
+        #expect(model.searchState.isLoading)
+
+        // all/kind=concept 切 daily 后 kind 清除，且只启动一次
+        model.searchScope = .all
+        model.searchKind = "concept"
+        let beforeDaily = fake.starts.count
+        model.searchScope = .daily
+        #expect(fake.starts.count == beforeDaily + 1)
+        #expect(model.searchKind == nil)
+        #expect(model.searchSource == nil)
+    }
+
+    @Test func clearSearchFiltersKeepsProjectAndClearAllClearsProjectAndNotPersisted() throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        let calendar = fixedCalendar()
+        let today = fixedDate(2026, 12, 25, calendar: calendar)
+        model.searchToday = { today }
+        model.searchCalendar = calendar
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        model.submitSearch()
+        model.searchProject = "ChatSift"
+        model.searchDateRange = .last7Days
+        model.searchSource = "codex"
+        model.searchKind = "session"
+
+        model.clearSearchFilters()
+        #expect(model.searchDateRange == .all)
+        #expect(model.searchSource == nil)
+        #expect(model.searchKind == nil)
+        #expect(model.searchProject == "ChatSift")
+        #expect(fake.starts.last!.arguments.contains("--project"))
+        #expect(!fake.starts.last!.arguments.contains("--from"))
+        #expect(!fake.starts.last!.arguments.contains("--source"))
+        #expect(!fake.starts.last!.arguments.contains("--kind"))
+
+        // 新筛选不写入偏好；重建模型后保持默认全部不过滤
+        model.searchDateRange = .last30Days
+        model.searchSource = "claude"
+        model.searchKind = "todo"
+        #expect(defaults.object(forKey: "searchDateRangePreference") == nil)
+        #expect(defaults.object(forKey: "searchSourcePreference") == nil)
+        #expect(defaults.object(forKey: "searchKindPreference") == nil)
+        let recreated = AppModel(defaults: defaults)
+        #expect(recreated.searchDateRange == .all)
+        #expect(recreated.searchSource == nil)
+        #expect(recreated.searchKind == nil)
+        #expect(recreated.searchProject == "ChatSift")
+
+        let countBefore = fake.starts.count
+        model.clearAllSearchFilters()
+        #expect(model.searchProject == nil)
+        #expect(model.searchDateRange == .all)
+        #expect(model.searchSource == nil)
+        #expect(model.searchKind == nil)
+        #expect(defaults.string(forKey: "searchProjectPreference") == nil)
+        #expect(fake.starts.count == countBefore + 1)
+        #expect(fake.starts.last!.arguments == ["search", "--json", "--scope", "all", "--limit", "20", "--", "git"])
+    }
+
+    @Test func unsupportedFacetFilterHintAndProjectPromptPrecedence() throws {
+        let (model, fake, defaults, suite, home) = try makeModel()
+        defer { cleanup(defaults, suite, home) }
+        model.searchDebounce = 5
+        model.searchQuery = "git"
+        model.submitSearch()
+        let plain = try #require(fake.starts.first)
+        plain.onStderr("usage: sift search\nsift search: error: unrecognized arguments: --project ChatSift\n")
+        plain.onExit(2)
+        guard case let .failed(plainMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(plainMessage.hasPrefix("搜索失败"))
+        #expect(!plainMessage.contains("不支持日期、来源或类型筛选"))
+
+        let newFilterPrompt = "当前 sift CLI 不支持日期、来源或类型筛选，请更新 CLI 或清除筛选"
+
+        // 仅新筛选启用 + 退出码 2 解析错误 → 新筛选提示且不重试
+        model.searchDateRange = .last7Days
+        let startsAfterFilter = fake.starts.count
+        let newFilterStart = try #require(fake.starts.last)
+        newFilterStart.onStderr("usage: sift search\nsift search: error: unrecognized arguments: --from\n")
+        newFilterStart.onExit(2)
+        guard case let .failed(filterMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(filterMessage == newFilterPrompt)
+        #expect(fake.starts.count == startsAfterFilter)
+
+        // 仅项目启用 → 原项目提示
+        model.clearSearchFilters()
+        model.searchProject = "ChatSift"
+        let projectOnly = try #require(fake.starts.last)
+        projectOnly.onStderr("usage: sift search\nsift search: error: unrecognized arguments: --project\n")
+        projectOnly.onExit(2)
+        guard case let .failed(projectMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(projectMessage == "当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
+
+        // 项目 + 新筛选同时启用 → 新筛选提示，不静默重搜
+        model.searchKind = "session"
+        let startsCombined = fake.starts.count
+        let combined = try #require(fake.starts.last)
+        combined.onStdout("error: invalid choice: --kind\n")
+        combined.onExit(2)
+        guard case let .failed(combinedMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(combinedMessage == newFilterPrompt)
+        #expect(fake.starts.count == startsCombined)
+
+        // 退出码 1 或非解析错误 2 → 沿用 errorMessage 原文案
+        model.searchDateRange = .last30Days
+        let nonParse = try #require(fake.starts.last)
+        nonParse.onStderr("permission denied")
+        nonParse.onExit(2)
+        guard case let .failed(permissionMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(permissionMessage != newFilterPrompt)
+        #expect(permissionMessage.hasPrefix("搜索失败"))
+
+        model.searchDateRange = .last7Days
+        let codeOne = try #require(fake.starts.last)
+        codeOne.onStderr("unrecognized arguments: --from")
+        codeOne.onExit(1)
+        guard case let .failed(codeMessage) = model.searchState else {
+            Issue.record("应进入 failed 状态")
+            return
+        }
+        #expect(codeMessage.hasPrefix("搜索失败"))
+        #expect(codeMessage.contains("unrecognized arguments"))
+        #expect(!codeMessage.contains("不支持日期、来源或类型筛选"))
+        #expect(!codeMessage.contains("不支持按项目筛选"))
+    }
+
     @Test func UTF8StreamBufferHandlesSplitMultibyteCharacter() {
         let buffer = UTF8StreamBuffer()
         let data = Data("中文结果".utf8)

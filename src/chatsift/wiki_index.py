@@ -28,7 +28,7 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from chatsift.parse import parse_frontmatter
@@ -182,6 +182,40 @@ def _norm(value: str) -> str:
 
 def _norm_kind(value: object) -> str:
     return KIND_ALIASES.get(str(value or "").strip().lower(), "")
+
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_filter_date(value: str | date | None, *, label: str = "日期") -> date | None:
+    """解析过滤日期：仅接受真实 ``YYYY-MM-DD`` 字符串或 ``date`` 对象。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"{label}必须是 YYYY-MM-DD：{value}")
+    text = value.strip()
+    if not _DATE_ONLY_RE.match(text):
+        raise ValueError(f"{label}必须是 YYYY-MM-DD：{value}")
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{label}无效：{value}") from exc
+
+
+def resolve_date_range(
+    date_from: str | date | None,
+    date_to: str | date | None,
+) -> tuple[date | None, date | None]:
+    """规范化起止日期并校验顺序（闭区间，null 表示开放端）。"""
+    start = parse_filter_date(date_from, label="起始日期")
+    end = parse_filter_date(date_to, label="结束日期")
+    if start is not None and end is not None and start > end:
+        raise ValueError(f"起始日期不能晚于结束日期：{start.isoformat()} > {end.isoformat()}")
+    return start, end
 
 
 def _as_tuple(value: object) -> tuple[str, ...]:
@@ -424,12 +458,17 @@ class WikiIndex:
         limit: int = 8,
         project: str | Iterable[str] | None = None,
         exclude_projects: str | Iterable[str] | None = None,
+        date_from: str | date | None = None,
+        date_to: str | date | None = None,
     ) -> list[SearchHit]:
         """词法检索：标签 > 标题 > 路径 > 正文，中文用二元组兜底。
 
         ``project`` 支持单个名称或名称列表（OR 匹配）；``exclude_projects`` 命中的
         任何项目会被排除。过滤在打分与 ``limit`` 截断之前执行，按大小写不敏感精确匹配。
+        ``date_from`` / ``date_to`` 按 ``updated`` 前 10 位（``YYYY-MM-DD``）闭区间
+        过滤；日期缺失或非法的页面在启用日期过滤时被排除，且校验失败抛 ``ValueError``。
         """
+        start, end = resolve_date_range(date_from, date_to)
         self.refresh()
         raw = (query or "").strip()
         if not raw:
@@ -442,11 +481,24 @@ class WikiIndex:
         kind_filter = _norm_kind(kind) if kind else ""
         wanted_projects = project_filter_keys(project)
         excluded_projects = project_filter_keys(exclude_projects)
+        date_filter_active = start is not None or end is not None
 
         hits: list[SearchHit] = []
         for page in self._pages.values():
             if kind_filter and page.kind != kind_filter:
                 continue
+            if date_filter_active:
+                prefix = (page.updated or "")[:10]
+                if not _DATE_ONLY_RE.match(prefix):
+                    continue
+                try:
+                    page_date = date.fromisoformat(prefix)
+                except ValueError:
+                    continue
+                if start is not None and page_date < start:
+                    continue
+                if end is not None and page_date > end:
+                    continue
             page_projects = {item.casefold() for item in page.projects}
             if wanted_projects and not (page_projects & wanted_projects):
                 continue

@@ -524,3 +524,75 @@ def test_search_projects_exposed_and_filtered_before_limit(tmp_path):
     filtered = fresh.search("truncword", limit=1, project="chatsift")
     assert [hit.relative for hit in filtered] == ["concepts/low-target.md"]
     assert filtered[0].projects == ("ChatSift",)
+
+
+def test_search_date_filter_before_limit_and_invalid_updated(tmp_path):
+    from datetime import date
+
+    import pytest
+
+    root = tmp_path / "SiftWiki"
+    (root / "concepts").mkdir(parents=True)
+
+    def write(name, updated_line, body):
+        (root / "concepts" / name).write_text(
+            "---\n"
+            f"title: 页面 {name}\n"
+            "type: concept\n"
+            f"{updated_line}"
+            "---\n\n"
+            f"{body}\n",
+            encoding="utf-8",
+        )
+
+    write("hi-1.md", "updated: 2026-12-05\n", "timeword timeword")
+    write("hi-2.md", "updated: 2026-12-04\n", "timeword timeword")
+    write("hi-3.md", "updated: 2026-12-03\n", "timeword timeword")
+    write("target.md", "updated: 2026-12-01\n", "timeword")
+    write("bad.md", "updated: not-a-date\n", "timeword timeword")
+    write("missing.md", "", "timeword timeword")
+    index = WikiIndex(root)
+
+    unfiltered = index.search("timeword", limit=50)
+    assert {hit.relative for hit in unfiltered} == {
+        "concepts/hi-1.md",
+        "concepts/hi-2.md",
+        "concepts/hi-3.md",
+        "concepts/target.md",
+        "concepts/bad.md",
+        "concepts/missing.md",
+    }
+
+    # 日期过滤在打分与 limit 截断之前：高分页占满 limit=1 仍能取到范围内的低分目标
+    filtered = index.search(
+        "timeword", limit=1, date_from="2026-12-01", date_to="2026-12-01"
+    )
+    assert [hit.relative for hit in filtered] == ["concepts/target.md"]
+    assert filtered[0].updated == "2026-12-01"
+
+    only_from = index.search("timeword", limit=50, date_from="2026-12-04")
+    assert {hit.relative for hit in only_from} == {
+        "concepts/hi-1.md",
+        "concepts/hi-2.md",
+    }
+    only_to = index.search("timeword", limit=50, date_to="2026-12-03")
+    assert {hit.relative for hit in only_to} == {
+        "concepts/hi-3.md",
+        "concepts/target.md",
+    }
+    dated = index.search("timeword", limit=50, date_from=date(2026, 12, 1))
+    assert "concepts/bad.md" not in {hit.relative for hit in dated}
+    assert "concepts/missing.md" not in {hit.relative for hit in dated}
+
+    # 与大写别名 / 项目过滤 AND 组合
+    assert index.search("timeword", kind="概念", date_from="2026-12-01", date_to="2026-12-01")[0].relative == (
+        "concepts/target.md"
+    )
+
+    for kwargs in (
+        {"date_from": "2026-2-1"},
+        {"date_to": "2026-02-30"},
+        {"date_from": "2026-12-02", "date_to": "2026-12-01"},
+    ):
+        with pytest.raises(ValueError):
+            index.search("timeword", **kwargs)

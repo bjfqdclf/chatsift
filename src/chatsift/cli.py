@@ -141,6 +141,24 @@ def _project_value(value: str) -> str:
     return normalized[0]
 
 
+def _search_date_value(value: str) -> str:
+    from chatsift.wiki_index import parse_filter_date
+
+    try:
+        parsed = parse_filter_date(value, label="日期")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    assert parsed is not None
+    return parsed.isoformat()
+
+
+def _search_source_value(value: str) -> str:
+    trimmed = value.strip()
+    if not trimmed:
+        raise argparse.ArgumentTypeError("来源名不能为空或纯空白")
+    return trimmed
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     """只读搜索 Wiki 与每日笔记；不取公共操作锁、不写知识库。
 
@@ -149,6 +167,16 @@ def cmd_search(args: argparse.Namespace) -> None:
     """
     project = getattr(args, "project", None)
     exclude_projects = getattr(args, "exclude_project", None)
+    date_from = getattr(args, "date_from", None)
+    date_to = getattr(args, "date_to", None)
+    source = getattr(args, "source", None)
+    kind = getattr(args, "kind", None)
+    if date_from and date_to and date_from > date_to:
+        print(
+            f"sift search: error: 起始日期不能晚于结束日期：{date_from} > {date_to}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     if gap_pilot.is_enabled():
         payload, meta = search_mod.search_detailed(
             args.query,
@@ -156,6 +184,10 @@ def cmd_search(args: argparse.Namespace) -> None:
             limit=args.limit,
             project=project,
             exclude_projects=exclude_projects,
+            date_from=date_from,
+            date_to=date_to,
+            source=source,
+            kind=kind,
         )
         try:
             gap_pilot.record_search(
@@ -173,6 +205,10 @@ def cmd_search(args: argparse.Namespace) -> None:
             limit=args.limit,
             project=project,
             exclude_projects=exclude_projects,
+            date_from=date_from,
+            date_to=date_to,
+            source=source,
+            kind=kind,
         )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
@@ -2110,6 +2146,39 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME",
         help="排除包含该项目名的命中；可重复指定多个项目",
+    )
+    p_search.add_argument(
+        "--from",
+        dest="date_from",
+        type=_search_date_value,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="起始日期（含），YYYY-MM-DD；每日笔记取 day，Wiki 取 updated",
+    )
+    p_search.add_argument(
+        "--to",
+        dest="date_to",
+        type=_search_date_value,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="结束日期（含），YYYY-MM-DD；起始不能晚于结束",
+    )
+    p_search.add_argument(
+        "--source",
+        type=_search_source_value,
+        default=None,
+        metavar="NAME",
+        help="只返回该来源的每日会话（大小写不敏感精确匹配；Wiki 无来源信息不命中）",
+    )
+    p_search.add_argument(
+        "--kind",
+        choices=list(search_mod.SEARCH_KINDS),
+        default=None,
+        metavar="KIND",
+        help=(
+            "只返回该类型的命中："
+            + " / ".join(search_mod.SEARCH_KINDS)
+        ),
     )
     p_search.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_search.set_defaults(func=cmd_search)

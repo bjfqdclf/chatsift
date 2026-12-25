@@ -186,6 +186,144 @@ enum SearchKind {
     }
 }
 
+/// 搜索日期窗口：全部 / 最近 7 天 / 最近 30 天（均含今天，按本地日历闭区间）。
+enum SearchDateRange: String, CaseIterable, Identifiable, Equatable {
+    case all
+    case last7Days
+    case last30Days
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "全部时间"
+        case .last7Days: "最近 7 天"
+        case .last30Days: "最近 30 天"
+        }
+    }
+
+    /// 闭区间 `from` / `to`（POSIX `yyyy-MM-dd`）；全部时间返回 `nil`。
+    func bounds(
+        today: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (from: String, to: String)? {
+        let dayOffset: Int
+        switch self {
+        case .all:
+            return nil
+        case .last7Days:
+            dayOffset = 6
+        case .last30Days:
+            dayOffset = 29
+        }
+        let startOfToday = calendar.startOfDay(for: today)
+        guard let fromDate = calendar.date(byAdding: .day, value: -dayOffset, to: startOfToday) else {
+            return nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return (formatter.string(from: fromDate), formatter.string(from: startOfToday))
+    }
+}
+
+/// 搜索页的日期 / 来源 / 类型筛选值（仅内存状态，不持久化）。
+struct SearchFilters: Equatable {
+    var dateRange: SearchDateRange = .all
+    var source: String? = nil
+    var kind: String? = nil
+
+    var normalizedSource: String? {
+        guard let source else { return nil }
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var normalizedKind: String? {
+        guard let kind else { return nil }
+        let trimmed = kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var hasFacetFilters: Bool {
+        dateRange != .all || normalizedSource != nil || normalizedKind != nil
+    }
+}
+
+/// 搜索结果页的筛选选项与摘要纯逻辑。
+enum SearchFilterOptions {
+    static let commonSources = ["claude", "codex", "opencode", "gemini"]
+    static let wikiKinds = ["concept", "entity", "skill", "synthesis"]
+    static let dailyKinds = ["session", "todo", "daily-source"]
+    static let allKinds = wikiKinds + dailyKinds
+
+    /// 按范围返回允许的类型（all 7 / wiki 4 / daily 3）。
+    static func kinds(for scope: SearchScope) -> [String] {
+        switch scope {
+        case .all: allKinds
+        case .wiki: wikiKinds
+        case .daily: dailyKinds
+        }
+    }
+
+    /// 来源候选：常见来源 + 当前响应命中的非空 source，去空白并大小写不敏感去重保序。
+    static func sources(from hits: [SearchHit]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        func append(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+            }
+        }
+        commonSources.forEach(append)
+        for hit in hits {
+            append(hit.source)
+        }
+        return result
+    }
+
+    static func hasActiveFilters(_ filters: SearchFilters, project: String? = nil) -> Bool {
+        if filters.hasFacetFilters { return true }
+        guard let project else { return false }
+        return !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 可读筛选摘要片段；无筛选返回空数组。
+    static func summaryParts(
+        for filters: SearchFilters,
+        today: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [String] {
+        var parts: [String] = []
+        if filters.dateRange != .all {
+            if let bounds = filters.dateRange.bounds(today: today, calendar: calendar) {
+                parts.append("时间：\(filters.dateRange.title)（\(bounds.from) ~ \(bounds.to)）")
+            } else {
+                parts.append("时间：\(filters.dateRange.title)")
+            }
+        }
+        if let source = filters.normalizedSource {
+            parts.append("来源：\(source)（仅每日会话）")
+        }
+        if let kind = filters.normalizedKind {
+            parts.append("类型：\(SearchKind.label(for: kind))")
+        }
+        return parts
+    }
+
+    static func summaryText(
+        for filters: SearchFilters,
+        today: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        summaryParts(for: filters, today: today, calendar: calendar).joined(separator: " · ")
+    }
+}
+
 /// 搜索子命令的纯逻辑：参数构造、JSON 解析与错误文案。
 enum SearchCLI {
     static let resultLimit = 20
@@ -194,7 +332,10 @@ enum SearchCLI {
     static func arguments(
         scope: SearchScope,
         query: String,
-        project: String? = nil
+        project: String? = nil,
+        filters: SearchFilters = SearchFilters(),
+        today: Date = Date(),
+        calendar: Calendar = .current
     ) -> [String] {
         var arguments = [
             "search", "--json", "--scope", scope.rawValue, "--limit", String(resultLimit),
@@ -205,12 +346,21 @@ enum SearchCLI {
                 arguments.append(contentsOf: ["--project", trimmed])
             }
         }
+        if let bounds = filters.dateRange.bounds(today: today, calendar: calendar) {
+            arguments.append(contentsOf: ["--from", bounds.from, "--to", bounds.to])
+        }
+        if let source = filters.normalizedSource {
+            arguments.append(contentsOf: ["--source", source])
+        }
+        if let kind = filters.normalizedKind {
+            arguments.append(contentsOf: ["--kind", kind])
+        }
         arguments.append(contentsOf: ["--", query])
         return arguments
     }
 
-    /// 旧 CLI 不识别 `--project`：退出码 2 且输出带 argparse 解析错误特征。
-    static func isUnsupportedProjectFilter(
+    /// 退出码 2 且输出带 argparse 解析错误特征（用于识别旧 CLI 不认识的选项）。
+    static func isArgumentParseError(
         exitCode: Int32,
         stderr: String,
         stdout: String
@@ -221,6 +371,15 @@ enum SearchCLI {
             "unrecognized", "invalid", "usage", "unknown option", "no such option",
         ]
         return features.contains { text.contains($0) }
+    }
+
+    /// 旧 CLI 不识别 `--project`：退出码 2 且输出带 argparse 解析错误特征。
+    static func isUnsupportedProjectFilter(
+        exitCode: Int32,
+        stderr: String,
+        stdout: String
+    ) -> Bool {
+        isArgumentParseError(exitCode: exitCode, stderr: stderr, stdout: stdout)
     }
 
     static func parseResponse(_ data: Data) -> SearchResponse? {

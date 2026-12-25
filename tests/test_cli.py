@@ -1814,3 +1814,204 @@ def test_search_cli_gap_pilot_uses_filtered_counts_and_never_records_project(
     assert gap_pilot.status()["wiki_misses"] == 1
     assert not (base / "outputs" / "logs").exists()
     search_mod.clear_cache()
+
+
+# ---------------------------------------------------------------------------
+# IDEA-0035：sift search 日期 / 来源 / 类型过滤（FR-05）
+# ---------------------------------------------------------------------------
+
+
+def _facet_cli_fixture(tmp_path, monkeypatch):
+    from chatsift import search as search_mod
+
+    search_mod.clear_cache()
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    home = tmp_path / "home"
+    monkeypatch.setenv("SIFT_HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    base = home / "chatsift-knowledge"
+    wiki = base / "wiki" / "concepts" / "w.md"
+    wiki.parent.mkdir(parents=True)
+    wiki.write_text(
+        "---\ntitle: Wiki 边界\ntype: concept\nprojects: [ChatSift]\nupdated: 2026-12-01\n---\n\n"
+        "facetword wiki 内容。\n",
+        encoding="utf-8",
+    )
+    session = base / "raw" / "sessions" / "2026-12-01" / "codex.md"
+    session.parent.mkdir(parents=True)
+    session.write_text(
+        "---\ntitle: Codex 12-01\nprojects: [ChatSift]\n---\n\nfacetword codex 会话。\n",
+        encoding="utf-8",
+    )
+    claude = base / "raw" / "sessions" / "2026-12-02" / "claude.md"
+    claude.parent.mkdir(parents=True)
+    claude.write_text(
+        "---\ntitle: Claude 12-02\n---\n\nfacetword claude 会话。\n",
+        encoding="utf-8",
+    )
+    todo = base / "raw" / "todo" / "2026-12-02.md"
+    todo.parent.mkdir(parents=True)
+    todo.write_text(
+        "---\ntitle: 12-02 待办\n---\n\nfacetword -dashword 待办。\n",
+        encoding="utf-8",
+    )
+    return base
+
+
+def test_search_filters_parser_validation_and_errors(capsys):
+    import pytest
+
+    from chatsift import cli
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "search", "--json",
+            "--from", "2026-12-01", "--to", "2026-12-03",
+            "--source", "  codex  ", "--kind", "session",
+            "--", "-dash query",
+        ]
+    )
+    assert args.query == "-dash query"
+    assert args.date_from == "2026-12-01"
+    assert args.date_to == "2026-12-03"
+    assert args.source == "codex"
+    assert args.kind == "session"
+
+    invalid = [
+        (["--from", "2026-2-1"], "日期必须是 YYYY-MM-DD"),
+        (["--to", "2026-02-30"], "日期无效"),
+        (["--kind", "bogus"], "invalid choice"),
+        (["--source", "  "], "来源名不能为空"),
+    ]
+    for extra, expected in invalid:
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(["search", "git", *extra])
+        assert excinfo.value.code == 2
+        assert expected in capsys.readouterr().err
+
+
+def test_search_cli_reverse_dates_exit_2(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, search as search_mod
+
+    _facet_cli_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["sift", "search", "facetword", "--from", "2026-12-02", "--to", "2026-12-01"],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "起始日期不能晚于结束日期" in err
+    search_mod.clear_cache()
+
+
+def test_search_cli_filters_json_text_and_dash_query(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, search as search_mod
+
+    _facet_cli_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            "sift", "search", "facetword", "--json",
+            "--from", "2026-12-01", "--to", "2026-12-01",
+            "--source", "CODEX", "--kind", "session",
+            "--project", "ChatSift",
+        ],
+    )
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == {"query", "scope", "hits", "truncated"}
+    assert len(payload["hits"]) == 1
+    hit = payload["hits"][0]
+    assert set(hit) == {
+        "scope", "path", "title", "kind", "source", "day",
+        "updated", "score", "snippet", "projects",
+    }
+    assert hit["kind"] == "session" and hit["source"] == "codex"
+    assert hit["day"] == "2026-12-01"
+    assert payload["truncated"] is False
+
+    # 与项目 AND：项目不对时过滤为空，退出码 0
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            "sift", "search", "facetword", "--json",
+            "--source", "claude", "--kind", "session", "--project", "ChatSift",
+        ],
+    )
+    cli.main()
+    empty = json.loads(capsys.readouterr().out)
+    assert set(empty) == {"query", "scope", "hits", "truncated"}
+    assert empty["hits"] == [] and empty["truncated"] is False
+
+    # -- 后的前导 - 查询配合新筛选
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            "sift", "search", "--json",
+            "--from", "2026-12-02", "--kind", "todo", "--", "-dashword",
+        ],
+    )
+    cli.main()
+    dash = json.loads(capsys.readouterr().out)
+    assert dash["query"] == "-dashword"
+    assert len(dash["hits"]) == 1
+    assert dash["hits"][0]["kind"] == "todo"
+
+    # 文本输出保持现有句式
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["sift", "search", "facetword", "--kind", "session", "--source", "codex"],
+    )
+    cli.main()
+    text = capsys.readouterr().out
+    assert "找到 1 条（范围：全部）" in text
+    assert "[每日笔记] Codex 12-01" in text
+    search_mod.clear_cache()
+
+
+def test_search_cli_gap_pilot_uses_filtered_counts_without_filter_values(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, gap_pilot, search as search_mod
+
+    _facet_cli_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "gaps", "enable"])
+    cli.main()
+    capsys.readouterr()
+
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            "sift", "search", "facetword", "--json",
+            "--source", "claude", "--kind", "session",
+            "--from", "2026-12-02", "--to", "2026-12-02",
+            "--project", "ChatSift",
+        ],
+    )
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["hits"] == []
+    events_text = gap_pilot.events_path().read_text(encoding="utf-8")
+    daily_text = gap_pilot.daily_path().read_text(encoding="utf-8")
+    for value in ("claude", "session", "2026-12-02", "ChatSift"):
+        assert value not in events_text
+        assert value not in daily_text
+    events = [json.loads(line) for line in events_text.splitlines()]
+    assert len(events) == 1 and events[0]["topic"] == "facetword"
+    status = gap_pilot.status()
+    assert status["wiki_searches"] == 1 and status["wiki_misses"] == 1
+    search_mod.clear_cache()

@@ -748,3 +748,344 @@ def test_render_text_shows_projects_only_when_nonempty(tmp_path, monkeypatch):
     assert no_project["hits"]
     none_line = next(line for line in text.splitlines() if "wiki-none.md" in line)
     assert "项目：" not in none_line
+
+
+# ---------------------------------------------------------------------------
+# IDEA-0035：日期 / 来源 / 类型过滤（FR-01～FR-04、FR-11）
+# ---------------------------------------------------------------------------
+
+
+def _facet_layout(base: Path):
+    _write(
+        base / "wiki" / "concepts" / "concept-a.md",
+        "---\ntitle: 概念 A\ntype: concept\nupdated: 2026-11-30\n---\n\nfacetword 概念旧页。\n",
+    )
+    _write(
+        base / "wiki" / "concepts" / "concept-b.md",
+        "---\ntitle: 概念 B\ntype: concept\nupdated: 2026-12-01\n---\n\nfacetword facetword 概念边界页。\n",
+    )
+    _write(
+        base / "wiki" / "entities" / "entity-c.md",
+        "---\ntitle: 实体 C\ntype: entity\nupdated: 2026-12-05\n---\n\nfacetword 实体。\n",
+    )
+    _write(
+        base / "wiki" / "skills" / "skill-d.md",
+        "---\ntitle: 技能 D\ntype: skill\nupdated: 2026-12-05\n---\n\nfacetword 技能。\n",
+    )
+    _write(
+        base / "wiki" / "synthesis" / "synth-e.md",
+        "---\ntitle: 合成 E\ntype: synthesis\nupdated: 2026-12-05\n---\n\nfacetword 合成。\n",
+    )
+    _write(
+        base / "wiki" / "concepts" / "bad-updated.md",
+        "---\ntitle: 坏日期\ntype: concept\nupdated: not-a-date\n---\n\nfacetword 坏日期页。\n",
+    )
+    _write(
+        base / "wiki" / "concepts" / "missing-updated.md",
+        "---\ntitle: 缺日期\ntype: concept\n---\n\nfacetword 缺日期页。\n",
+    )
+    _write(
+        base / "wiki" / "sources" / "2026-12-01.md",
+        "---\ntitle: 12 月 1 日汇总\nupdated: 2026-12-01\n---\n\nfacetword 日汇总。\n",
+    )
+    # 12-01 codex 的 updated 故意设成 12-20，验证日期过滤只看 day 不看 updated。
+    _write(
+        base / "raw" / "sessions" / "2026-12-01" / "codex.md",
+        "---\ntitle: Codex 12-01\nupdated: 2026-12-20\n---\n\nfacetword codex 会话。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-02" / "codex.md",
+        "---\ntitle: Codex 12-02\nupdated: 2026-12-02\n---\n\nfacetword codex 会话。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-03" / "claude.md",
+        "---\ntitle: Claude 12-03\nupdated: 2026-12-03\n---\n\nfacetword claude 会话。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-02" / "my-custom-source.md",
+        "# 自定义来源\n\nfacetword 自定义来源。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "undated" / "codex.md",
+        "# 无日期目录\n\nfacetword 无日期会话。\n",
+    )
+    _write(
+        base / "raw" / "todo" / "2026-12-03.md",
+        "---\nupdated: 2026-12-03\n---\n\n# 今日待办\n\nfacetword 待办。\n",
+    )
+
+
+def _hit_names(payload):
+    return {Path(hit["path"]).name for hit in payload["hits"]}
+
+
+def test_date_filter_bounds_single_sided_scope_all_and_invalid(tmp_path, monkeypatch):
+    from datetime import date
+
+    base = _knowledge(tmp_path, monkeypatch)
+    _facet_layout(base)
+
+    both = search_mod.search(
+        "facetword", scope="all", limit=50,
+        date_from="2026-12-01", date_to="2026-12-01",
+    )
+    assert set(both) == {"query", "scope", "hits", "truncated"}
+    # 闭区间只含 12-01：Wiki 按 updated，每日按 day；坏/缺 updated 被排除
+    assert _hit_names(both) == {"concept-b.md", "2026-12-01.md", "codex.md"}
+    # updated 为 12-20 的 codex 会话按 day=12-01 命中
+    codex_1201 = next(h for h in both["hits"] if h["path"].endswith("2026-12-01/codex.md"))
+    assert codex_1201["day"] == "2026-12-01"
+    assert codex_1201["updated"] == "2026-12-20"
+
+    only_from = search_mod.search(
+        "facetword", scope="all", limit=50, date_from="2026-12-02"
+    )
+    assert all(
+        (hit["updated"] if hit["scope"] == "wiki" else hit["day"]) >= "2026-12-02"
+        for hit in only_from["hits"]
+    )
+    assert "2026-12-01.md" not in _hit_names(only_from)
+    assert "concept-b.md" not in _hit_names(only_from)
+
+    only_to = search_mod.search(
+        "facetword", scope="all", limit=50, date_to="2026-12-01"
+    )
+    assert all(
+        (hit["updated"] if hit["scope"] == "wiki" else hit["day"]) <= "2026-12-01"
+        for hit in only_to["hits"]
+    )
+    assert "concept-a.md" in _hit_names(only_to)
+    assert "bad-updated.md" not in _hit_names(only_to)
+    assert "missing-updated.md" not in _hit_names(only_to)
+
+    # 无日期过滤时坏 / 缺 updated 页面仍可命中
+    unfiltered = search_mod.search("facetword", scope="wiki", limit=50)
+    assert "bad-updated.md" in _hit_names(unfiltered)
+    assert "missing-updated.md" in _hit_names(unfiltered)
+    # 无日期过滤时无日期目录会话仍可命中；启用日期过滤则排除
+    unfiltered_daily = search_mod.search("facetword", scope="daily", limit=50)
+    assert "codex.md" in _hit_names(unfiltered_daily)
+    dated_daily = search_mod.search(
+        "facetword", scope="daily", limit=50, date_from="2026-12-01"
+    )
+    assert all(hit["day"] for hit in dated_daily["hits"])
+    assert not any(hit["day"] == "" for hit in dated_daily["hits"])
+
+    # 接受 date 对象
+    obj = search_mod.search(
+        "facetword", scope="wiki", limit=50,
+        date_from=date(2026, 12, 1), date_to=date(2026, 12, 1),
+    )
+    assert _hit_names(obj) == {"concept-b.md"}
+
+    for kwargs in (
+        {"date_from": "2026-2-1"},
+        {"date_to": "2026-02-30"},
+        {"date_from": "bad"},
+        {"date_from": "2026-12-02", "date_to": "2026-12-01"},
+    ):
+        with pytest.raises(ValueError):
+            search_mod.search("facetword", **kwargs)
+
+    # 空白查询带过滤仍返回原空结构，不报错
+    assert search_mod.search("   ", date_from="2026-12-01", kind="todo") == {
+        "query": "",
+        "scope": "all",
+        "hits": [],
+        "truncated": False,
+    }
+
+
+def test_source_filter_sessions_only_case_trim_unknown_and_wiki(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _facet_layout(base)
+
+    unfiltered = search_mod.search("facetword", scope="all", limit=50)
+    codex = search_mod.search("facetword", scope="all", limit=50, source="codex")
+    assert codex["hits"]
+    assert all(hit["kind"] == "session" and hit["source"] == "codex" for hit in codex["hits"])
+    assert {hit["day"] for hit in codex["hits"]} == {"", "2026-12-01", "2026-12-02"}
+    # 空白与大小写差异视为匹配
+    assert search_mod.search("facetword", scope="all", limit=50, source="  CODEX ")["hits"] == codex["hits"]
+
+    claude = search_mod.search("facetword", scope="all", limit=50, source="claude")
+    assert [hit["title"] for hit in claude["hits"]] == ["Claude 12-03"]
+    assert all(hit["scope"] == "daily" for hit in claude["hits"])
+
+    custom = search_mod.search("facetword", scope="daily", limit=50, source="my-custom-source")
+    assert _hit_names(custom) == {"my-custom-source.md"}
+
+    unknown = search_mod.search("facetword", scope="all", limit=50, source="unknown")
+    assert unknown["hits"] == []
+    assert unknown["truncated"] is False
+
+    wiki = search_mod.search("facetword", scope="wiki", limit=50, source="claude")
+    assert wiki["hits"] == [] and wiki["truncated"] is False
+
+    # 空 / 纯空白库参数视为未过滤
+    for neutral in ("", "   ", None):
+        assert len(search_mod.search("facetword", scope="all", limit=50, source=neutral)["hits"]) == len(
+            unfiltered["hits"]
+        )
+
+
+def test_kind_filter_canonical_aliases_and_validation(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _facet_layout(base)
+
+    unfiltered = search_mod.search("facetword", scope="all", limit=50)
+    for kind in search_mod.SEARCH_KINDS:
+        payload = search_mod.search("facetword", scope="all", limit=50, kind=kind)
+        assert payload["hits"], kind
+        assert all(hit["kind"] == kind for hit in payload["hits"]), kind
+
+    todo = search_mod.search("facetword", scope="all", limit=50, kind="TODO")
+    assert {hit["kind"] for hit in todo["hits"]} == {"todo"}
+    assert _hit_names(todo) == {"2026-12-03.md"}
+
+    concept = search_mod.search("facetword", scope="all", limit=50, kind="concept")
+    assert search_mod.search("facetword", scope="all", limit=50, kind="概念")["hits"] == concept["hits"]
+    assert search_mod.search("facetword", scope="all", limit=50, kind="concepts")["hits"] == concept["hits"]
+    assert "concept-a.md" in _hit_names(concept)
+
+    assert search_mod.search("facetword", scope="wiki", limit=50, kind="todo")["hits"] == []
+
+    for bogus in ("bogus", "other", "未知"):
+        with pytest.raises(ValueError, match=bogus):
+            search_mod.search("facetword", kind=bogus)
+
+    # 空 / 纯空白库参数视为未过滤
+    for neutral in ("", "   ", None):
+        assert len(search_mod.search("facetword", scope="all", limit=50, kind=neutral)["hits"]) == len(
+            unfiltered["hits"]
+        )
+
+
+def test_filters_combine_and_project_before_limit_and_meta(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    # 高分干扰项：3 条日期新但来源不对 / 来源对但类型不对，均带 ChatSift 项目或日期错位
+    for index in range(3):
+        _write(
+            base / "raw" / "sessions" / "2026-12-03" / f"claude-{index}.md",
+            f"---\ntitle: 干扰 {index}\nprojects: [ChatSift]\n---\n\ncomboword comboword comboword\n",
+        )
+    _write(
+        base / "raw" / "todo" / "2026-12-02.md",
+        "---\nprojects: [ChatSift]\n---\n\ncomboword 目标待办\n",
+    )
+    target = _write(
+        base / "raw" / "sessions" / "2026-12-02" / "codex.md",
+        "---\ntitle: 目标\nprojects: [ChatSift]\n---\n\ncomboword\n",
+    )
+    # 同条件但不同项目的目标，用于 exclude_projects 组合
+    _write(
+        base / "raw" / "sessions" / "2026-12-01" / "codex.md",
+        "---\ntitle: 别的项目\nprojects: [CollectBox]\n---\n\ncomboword comboword\n",
+    )
+
+    unfiltered = search_mod.search("comboword", scope="all", limit=50)
+    assert len(unfiltered["hits"]) == 6
+
+    payload, meta = search_mod.search_detailed(
+        "comboword",
+        scope="all",
+        limit=1,
+        project="ChatSift",
+        source="codex",
+        kind="session",
+        date_from="2026-12-01",
+        date_to="2026-12-03",
+    )
+    assert set(payload) == {"query", "scope", "hits", "truncated"}
+    assert [hit["path"] for hit in payload["hits"]] == [str(target.absolute())]
+    assert payload["truncated"] is False
+    assert meta == {"wiki_searched": True, "wiki_hits": 0, "daily_hits": 1}
+
+    # 再加一条同时满足条件的命中：过滤后候选 > limit 才 truncated
+    second = _write(
+        base / "raw" / "sessions" / "2026-12-03" / "codex.md",
+        "---\ntitle: 目标二\nprojects: [ChatSift]\n---\n\ncomboword\n",
+    )
+    assert second.is_file()
+    truncated, meta2 = search_mod.search_detailed(
+        "comboword",
+        scope="all",
+        limit=1,
+        project="ChatSift",
+        source="codex",
+        kind="session",
+        date_from="2026-12-01",
+        date_to="2026-12-03",
+    )
+    assert truncated["truncated"] is True
+    assert meta2["daily_hits"] == 2
+    assert len(truncated["hits"]) == 1
+
+    excluded = search_mod.search(
+        "comboword",
+        scope="all",
+        limit=50,
+        project="ChatSift",
+        exclude_projects="ChatSift",
+        source="codex",
+        kind="session",
+        date_from="2026-12-01",
+        date_to="2026-12-03",
+    )
+    assert excluded["hits"] == []
+    assert excluded["truncated"] is False
+
+    # 无匹配组合返回空且不误截断
+    none = search_mod.search(
+        "comboword", scope="wiki", limit=1, source="codex", date_from="2026-12-01"
+    )
+    assert none["hits"] == [] and none["truncated"] is False
+
+
+def test_filtered_search_readonly_and_no_model_calls(tmp_path, monkeypatch):
+    import socket
+    import subprocess
+    import urllib.request
+
+    from chatsift import api, summarize
+
+    base = _knowledge(tmp_path, monkeypatch)
+    _facet_layout(base)
+    calls: list[str] = []
+
+    def forbidden(label):
+        def _fail(*args, **kwargs):
+            calls.append(label)
+            raise AssertionError(f"search must not call {label}")
+
+        return _fail
+
+    monkeypatch.setattr(summarize, "summarize", forbidden("summarize"))
+    monkeypatch.setattr(api, "chat", forbidden("api.chat"))
+    monkeypatch.setattr(api, "list_models", forbidden("api.list_models"))
+    monkeypatch.setattr(subprocess, "Popen", forbidden("subprocess.Popen"))
+    monkeypatch.setattr(subprocess, "run", forbidden("subprocess.run"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden("socket.connect"))
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden("urllib.urlopen"))
+
+    def snapshot(root: Path):
+        return [
+            (str(p.relative_to(root)), p.read_bytes())
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        ]
+
+    before = snapshot(base)
+    payload = search_mod.search(
+        "facetword",
+        scope="all",
+        limit=50,
+        date_from="2026-12-01",
+        date_to="2026-12-03",
+        source="codex",
+        kind="session",
+    )
+    assert payload["hits"]
+    assert search_mod.render_text(payload)
+    assert snapshot(base) == before
+    assert calls == []
