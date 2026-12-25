@@ -68,7 +68,7 @@ struct DashboardView: View {
 
     private var todoCompletionMessage: String {
         guard let item = model.pendingTodoCompletion?.item else { return "" }
-        return "\(item.day) · \(item.text)\n\n原待办文件会先备份到 .backups/todo，再把这一行改为 - [x]。"
+        return item.text
     }
 
     private var todoErrorPresented: Binding<Bool> {
