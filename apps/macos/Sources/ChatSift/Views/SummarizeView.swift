@@ -6,6 +6,8 @@ struct SummarizeView: View {
     @State private var showingCalendar = false
     @State private var calendarSession = UUID()
     @State private var hoveringDate = false
+    @State private var confirmingMissingRun = false
+    @State private var pendingMissingRunSources: [AgentSource] = []
 
     var body: some View {
         ScrollView {
@@ -31,6 +33,14 @@ struct SummarizeView: View {
             // 首次出现自动只读预览；离开页面时取消在跑进程。
             if model.ingestPreviewState == .idle {
                 model.refreshIngestPreview()
+            }
+            // 页面停留期间每 60 秒自动只读刷新覆盖；离开页面或切日时自动取消。
+            while !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(SummaryCoverageRules.autoRefreshIntervalSeconds) * 1_000_000_000
+                )
+                guard !Task.isCancelled else { break }
+                model.refreshSummaryCoverage()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -73,7 +83,17 @@ struct SummarizeView: View {
 
     private var dateSection: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("总结日期", symbol: "calendar")
+            CardHeader("总结日期", symbol: "calendar", trailing: AnyView(
+                Button {
+                    model.reloadSummaryCoverage()
+                } label: {
+                    Label(SummaryCoverageRules.refreshButtonTitle, systemImage: "arrow.clockwise")
+                        .fixedSize()
+                }
+                .buttonStyle(.pressable)
+                .help(SummaryCoverageRules.refreshButtonHelp)
+                .accessibilityHint(SummaryCoverageRules.refreshButtonHelp)
+            ))
             HStack(spacing: DS.Space.sm) {
                 dayArrow(-1)
                 Button {
@@ -123,6 +143,9 @@ struct SummarizeView: View {
             Label(dayStatus, systemImage: "info.circle")
                 .font(DS.Typo.caption)
                 .foregroundStyle(.secondary)
+            Text(SummaryCoverageRules.autoRefreshCaption)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.tertiary)
         }
     }
 
@@ -179,28 +202,97 @@ struct SummarizeView: View {
             }
 
             missingSourcesRow
+
+            if case let .loaded(coverage) = model.summaryCoverage, !coverage.customNotes.isEmpty {
+                customSourcesRow(coverage)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func customSourcesRow(_ coverage: SummaryDayCoverage) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            Text("自定义来源（\(coverage.customNotes.count)）")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: DS.Space.sm)], spacing: DS.Space.sm) {
+                ForEach(coverage.sortedCustomNotes) { item in
+                    CustomSourceChip(name: item.name, note: item.note, day: selectedDay) { note in
+                        model.openNote(note)
+                    }
+                }
+            }
         }
     }
 
     private var missingSourcesRow: some View {
         let load = model.summaryCoverage
         let running = model.summaryCoverageDayIsRunning
-        let missing = SummaryCoverageRules.missingSources(in: load)
+        let candidates = model.missingSourceCandidates
+        let onlyDefaults = model.missingSourcesOnlyDefaults
+        let missing = model.missingSummarySources(for: load)
         let title = SummaryCoverageRules.missingButtonTitle(missingCount: missing.count)
-        let reason = SummaryCoverageRules.missingButtonDisabledReason(load: load, selectedDayRunning: running)
-        let help = SummaryCoverageRules.missingButtonHelp(load: load, selectedDayRunning: running)
+        let reason = SummaryCoverageRules.missingButtonDisabledReason(
+            load: load,
+            selectedDayRunning: running,
+            candidates: candidates,
+            onlyDefaults: onlyDefaults
+        )
+        let help = SummaryCoverageRules.missingButtonHelp(
+            load: load,
+            selectedDayRunning: running,
+            candidates: candidates,
+            onlyDefaults: onlyDefaults
+        )
+        let runReason = SummaryCoverageRules.missingRunButtonDisabledReason(
+            load: load,
+            selectedDayRunning: running,
+            anyRunning: model.isRunning,
+            hasBinary: model.binaryURL != nil,
+            candidates: candidates,
+            onlyDefaults: onlyDefaults
+        )
+        let runHelp = SummaryCoverageRules.missingRunButtonHelp(
+            load: load,
+            selectedDayRunning: running,
+            anyRunning: model.isRunning,
+            hasBinary: model.binaryURL != nil,
+            candidates: candidates,
+            onlyDefaults: onlyDefaults
+        )
         let caption = running
             ? SummaryCoverageRules.runningNotice
             : (reason ?? "只替换当前勾选，不会自动运行；核对后按「运行全部」或单步「运行」。")
+        let scopeCaption = SummaryCoverageRules.missingScopeCaption(
+            defaultSources: model.orderedDefaults,
+            onlyDefaults: onlyDefaults
+        )
         return VStack(alignment: .leading, spacing: DS.Space.xs) {
-            Button(title) {
-                _ = model.applyMissingSummarySources()
+            HStack(spacing: DS.Space.sm) {
+                Button(title) {
+                    _ = model.applyMissingSummarySources()
+                }
+                .buttonStyle(.pressable)
+                .disabled(reason != nil)
+                .help(help)
+                .accessibilityLabel(title)
+                .accessibilityHint(help)
+
+                Button(SummaryCoverageRules.missingRunButtonTitle) {
+                    pendingMissingRunSources = missing
+                    confirmingMissingRun = true
+                }
+                .buttonStyle(.pressable)
+                .disabled(runReason != nil)
+                .help(runHelp)
+                .accessibilityLabel(SummaryCoverageRules.missingRunButtonTitle)
+                .accessibilityHint(runHelp)
+
+                Toggle(SummaryCoverageRules.defaultOnlyToggleTitle, isOn: $model.missingSourcesOnlyDefaults)
+                    .toggleStyle(.checkbox)
+                    .font(DS.Typo.caption)
+                    .help("开启后「只选缺失来源」只以默认来源为候选；关闭时使用全部四个内置来源")
             }
-            .buttonStyle(.pressable)
-            .disabled(reason != nil)
-            .help(help)
-            .accessibilityLabel(title)
-            .accessibilityHint(help)
 
             Text(caption)
                 .font(DS.Typo.caption)
@@ -209,6 +301,22 @@ struct SummarizeView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .help(running ? SummaryCoverageRules.runningNotice : help)
                 .accessibilityLabel(caption)
+
+            Text(scopeCaption)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(scopeCaption)
+        }
+        .alert("只选缺失并运行？", isPresented: $confirmingMissingRun) {
+            Button("取消", role: .cancel) { confirmingMissingRun = false }
+            Button("只选缺失并运行") {
+                confirmingMissingRun = false
+                _ = model.applyMissingSummarySourcesAndRun()
+            }
+        } message: {
+            Text(SummaryCoverageRules.missingRunConfirmationMessage(missing: pendingMissingRunSources))
         }
     }
 
@@ -708,7 +816,7 @@ private struct SummaryCalendar: View {
     let select: (Date) -> Void
     @State private var monthOffset = 0
     @State private var hovered: Date?
-    @State private var coveredDays: Set<String> = []
+    @State private var monthLoads: [String: SummaryCoverageLoad] = [:]
 
     private static let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
@@ -770,13 +878,13 @@ private struct SummaryCalendar: View {
         .fixedSize()
         .task(id: taskKey) {
             // 打开 / 翻月按显示月批量只读扫描；旧月份响应丢弃。
-            coveredDays = []
+            monthLoads = [:]
             let days = SummaryCoverageRules.daysInMonth(year: year, month: monthNumber)
-            let covered = await model.refreshSummaryMonthCoverage(days: days)
+            let loads = await model.refreshSummaryMonthLoads(days: days)
             guard !Task.isCancelled else { return }
             let currentMonth = calendar.date(byAdding: .month, value: monthOffset, to: selection) ?? selection
             guard Self.monthKey(currentMonth) == Self.monthKey(month) else { return }
-            coveredDays = covered
+            monthLoads = loads
         }
     }
 
@@ -799,7 +907,11 @@ private struct SummaryCalendar: View {
         let inMonth = calendar.isDate(date, equalTo: month, toGranularity: .month)
         let day = calendar.component(.day, from: date)
         let dayKey = SiftDate.day(for: date)
-        let covered = inMonth && coveredDays.contains(dayKey)
+        let load = inMonth ? (monthLoads[dayKey] ?? .loading) : .loading
+        let marker = inMonth ? SummaryCoverageRules.calendarMarker(for: load) : .none
+        let help = inMonth ? SummaryCoverageRules.calendarHelp(day: dayKey, load: load) : nil
+        let markerColor: Color = marker == .complete ? Color.accentColor : DS.StatusColor.warn
+        let markerSize: CGFloat = marker == .complete ? 5 : 4
         return Button { select(date) } label: {
             VStack(spacing: 1) {
                 Text(String(day))
@@ -807,9 +919,9 @@ private struct SummaryCalendar: View {
                     .monospacedDigit()
                     .foregroundStyle(selected ? Color.white : current ? Color.accentColor : Color.primary)
                 Circle()
-                    .fill(selected ? Color.white : Color.accentColor)
-                    .frame(width: 4, height: 4)
-                    .opacity(covered ? 1 : 0)
+                    .fill(selected ? Color.white : markerColor)
+                    .frame(width: markerSize, height: markerSize)
+                    .opacity(marker == .none ? 0 : 1)
                     .accessibilityHidden(true)
             }
             .opacity(inMonth || selected || current ? 1 : 0.42)
@@ -821,7 +933,8 @@ private struct SummaryCalendar: View {
         .onHover { inside in
             if inside { hovered = date } else if hovered == date { hovered = nil }
         }
-        .accessibilityLabel(SummaryCoverageRules.calendarAccessibilityLabel(day: dayKey, hasCoverage: covered))
+        .help(help ?? "")
+        .accessibilityLabel(SummaryCoverageRules.calendarAccessibilityLabel(day: dayKey, load: load))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -835,6 +948,7 @@ struct SourceChip: View {
     let onOpen: (NoteInfo) -> Void
 
     @State private var hovering = false
+    @State private var characterCount: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// 兼容设置页等只需要勾选状态的调用点（不显示覆盖状态与打开按钮）。
@@ -869,6 +983,12 @@ struct SourceChip: View {
     private var statusText: String? {
         coverage.map { SummaryCoverageRules.statusText(for: $0, source: source) }
     }
+    private var metaText: String? {
+        note.map { SummaryCoverageRules.noteMetaText(for: $0, characterCount: characterCount) }
+    }
+    private var metaTaskKey: String {
+        "\(note?.url.path ?? "")|\(note?.modified.timeIntervalSince1970 ?? 0)|\(note?.bytes ?? 0)"
+    }
 
     private var statusSymbol: String {
         guard let coverage else { return "" }
@@ -893,13 +1013,15 @@ struct SourceChip: View {
     }
 
     private var selectionAccessibilityLabel: String {
-        if let statusText { return "\(source.title)，\(statusText)" }
-        return source.title
+        let parts = [source.title, statusText, metaText].compactMap { $0 }
+        return parts.joined(separator: "，")
     }
 
     private var selectionHelp: String {
-        if let statusText { return "\(source.title)：\(statusText)；点击切换勾选，不会运行" }
-        return source.title
+        var text = source.title
+        if let statusText { text += "：\(statusText)" }
+        if let metaText { text += "；\(metaText)" }
+        return text + "；点击切换勾选，不会运行"
     }
 
     var body: some View {
@@ -938,7 +1060,7 @@ struct SourceChip: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(Color.accentColor)
-                    .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)")
+                    .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)" + (metaText.map { "\n\($0)" } ?? ""))
                     .accessibilityLabel(SummaryCoverageRules.openAccessibilityLabel(source: source, day: day))
                     .accessibilityHint(note.url.path)
                 }
@@ -956,6 +1078,16 @@ struct SourceChip: View {
                 }
                 .accessibilityHidden(true)
             }
+
+            if let metaText {
+                Text(metaText)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(metaText)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, DS.Space.sm)
         .padding(.vertical, DS.Space.xs)
@@ -972,6 +1104,108 @@ struct SourceChip: View {
         .onHover { hovering = $0 }
         .animation(DS.Motion.state(reduceMotion), value: selected)
         .animation(DS.Motion.state(reduceMotion), value: statusText)
+        .task(id: metaTaskKey) {
+            guard let note else {
+                characterCount = nil
+                return
+            }
+            characterCount = nil
+            let url = note.url
+            let count = await Task.detached(priority: .utility) {
+                SummaryCoverageRules.noteCharacterCount(at: url)
+            }.value
+            guard !Task.isCancelled else { return }
+            characterCount = count
+        }
+    }
+}
+
+/// 自定义来源芯片：非可总结来源，仅展示已有笔记并提供独立打开入口。
+struct CustomSourceChip: View {
+    let name: String
+    let note: NoteInfo
+    let day: String
+    let onOpen: (NoteInfo) -> Void
+
+    @State private var hovering = false
+    @State private var characterCount: Int?
+
+    private var metaText: String {
+        SummaryCoverageRules.noteMetaText(for: note, characterCount: characterCount)
+    }
+
+    private var metaTaskKey: String {
+        "\(note.url.path)|\(note.modified.timeIntervalSince1970)|\(note.bytes)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.xs) {
+                Image(systemName: "doc.text")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 15)
+                Text(name)
+                    .font(DS.Typo.rowTitle)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(name)
+                Spacer(minLength: 0)
+                Button { onOpen(note) } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)\n\(metaText)")
+                .accessibilityLabel(SummaryCoverageRules.customOpenAccessibilityLabel(name: name, day: day))
+                .accessibilityHint(note.url.path)
+            }
+
+            HStack(spacing: DS.Space.xs) {
+                Image(systemName: "doc.text.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(SummaryCoverageRules.statusHasNote)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+            }
+            .accessibilityHidden(true)
+
+            Text(metaText)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(metaText)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, DS.Space.sm)
+        .padding(.vertical, DS.Space.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.control)
+                .fill(Color.primary.opacity(hovering ? 0.08 : 0.04))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.control)
+                .strokeBorder(Color.primary.opacity(0.08))
+                .allowsHitTesting(false)
+        }
+        .onHover { hovering = $0 }
+        .help("\(name)：\(SummaryCoverageRules.statusHasNote)；\(note.url.path)")
+        .accessibilityLabel(SummaryCoverageRules.customSourceAccessibilityLabel(name: name, day: day))
+        .task(id: metaTaskKey) {
+            characterCount = nil
+            let url = note.url
+            let count = await Task.detached(priority: .utility) {
+                SummaryCoverageRules.noteCharacterCount(at: url)
+            }.value
+            guard !Task.isCancelled else { return }
+            characterCount = count
+        }
     }
 }
 

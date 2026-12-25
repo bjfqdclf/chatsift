@@ -4,15 +4,29 @@ import Foundation
 struct SummaryDayCoverage: Equatable {
     let day: String
     let notes: [AgentSource: NoteInfo]
+    /// 非内置来源（文件名不是四个内置来源）但非空的 `.md`，按自定义来源展示与打开。
+    let customNotes: [String: NoteInfo]
 
-    init(day: String, notes: [AgentSource: NoteInfo] = [:]) {
+    init(
+        day: String,
+        notes: [AgentSource: NoteInfo] = [:],
+        customNotes: [String: NoteInfo] = [:]
+    ) {
         self.day = day
         self.notes = notes
+        self.customNotes = customNotes
     }
 
     func note(for source: AgentSource) -> NoteInfo? { notes[source] }
 
     func hasNote(_ source: AgentSource) -> Bool { notes[source] != nil }
+
+    /// 自定义来源按名称排序，便于稳定展示与测试。
+    var sortedCustomNotes: [SummaryCustomNote] {
+        customNotes
+            .map { SummaryCustomNote(name: $0.key, note: $0.value) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
 
     /// 已有非空笔记的内置来源数量。
     var coveredCount: Int {
@@ -28,6 +42,13 @@ struct SummaryDayCoverage: Equatable {
     func coveredDays() -> Set<String> {
         coveredCount > 0 ? [day] : []
     }
+}
+
+/// 一条自定义来源笔记（用于芯片展示与打开）。
+struct SummaryCustomNote: Identifiable, Equatable {
+    let name: String
+    let note: NoteInfo
+    var id: String { name }
 }
 
 /// 单个日期的只读覆盖加载状态：加载中 / 不可用 / 已加载。
@@ -51,6 +72,13 @@ enum SummaryCoverageLoad: Equatable {
     }
 }
 
+/// 月历标记：区分「有缺失（部分）」与「四个内置来源齐全」。
+enum SummaryCalendarMarker: Equatable {
+    case none
+    case partial
+    case complete
+}
+
 /// 覆盖展示、缺失选择、月历标记的纯规则与文案，视图与测试共用。
 enum SummaryCoverageRules {
     static let statusHasNote = "已有笔记"
@@ -59,6 +87,12 @@ enum SummaryCoverageRules {
     static let statusUnavailable = "无法检查"
     static let runningNotice = "运行中，完成后自动刷新"
     static let openButtonTitle = "打开"
+    static let refreshButtonTitle = "刷新覆盖"
+    static let refreshButtonHelp = "重新只读检查所选日期的已有笔记（停留页面时每 60 秒自动刷新）；不会自动运行"
+    static let autoRefreshIntervalSeconds = 60
+    static let autoRefreshCaption = "每 60 秒自动刷新"
+    static let missingRunButtonTitle = "只选缺失并运行…"
+    static let defaultOnlyToggleTitle = "仅默认来源"
 
     // MARK: - 日期校验与月份
 
@@ -113,8 +147,18 @@ enum SummaryCoverageRules {
         coverage.missingSources()
     }
 
+    /// 按候选来源范围（全部内置来源或默认来源）计算缺失，顺序与候选一致。
+    static func missingSources(in coverage: SummaryDayCoverage, candidates: [AgentSource]) -> [AgentSource] {
+        candidates.filter { !coverage.hasNote($0) }
+    }
+
     static func missingSources(in load: SummaryCoverageLoad) -> [AgentSource] {
         load.coverage?.missingSources() ?? []
+    }
+
+    static func missingSources(in load: SummaryCoverageLoad, candidates: [AgentSource]) -> [AgentSource] {
+        guard let coverage = load.coverage else { return [] }
+        return missingSources(in: coverage, candidates: candidates)
     }
 
     /// 月历只标「可用且至少有一个内置来源笔记」的日期。
@@ -129,6 +173,13 @@ enum SummaryCoverageRules {
 
     static func coveredDays(from loads: [String: SummaryCoverageLoad]) -> Set<String> {
         calendarCoveredDays(from: loads)
+    }
+
+    /// 月历标记：0 个内置来源笔记不标，1～3 个标 partial，4 个标 complete。
+    static func calendarMarker(for load: SummaryCoverageLoad) -> SummaryCalendarMarker {
+        guard let coverage = load.coverage else { return .none }
+        if coverage.coveredCount <= 0 { return .none }
+        return coverage.missingSources().isEmpty ? .complete : .partial
     }
 
     // MARK: - 文案
@@ -152,8 +203,17 @@ enum SummaryCoverageRules {
         missingButtonTitle(missingCount: missingSources(in: load).count)
     }
 
+    static func missingButtonTitle(load: SummaryCoverageLoad, candidates: [AgentSource]) -> String {
+        missingButtonTitle(missingCount: missingSources(in: load, candidates: candidates).count)
+    }
+
     /// 禁用原因；可用时返回 nil。
-    static func missingButtonDisabledReason(load: SummaryCoverageLoad, selectedDayRunning: Bool) -> String? {
+    static func missingButtonDisabledReason(
+        load: SummaryCoverageLoad,
+        selectedDayRunning: Bool,
+        candidates: [AgentSource] = AgentSource.allCases,
+        onlyDefaults: Bool = false
+    ) -> String? {
         switch load {
         case .loading:
             return "正在检查所选日期的已有笔记"
@@ -161,14 +221,22 @@ enum SummaryCoverageRules {
             return "未连接知识库或无法读取该日期笔记，无法检查覆盖"
         case let .loaded(coverage):
             if selectedDayRunning { return "所选日期正在运行总结，完成后自动刷新" }
-            if coverage.missingSources().isEmpty { return "所选日期没有缺失的内置来源" }
+            if missingSources(in: coverage, candidates: candidates).isEmpty {
+                return onlyDefaults ? "所选日期的默认来源没有缺失" : "所选日期没有缺失的内置来源"
+            }
             return nil
         }
     }
 
-    static func missingButtonHelp(load: SummaryCoverageLoad, selectedDayRunning: Bool) -> String {
-        let missing = missingSources(in: load)
+    static func missingButtonHelp(
+        load: SummaryCoverageLoad,
+        selectedDayRunning: Bool,
+        candidates: [AgentSource] = AgentSource.allCases,
+        onlyDefaults: Bool = false
+    ) -> String {
+        let missing = missingSources(in: load, candidates: candidates)
         let count = missing.count
+        let scopePrefix = onlyDefaults ? "仅默认来源中，" : ""
         var text: String
         switch load {
         case .loading:
@@ -178,9 +246,11 @@ enum SummaryCoverageRules {
         case .loaded:
             if count > 0 {
                 let names = missing.map(\.title).joined(separator: "、")
-                text = "按所选日期已有笔记，只勾选缺失的 \(count) 个来源并替换当前勾选；不会自动运行。将选择：\(names)"
+                text = "\(scopePrefix)按所选日期已有笔记，只勾选缺失的 \(count) 个来源并替换当前勾选；不会自动运行。将选择：\(names)"
             } else {
-                text = "所选日期没有缺失的内置来源；不会自动运行"
+                text = onlyDefaults
+                    ? "所选日期的默认来源没有缺失；不会自动运行"
+                    : "所选日期没有缺失的内置来源；不会自动运行"
             }
         }
         if selectedDayRunning, load.isLoaded, count > 0 {
@@ -189,12 +259,122 @@ enum SummaryCoverageRules {
         return text
     }
 
+    /// 一键「只选缺失并运行」的禁用原因；确认后只运行「总结来源」，不运行后续步骤。
+    static func missingRunButtonDisabledReason(
+        load: SummaryCoverageLoad,
+        selectedDayRunning: Bool,
+        anyRunning: Bool,
+        hasBinary: Bool,
+        candidates: [AgentSource] = AgentSource.allCases,
+        onlyDefaults: Bool = false
+    ) -> String? {
+        if let base = missingButtonDisabledReason(
+            load: load,
+            selectedDayRunning: selectedDayRunning,
+            candidates: candidates,
+            onlyDefaults: onlyDefaults
+        ) {
+            return base
+        }
+        if anyRunning { return "还有一条命令在跑，完成后再试" }
+        if !hasBinary { return "未安装 sift，无法运行" }
+        return nil
+    }
+
+    static func missingRunButtonHelp(
+        load: SummaryCoverageLoad,
+        selectedDayRunning: Bool,
+        anyRunning: Bool,
+        hasBinary: Bool,
+        candidates: [AgentSource] = AgentSource.allCases,
+        onlyDefaults: Bool = false
+    ) -> String {
+        let reason = missingRunButtonDisabledReason(
+            load: load,
+            selectedDayRunning: selectedDayRunning,
+            anyRunning: anyRunning,
+            hasBinary: hasBinary,
+            candidates: candidates,
+            onlyDefaults: onlyDefaults
+        )
+        if let reason { return "\(reason)；不会自动运行" }
+        let missing = missingSources(in: load, candidates: candidates)
+        let names = missing.map(\.title).joined(separator: "、")
+        return "替换当前勾选并只运行「总结来源」，运行前会二次确认；将运行：\(names)。不会运行合并汇总、编译 Wiki 或原文摄入"
+    }
+
+    static func missingRunConfirmationMessage(missing: [AgentSource]) -> String {
+        let names = missing.map(\.title).joined(separator: "、")
+        return "将把当前勾选替换为缺失的 \(missing.count) 个来源（\(names)），并仅运行「1. 总结来源」。\n不会运行合并汇总、编译 Wiki 或原文摄入。"
+    }
+
+    static func missingScopeCaption(defaultSources: [AgentSource], onlyDefaults: Bool) -> String {
+        if onlyDefaults {
+            let names = defaultSources.map(\.title).joined(separator: "、")
+            return "仅默认来源：\(names)；其余内置来源不参与缺失判断。"
+        }
+        return "候选：全部内置来源（可开启「仅默认来源」缩小范围）。"
+    }
+
     static func openAccessibilityLabel(source: AgentSource, day: String) -> String {
         "\(openButtonTitle) \(source.title) 的 \(day) 笔记"
     }
 
+    static func customSourceAccessibilityLabel(name: String, day: String) -> String {
+        "自定义来源 \(name)，\(statusHasNote)，\(day)"
+    }
+
+    static func customOpenAccessibilityLabel(name: String, day: String) -> String {
+        "\(openButtonTitle) \(name) 的 \(day) 笔记"
+    }
+
     static func calendarAccessibilityLabel(day: String, hasCoverage: Bool) -> String {
         hasCoverage ? "\(day)，已有笔记" : day
+    }
+
+    /// 月历日期的完整无障碍文案：包含覆盖数量与已有来源列表。
+    static func calendarAccessibilityLabel(day: String, load: SummaryCoverageLoad) -> String {
+        guard let coverage = load.coverage, coverage.coveredCount > 0 else {
+            return calendarAccessibilityLabel(day: day, hasCoverage: false)
+        }
+        let covered = AgentSource.allCases.filter { coverage.hasNote($0) }.map(\.title)
+        return "\(day)，已有笔记 \(coverage.coveredCount)/\(AgentSource.allCases.count)：\(covered.joined(separator: "、"))"
+    }
+
+    /// 月历日期悬浮提示：显示已有 / 缺失来源列表；无覆盖的日期不显示。
+    static func calendarHelp(day: String, load: SummaryCoverageLoad) -> String? {
+        guard let coverage = load.coverage, coverage.coveredCount > 0 else { return nil }
+        let covered = AgentSource.allCases.filter { coverage.hasNote($0) }.map(\.title)
+        let missing = coverage.missingSources().map(\.title)
+        var lines = [
+            "\(day) · 已有笔记 \(coverage.coveredCount)/\(AgentSource.allCases.count)：\(covered.joined(separator: "、"))",
+        ]
+        if missing.isEmpty {
+            lines.append("四个内置来源齐全")
+        } else {
+            lines.append("缺失来源：\(missing.joined(separator: "、"))")
+        }
+        let custom = coverage.sortedCustomNotes.map(\.name)
+        if !custom.isEmpty {
+            lines.append("自定义来源：\(custom.joined(separator: "、"))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 芯片上显示的笔记修改时间与字数（字数读取失败时回退为字节数）。
+    static func noteMetaText(for note: NoteInfo, characterCount: Int?) -> String {
+        let modified = SiftDate.displayFormatter.string(from: note.modified)
+        let size = characterCount.map { "\($0) 字" } ?? "\(note.bytes) 字节"
+        return "修改于 \(modified) · \(size)"
+    }
+
+    /// 只读计算笔记非空白字符数，供芯片展示「字数」；读取失败返回 nil。
+    static func noteCharacterCount(at url: URL) -> Int? {
+        guard let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text.unicodeScalars.reduce(0) { count, scalar in
+            count + (CharacterSet.whitespacesAndNewlines.contains(scalar) ? 0 : 1)
+        }
     }
 
     /// 日期区状态说明（加载中 / 不可用 / 已加载），保留原有覆盖 / 备份 / 手改提示。
@@ -218,16 +398,19 @@ enum SummaryCoverageRules {
             let missingText = missing.isEmpty
                 ? "无缺失来源。"
                 : "缺失来源：\(missing.map(\.title).joined(separator: "、"))。"
+            let customSuffix = coverage.customNotes.isEmpty
+                ? ""
+                : "另有 \(coverage.customNotes.count) 个自定义来源笔记。"
             var text: String
             if day == today {
-                text = "今天已生成 \(covered)/\(total) 个来源的笔记。" + missingText
+                text = "今天已生成 \(covered)/\(total) 个来源的笔记。" + missingText + customSuffix
                 if covered == 0 {
                     text += "（生成期间手改同名笔记会暂停写入；覆盖前自动备份）。"
                 } else if coverage.notes.keys.contains(where: { selection.contains($0) }) {
                     text += "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
                 }
             } else {
-                text = "所选日期已有 \(covered)/\(total) 个内置来源笔记。" + missingText
+                text = "所选日期已有 \(covered)/\(total) 个内置来源笔记。" + missingText + customSuffix
                 text += "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
             }
             return text + runningSuffix

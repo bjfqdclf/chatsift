@@ -281,6 +281,50 @@ struct SummaryCoverageTests {
         texts.append(SummaryCoverageRules.calendarAccessibilityLabel(day: "2026-12-25", hasCoverage: false))
         texts.append(SummaryCoverageRules.missingButtonTitle(missingCount: 3))
         texts.append(SummaryCoverageRules.missingButtonTitle(missingCount: 0))
+        texts.append(SummaryCoverageRules.refreshButtonTitle)
+        texts.append(SummaryCoverageRules.refreshButtonHelp)
+        texts.append(SummaryCoverageRules.autoRefreshCaption)
+        texts.append(SummaryCoverageRules.missingRunButtonTitle)
+        texts.append(SummaryCoverageRules.defaultOnlyToggleTitle)
+        texts.append(SummaryCoverageRules.missingRunConfirmationMessage(missing: [.codex, .opencode]))
+        texts.append(SummaryCoverageRules.missingScopeCaption(defaultSources: [.claude], onlyDefaults: true))
+        texts.append(SummaryCoverageRules.missingScopeCaption(defaultSources: [.claude], onlyDefaults: false))
+        texts.append(SummaryCoverageRules.calendarAccessibilityLabel(day: "2026-12-25", load: .loaded(partial)))
+        if let help = SummaryCoverageRules.calendarHelp(day: "2026-12-25", load: .loaded(partial)) {
+            texts.append(help)
+        }
+        texts.append(SummaryCoverageRules.customSourceAccessibilityLabel(name: "custom", day: "2026-12-25"))
+        texts.append(SummaryCoverageRules.customOpenAccessibilityLabel(name: "custom", day: "2026-12-25"))
+        texts.append(SummaryCoverageRules.noteMetaText(for: note, characterCount: 7))
+        texts.append(SummaryCoverageRules.noteMetaText(for: note, characterCount: nil))
+        for load in [SummaryCoverageLoad.loading, .unavailable, .loaded(partial), .loaded(full)] {
+            texts.append(SummaryCoverageRules.missingButtonHelp(
+                load: load, selectedDayRunning: false,
+                candidates: [.claude, .codex], onlyDefaults: true
+            ))
+            if let reason = SummaryCoverageRules.missingButtonDisabledReason(
+                load: load, selectedDayRunning: false,
+                candidates: [.claude, .codex], onlyDefaults: true
+            ) {
+                texts.append(reason)
+            }
+            for running in [false, true] {
+                for anyRunning in [false, true] {
+                    for hasBinary in [false, true] {
+                        if let reason = SummaryCoverageRules.missingRunButtonDisabledReason(
+                            load: load, selectedDayRunning: running,
+                            anyRunning: anyRunning, hasBinary: hasBinary
+                        ) {
+                            texts.append(reason)
+                        }
+                        texts.append(SummaryCoverageRules.missingRunButtonHelp(
+                            load: load, selectedDayRunning: running,
+                            anyRunning: anyRunning, hasBinary: hasBinary
+                        ))
+                    }
+                }
+            }
+        }
         return texts
     }
 
@@ -891,5 +935,236 @@ struct SummaryCoverageTests {
         #expect(defaultsAfter == defaultsBefore)
         #expect(defaultsAfter.filter { $0.lowercased().contains("coverage") }.isEmpty)
         #expect(harness.box.calls.isEmpty)
+    }
+
+    // MARK: - P1 后续增强
+
+    @Test func p1CustomSourcesWordCountAndUnifiedZeroByteSnapshot() throws {
+        let vault = try TempVault()
+        defer { vault.remove() }
+        let today = SiftDate.today
+        let yesterday = SiftDate.day(for: SiftDate.offset(-1))
+        let claudeURL = try vault.write(today, "claude", bytes: 10)
+        try Data("hello 世界\n".utf8).write(to: claudeURL)
+        _ = try vault.write(today, "codex", bytes: 0)
+        let customURL = try vault.write(today, "custom", bytes: 8)
+        try vault.write(yesterday, "claude", bytes: 14)
+        try vault.write(yesterday, "gemini", bytes: 0)
+
+        let load = VaultScanner.summaryCoverage(day: today, env: vault.env)
+        let coverage = try #require(load.coverage)
+        #expect(coverage.coveredCount == 1)
+        #expect(coverage.missingSources() == [.codex, .opencode, .gemini])
+        #expect(coverage.customNotes.keys.sorted() == ["custom"])
+        #expect(coverage.sortedCustomNotes.map(\.name) == ["custom"])
+        #expect(samePath(coverage.customNotes["custom"]?.url, customURL))
+        #expect(SummaryCoverageRules.noteCharacterCount(at: claudeURL) == 7)
+        #expect(SummaryCoverageRules.noteCharacterCount(at: URL(fileURLWithPath: "/nonexistent-note-\(UUID())")) == nil)
+
+        let fixedNote = NoteInfo(
+            url: claudeURL,
+            modified: Date(timeIntervalSince1970: 0),
+            bytes: 13,
+            day: "2026-12-25"
+        )
+        let meta = SummaryCoverageRules.noteMetaText(for: fixedNote, characterCount: 7)
+        #expect(meta.contains("1月1日 08:00"))
+        #expect(meta.contains("7 字"))
+        #expect(SummaryCoverageRules.noteMetaText(for: fixedNote, characterCount: nil).contains("13 字节"))
+        #expect(SummaryCoverageRules.customSourceAccessibilityLabel(name: "custom", day: today) == "自定义来源 custom，已有笔记，\(today)")
+        #expect(SummaryCoverageRules.customOpenAccessibilityLabel(name: "custom", day: today) == "打开 custom 的 \(today) 笔记")
+        let customDayStatus = SummaryCoverageRules.dayStatus(
+            load: load, day: today, today: today, selection: [.claude], selectedDayRunning: false
+        )
+        #expect(customDayStatus.contains("另有 1 个自定义来源笔记"))
+
+        // 总览快照与覆盖扫描统一零字节口径：零字节不进入 todayNotes / latestNotes / totalNotes。
+        let snapshot = VaultScanner.scan(env: vault.env)
+        #expect(Set(snapshot.todayNotes.keys) == ["claude", "custom"])
+        #expect(snapshot.todayNote(.claude)?.bytes == 13)
+        #expect(snapshot.todayNote(.codex) == nil)
+        #expect(snapshot.totalNotes == 3)
+        #expect(snapshot.latestNotes["claude"]?.day == today)
+        #expect(snapshot.latestNotes["codex"] == nil)
+        #expect(snapshot.latestNotes["gemini"] == nil)
+        #expect(snapshot.latestNotes["custom"] != nil)
+    }
+
+    @Test func p1CalendarMarkersHoverSourceListAndMonthLoads() async throws {
+        let vault = try TempVault()
+        defer { vault.remove() }
+        let dayPartial = "2026-12-20"
+        let dayComplete = "2026-12-21"
+        let dayCustom = "2026-12-22"
+        let dayZero = "2026-12-23"
+        try vault.write(dayPartial, "claude", bytes: 10)
+        try vault.write(dayPartial, "custom", bytes: 6)
+        for source in AgentSource.allCases {
+            try vault.write(dayComplete, source.rawValue, bytes: 12)
+        }
+        try vault.write(dayCustom, "custom", bytes: 6)
+        try vault.write(dayZero, "claude", bytes: 0)
+
+        let loads = VaultScanner.summaryCoverages(
+            days: [dayPartial, dayComplete, dayCustom, dayZero],
+            env: vault.env
+        )
+        let partialLoad = try #require(loads[dayPartial])
+        let completeLoad = try #require(loads[dayComplete])
+        let customLoad = try #require(loads[dayCustom])
+        let zeroLoad = try #require(loads[dayZero])
+        #expect(SummaryCoverageRules.calendarMarker(for: partialLoad) == .partial)
+        #expect(SummaryCoverageRules.calendarMarker(for: completeLoad) == .complete)
+        #expect(SummaryCoverageRules.calendarMarker(for: customLoad) == .none)
+        #expect(SummaryCoverageRules.calendarMarker(for: zeroLoad) == .none)
+        #expect(SummaryCoverageRules.calendarMarker(for: .loading) == .none)
+        #expect(SummaryCoverageRules.calendarMarker(for: .unavailable) == .none)
+
+        let partialHelp = try #require(SummaryCoverageRules.calendarHelp(day: dayPartial, load: partialLoad))
+        #expect(partialHelp.contains("已有笔记 1/4"))
+        #expect(partialHelp.contains("Claude Code"))
+        #expect(partialHelp.contains("缺失来源"))
+        #expect(partialHelp.contains("Codex"))
+        #expect(partialHelp.contains("自定义来源：custom"))
+        let completeHelp = try #require(SummaryCoverageRules.calendarHelp(day: dayComplete, load: completeLoad))
+        #expect(completeHelp.contains("四个内置来源齐全"))
+        #expect(SummaryCoverageRules.calendarHelp(day: dayCustom, load: customLoad) == nil)
+        #expect(SummaryCoverageRules.calendarHelp(day: dayZero, load: zeroLoad) == nil)
+
+        let partialA11y = SummaryCoverageRules.calendarAccessibilityLabel(day: dayPartial, load: partialLoad)
+        #expect(partialA11y.contains("已有笔记 1/4"))
+        #expect(partialA11y.contains("Claude Code"))
+        #expect(SummaryCoverageRules.calendarAccessibilityLabel(day: dayPartial, load: .unavailable) == dayPartial)
+
+        let harness = try makeModel(vault: vault, loader: { day, env in
+            VaultScanner.summaryCoverage(day: day, env: env)
+        })
+        defer { harness.cleanup() }
+        let monthLoads = await harness.model.refreshSummaryMonthLoads(
+            days: [dayPartial, dayComplete, dayCustom, dayZero, "", "../bad"]
+        )
+        #expect(Set(monthLoads.keys) == [dayPartial, dayComplete, dayCustom, dayZero])
+        #expect(SummaryCoverageRules.calendarMarker(for: monthLoads[dayPartial] ?? .unavailable) == .partial)
+        #expect(SummaryCoverageRules.calendarMarker(for: monthLoads[dayComplete] ?? .unavailable) == .complete)
+        #expect(SummaryCoverageRules.calendarMarker(for: monthLoads[dayCustom] ?? .unavailable) == .none)
+        #expect(harness.box.calls.isEmpty)
+
+        let unavailableHarness = try makeModel(vault: vault, loader: { _, _ in .unavailable })
+        defer { unavailableHarness.cleanup() }
+        let unavailableLoads = await unavailableHarness.model.refreshSummaryMonthLoads(days: [dayPartial])
+        #expect(unavailableLoads[dayPartial] == .unavailable)
+        #expect(await unavailableHarness.model.refreshSummaryMonthCoverage(days: [dayPartial]).isEmpty)
+        #expect(unavailableHarness.box.calls.isEmpty)
+    }
+
+    @Test func p1DefaultOnlyScopeAndMissingRunConfirmation() async throws {
+        let vault = try TempVault()
+        defer { vault.remove() }
+        let day = "2026-12-20"
+        try vault.write(day, "claude", bytes: 10)
+        try vault.write(day, "codex", bytes: 10)
+
+        let harness = try makeModel(vault: vault, defaultSources: ["claude", "gemini"], loader: { day, env in
+            VaultScanner.summaryCoverage(day: day, env: env)
+        })
+        defer { harness.cleanup() }
+        let model = harness.model
+        #expect(model.missingSourcesOnlyDefaults == false)
+        model.summarizeDate = try date(forDay: day)
+        try await waitUntil { model.summaryCoverage.coverage?.day == day }
+        let load = model.summaryCoverage
+        #expect(model.missingSourceCandidates == AgentSource.allCases)
+        #expect(model.missingSummarySources(for: load) == [.opencode, .gemini])
+        model.summarizeSelection = [.claude, .gemini]
+        #expect(model.applyMissingSummarySources() == true)
+        #expect(model.summarizeSelection == [.opencode, .gemini])
+        #expect(model.defaultSources == [.claude, .gemini])
+
+        // 开启仅默认来源：候选收敛到默认来源，界面文案与持久化同步。
+        model.missingSourcesOnlyDefaults = true
+        #expect(harness.defaults.bool(forKey: "missingSourcesOnlyDefaults"))
+        #expect(model.missingSourceCandidates == [.claude, .gemini])
+        #expect(model.missingSummarySources(for: load) == [.gemini])
+        #expect(SummaryCoverageRules.missingButtonDisabledReason(
+            load: load, selectedDayRunning: false,
+            candidates: model.missingSourceCandidates, onlyDefaults: true
+        ) == nil)
+        model.summarizeSelection = [.claude]
+        #expect(model.applyMissingSummarySources() == true)
+        #expect(model.summarizeSelection == [.gemini])
+        let scopeCaption = SummaryCoverageRules.missingScopeCaption(
+            defaultSources: model.orderedDefaults, onlyDefaults: true
+        )
+        #expect(scopeCaption.contains("仅默认来源"))
+        #expect(scopeCaption.contains("Gemini CLI"))
+        #expect(SummaryCoverageRules.missingSources(in: load, candidates: [.claude, .codex]).isEmpty)
+        let defaultDisabled = SummaryCoverageRules.missingButtonDisabledReason(
+            load: load, selectedDayRunning: false,
+            candidates: [.claude, .codex], onlyDefaults: true
+        )
+        #expect(defaultDisabled?.contains("默认来源没有缺失") == true)
+
+        // 一键只选缺失并运行：需二次确认文案，确认后仅启动总结来源，不含后续步骤。
+        #expect(SummaryCoverageRules.missingRunButtonDisabledReason(
+            load: load, selectedDayRunning: false, anyRunning: true, hasBinary: true,
+            candidates: [.claude, .gemini], onlyDefaults: true
+        ) != nil)
+        #expect(SummaryCoverageRules.missingRunButtonDisabledReason(
+            load: load, selectedDayRunning: false, anyRunning: false, hasBinary: false,
+            candidates: [.claude, .gemini], onlyDefaults: true
+        ) != nil)
+        #expect(SummaryCoverageRules.missingRunButtonDisabledReason(
+            load: load, selectedDayRunning: false, anyRunning: false, hasBinary: true,
+            candidates: [.claude, .gemini], onlyDefaults: true
+        ) == nil)
+        let confirmation = SummaryCoverageRules.missingRunConfirmationMessage(missing: [.codex, .opencode])
+        #expect(confirmation.contains("1. 总结来源"))
+        #expect(confirmation.contains("不会运行合并汇总"))
+        #expect(confirmation.contains("Codex"))
+        #expect(confirmation.contains("OpenCode"))
+
+        model.missingSourcesOnlyDefaults = false
+        model.summarizeSelection = [.claude]
+        let binaryReady = try #require(model.binaryURL)
+        #expect(FileManager.default.isExecutableFile(atPath: binaryReady.path))
+        harness.box.hold = true
+        #expect(model.applyMissingSummarySourcesAndRun() == true)
+        #expect(model.summarizeSelection == [.opencode, .gemini])
+        #expect(model.section == .activity)
+        #expect(harness.box.calls.count == 1)
+        let firstArgs = try #require(harness.box.calls.first)
+        #expect(firstArgs.contains("summarize"))
+        #expect(firstArgs.contains("opencode") || firstArgs.contains("gemini"))
+        #expect(!firstArgs.contains("claude"))
+        #expect(!firstArgs.contains("codex"))
+        #expect(!firstArgs.contains("digest"))
+        #expect(!firstArgs.contains("compile"))
+        #expect(model.applyMissingSummarySourcesAndRun() == false)
+        #expect(model.applyMissingSummarySources() == false)
+        #expect(harness.box.calls.count == 1)
+
+        harness.box.pendingExit?(0)
+        try await waitUntil { harness.box.calls.count == 2 }
+        let secondArgs = try #require(harness.box.calls.last)
+        #expect(secondArgs.contains("summarize"))
+        #expect(secondArgs.contains("opencode") || secondArgs.contains("gemini"))
+        #expect(!secondArgs.contains("claude"))
+        #expect(!secondArgs.contains("codex"))
+        harness.box.pendingExit?(0)
+        try await waitUntil { !model.isRunning }
+        #expect(harness.box.calls.count == 2)
+        #expect(harness.box.calls.allSatisfy { $0.contains("summarize") })
+        #expect(!harness.box.calls.contains { $0.contains("digest") || $0.contains("compile") || $0.contains("ingest") })
+    }
+
+    @Test func p1RefreshAndAutoRefreshRules() {
+        #expect(SummaryCoverageRules.refreshButtonTitle == "刷新覆盖")
+        #expect(SummaryCoverageRules.refreshButtonHelp.contains("只读"))
+        #expect(SummaryCoverageRules.refreshButtonHelp.contains("60 秒"))
+        #expect(SummaryCoverageRules.refreshButtonHelp.contains("不会自动运行"))
+        #expect(SummaryCoverageRules.autoRefreshIntervalSeconds == 60)
+        #expect(SummaryCoverageRules.autoRefreshCaption.contains("60 秒"))
+        #expect(SummaryCoverageRules.missingRunButtonTitle == "只选缺失并运行…")
+        #expect(SummaryCoverageRules.defaultOnlyToggleTitle == "仅默认来源")
     }
 }

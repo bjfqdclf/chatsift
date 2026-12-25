@@ -45,13 +45,12 @@ enum VaultScanner {
         let todayDir = daily.appendingPathComponent(today)
         if let files = try? fm.contentsOfDirectory(at: todayDir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) {
             for file in files where file.pathExtension == "md" {
-                if let info = noteInfo(file, day: today) {
-                    snapshot.todayNotes[file.deletingPathExtension().lastPathComponent] = info
-                }
+                guard let info = noteInfo(file, day: today), info.bytes > 0 else { continue }
+                snapshot.todayNotes[file.deletingPathExtension().lastPathComponent] = info
             }
         }
 
-        // 最近一篇：倒序遍历日期目录，取每个来源最新的文件
+        // 最近一篇：倒序遍历日期目录，取每个来源最新的文件；零字节与覆盖扫描统一口径不计。
         let dayDirs = ((try? fm.contentsOfDirectory(at: daily, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
             .filter { $0.hasDirectoryPath }
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
@@ -59,12 +58,13 @@ enum VaultScanner {
         for dir in dayDirs {
             let files = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
                 .filter { $0.pathExtension == "md" }
-            counted += files.count
             for file in files {
                 let source = file.deletingPathExtension().lastPathComponent
-                guard snapshot.latestNotes[source] == nil,
-                      let info = noteInfo(file, day: dir.lastPathComponent) else { continue }
-                snapshot.latestNotes[source] = info
+                guard let info = noteInfo(file, day: dir.lastPathComponent), info.bytes > 0 else { continue }
+                counted += 1
+                if snapshot.latestNotes[source] == nil {
+                    snapshot.latestNotes[source] = info
+                }
             }
         }
         snapshot.totalNotes = counted
@@ -116,14 +116,19 @@ enum VaultScanner {
             return .unavailable
         }
         var notes: [AgentSource: NoteInfo] = [:]
+        var customNotes: [String: NoteInfo] = [:]
         for file in files where file.pathExtension == "md" {
             let name = file.deletingPathExtension().lastPathComponent
-            guard let source = AgentSource(rawValue: name) else { continue }
+            guard !name.isEmpty, !name.hasPrefix(".") else { continue }
             guard let info = noteInfo(file, day: day) else { return .unavailable }
             guard info.bytes > 0 else { continue }
-            notes[source] = info
+            if let source = AgentSource(rawValue: name) {
+                notes[source] = info
+            } else {
+                customNotes[name] = info
+            }
         }
-        return .loaded(SummaryDayCoverage(day: day, notes: notes))
+        return .loaded(SummaryDayCoverage(day: day, notes: notes, customNotes: customNotes))
     }
 
     /// 批量只读覆盖扫描；非法日期直接跳过、不拼路径。

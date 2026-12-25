@@ -381,6 +381,10 @@ final class AppModel: ObservableObject {
     }
     /// 打开笔记的可注入闭包；默认走系统默认应用。
     var noteOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// 「只选缺失来源」是否只把默认来源作为候选集（可配置，持久化）。
+    @Published var missingSourcesOnlyDefaults: Bool {
+        didSet { defaults.set(missingSourcesOnlyDefaults, forKey: Keys.missingSourcesOnlyDefaults) }
+    }
 
     // 接入模型（草稿值，保存后由 CLI 写入 .env）
     @Published var modelBaseURL: String = "" {
@@ -492,6 +496,7 @@ final class AppModel: ObservableObject {
         static let home = "siftHomeOverride"
         static let legacySource = "defaultSource"
         static let sources = "defaultSources"
+        static let missingSourcesOnlyDefaults = "missingSourcesOnlyDefaults"
         static let port = "wikiPort"
         static let guideSeen = "hasSeenGuide"
         static let skippedVersion = "skippedUpdateVersion"
@@ -559,6 +564,7 @@ final class AppModel: ObservableObject {
         homeOverride = defaults.string(forKey: Keys.home) ?? ""
         defaultSources = initial
         summarizeSelection = initial
+        missingSourcesOnlyDefaults = defaults.bool(forKey: Keys.missingSourcesOnlyDefaults)
         let savedPort = defaults.integer(forKey: Keys.port)
         webPort = savedPort == 0 ? 8766 : savedPort
         let loadedModel = ModelConfigStore.load()
@@ -2027,6 +2033,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 当前「只选缺失来源」候选集：开启「仅默认来源」时为默认来源，否则全部内置来源。
+    var missingSourceCandidates: [AgentSource] {
+        missingSourcesOnlyDefaults ? orderedDefaults : AgentSource.allCases
+    }
+
+    func missingSummarySources(for load: SummaryCoverageLoad) -> [AgentSource] {
+        SummaryCoverageRules.missingSources(in: load, candidates: missingSourceCandidates)
+    }
+
     /// 仅当覆盖已加载、缺失非空且选中日期未在运行总结时，把勾选替换为缺失来源集合。
     /// 不运行任何步骤、不写盘；返回是否发生变更。
     @discardableResult
@@ -2035,7 +2050,7 @@ final class AppModel: ObservableObject {
         guard !summaryCoverageDayIsRunning else { return false }
         guard case let .loaded(coverage) = summaryCoverage,
               coverage.day == day else { return false }
-        let missing = SummaryCoverageRules.missingSources(in: coverage)
+        let missing = SummaryCoverageRules.missingSources(in: coverage, candidates: missingSourceCandidates)
         guard !missing.isEmpty else { return false }
         let next = Set(missing)
         guard summarizeSelection != next else { return false }
@@ -2043,17 +2058,32 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    /// 月历按显示月批量只读扫描，返回有内置来源笔记的日期集合；失败 / 非法日期返回空。
-    func refreshSummaryMonthCoverage(days: [String]) async -> Set<String> {
+    /// 二次确认后：替换勾选为缺失来源，并仅运行「总结来源」一步（不运行汇总 / 编译 / 摄入）。
+    @discardableResult
+    func applyMissingSummarySourcesAndRun() -> Bool {
+        let day = SiftDate.day(for: summarizeDate)
+        guard !isRunning, !summaryCoverageDayIsRunning else { return false }
+        guard binaryURL != nil else { return false }
+        guard case let .loaded(coverage) = summaryCoverage,
+              coverage.day == day else { return false }
+        let missing = SummaryCoverageRules.missingSources(in: coverage, candidates: missingSourceCandidates)
+        guard !missing.isEmpty else { return false }
+        summarizeSelection = Set(missing)
+        runPipeline([.summarize])
+        return true
+    }
+
+    /// 月历按显示月批量只读扫描，返回合法日期的完整加载状态（含 unavailable / 自定义来源）。
+    func refreshSummaryMonthLoads(days: [String]) async -> [String: SummaryCoverageLoad] {
         var unique: [String] = []
         var seen = Set<String>()
         for day in days where SummaryCoverageRules.isValidDay(day) && seen.insert(day).inserted {
             unique.append(day)
         }
-        guard !unique.isEmpty else { return [] }
+        guard !unique.isEmpty else { return [:] }
         let env = envForChild
         let loader = summaryCoverageLoader
-        let loads = await Task.detached(priority: .utility) { () -> [String: SummaryCoverageLoad] in
+        return await Task.detached(priority: .utility) { () -> [String: SummaryCoverageLoad] in
             var result: [String: SummaryCoverageLoad] = [:]
             for day in unique {
                 if Task.isCancelled { break }
@@ -2061,6 +2091,11 @@ final class AppModel: ObservableObject {
             }
             return result
         }.value
+    }
+
+    /// 月历按显示月批量只读扫描，返回有内置来源笔记的日期集合；失败 / 非法日期返回空。
+    func refreshSummaryMonthCoverage(days: [String]) async -> Set<String> {
+        let loads = await refreshSummaryMonthLoads(days: days)
         return SummaryCoverageRules.calendarCoveredDays(from: loads)
     }
 
