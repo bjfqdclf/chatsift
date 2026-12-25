@@ -808,4 +808,80 @@ struct ScheduleConfigTests {
         #expect(!blankMessage.contains("上次复用来源"))
         #expect(blankMessage.contains("目标日期：2026-12-21。"))
     }
+
+    @Test func freshRetryConfirmationShowsExpectedSourcesAndSuccessReuseSummary() throws {
+        // 确认文案：显示预计重新调用的来源数量 / 列表，trim 过滤空白并保序去重。
+        let message = ScheduleRetryUI.freshRetryMessage(
+            target: "2026-12-21",
+            reusedSources: ["claude"],
+            expectedSources: [" codex ", "", "claude", "codex"]
+        )
+        #expect(message.contains("预计重新调用 2 个来源：codex、claude。"))
+        #expect(message.contains("上次复用来源：claude。"))
+
+        let noExpected = ScheduleRetryUI.freshRetryMessage(
+            target: "2026-12-21", reusedSources: [], expectedSources: [" ", ""]
+        )
+        #expect(!noExpected.contains("预计重新调用"))
+        #expect(!noExpected.contains("上次复用来源"))
+
+        let confirmation = ScheduleFreshRetryConfirmation(
+            target: "2026-12-21",
+            reusedSources: ["claude"],
+            expectedSources: ["claude", "codex"]
+        )
+        #expect(confirmation.expectedSources == ["claude", "codex"])
+        #expect(confirmation.message.contains("预计重新调用 2 个来源：claude、codex。"))
+
+        // 成功记录单条 attempt 未展开时，用最新 attempt 的 reused_sources 展示复用摘要。
+        let successHistory = [
+            ScheduleAttempt(
+                started_at: nil, finished_at: nil, trigger: "retry", exit_code: 0,
+                errors: nil, digest_status: nil, compile_status: nil,
+                reused_sources: [" claude ", "", "codex"]
+            )
+        ]
+        #expect(ScheduleRetryUI.latestAttemptReuseLabel(successHistory) == "复用 claude、codex")
+        #expect(ScheduleRetryUI.latestAttemptReuseLabel([]) == nil)
+        #expect(ScheduleRetryUI.latestAttemptReuseLabel(nil) == nil)
+        let freshSuccess = [
+            ScheduleAttempt(
+                started_at: nil, finished_at: nil, trigger: "retry", exit_code: 0,
+                errors: nil, digest_status: nil, compile_status: nil,
+                reused_sources: []
+            )
+        ]
+        #expect(ScheduleRetryUI.latestAttemptReuseLabel(freshSuccess) == nil)
+
+        // 新后端 last_run 直接输出 reused_sources；显式字段优先，
+        // 旧 state 缺字段时继续从 sources 的 reused 派生；成功记录也展示「上次复用」。
+        var last = ScheduleLastRun()
+        last.exit_code = 0
+        last.reused_sources = [" codex ", "claude", ""]
+        last.sources = ["gemini": "reused"]
+        #expect(ScheduleRetryUI.lastRunReusedSources(last) == ["claude", "codex"])
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == "上次复用：claude、codex")
+
+        last.reused_sources = []
+        #expect(ScheduleRetryUI.lastRunReusedSources(last).isEmpty)
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == nil)
+
+        last.reused_sources = nil
+        last.sources = ["claude": "reused", "codex": "ok"]
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == "上次复用：claude")
+
+        let json = """
+        {
+          "configured": true,
+          "last_run": {
+            "exit_code": 0,
+            "sources": {"claude": "reused", "codex": "ok"},
+            "reused_sources": ["claude"]
+          }
+        }
+        """
+        let state = try #require(ScheduleCLI.parseStatus(Data(json.utf8)))
+        #expect(state.lastRun?.reused_sources == ["claude"])
+        #expect(ScheduleRetryUI.lastRunReusedLabel(state.lastRun) == "上次复用：claude")
+    }
 }

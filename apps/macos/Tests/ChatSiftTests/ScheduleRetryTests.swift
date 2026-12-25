@@ -239,6 +239,8 @@ struct ScheduleRetryTests {
         let pending = try #require(model.scheduleFreshRetryConfirmation)
         #expect(pending.target == "2026-12-21")
         #expect(pending.reusedSources == ["claude"])
+        #expect(pending.expectedSources == ["claude", "codex"])
+        #expect(pending.message.contains("预计重新调用 2 个来源：claude、codex。"))
         #expect(pending.message.contains("重新生成所有来源的总结"))
         #expect(pending.message.contains("重新调用 agent / 模型"))
         #expect(pending.message.contains("耗时与额度高于默认复用"))
@@ -576,10 +578,23 @@ struct ScheduleRetryTests {
         var pending = try #require(model.scheduleFreshRetryConfirmation)
         #expect(pending.target == "2026-12-20")
         #expect(pending.reusedSources == ["gemini", "claude"])
+        #expect(pending.expectedSources == ["claude", "codex"])
+        #expect(pending.message.contains("预计重新调用 2 个来源：claude、codex。"))
         #expect(pending.message.contains("上次复用来源：gemini、claude。"))
         #expect(pending.message.contains("目标日期：2026-12-20。"))
         #expect(!pending.message.contains("上次复用来源：claude。"))
         #expect(box.calls == 0)
+        model.cancelScheduleFreshRetry()
+
+        // 显式传入预计调用来源时按其展示（trim 过滤空白）；不影响来源配置或调用范围。
+        model.requestScheduleFreshRetry(
+            "2026-12-20",
+            reusedSources: ["gemini"],
+            expectedSources: [" codex ", "", "gemini", "codex"]
+        )
+        pending = try #require(model.scheduleFreshRetryConfirmation)
+        #expect(pending.expectedSources == [" codex ", "", "gemini", "codex"])
+        #expect(pending.message.contains("预计重新调用 2 个来源：codex、gemini。"))
         model.cancelScheduleFreshRetry()
 
         // 旧调用兼容：不传 reusedSources 时回退 last_run 派生（最近一次执行入口行为不变）。

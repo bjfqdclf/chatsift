@@ -1092,10 +1092,24 @@ def _print_last_run(last_run) -> None:
             print(style.dim(f"    错误：{errors[0]}"))
         if conflicts:
             print(style.dim(f"    冲突：{'；'.join(conflicts[:3])}"))
+        reused = [
+            item.strip()
+            for item in last_run.get("reused_sources") or []
+            if isinstance(item, str) and item.strip()
+        ]
+        if reused:
+            print(style.dim(f"    上次复用：{'、'.join(reused)}"))
         if date_text:
             print(style.dim(f"    重跑：sift schedule retry {date_text}"))
     elif code == 0:
         print(style.ok(line))
+        reused = [
+            item.strip()
+            for item in last_run.get("reused_sources") or []
+            if isinstance(item, str) and item.strip()
+        ]
+        if reused:
+            print(style.dim(f"    上次复用：{'、'.join(reused)}"))
     else:
         print(style.info(line))
 

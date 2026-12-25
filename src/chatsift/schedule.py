@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import plistlib
@@ -438,6 +439,16 @@ def _normalize_reused_sources(raw) -> list[str]:
     return [item for item in raw if isinstance(item, str)]
 
 
+def _normalize_source_fingerprints(raw) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
 def _normalize_record(raw: dict) -> dict:
     history: list[dict] = []
     raw_history = raw.get("history")
@@ -449,6 +460,10 @@ def _normalize_record(raw: dict) -> dict:
             attempt["reused_sources"] = _normalize_reused_sources(
                 item.get("reused_sources")
             )
+            if "source_fingerprints" in item:
+                attempt["source_fingerprints"] = _normalize_source_fingerprints(
+                    item.get("source_fingerprints")
+                )
             history.append(attempt)
     slot_at = raw.get("slot_at") if isinstance(raw.get("slot_at"), str) else None
     state = raw.get("state") if isinstance(raw.get("state"), str) else "failed"
@@ -767,6 +782,7 @@ def build_last_run(
         "trigger_label": TRIGGER_LABELS.get(trigger, trigger),
         "exit_code": int(result.exit_code),
         "sources": {str(key): str(value) for key, value in result.sources.items()},
+        "reused_sources": _normalize_reused_sources(result.reused_sources),
         "digest_status": str(result.digest_status),
         "compile_status": str(result.compile_status),
         "errors": _limit_last_run_errors(result.errors),
@@ -810,6 +826,7 @@ def _normalize_last_run(data: dict) -> dict | None:
         "trigger_label",
         "exit_code",
         "sources",
+        "reused_sources",
         "digest_status",
         "compile_status",
         "errors",
@@ -834,6 +851,13 @@ def _normalize_last_run(data: dict) -> dict | None:
         for key, value in raw_sources.items():
             if isinstance(key, str) and isinstance(value, str):
                 sources[key] = value
+    raw_reused = data.get("reused_sources")
+    if isinstance(raw_reused, list):
+        reused_sources = _normalize_reused_sources(raw_reused)
+    else:
+        reused_sources = sorted(
+            key for key, value in sources.items() if value == "reused"
+        )
     raw_errors = data.get("errors")
     errors = (
         _limit_last_run_errors(item for item in raw_errors if isinstance(item, str))
@@ -858,6 +882,7 @@ def _normalize_last_run(data: dict) -> dict | None:
         "trigger_label": text_value("trigger_label"),
         "exit_code": exit_code,
         "sources": sources,
+        "reused_sources": reused_sources,
         "digest_status": text_value("digest_status"),
         "compile_status": text_value("compile_status"),
         "errors": errors,
@@ -1608,15 +1633,35 @@ def _last_attempt(record: dict | None) -> dict | None:
     return last if isinstance(last, dict) else None
 
 
+def _source_fingerprint(source: str, day: date) -> str | None:
+    """当天来源会话素材的稳定指纹；读取失败返回 None（视为无法确认未变化）。"""
+    try:
+        materials = summarize.collect.extract(source, day)
+    except Exception:  # noqa: BLE001 - 会话读取异常不拖垮复用判定
+        return None
+    text = getattr(materials, "text", None)
+    if not isinstance(text, str):
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def reusable_sources(
     schedule: Schedule, target: date, previous_attempt: dict | None
 ) -> set[str]:
-    """上次已成功且每日笔记仍存在、可读、非空的来源可复用。"""
+    """上次已成功且每日笔记仍存在、可读、非空的来源可复用。
+
+    若上次 attempt 记录了来源会话指纹，则只有当前会话素材指纹仍一致才复用；
+    旧 state 无指纹时保持原有复用行为（向后兼容）。
+    """
     if not isinstance(previous_attempt, dict):
         return set()
     raw_sources = previous_attempt.get("sources")
     if not isinstance(raw_sources, dict):
         return set()
+    previous_fps = previous_attempt.get("source_fingerprints")
+    previous_fps = (
+        previous_fps if isinstance(previous_fps, dict) else {}
+    )
     reusable: set[str] = set()
     for source in schedule.sources:
         if raw_sources.get(source) not in ("ok", "reused"):
@@ -1629,8 +1674,14 @@ def reusable_sources(
             continue
         except Exception:  # noqa: BLE001 - 路径 / 元数据异常按不可复用处理
             continue
-        if non_empty:
-            reusable.add(source)
+        if not non_empty:
+            continue
+        recorded = previous_fps.get(source)
+        if isinstance(recorded, str):
+            current = _source_fingerprint(source, target)
+            if current is None or current != recorded:
+                continue
+        reusable.add(source)
     return reusable
 
 
@@ -1672,6 +1723,7 @@ class RunResult:
     errors: list[str] = field(default_factory=list)
     planned: list[list[str]] = field(default_factory=list)
     reused_sources: list[str] = field(default_factory=list)
+    source_fingerprints: dict[str, str] = field(default_factory=dict)
     exit_code: int = 0
     dry_run: bool = False
     trigger: str = ""
@@ -1858,6 +1910,7 @@ def _begin_attempt(
         "exit_code": None,
         "sources": {},
         "reused_sources": [],
+        "source_fingerprints": {},
         "digest_status": "",
         "compile_status": "",
         "errors": [],
@@ -1882,6 +1935,9 @@ def _finish_attempt(
     attempt["exit_code"] = result.exit_code
     attempt["sources"] = dict(result.sources)
     attempt["reused_sources"] = list(result.reused_sources)
+    attempt["source_fingerprints"] = _normalize_source_fingerprints(
+        result.source_fingerprints
+    )
     attempt["digest_status"] = result.digest_status
     attempt["compile_status"] = result.compile_status
     attempt["errors"] = list(result.errors)
@@ -2615,6 +2671,9 @@ def _run_scheduled_impl(
         if source in reuse_set:
             result.sources[source] = "reused"
             result.reused_sources.append(source)
+            fingerprint = _source_fingerprint(source, target)
+            if fingerprint is not None:
+                result.source_fingerprints[source] = fingerprint
             out(f"→ 复用已有总结 {source} · {target.isoformat()}")
             continue
         out(f"→ 总结 {source} · {target.isoformat()}")
@@ -2625,6 +2684,16 @@ def _run_scheduled_impl(
                 model=schedule.model or None,
                 on_stage=lambda message: out(f"  {message}"),
             )
+            materials = getattr(summary, "materials", None)
+            material_text = getattr(materials, "text", None)
+            if isinstance(material_text, str):
+                fingerprint = hashlib.sha256(
+                    material_text.encode("utf-8")
+                ).hexdigest()
+            else:
+                fingerprint = _source_fingerprint(source, target)
+            if fingerprint is not None:
+                result.source_fingerprints[source] = fingerprint
         except summarize.EmptySourceError as exc:
             result.sources[source] = "empty"
             out(f"  跳过：{exc}")

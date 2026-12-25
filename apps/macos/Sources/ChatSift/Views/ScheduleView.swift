@@ -541,6 +541,7 @@ struct ScheduleView: View {
                     .padding(.vertical, 2)
                     .background(color.opacity(0.12), in: Capsule())
                 Spacer(minLength: DS.Space.sm)
+                historyLogButton(context: "本次立即运行输出")
             }
 
             HStack(spacing: DS.Space.md) {
@@ -578,6 +579,9 @@ struct ScheduleView: View {
     private func historyRow(_ record: ScheduleRecord) -> some View {
         let color = recordStatusColor(record.status)
         let retryable = record.retryable ?? false
+        let history = record.history ?? []
+        let showsAttemptLines = !history.isEmpty
+            && (record.status != "ok" || history.count > 1)
         return VStack(alignment: .leading, spacing: DS.Space.xs) {
             HStack(spacing: DS.Space.sm) {
                 StatusDot(color: color, size: 6.5)
@@ -591,6 +595,7 @@ struct ScheduleView: View {
                     .padding(.vertical, 2)
                     .background(color.opacity(0.12), in: Capsule())
                 Spacer(minLength: DS.Space.sm)
+                historyLogButton(context: "本次执行输出")
                 if retryable {
                     Button {
                         model.runScheduleRetry(record.target)
@@ -636,8 +641,18 @@ struct ScheduleView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let history = record.history, !history.isEmpty,
-               record.status != "ok" || history.count > 1 {
+            if !showsAttemptLines,
+               let reuseLabel = ScheduleRetryUI.latestAttemptReuseLabel(history) {
+                Text(reuseLabel)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(reuseLabel)
+                    .accessibilityLabel(reuseLabel)
+            }
+
+            if showsAttemptLines {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(history.enumerated()), id: \.offset) { index, attempt in
                         let when = formatRecordTime(attempt.started_at, seconds: true)
@@ -664,6 +679,20 @@ struct ScheduleView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func historyLogButton(context: String) -> some View {
+        if !model.scheduleState.logPath.isEmpty {
+            Button {
+                model.openScheduleLog()
+            } label: {
+                Label("查看日志", systemImage: "doc.text")
+            }
+            .buttonStyle(.pressable)
+            .help("打开定时任务日志（含\(context)）：\(model.scheduleState.logPath)")
+            .accessibilityLabel("打开定时任务日志")
+        }
     }
 
     private func recordStatusColor(_ status: String?) -> Color {

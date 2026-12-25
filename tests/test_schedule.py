@@ -2311,6 +2311,82 @@ def test_build_last_run_truncates_errors_and_conflicts():
     assert len(payload["conflicts"]) == schedule.LAST_RUN_CONFLICTS_MAX == 50
 
 
+def test_build_last_run_outputs_reused_sources_and_legacy_fallback(sched_env, capsys):
+    day = date(2026, 12, 22)
+    moment = datetime(2026, 12, 22, 10, 36, tzinfo=TZ)
+    result = schedule.RunResult(
+        day=day,
+        target=schedule.TARGET_TODAY,
+        sources={"claude": "reused", "codex": "failed"},
+        reused_sources=["claude"],
+        exit_code=1,
+    )
+    payload = schedule.build_last_run(result, started_at=moment, finished_at=moment)
+    assert payload["reused_sources"] == ["claude"]
+    schedule.save_last_run(payload)
+    summary = schedule.load_last_run()
+    assert summary["reused_sources"] == ["claude"]
+    assert schedule.status_payload()["last_run"]["reused_sources"] == ["claude"]
+
+    # 人类可读摘要（含成功记录）也展示上次复用来源并 trim 过滤空白。
+    from chatsift import cli as cli_mod
+
+    cli_mod._print_last_run(
+        {
+            "exit_code": 0,
+            "date": "2026-12-22",
+            "reused_sources": [" claude ", "", "   ", "codex"],
+        }
+    )
+    out = capsys.readouterr().out
+    assert "上次复用：claude、codex" in out
+
+    path = schedule.schedule_last_run_path()
+    # 旧摘要文件没有 reused_sources 字段：从 sources 的 reused 派生并排序。
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "date": "2026-12-22",
+                "exit_code": 1,
+                "sources": {"codex": "reused", "claude": "reused", "gemini": "ok"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert schedule.load_last_run()["reused_sources"] == ["claude", "codex"]
+
+    # 显式空数组优先且保留，不被 sources 的 reused 覆盖。
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "date": "2026-12-22",
+                "exit_code": 0,
+                "sources": {"claude": "reused"},
+                "reused_sources": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert schedule.load_last_run()["reused_sources"] == []
+
+    # 字段类型异常时回退旧派生逻辑，不拖垮摘要读取。
+    path.write_text(
+        json.dumps(
+            {
+                "date": "2026-12-22",
+                "sources": {"claude": "reused"},
+                "reused_sources": "bad",
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = schedule.load_last_run()
+    assert summary["reused_sources"] == ["claude"]
+    assert summary["date"] == "2026-12-22"
+
+
 def test_load_last_run_tolerates_missing_corrupt_and_partial(sched_env):
     path = schedule.schedule_last_run_path()
     assert schedule.load_last_run() is None
@@ -3596,6 +3672,97 @@ def test_consecutive_retries_keep_reusing_reused_source(sched_env, monkeypatch):
     assert second.digest_status == "skipped"
     saved = schedule.load_state()["targets"]["2026-12-01"]
     assert saved["history"][-1]["reused_sources"] == ["claude"]
+
+
+def test_retry_reuse_invalidated_when_source_materials_change(sched_env, monkeypatch):
+    cfg = schedule.Schedule(time="23:30", sources=("claude", "codex"))
+    day = date(2026, 12, 1)
+    _write_reuse_note(sched_env, monkeypatch, day, "claude")
+    _write_reuse_note(sched_env, monkeypatch, day, "codex")
+    record = _failed_reuse_record(
+        day,
+        sources={"claude": "failed", "codex": "failed"},
+        last_error="都失败",
+    )
+    _seed_state(
+        cfg,
+        anchor=datetime(2026, 11, 30, 0, 0, tzinfo=TZ),
+        targets={"2026-12-01": record},
+    )
+    calls: list[tuple[str, str]] = []
+    materials: dict[str, str | None] = {"claude": "claude v1", "codex": "codex v1"}
+
+    def fake_extract(source, day_arg, **kwargs):
+        text = materials.get(source)
+        if not isinstance(text, str):
+            raise OSError("会话读取失败")
+        return type("M", (), {"text": text})()
+
+    def fake_summarize(source, day_arg, **kwargs):
+        calls.append(("summarize", source))
+        return type(
+            "R",
+            (),
+            {
+                "path": sched_env / f"{source}.md",
+                "materials": type("M", (), {"text": materials.get(source)})(),
+            },
+        )()
+
+    monkeypatch.setattr(schedule.summarize.collect, "extract", fake_extract)
+    monkeypatch.setattr(schedule.summarize, "summarize", fake_summarize)
+    monkeypatch.setattr(
+        schedule.digest,
+        "digest",
+        lambda d, **kw: type(
+            "R", (), {"skipped": False, "wiki_path": sched_env / "wiki.md"}
+        )(),
+    )
+    monkeypatch.setattr(
+        schedule.wiki_compile,
+        "compile_wiki",
+        lambda d, **kw: type(
+            "R", (), {"skipped": False, "pages": [sched_env / "page.md"]}
+        )(),
+    )
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=TZ)
+
+    first = schedule.retry_target(cfg, day, now=now, emit=lambda _: None)
+    assert [c for c in calls if c[0] == "summarize"] == [
+        ("summarize", "claude"),
+        ("summarize", "codex"),
+    ]
+    first_attempt = schedule.load_state()["targets"]["2026-12-01"]["history"][-1]
+    fingerprints = first_attempt["source_fingerprints"]
+    assert set(fingerprints) == {"claude", "codex"}
+    assert fingerprints["claude"] != fingerprints["codex"]
+    assert first.reused_sources == []
+
+    # 会话素材未变化：两个来源继续复用，不重新调用 agent。
+    calls.clear()
+    second = schedule.retry_target(cfg, day, now=now, emit=lambda _: None)
+    assert [c for c in calls if c[0] == "summarize"] == []
+    assert second.sources == {"claude": "reused", "codex": "reused"}
+    assert second.reused_sources == ["claude", "codex"]
+
+    # 只有 claude 的会话素材变化：仅重新生成 claude，codex 继续复用并更新指纹。
+    calls.clear()
+    materials["claude"] = "claude v2"
+    third = schedule.retry_target(cfg, day, now=now, emit=lambda _: None)
+    assert [c for c in calls if c[0] == "summarize"] == [("summarize", "claude")]
+    assert third.sources == {"claude": "ok", "codex": "reused"}
+    assert third.reused_sources == ["codex"]
+    third_attempt = schedule.load_state()["targets"]["2026-12-01"]["history"][-1]
+    assert third_attempt["source_fingerprints"]["claude"] != fingerprints["claude"]
+    assert third_attempt["source_fingerprints"]["codex"] == fingerprints["codex"]
+
+    # 会话读取失败视为无法确认未变化，保守重跑该来源。
+    calls.clear()
+    materials["codex"] = None
+    fourth = schedule.retry_target(cfg, day, now=now, emit=lambda _: None)
+    assert [c for c in calls if c[0] == "summarize"] == [("summarize", "codex")]
+    assert fourth.sources == {"claude": "reused", "codex": "ok"}
+    assert fourth.reused_sources == ["claude"]
 
 
 def test_run_now_does_not_reuse_previous_source_summary(sched_env, monkeypatch):

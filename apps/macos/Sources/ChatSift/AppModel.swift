@@ -1501,8 +1501,13 @@ final class AppModel: ObservableObject {
 
     /// 点击「强制全新重跑…」：只进入确认态，不发命令；禁用条件不满足时直接忽略。
     /// `reusedSources` 为历史记录入口传入的对应记录最新 attempt 的复用来源；
-    /// 缺省（最近一次执行入口 / 旧调用）回退到全局 `last_run.sources` 的 `reused` 派生。
-    func requestScheduleFreshRetry(_ target: String, reusedSources: [String]? = nil) {
+    /// 缺省（最近一次执行入口 / 旧调用）回退到全局 `last_run` 的复用来源。
+    /// `expectedSources` 为确认文案展示的预计重新调用来源，缺省取当前定时任务有效来源配置。
+    func requestScheduleFreshRetry(
+        _ target: String,
+        reusedSources: [String]? = nil,
+        expectedSources: [String]? = nil
+    ) {
         guard !isRunning, binaryURL != nil, !isCheckingSchedulePreflight else { return }
         guard scheduleFreshRetrySupported else {
             append(ScheduleRetryUI.oldCLIHint, kind: .notice)
@@ -1511,7 +1516,8 @@ final class AppModel: ObservableObject {
         guard scheduleFreshRetryConfirmation == nil else { return }
         scheduleFreshRetryConfirmation = ScheduleFreshRetryConfirmation(
             target: target,
-            reusedSources: reusedSources ?? ScheduleRetryUI.lastRunReusedSources(scheduleState.lastRun)
+            reusedSources: reusedSources ?? ScheduleRetryUI.lastRunReusedSources(scheduleState.lastRun),
+            expectedSources: expectedSources ?? scheduleEffectiveSources.map(\.rawValue)
         )
     }
 

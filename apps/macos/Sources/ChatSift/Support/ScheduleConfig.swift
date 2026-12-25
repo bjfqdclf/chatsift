@@ -63,12 +63,18 @@ extension ScheduleAttempt {
 struct ScheduleFreshRetryConfirmation: Equatable {
     var target: String
     var reusedSources: [String]
+    /// 按当前定时任务来源配置预计会重新调用的来源（展示数量 / 列表，不改变调用范围）。
+    var expectedSources: [String] = []
 
     var alertTitle: String { "强制全新重跑 \(target)？" }
     var confirmLabel: String { "仍要全新重跑" }
     var cancelLabel: String { "取消" }
     var message: String {
-        ScheduleRetryUI.freshRetryMessage(target: target, reusedSources: reusedSources)
+        ScheduleRetryUI.freshRetryMessage(
+            target: target,
+            reusedSources: reusedSources,
+            expectedSources: expectedSources
+        )
     }
 }
 
@@ -149,9 +155,18 @@ enum ScheduleRetryUI {
         return base + " · " + reuse
     }
 
-    /// 从 `last_run.sources` 筛出值为 `reused` 的来源并按 key 排序；
-    /// key 做 trim 并过滤空白项，防止脏数据出现空名称 / 多余分隔符。
+    /// 成功记录未展开 attempt 行时的复用摘要：取最新 attempt 的 `reused_sources`。
+    static func latestAttemptReuseLabel(_ history: [ScheduleAttempt]?) -> String? {
+        attemptReuseLabel(history?.last?.reused_sources)
+    }
+
+    /// 最近一次执行的复用来源：新后端优先读取 `last_run.reused_sources`，
+    /// 旧 state / 旧 CLI 缺字段时从 `last_run.sources` 值为 `reused` 的来源按 key 排序派生；
+    /// 名称做 trim 并过滤空白项。
     static func lastRunReusedSources(_ lastRun: ScheduleLastRun?) -> [String] {
+        if let explicit = lastRun?.reused_sources {
+            return cleanedSourceNames(explicit).sorted()
+        }
         guard let sources = lastRun?.sources else { return [] }
         let keys = sources.filter { $0.value == "reused" }.map(\.key)
         return cleanedSourceNames(keys).sorted()
@@ -164,10 +179,18 @@ enum ScheduleRetryUI {
         return "上次复用：" + names.joined(separator: "、")
     }
 
-    static func freshRetryMessage(target: String, reusedSources: [String]?) -> String {
+    static func freshRetryMessage(
+        target: String,
+        reusedSources: [String]?,
+        expectedSources: [String] = []
+    ) -> String {
         var lines = [
             "将重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用；自动重试仍复用已成功来源。"
         ]
+        let expected = cleanedSourceNames(expectedSources)
+        if !expected.isEmpty {
+            lines.append("预计重新调用 \(expected.count) 个来源：\(expected.joined(separator: "、"))。")
+        }
         let names = cleanedSourceNames(reusedSources ?? [])
         if !names.isEmpty {
             lines.append("上次复用来源：\(names.joined(separator: "、"))。")
@@ -187,6 +210,8 @@ struct ScheduleLastRun: Codable, Equatable {
     var trigger_label: String?
     var exit_code: Int?
     var sources: [String: String]?
+    /// 新后端直接输出的复用来源；旧 state / 旧 CLI 缺字段时为 nil，回退从 `sources` 派生。
+    var reused_sources: [String]? = nil
     var digest_status: String?
     var compile_status: String?
     var errors: [String]?
