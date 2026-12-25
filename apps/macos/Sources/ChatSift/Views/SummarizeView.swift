@@ -4,6 +4,7 @@ struct SummarizeView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingCalendar = false
+    @State private var calendarSession = UUID()
     @State private var hoveringDate = false
 
     var body: some View {
@@ -24,11 +25,19 @@ struct SummarizeView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar
         }
-        .task {
+        .task(id: selectedDay) {
+            // 页面出现 / 选中日期变化：只读刷新该日覆盖，不改选择也不运行。
+            model.refreshSummaryCoverage()
             // 首次出现自动只读预览；离开页面时取消在跑进程。
             if model.ingestPreviewState == .idle {
                 model.refreshIngestPreview()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshSummaryCoverage()
+        }
+        .onChange(of: model.snapshot.today) { _, _ in
+            model.refreshSummaryCoverage()
         }
         .onDisappear {
             model.cancelIngestPreview()
@@ -68,6 +77,7 @@ struct SummarizeView: View {
             HStack(spacing: DS.Space.sm) {
                 dayArrow(-1)
                 Button {
+                    calendarSession = UUID()
                     showingCalendar = true
                 } label: {
                     HStack(spacing: DS.Space.md) {
@@ -94,10 +104,11 @@ struct SummarizeView: View {
                 .onHover { hoveringDate = $0 }
                 .help("打开月历选择总结日期")
                 .popover(isPresented: $showingCalendar, arrowEdge: .bottom) {
-                    SummaryCalendar(selection: model.summarizeDate) { date in
+                    SummaryCalendar(selection: model.summarizeDate, session: calendarSession) { date in
                         model.summarizeDate = date
                         showingCalendar = false
                     }
+                    .id(calendarSession)
                 }
                 dayArrow(1)
                 Spacer(minLength: 0)
@@ -131,16 +142,13 @@ struct SummarizeView: View {
     private var selectedDay: String { SiftDate.day(for: model.summarizeDate) }
 
     private var dayStatus: String {
-        guard selectedDay == model.snapshot.today else {
-            return "重新总结会覆盖所选日期和来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
-        }
-        let done = AgentSource.allCases.filter { model.snapshot.todayNote($0) != nil }
-        if done.isEmpty { return "今天还没有生成总结笔记（生成期间手改同名笔记会暂停写入；覆盖前自动备份）。" }
-        let completed = "今天已生成 \(done.count)/\(AgentSource.allCases.count) 个来源的笔记。"
-        let rewritesNote = done.contains { model.summarizeSelection.contains($0) }
-        return rewritesNote
-            ? completed + "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
-            : completed
+        SummaryCoverageRules.dayStatus(
+            load: model.summaryCoverage,
+            day: selectedDay,
+            today: model.snapshot.today,
+            selection: model.summarizeSelection,
+            selectedDayRunning: model.summaryCoverageDayIsRunning
+        )
     }
 
     private var sourceSection: some View {
@@ -157,16 +165,50 @@ struct SummarizeView: View {
                 .buttonStyle(.pressable)
             ))
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: DS.Space.sm)], spacing: DS.Space.sm) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: DS.Space.sm)], spacing: DS.Space.sm) {
                 ForEach(AgentSource.allCases) { source in
                     SourceChip(
                         source: source,
-                        selected: model.summarizeSelection.contains(source)
-                    ) {
-                        model.toggleSummarySource(source)
-                    }
+                        selected: model.summarizeSelection.contains(source),
+                        coverage: model.summaryCoverage,
+                        day: selectedDay,
+                        onToggle: { model.toggleSummarySource(source) },
+                        onOpen: { note in model.openNote(note) }
+                    )
                 }
             }
+
+            missingSourcesRow
+        }
+    }
+
+    private var missingSourcesRow: some View {
+        let load = model.summaryCoverage
+        let running = model.summaryCoverageDayIsRunning
+        let missing = SummaryCoverageRules.missingSources(in: load)
+        let title = SummaryCoverageRules.missingButtonTitle(missingCount: missing.count)
+        let reason = SummaryCoverageRules.missingButtonDisabledReason(load: load, selectedDayRunning: running)
+        let help = SummaryCoverageRules.missingButtonHelp(load: load, selectedDayRunning: running)
+        let caption = running
+            ? SummaryCoverageRules.runningNotice
+            : (reason ?? "只替换当前勾选，不会自动运行；核对后按「运行全部」或单步「运行」。")
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            Button(title) {
+                _ = model.applyMissingSummarySources()
+            }
+            .buttonStyle(.pressable)
+            .disabled(reason != nil)
+            .help(help)
+            .accessibilityLabel(title)
+            .accessibilityHint(help)
+
+            Text(caption)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(running ? SummaryCoverageRules.runningNotice : help)
+                .accessibilityLabel(caption)
         }
     }
 
@@ -660,10 +702,13 @@ struct SummarizeView: View {
 
 /// 翻月只改变浏览位置。点选日期时才修改任务。
 private struct SummaryCalendar: View {
+    @EnvironmentObject private var model: AppModel
     let selection: Date
+    let session: UUID
     let select: (Date) -> Void
     @State private var monthOffset = 0
     @State private var hovered: Date?
+    @State private var coveredDays: Set<String> = []
 
     private static let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
@@ -671,15 +716,27 @@ private struct SummaryCalendar: View {
         return calendar
     }()
 
+    private static func monthKey(_ date: Date) -> String {
+        let calendar = Self.calendar
+        return String(
+            format: "%04d-%02d",
+            calendar.component(.year, from: date),
+            calendar.component(.month, from: date)
+        )
+    }
+
     var body: some View {
         let calendar = Self.calendar
         let month = calendar.date(byAdding: .month, value: monthOffset, to: selection) ?? selection
         let first = calendar.dateInterval(of: .month, for: month)?.start ?? month
         let leading = calendar.component(.weekday, from: first) - 1
         let today = Date()
+        let year = calendar.component(.year, from: month)
+        let monthNumber = calendar.component(.month, from: month)
+        let taskKey = "\(session.uuidString)-\(Self.monthKey(month))"
         VStack(spacing: DS.Space.sm) {
             HStack(spacing: DS.Space.sm) {
-                Text(verbatim: "\(calendar.component(.year, from: month))年\(calendar.component(.month, from: month))月")
+                Text(verbatim: "\(year)年\(monthNumber)月")
                     .font(DS.Typo.display(21))
                 Spacer()
                 Button("今天") { select(today) }
@@ -711,6 +768,16 @@ private struct SummaryCalendar: View {
         .frame(width: 7 * 46)
         .padding(DS.Space.lg)
         .fixedSize()
+        .task(id: taskKey) {
+            // 打开 / 翻月按显示月批量只读扫描；旧月份响应丢弃。
+            coveredDays = []
+            let days = SummaryCoverageRules.daysInMonth(year: year, month: monthNumber)
+            let covered = await model.refreshSummaryMonthCoverage(days: days)
+            guard !Task.isCancelled else { return }
+            let currentMonth = calendar.date(byAdding: .month, value: monthOffset, to: selection) ?? selection
+            guard Self.monthKey(currentMonth) == Self.monthKey(month) else { return }
+            coveredDays = covered
+        }
     }
 
     private func monthArrow(_ offset: Int) -> some View {
@@ -730,21 +797,31 @@ private struct SummaryCalendar: View {
         let selected = calendar.isDate(date, inSameDayAs: selection)
         let current = calendar.isDate(date, inSameDayAs: today)
         let inMonth = calendar.isDate(date, equalTo: month, toGranularity: .month)
+        let day = calendar.component(.day, from: date)
+        let dayKey = SiftDate.day(for: date)
+        let covered = inMonth && coveredDays.contains(dayKey)
         return Button { select(date) } label: {
-            Text(String(calendar.component(.day, from: date)))
-                .font(.system(size: 17, weight: selected || current ? .bold : .medium))
-                .monospacedDigit()
-                .foregroundStyle(selected ? Color.white : current ? Color.accentColor : Color.primary)
-                .opacity(inMonth || selected || current ? 1 : 0.42)
-                .frame(width: 38, height: 38)
-                .background(selected ? Color.accentColor : Color.primary.opacity(hovered == date ? 0.09 : 0), in: Circle())
-                .frame(width: 46, height: 42)
-                .contentShape(Rectangle())
+            VStack(spacing: 1) {
+                Text(String(day))
+                    .font(.system(size: 17, weight: selected || current ? .bold : .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(selected ? Color.white : current ? Color.accentColor : Color.primary)
+                Circle()
+                    .fill(selected ? Color.white : Color.accentColor)
+                    .frame(width: 4, height: 4)
+                    .opacity(covered ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .opacity(inMonth || selected || current ? 1 : 0.42)
+            .frame(width: 38, height: 38)
+            .background(selected ? Color.accentColor : Color.primary.opacity(hovered == date ? 0.09 : 0), in: Circle())
+            .frame(width: 46, height: 42)
+            .contentShape(Rectangle())
         }
         .onHover { inside in
             if inside { hovered = date } else if hovered == date { hovered = nil }
         }
-        .accessibilityLabel(SiftDate.day(for: date))
+        .accessibilityLabel(SummaryCoverageRules.calendarAccessibilityLabel(day: dayKey, hasCoverage: covered))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -752,43 +829,149 @@ private struct SummaryCalendar: View {
 struct SourceChip: View {
     let source: AgentSource
     let selected: Bool
-    let action: () -> Void
+    let coverage: SummaryCoverageLoad?
+    let day: String
+    let onToggle: () -> Void
+    let onOpen: (NoteInfo) -> Void
 
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: DS.Space.sm) {
-                Image(systemName: source.symbol)
-                    .foregroundStyle(selected ? Color.accentColor : .secondary)
-                    .frame(width: 15)
-                Text(source.title)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selected ? Color.accentColor : .secondary)
-                    .accessibilityHidden(true)
-            }
-            .font(DS.Typo.rowTitle)
-            .padding(.horizontal, DS.Space.sm)
-            .frame(minHeight: 34)
-            .background {
-                RoundedRectangle(cornerRadius: DS.Radius.control)
-                    .fill(selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(hovering ? 0.08 : 0.04))
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: DS.Radius.control)
-                    .strokeBorder(selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08))
-                    .allowsHitTesting(false)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: DS.Radius.control))
+    /// 兼容设置页等只需要勾选状态的调用点（不显示覆盖状态与打开按钮）。
+    init(source: AgentSource, selected: Bool, action: @escaping () -> Void) {
+        self.init(
+            source: source,
+            selected: selected,
+            coverage: nil,
+            day: "",
+            onToggle: action,
+            onOpen: { _ in }
+        )
+    }
+
+    init(
+        source: AgentSource,
+        selected: Bool,
+        coverage: SummaryCoverageLoad?,
+        day: String,
+        onToggle: @escaping () -> Void,
+        onOpen: @escaping (NoteInfo) -> Void
+    ) {
+        self.source = source
+        self.selected = selected
+        self.coverage = coverage
+        self.day = day
+        self.onToggle = onToggle
+        self.onOpen = onOpen
+    }
+
+    private var note: NoteInfo? { coverage?.note(for: source) }
+    private var statusText: String? {
+        coverage.map { SummaryCoverageRules.statusText(for: $0, source: source) }
+    }
+
+    private var statusSymbol: String {
+        guard let coverage else { return "" }
+        switch coverage {
+        case .loading:
+            return "clock"
+        case .unavailable:
+            return "exclamationmark.triangle"
+        case .loaded:
+            return note != nil ? "doc.text.fill" : "doc"
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(source.title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var statusColor: Color {
+        guard let coverage else { return .secondary }
+        switch coverage {
+        case .loading, .unavailable:
+            return .secondary
+        case .loaded:
+            return note != nil ? Color.accentColor : .secondary
+        }
+    }
+
+    private var selectionAccessibilityLabel: String {
+        if let statusText { return "\(source.title)，\(statusText)" }
+        return source.title
+    }
+
+    private var selectionHelp: String {
+        if let statusText { return "\(source.title)：\(statusText)；点击切换勾选，不会运行" }
+        return source.title
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.xs) {
+                // 选择按钮与打开按钮是并列的独立可点击目标，避免按钮嵌套。
+                Button(action: onToggle) {
+                    HStack(spacing: DS.Space.sm) {
+                        Image(systemName: source.symbol)
+                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                            .frame(width: 15)
+                        Text(source.title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .font(DS.Typo.rowTitle)
+                    .frame(minHeight: 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(selectionHelp)
+                .accessibilityLabel(selectionAccessibilityLabel)
+                .accessibilityValue(selected ? "已选" : "未选")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+
+                if let note {
+                    Button { onOpen(note) } label: {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)")
+                    .accessibilityLabel(SummaryCoverageRules.openAccessibilityLabel(source: source, day: day))
+                    .accessibilityHint(note.url.path)
+                }
+            }
+
+            if let statusText {
+                HStack(spacing: DS.Space.xs) {
+                    Image(systemName: statusSymbol)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(statusColor)
+                    Text(statusText)
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(statusColor)
+                        .lineLimit(1)
+                }
+                .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, DS.Space.sm)
+        .padding(.vertical, DS.Space.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.control)
+                .fill(selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(hovering ? 0.08 : 0.04))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.control)
+                .strokeBorder(selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08))
+                .allowsHitTesting(false)
+        }
         .onHover { hovering = $0 }
         .animation(DS.Motion.state(reduceMotion), value: selected)
+        .animation(DS.Motion.state(reduceMotion), value: statusText)
     }
 }
 

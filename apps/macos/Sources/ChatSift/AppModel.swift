@@ -359,12 +359,28 @@ final class AppModel: ObservableObject {
     var ingestRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 
     // 总结表单
-    @Published var summarizeDate: Date = Date()
+    @Published var summarizeDate: Date = Date() {
+        didSet {
+            guard SiftDate.day(for: summarizeDate) != SiftDate.day(for: oldValue) else { return }
+            refreshSummaryCoverage()
+        }
+    }
     @Published var summarizeModel: String = ""
     /// 总结页多选的来源。空集合时不会启动任何步骤。
     @Published var summarizeSelection: Set<AgentSource>
+    /// 当前选中日期的只读覆盖状态（加载中 / 不可用 / 已加载）。
+    @Published private(set) var summaryCoverage: SummaryCoverageLoad = .loading
     /// 流水线队列进度；非空表示正在跑一串命令。
     @Published private(set) var queueStatus: QueueStatus?
+    private var summaryCoverageCache: [String: SummaryCoverageLoad] = [:]
+    private var summaryCoverageGeneration = 0
+    private var summaryCoverageTargetDay: String?
+    /// 测试可替换覆盖加载器；默认只读扫描本地知识库。
+    var summaryCoverageLoader: (String, [String: String]) -> SummaryCoverageLoad = { day, env in
+        VaultScanner.summaryCoverage(day: day, env: env)
+    }
+    /// 打开笔记的可注入闭包；默认走系统默认应用。
+    var noteOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     // 接入模型（草稿值，保存后由 CLI 写入 .env）
     @Published var modelBaseURL: String = "" {
@@ -523,9 +539,13 @@ final class AppModel: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard,
-        notificationCoordinator: NotificationCoordinator? = nil
+        notificationCoordinator: NotificationCoordinator? = nil,
+        summaryCoverageLoader: ((String, [String: String]) -> SummaryCoverageLoad)? = nil
     ) {
         self.defaults = defaults
+        if let summaryCoverageLoader {
+            self.summaryCoverageLoader = summaryCoverageLoader
+        }
         let enabled = (defaults.object(forKey: Keys.notificationsEnabled) as? Bool) ?? true
         notificationsEnabled = enabled
         notifications = notificationCoordinator
@@ -633,6 +653,8 @@ final class AppModel: ObservableObject {
         binaryURL = discovered
         // 只在可执行文件变了或还没读到过版本时重新跑，避免每次刷新都多起一个进程。
         if changed || cliVersion == nil { refreshCliVersion() }
+        // 任何命令结束 / 知识库重载都清空覆盖缓存并重扫当前选中日期（只读）。
+        reloadSummaryCoverage()
         guard scanVault else { return }
         let env = envForChild
         let session = UUID()
@@ -1962,6 +1984,86 @@ final class AppModel: ObservableObject {
         summarizeSelection = selected ? Set(AgentSource.allCases) : []
     }
 
+    // MARK: - 总结覆盖（只读）
+
+    /// 选中日期是否正在运行总结（队列目标日与选中日相同）。
+    var summaryCoverageDayIsRunning: Bool {
+        isRunning && queueDay == SiftDate.day(for: summarizeDate)
+    }
+
+    /// 页面出现 / 日期变化 / 应用激活 / 跨日时刷新；有缓存先展示缓存并后台重扫。
+    func refreshSummaryCoverage() {
+        loadSummaryCoverage(useCache: true)
+    }
+
+    /// 清空缓存并强制重扫当前选中日期（`reload()` / 命令完成 / 显式失效）。
+    func reloadSummaryCoverage() {
+        summaryCoverageCache.removeAll()
+        loadSummaryCoverage(useCache: false)
+    }
+
+    private func loadSummaryCoverage(useCache: Bool) {
+        let day = SiftDate.day(for: summarizeDate)
+        summaryCoverageGeneration += 1
+        let generation = summaryCoverageGeneration
+        summaryCoverageTargetDay = day
+        if useCache, let cached = summaryCoverageCache[day] {
+            summaryCoverage = cached
+        } else {
+            summaryCoverage = .loading
+        }
+        let env = envForChild
+        let loader = summaryCoverageLoader
+        Task.detached(priority: .utility) {
+            let load = loader(day, env)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard self.summaryCoverageGeneration == generation,
+                      self.summaryCoverageTargetDay == day,
+                      SiftDate.day(for: self.summarizeDate) == day else { return }
+                self.summaryCoverageCache[day] = load
+                self.summaryCoverage = load
+            }
+        }
+    }
+
+    /// 仅当覆盖已加载、缺失非空且选中日期未在运行总结时，把勾选替换为缺失来源集合。
+    /// 不运行任何步骤、不写盘；返回是否发生变更。
+    @discardableResult
+    func applyMissingSummarySources() -> Bool {
+        let day = SiftDate.day(for: summarizeDate)
+        guard !summaryCoverageDayIsRunning else { return false }
+        guard case let .loaded(coverage) = summaryCoverage,
+              coverage.day == day else { return false }
+        let missing = SummaryCoverageRules.missingSources(in: coverage)
+        guard !missing.isEmpty else { return false }
+        let next = Set(missing)
+        guard summarizeSelection != next else { return false }
+        summarizeSelection = next
+        return true
+    }
+
+    /// 月历按显示月批量只读扫描，返回有内置来源笔记的日期集合；失败 / 非法日期返回空。
+    func refreshSummaryMonthCoverage(days: [String]) async -> Set<String> {
+        var unique: [String] = []
+        var seen = Set<String>()
+        for day in days where SummaryCoverageRules.isValidDay(day) && seen.insert(day).inserted {
+            unique.append(day)
+        }
+        guard !unique.isEmpty else { return [] }
+        let env = envForChild
+        let loader = summaryCoverageLoader
+        let loads = await Task.detached(priority: .utility) { () -> [String: SummaryCoverageLoad] in
+            var result: [String: SummaryCoverageLoad] = [:]
+            for day in unique {
+                if Task.isCancelled { break }
+                result[day] = loader(day, env)
+            }
+            return result
+        }.value
+        return SummaryCoverageRules.calendarCoveredDays(from: loads)
+    }
+
     /// 按界面顺序（而不是 Set 的哈希顺序）展开，日志里才不会跳来跳去。
     var orderedSelection: [AgentSource] {
         AgentSource.allCases.filter { summarizeSelection.contains($0) }
@@ -3119,7 +3221,7 @@ final class AppModel: ObservableObject {
 
     func openNote(_ note: NoteInfo?) {
         guard let note else { return }
-        NSWorkspace.shared.open(note.url)
+        noteOpener(note.url)
     }
 
     /// 测试可注入配置目录与打开动作，默认跟随进程环境并用系统默认方式打开。

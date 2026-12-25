@@ -91,7 +91,51 @@ enum VaultScanner {
         return notes
     }
 
-    private static func noteInfo(_ url: URL, day: String) -> NoteInfo? {
+    /// 指定日期的只读覆盖：只统计内置来源中 `bytes > 0` 的 `.md`，不读正文。
+    /// 非法日期 / 缺根 / 目录或属性读取失败 → `.unavailable`；日期目录不存在 → `.loaded` 空集合。
+    static func summaryCoverage(day: String, env: [String: String]) -> SummaryCoverageLoad {
+        guard SummaryCoverageRules.isValidDay(day) else { return .unavailable }
+        guard let root = knowledgeRoot(env: env),
+              let daily = dailyRoot(knowledgeRoot: root) else { return .unavailable }
+        let dir = daily.appendingPathComponent(day)
+        let fm = FileManager.default
+        let files: [URL]
+        do {
+            files = try fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            let ns = error as NSError
+            let missingDir = (ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError)
+                || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT))
+            if missingDir {
+                return .loaded(SummaryDayCoverage(day: day))
+            }
+            return .unavailable
+        }
+        var notes: [AgentSource: NoteInfo] = [:]
+        for file in files where file.pathExtension == "md" {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard let source = AgentSource(rawValue: name) else { continue }
+            guard let info = noteInfo(file, day: day) else { return .unavailable }
+            guard info.bytes > 0 else { continue }
+            notes[source] = info
+        }
+        return .loaded(SummaryDayCoverage(day: day, notes: notes))
+    }
+
+    /// 批量只读覆盖扫描；非法日期直接跳过、不拼路径。
+    static func summaryCoverages(days: [String], env: [String: String]) -> [String: SummaryCoverageLoad] {
+        var result: [String: SummaryCoverageLoad] = [:]
+        for day in days where SummaryCoverageRules.isValidDay(day) {
+            result[day] = summaryCoverage(day: day, env: env)
+        }
+        return result
+    }
+
+    static func noteInfo(_ url: URL, day: String) -> NoteInfo? {
         guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else {
             return nil
         }
