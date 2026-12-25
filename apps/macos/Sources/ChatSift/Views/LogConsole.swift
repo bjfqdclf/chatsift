@@ -79,13 +79,9 @@ struct LogConsole: View {
                 .disabled(model.isCancelling)
                 .help(source == .cli ? "中断正在跑的 uv 命令" : "中断当前任务（⌘.）：先 SIGINT 整棵进程树，不退出再升级")
             }
-            Button {
+            CopyButton(help: "复制全部", disabled: entries.isEmpty) {
                 copyAll()
-            } label: {
-                Image(systemName: "doc.on.doc")
             }
-            .buttonStyle(.pressable)
-            .help("复制全部")
             Button {
                 switch source {
                 case .run: model.clearLogs()
@@ -94,8 +90,10 @@ struct LogConsole: View {
                 }
             } label: {
                 Image(systemName: "trash")
+                    .frame(width: 14, height: 14)
             }
             .buttonStyle(.pressable)
+            .disabled(entries.isEmpty)
             .help("清空")
         }
         .padding(.horizontal, DS.Space.md)

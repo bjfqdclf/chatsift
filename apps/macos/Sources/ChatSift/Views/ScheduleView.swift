@@ -26,7 +26,7 @@ struct ScheduleView: View {
                 logSection
             }
             .padding(DS.Space.xl)
-            .frame(maxWidth: 860)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
         // 运行中的输出放在滚动内容之外的浮层里：以前按 `isRunningSchedule`
@@ -35,7 +35,7 @@ struct ScheduleView: View {
         .overlay(alignment: .bottom) {
             if model.isRunningSchedule {
                 LogConsole(minHeight: 160, title: "本次执行输出")
-                    .frame(maxWidth: 860)
+                    .frame(maxWidth: DS.Layout.contentMaxWidth)
                     .background {
                         RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
                             .fill(Color(nsColor: .windowBackgroundColor))
@@ -473,17 +473,7 @@ struct ScheduleView: View {
         return VStack(alignment: .leading, spacing: DS.Space.md) {
             CardHeader(
                 "执行记录",
-                symbol: "clock.badge.checkmark",
-                trailing: AnyView(
-                    Button {
-                        model.refreshSchedule()
-                    } label: {
-                        Label("刷新执行记录", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
-                    }
-                    .buttonStyle(.pressable)
-                    .disabled(model.isRunning)
-                    .help("重新读取执行记录")
-                )
+                symbol: "clock.badge.checkmark"
             )
 
             if records.isEmpty && manual.isEmpty {
@@ -892,22 +882,11 @@ struct ScheduleCard: View {
                         .foregroundStyle(.tertiary)
                     HStack(spacing: DS.Space.xs) {
                         ForEach(Self.presetTimes, id: \.self) { preset in
-                            let selected = normalizedDraftTime == preset
-                            Button(preset) {
+                            PresetTimeButton(
+                                title: preset,
+                                selected: normalizedDraftTime == preset
+                            ) {
                                 model.scheduleTime = preset
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 12, weight: selected ? .semibold : .medium).monospacedDigit())
-                            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5.5)
-                            .background {
-                                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                                    .fill(selected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05))
-                            }
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                                    .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.06))
                             }
                         }
                     }
@@ -940,51 +919,14 @@ struct ScheduleCard: View {
     }
 
     private func targetOption(tag: String, symbol: String, title: String, subtitle: String) -> some View {
-        let selected = model.scheduleTarget == tag
-        return Button {
+        TargetOptionCard(
+            symbol: symbol,
+            title: title,
+            subtitle: subtitle,
+            selected: model.scheduleTarget == tag
+        ) {
             model.scheduleTarget = tag
-        } label: {
-            HStack(alignment: .top, spacing: DS.Space.md) {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        (selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.055)),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: DS.Space.xs) {
-                        Text(title)
-                            .font(DS.Typo.rowTitle)
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 0)
-                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 14))
-                            .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.45))
-                    }
-                    Text(subtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .lineSpacing(1.5)
-                }
-            }
-            .padding(DS.Space.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.03))
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: selected ? 1.2 : 1)
-            }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - 运行步骤
@@ -1464,6 +1406,92 @@ private struct ScheduleTimePicker: View {
         time = normalized
         manualInput = normalized
         showingPopover = false
+    }
+}
+
+private struct PresetTimeButton: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: selected ? .semibold : .medium).monospacedDigit())
+            .foregroundStyle(selected ? Color.accentColor : (hovering ? Color.primary : Color.secondary))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(hovering ? 0.085 : 0.05))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(hovering ? 0.14 : 0.06))
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+private struct TargetOptionCard: View {
+    let symbol: String
+    let title: String
+    let subtitle: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: DS.Space.md) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        (selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.055)),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: DS.Space.xs) {
+                        Text(title)
+                            .font(DS.Typo.rowTitle)
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 0)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 14))
+                            .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.45))
+                    }
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineSpacing(1.5)
+                }
+            }
+            .padding(DS.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.10) : Color.primary.opacity(hovering ? 0.055 : 0.03))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .strokeBorder(
+                        selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(hovering ? 0.16 : 0.08),
+                        lineWidth: selected ? 1.2 : 1
+                    )
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

@@ -46,20 +46,23 @@ struct ChatSiftApp: App {
                     .keyboardShortcut("1", modifiers: .command)
                 Button("总结") { model.openSection(.summarize) }
                     .keyboardShortcut("2", modifiers: .command)
+                Button("定时任务") { model.openSection(.schedule) }
+                    .keyboardShortcut("8", modifiers: .command)
                 Button("活动") { model.openSection(.activity) }
                     .keyboardShortcut("3", modifiers: .command)
                 Button("图谱") { model.openSection(.graph) }
                     .keyboardShortcut("4", modifiers: .command)
+                Button("搜索") { model.openSection(.search) }
+                    .keyboardShortcut("9", modifiers: .command)
+                Button("快速搜索…") { model.openSection(.search) }
+                    .keyboardShortcut("k", modifiers: .command)
+                Divider()
                 Button("体检") { model.openSection(.doctor) }
                     .keyboardShortcut("5", modifiers: .command)
                 Button("CLI") { model.openSection(.cli) }
                     .keyboardShortcut("6", modifiers: .command)
                 Button("集成") { model.openSection(.integrations) }
                     .keyboardShortcut("7", modifiers: .command)
-                Button("定时任务") { model.openSection(.schedule) }
-                    .keyboardShortcut("8", modifiers: .command)
-                Button("搜索") { model.openSection(.search) }
-                    .keyboardShortcut("9", modifiers: .command)
                 Divider()
                 Button("刷新总览") { model.reload() }
                     .keyboardShortcut("r", modifiers: .command)

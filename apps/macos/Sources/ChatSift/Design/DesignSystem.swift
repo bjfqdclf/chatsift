@@ -18,6 +18,11 @@ enum DS {
         static let well: CGFloat = 10
     }
 
+    enum Layout {
+        /// 全站普通内容页统一最大宽度，切换侧边栏页面时视觉列宽保持一致。
+        static let contentMaxWidth: CGFloat = 880
+    }
+
     enum Typo {
         /// 大标题：字距收紧，行高压缩 —— 字号越大越要紧。
         static func display(_ size: CGFloat = 26) -> Font {
@@ -82,7 +87,10 @@ struct PressableStyle: ButtonStyle {
                 shape.fill(Color.accentColor)
                     .brightness(configuration.isPressed ? -0.06 : (hovering ? 0.04 : 0))
             } else {
-                shape.fill(Color.primary.opacity(configuration.isPressed ? 0.13 : (hovering ? 0.09 : 0.055)))
+                shape.fill(Color.primary.opacity(configuration.isPressed ? 0.13 : (hovering ? 0.095 : 0.055)))
+                    .overlay {
+                        shape.strokeBorder(Color.primary.opacity(hovering ? 0.12 : 0.06))
+                    }
             }
         }
     }
@@ -206,5 +214,37 @@ struct EmptyState: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, DS.Space.md)
+    }
+}
+
+/// 带即时「已复制」反馈的复制按钮：点击后短暂切换为绿色对勾，避免静默复制。
+struct CopyButton: View {
+    var help: String = "复制"
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            action()
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .foregroundStyle(copied ? DS.StatusColor.ok : Color.primary)
+                .frame(width: 14, height: 14)
+        }
+        .buttonStyle(.pressable)
+        .disabled(disabled)
+        .help(copied ? "已复制到剪贴板" : help)
+        .accessibilityLabel(copied ? "已复制" : help)
+        .onDisappear { resetTask?.cancel() }
     }
 }

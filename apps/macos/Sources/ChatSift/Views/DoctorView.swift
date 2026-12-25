@@ -18,8 +18,13 @@ struct DoctorView: View {
                         .frame(height: 240)
                         .padding(.top, DS.Space.md)
                 } label: {
-                    Label("运行日志", systemImage: "text.alignleft")
-                        .font(DS.Typo.sectionTitle)
+                    HStack {
+                        Label("运行日志", systemImage: "text.alignleft")
+                            .font(DS.Typo.sectionTitle)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { showLogs.toggle() }
                 }
                 .cardSurface()
                 if model.doctorChecks.isEmpty {
@@ -29,7 +34,8 @@ struct DoctorView: View {
                 }
             }
             .padding(DS.Space.xl)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
+            .frame(maxWidth: .infinity)
         }
         .onChange(of: checking) { _, active in
             if active { filter = nil }
@@ -134,30 +140,15 @@ struct DoctorView: View {
 
     private func filterTile(_ level: DoctorCheck.Level, count: Int) -> some View {
         let selected = filter == level
-        return Button {
+        return DoctorFilterTile(
+            symbol: symbol(level),
+            label: label(level),
+            color: color(level),
+            count: count,
+            selected: selected
+        ) {
             filter = selected ? nil : level
-        } label: {
-            HStack(spacing: DS.Space.md) {
-                Image(systemName: symbol(level))
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(color(level))
-                    .accessibilityHidden(true)
-                Text(label(level)).font(DS.Typo.rowTitle)
-                Spacer(minLength: DS.Space.sm)
-                Text(count, format: .number)
-                    .font(DS.Typo.display(20))
-                    .monospacedDigit()
-            }
-            .padding(DS.Space.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(color(level).opacity(selected ? 0.19 : 0.08),
-                        in: RoundedRectangle(cornerRadius: DS.Radius.card))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(count == 0)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(selected ? "清除筛选" : "仅显示\(label(level))项")
     }
 
     private func checkGroup(_ level: DoctorCheck.Level, checks: [DoctorCheck]) -> some View {
@@ -207,5 +198,52 @@ struct DoctorView: View {
         case .warn: "exclamationmark.triangle"
         case .ok: "checkmark.circle"
         }
+    }
+}
+
+private struct DoctorFilterTile: View {
+    let symbol: String
+    let label: String
+    let color: Color
+    let count: Int
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: DS.Space.md) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+                Text(label).font(DS.Typo.rowTitle)
+                Spacer(minLength: DS.Space.sm)
+                Text(count, format: .number)
+                    .font(DS.Typo.display(20))
+                    .monospacedDigit()
+            }
+            .padding(DS.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                color.opacity(selected ? 0.18 : (hovering && count > 0 ? 0.12 : 0.075)),
+                in: RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.card, style: .continuous)
+                    .strokeBorder(
+                        color.opacity(selected ? 0.55 : (hovering && count > 0 ? 0.25 : 0.10)),
+                        lineWidth: selected ? 1.25 : 1
+                    )
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(count == 0)
+        .opacity(count == 0 ? 0.55 : 1)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(selected ? "清除筛选" : "仅显示\(label)项")
     }
 }

@@ -4,6 +4,7 @@ struct SummarizeView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingCalendar = false
+    @State private var hoveringDate = false
 
     var body: some View {
         ScrollView {
@@ -17,7 +18,7 @@ struct SummarizeView: View {
             // 和总览 / CLI / 集成页一致：限宽但居中，再撑满让 ScrollView 铺满窗口。
             // 只写 `maxWidth: 820, alignment: .leading` 会让 ScrollView 自己也缩到 820，
             // 窗口宽时右边留一条空白、滚动条还悬在中间。
-            .frame(maxWidth: 860)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -86,9 +87,18 @@ struct SummarizeView: View {
                     }
                     .padding(.horizontal, DS.Space.md)
                     .frame(height: 40)
-                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.control))
+                    .background(
+                        Color.accentColor.opacity(hoveringDate ? 0.16 : 0.10),
+                        in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(hoveringDate ? 0.38 : 0.18))
+                    }
+                    .animation(.easeOut(duration: 0.12), value: hoveringDate)
                 }
                 .buttonStyle(.plain)
+                .onHover { hoveringDate = $0 }
                 .help("打开月历选择总结日期")
                 .popover(isPresented: $showingCalendar, arrowEdge: .bottom) {
                     SummaryCalendar(selection: model.summarizeDate) { date in
@@ -220,7 +230,7 @@ struct SummarizeView: View {
             .padding(.horizontal, DS.Space.xl)
             .padding(.vertical, DS.Space.md)
             // 和上面的卡片列同宽同位置，否则底栏内容会跑得比卡片更靠右。
-            .frame(maxWidth: 860)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
         .background(.regularMaterial)
@@ -242,9 +252,9 @@ struct SummarizeView: View {
                 }
             } else if model.binaryURL == nil {
                 Button {
-                    model.section = .settings
+                    model.section = .cli
                 } label: {
-                    Label("未找到 sift · 前往设置", systemImage: "gearshape")
+                    Label("未安装 sift · 前往安装", systemImage: "arrow.down.circle")
                 }
                 .buttonStyle(.pressable)
             } else if model.summarizeSelection.isEmpty {
@@ -299,9 +309,9 @@ struct SummarizeView: View {
     private var ingestContent: some View {
         if model.binaryURL == nil {
             Button {
-                model.section = .settings
+                model.section = .cli
             } label: {
-                Label("未找到 sift · 前往设置", systemImage: "gearshape")
+                Label("未安装 sift · 前往安装", systemImage: "arrow.down.circle")
             }
             .buttonStyle(.pressable)
         } else {
@@ -496,21 +506,23 @@ struct SummarizeView: View {
                     .lineLimit(1)
             }
             if !item.pages.isEmpty {
-                HStack(spacing: DS.Space.xs) {
-                    ForEach(item.pages, id: \.self) { path in
-                        Button {
-                            model.openIngestPage(path)
-                        } label: {
-                            Label(IngestCLI.displayPath(path, root: root), systemImage: "doc.text")
-                                .font(DS.Typo.caption)
-                                .lineLimit(1)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: DS.Space.xs) {
+                        ForEach(item.pages, id: \.self) { path in
+                            Button {
+                                model.openIngestPage(path)
+                            } label: {
+                                Label(IngestCLI.displayPath(path, root: root), systemImage: "doc.text")
+                                    .font(DS.Typo.caption)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.pressable)
+                            .contextMenu {
+                                Button("打开") { model.openIngestPage(path) }
+                                Button("在 Finder 中显示") { model.revealIngestPage(path) }
+                            }
+                            .help(path)
                         }
-                        .buttonStyle(.pressable)
-                        .contextMenu {
-                            Button("打开") { model.openIngestPage(path) }
-                            Button("在 Finder 中显示") { model.revealIngestPage(path) }
-                        }
-                        .help(path)
                     }
                 }
             }

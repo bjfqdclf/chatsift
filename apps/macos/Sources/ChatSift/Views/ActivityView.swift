@@ -6,22 +6,25 @@ struct ActivityView: View {
     @State private var selectedRun: RunRecord.ID?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.lg) {
-            if let progress = model.progress {
-                currentTask(progress)
-            } else {
-                idleHeader
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.lg) {
+                if let progress = model.progress {
+                    currentTask(progress)
+                } else {
+                    idleHeader
+                }
+
+                LogConsole(minHeight: 280, showsProgress: false)
+                    .frame(minHeight: 280, maxHeight: 380)
+
+                historySection
             }
-
-            LogConsole(minHeight: 280, showsProgress: false)
-
-            historySection
+            .padding(.horizontal, DS.Space.xl)
+            .padding(.vertical, DS.Space.xl)
+            // 与总结 / 总览一致：限宽后居中，不要把余量全堆在右边。
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, DS.Space.xl)
-        .padding(.vertical, DS.Space.xl)
-        // 与总结 / 总览一致：限宽后居中，不要把余量全堆在右边。
-        .frame(maxWidth: 860)
-        .frame(maxWidth: .infinity)
     }
 
     private var idleHeader: some View {
@@ -69,7 +72,7 @@ struct ActivityView: View {
 
     private var historySection: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("最近运行", symbol: "clock.arrow.circlepath", trailing: model.history.isEmpty ? nil : AnyView(
+            CardHeader("最近运行", symbol: "clock.arrow.circlepath", trailing: selectedRun == nil ? nil : AnyView(
                 Button {
                     selectedRun = nil
                 } label: {
@@ -90,12 +93,19 @@ struct ActivityView: View {
                                 ForEach(Array(tail.suffix(8).enumerated()), id: \.offset) { _, line in
                                     Text(line)
                                         .font(DS.Typo.mono)
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                 }
                             }
-                            .padding(.horizontal, DS.Space.md)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(DS.Space.sm)
+                            .background(
+                                Color(nsColor: .textBackgroundColor).opacity(0.45),
+                                in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            )
+                            .padding(.horizontal, DS.Space.sm)
                             .padding(.bottom, DS.Space.sm)
                         }
                         if record.id != model.history.last?.id {
@@ -109,8 +119,11 @@ struct ActivityView: View {
     }
 
     private func historyRow(_ record: RunRecord) -> some View {
-        Button {
-            selectedRun = selectedRun == record.id ? nil : record.id
+        let expanded = selectedRun == record.id
+        let expandable = !record.tail.isEmpty
+        return Button {
+            guard expandable else { return }
+            selectedRun = expanded ? nil : record.id
         } label: {
             HStack(spacing: DS.Space.md) {
                 StatusDot(color: record.succeeded ? DS.StatusColor.ok : DS.StatusColor.fail, size: 6)
@@ -131,11 +144,17 @@ struct ActivityView: View {
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
                     .frame(width: 62, alignment: .trailing)
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 12)
+                    .opacity(expandable ? 1 : 0)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .hoverRow()
+        .help(expandable ? (expanded ? "收起输出摘要" : "点击展开输出摘要") : "")
     }
 
     private func tail(for record: RunRecord) -> [String]? {

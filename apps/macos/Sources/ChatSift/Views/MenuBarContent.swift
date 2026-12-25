@@ -7,6 +7,9 @@ struct MenuBarContent: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var contentHeight: CGFloat = 0
+    @State private var hoveringMissingCLI = false
+    @State private var hoveringGraph = false
+    @State private var hoveringSchedule = false
 
     private var todayDoneSources: [(source: AgentSource, note: NoteInfo)] {
         model.orderedDefaults.compactMap { source in
@@ -160,15 +163,17 @@ struct MenuBarContent: View {
             .padding(.vertical, DS.Space.sm + 2)
             .background {
                 RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                    .fill(DS.StatusColor.warn.opacity(0.12))
+                    .fill(DS.StatusColor.warn.opacity(hoveringMissingCLI ? 0.17 : 0.12))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                    .strokeBorder(DS.StatusColor.warn.opacity(0.28))
+                    .strokeBorder(DS.StatusColor.warn.opacity(hoveringMissingCLI ? 0.42 : 0.28))
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hoveringMissingCLI = $0 }
+        .animation(.easeOut(duration: 0.12), value: hoveringMissingCLI)
     }
 
     // MARK: - 主动作：总结今天（点卡片进总览，点右侧按钮执行总结）
@@ -293,12 +298,18 @@ struct MenuBarContent: View {
         .frame(maxWidth: .infinity)
         .background {
             RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                .fill(Color.primary.opacity(0.045))
+                .fill(Color.primary.opacity(hoveringGraph ? 0.08 : 0.045))
         }
         .overlay {
             RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                .strokeBorder(running ? DS.StatusColor.ok.opacity(0.28) : Color.primary.opacity(0.07))
+                .strokeBorder(
+                    running
+                        ? DS.StatusColor.ok.opacity(hoveringGraph ? 0.45 : 0.28)
+                        : Color.primary.opacity(hoveringGraph ? 0.14 : 0.07)
+                )
         }
+        .onHover { hoveringGraph = $0 }
+        .animation(.easeOut(duration: 0.12), value: hoveringGraph)
     }
 
     private var scheduleTile: some View {
@@ -340,15 +351,17 @@ struct MenuBarContent: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                    .fill(Color.primary.opacity(0.045))
+                    .fill(Color.primary.opacity(hoveringSchedule ? 0.08 : 0.045))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.07))
+                    .strokeBorder(Color.primary.opacity(hoveringSchedule ? 0.14 : 0.07))
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hoveringSchedule = $0 }
+        .animation(.easeOut(duration: 0.12), value: hoveringSchedule)
         .help("前往主窗口管理定时任务")
     }
 

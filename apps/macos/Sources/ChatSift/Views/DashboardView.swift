@@ -31,7 +31,7 @@ struct DashboardView: View {
                 knowledge
             }
             .padding(DS.Space.xl)
-            .frame(maxWidth: 860)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
         .onAppear { model.reload() }

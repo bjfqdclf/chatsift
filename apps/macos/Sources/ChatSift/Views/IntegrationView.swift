@@ -31,7 +31,7 @@ struct IntegrationView: View {
                 notes
             }
             .padding(DS.Space.xl)
-            .frame(maxWidth: 960)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
         .onAppear { model.refreshIntegrations() }
@@ -382,8 +382,13 @@ struct IntegrationView: View {
             }
             .padding(.top, DS.Space.md)
         } label: {
-            Label("内置 Skill（\(model.builtinSkills.count)）", systemImage: "books.vertical")
-                .font(DS.Typo.sectionTitle)
+            HStack {
+                Label("内置 Skill（\(model.builtinSkills.count)）", systemImage: "books.vertical")
+                    .font(DS.Typo.sectionTitle)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { showSkills.toggle() }
         }
         .cardSurface()
     }
@@ -409,8 +414,13 @@ struct IntegrationView: View {
             }
             .padding(.top, DS.Space.md)
         } label: {
-            Label("实际执行的命令", systemImage: "chevron.left.forwardslash.chevron.right")
-                .font(DS.Typo.sectionTitle)
+            HStack {
+                Label("实际执行的命令", systemImage: "chevron.left.forwardslash.chevron.right")
+                    .font(DS.Typo.sectionTitle)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { showCommands.toggle() }
         }
         .cardSurface()
     }

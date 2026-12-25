@@ -47,7 +47,8 @@ struct SettingsView: View {
                 about
             }
             .padding(DS.Space.xl)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
+            .frame(maxWidth: .infinity)
         }
         .onAppear {
             // 设置页打开时若检查缺失或知识库环境已变化，补一次只读检查。

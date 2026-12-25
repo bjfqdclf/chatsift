@@ -214,7 +214,12 @@ struct RootView: View {
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
 
-            if !isSidebarCompact {
+            if isSidebarCompact {
+                CompactSidebarStatus()
+                    .padding(.vertical, DS.Space.md)
+                    .frame(maxWidth: .infinity)
+                    .transition(.opacity)
+            } else {
                 SidebarStatus()
                     .padding(DS.Space.md)
                     .transition(.opacity)
@@ -276,6 +281,12 @@ struct RootView: View {
                 .font(.system(size: 16, weight: .medium))
                 .symbolVariant(selected ? .fill : .none)
                 .frame(width: 22)
+                .overlay(alignment: .topTrailing) {
+                    if isSidebarCompact, let dotColor = compactBadgeColor(for: section) {
+                        StatusDot(color: dotColor, size: 6.5)
+                            .offset(x: 3, y: -3)
+                    }
+                }
                 .accessibilityHidden(true)
             if !isSidebarCompact {
                 Text(section.title)
@@ -294,6 +305,14 @@ struct RootView: View {
         .contentShape(Rectangle())
         .help("\(section.title)（\(section.shortcutHint)）")
         .tag(section)
+    }
+
+    private func compactBadgeColor(for section: AppSection) -> Color? {
+        if section == .activity && model.isRunning { return .accentColor }
+        if section == .graph && model.wikiState.isBusy { return .accentColor }
+        if section == .graph && model.wikiState.url != nil { return DS.StatusColor.ok }
+        if section == .cli && model.binaryURL == nil { return DS.StatusColor.warn }
+        return nil
     }
 
     @ViewBuilder
@@ -389,6 +408,45 @@ private struct SidebarStatus: View {
         }
         .padding(10)
         .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: DS.Radius.card))
+    }
+}
+
+/// 侧边栏收起为图标列时底部的紧凑状态入口：保留一键打开知识库或前往补齐配置的能力。
+private struct CompactSidebarStatus: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var hovering = false
+
+    private var ready: Bool { model.binaryURL != nil && model.knowledgeRoot != nil }
+    private var missingCLI: Bool { model.binaryURL == nil }
+
+    var body: some View {
+        Button {
+            if missingCLI {
+                model.section = .cli
+            } else if ready {
+                model.openKnowledgeRoot()
+            } else {
+                model.section = .settings
+            }
+        } label: {
+            Image(systemName: ready ? "folder.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(ready ? Color.accentColor : DS.StatusColor.warn)
+                .overlay(alignment: .topTrailing) {
+                    StatusDot(color: ready ? DS.StatusColor.ok : DS.StatusColor.warn, size: 6)
+                        .offset(x: 4, y: -3)
+                }
+                .frame(width: 38, height: 34)
+                .background(
+                    Color.primary.opacity(hovering ? 0.095 : 0.055),
+                    in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(missingCLI ? "未安装 sift · 打开 CLI 页安装" : ready ? "在 Finder 中打开 \(model.knowledgeRoot?.path ?? "")" : "未配置知识库 · 打开设置")
+        .accessibilityLabel(missingCLI ? "安装 CLI" : ready ? "打开知识库" : "前往设置")
     }
 }
 

@@ -7,6 +7,7 @@ struct SearchView: View {
     @State private var selectedIndex: Int?
     @State private var selectionActive = false
     @State private var keyMonitor: Any?
+    @State private var lastResponse: SearchResponse?
 
     private var hits: [SearchHit] {
         model.searchState.response?.hits ?? []
@@ -19,19 +20,29 @@ struct SearchView: View {
             content
         }
         .padding(DS.Space.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: DS.Layout.contentMaxWidth, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             searchFocused = true
             installKeyMonitor()
         }
         .onDisappear { removeKeyMonitor() }
-        .onChange(of: model.searchQuery) { _, _ in resetSelection() }
+        .onChange(of: model.searchQuery) { _, query in
+            resetSelection()
+            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lastResponse = nil
+            }
+        }
         .onChange(of: model.searchScope) { _, _ in resetSelection() }
         .onChange(of: model.searchState) { _, state in
             switch state {
             case let .loaded(response):
+                lastResponse = response
                 selectedIndex = SearchSelection.initialIndex(count: response.hits.count)
+            case .loading:
+                selectedIndex = nil
             default:
+                lastResponse = nil
                 selectedIndex = nil
             }
             selectionActive = false
@@ -52,12 +63,17 @@ struct SearchView: View {
         HStack(spacing: DS.Space.sm) {
             HStack(spacing: DS.Space.xs) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(searchFocused ? Color.accentColor : .secondary)
                 TextField("搜索 Wiki 与每日笔记…", text: $model.searchQuery)
                     .textFieldStyle(.plain)
                     .font(DS.Typo.body)
                     .focused($searchFocused)
                     .onSubmit { model.submitSearch() }
+                if model.searchState == .loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                }
                 if !model.searchQuery.isEmpty {
                     Button {
                         model.clearSearch()
@@ -67,12 +83,17 @@ struct SearchView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("清空搜索")
+                    .help("清空搜索（Esc）")
                 }
             }
-            .padding(.horizontal, DS.Space.sm)
-            .padding(.vertical, DS.Space.xs + 2)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: DS.Radius.control))
+            .padding(.horizontal, DS.Space.sm + 2)
+            .padding(.vertical, DS.Space.xs + 3)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .strokeBorder(searchFocused ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: searchFocused ? 1.5 : 1)
+            }
+            .animation(.easeOut(duration: 0.14), value: searchFocused)
 
             Picker("范围", selection: $model.searchScope) {
                 ForEach(SearchScope.allCases) { scope in
@@ -95,12 +116,16 @@ struct SearchView: View {
                 detail: "输入关键词后自动搜索；中文与英文均可，按回车立即搜索。"
             )
         case .loading:
-            VStack(spacing: DS.Space.md) {
-                ProgressView()
-                Text("正在搜索…").font(DS.Typo.sectionTitle)
+            if let cached = lastResponse, !cached.hits.isEmpty {
+                resultList(cached, refreshing: true)
+            } else {
+                VStack(spacing: DS.Space.md) {
+                    ProgressView()
+                    Text("正在搜索…").font(DS.Typo.sectionTitle)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .cardSurface()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .cardSurface()
         case .unavailable:
             placeholder(
                 symbol: "exclamationmark.triangle",
@@ -155,19 +180,20 @@ struct SearchView: View {
         .cardSurface()
     }
 
-    private func resultList(_ response: SearchResponse) -> some View {
+    private func resultList(_ response: SearchResponse, refreshing: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
             HStack {
                 Text("找到 \(response.hits.count) 条结果")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 if response.truncated {
                     Text("最多显示 \(SearchCLI.resultLimit) 条，可缩小关键词")
                         .font(DS.Typo.caption)
                         .foregroundStyle(.orange)
                 }
                 Spacer()
-                Text("↑↓ 选择 · 回车打开 · 单击打开")
+                Text("↑↓ 选择 · 回车打开 · Esc 清空")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
             }
@@ -179,7 +205,8 @@ struct SearchView: View {
                             SearchResultRow(
                                 hit: hit,
                                 needles: SearchHighlight.needles(for: model.searchQuery),
-                                isSelected: selectionActive && selectedIndex == index
+                                isSelected: selectionActive && selectedIndex == index,
+                                onReveal: { model.revealSearchHit(hit) }
                             )
                             .id(hit.id)
                             .onTapGesture {
@@ -195,6 +222,8 @@ struct SearchView: View {
                     }
                     .padding(.vertical, DS.Space.xs)
                 }
+                .opacity(refreshing ? 0.65 : 1)
+                .animation(.easeOut(duration: 0.14), value: refreshing)
                 .onChange(of: selectedIndex) { _, index in
                     guard selectionActive, let index, response.hits.indices.contains(index) else { return }
                     withAnimation(.easeOut(duration: 0.12)) {
@@ -230,6 +259,17 @@ struct SearchView: View {
                       hits.indices.contains(index) else { return event }
                 model.openSearchHit(hits[index])
                 return nil
+            case 53: // Esc：优先取消列表选中态，否则清空关键词并聚焦搜索框
+                if selectionActive {
+                    selectionActive = false
+                    return nil
+                }
+                if !model.searchQuery.isEmpty {
+                    model.clearSearch()
+                    searchFocused = true
+                    return nil
+                }
+                return event
             default:
                 return event
             }
@@ -259,6 +299,9 @@ private struct SearchResultRow: View {
     let hit: SearchHit
     let needles: [String]
     var isSelected: Bool = false
+    var onReveal: (() -> Void)? = nil
+
+    @State private var hovering = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
@@ -278,11 +321,22 @@ private struct SearchResultRow: View {
                     Text(dateText)
                         .font(DS.Typo.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
                 if !hit.source.isEmpty {
                     Text(hit.source)
                         .font(DS.Typo.caption)
                         .foregroundStyle(.secondary)
+                }
+                if (hovering || isSelected), let onReveal {
+                    Button(action: onReveal) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("在 Finder 中显示")
+                    .accessibilityLabel("在 Finder 中显示")
                 }
             }
             if !hit.snippet.isEmpty {
@@ -300,14 +354,23 @@ private struct SearchResultRow: View {
         .padding(DS.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.035),
-            in: RoundedRectangle(cornerRadius: DS.Radius.control)
+            isSelected
+                ? Color.accentColor.opacity(0.14)
+                : Color.primary.opacity(hovering ? 0.065 : 0.035),
+            in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: DS.Radius.control)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+            RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                .strokeBorder(
+                    isSelected
+                        ? Color.accentColor.opacity(0.55)
+                        : (hovering ? Color.primary.opacity(0.12) : Color.clear),
+                    lineWidth: 1
+                )
         }
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 
     private var highlightedSnippet: Text {

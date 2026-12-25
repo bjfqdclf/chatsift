@@ -23,7 +23,7 @@ struct CLIView: View {
                 notes
             }
             .padding(DS.Space.xl)
-            .frame(maxWidth: 900)
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
         .onAppear {
@@ -125,13 +125,9 @@ struct CLIView: View {
                 Text(verbatim: "$ " + CLIManager.homebrewCommand)
                     .font(DS.Typo.mono)
                     .textSelection(.enabled)
-                Button {
+                CopyButton(help: "复制 brew 命令") {
                     model.copyToPasteboard(CLIManager.homebrewCommand)
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc").labelStyle(.iconOnly)
                 }
-                .buttonStyle(.pressable)
-                .help("复制 brew 命令")
                 Spacer()
             }
             .padding(DS.Space.sm)
@@ -419,8 +415,13 @@ struct CLIView: View {
             }
             .padding(.top, DS.Space.md)
         } label: {
-            Label("实际执行的命令", systemImage: "chevron.left.forwardslash.chevron.right")
-                .font(DS.Typo.sectionTitle)
+            HStack {
+                Label("实际执行的命令", systemImage: "chevron.left.forwardslash.chevron.right")
+                    .font(DS.Typo.sectionTitle)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { advanced.toggle() }
         }
         .cardSurface()
     }
