@@ -760,4 +760,52 @@ struct ScheduleConfigTests {
         #expect(ScheduleRetryUI.forceFreshEntryTitle == "强制全新重跑…")
         #expect(ScheduleRetryUI.freshRetryHelp(cliVersion: "2.0.5").contains("更新"))
     }
+
+    @Test func blankReusedSourcesAreTrimmedAndFiltered() throws {
+        // attempt 标注：trim 并过滤空串 / 纯空白，保留原顺序。
+        #expect(ScheduleRetryUI.attemptReuseLabel([" claude ", "", "   ", "codex\t"]) == "复用 claude、codex")
+        #expect(ScheduleRetryUI.attemptReuseLabel(["", "  ", "\n"]) == nil)
+        #expect(ScheduleRetryUI.cleanedSourceNames([" claude", "claude ", "  ", "codex"]) == ["claude", "codex"])
+
+        let row = ScheduleRetryUI.attemptRowText(
+            index: 1,
+            when: "a",
+            finish: "b",
+            trigger: "重试",
+            outcome: "失败",
+            reusedSources: ["  ", " gemini "]
+        )
+        #expect(row == "第 1 次 · a ～ b · 重试 · 失败 · 复用 gemini")
+
+        let blankRow = ScheduleRetryUI.attemptRowText(
+            index: 1, when: "a", finish: "b", trigger: "重试", outcome: "失败", reusedSources: [" ", ""]
+        )
+        #expect(blankRow == "第 1 次 · a ～ b · 重试 · 失败")
+        #expect(!blankRow.contains("复用"))
+
+        // 最近一次执行摘要：key trim 后过滤空白并排序。
+        var last = ScheduleLastRun()
+        last.sources = [" claude ": "reused", "   ": "reused", "codex": "reused", "gemini": "failed"]
+        #expect(ScheduleRetryUI.lastRunReusedSources(last) == ["claude", "codex"])
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == "上次复用：claude、codex")
+
+        last.sources = ["   ": "reused", "\t": "reused"]
+        #expect(ScheduleRetryUI.lastRunReusedSources(last).isEmpty)
+        #expect(ScheduleRetryUI.lastRunReusedLabel(last) == nil)
+
+        // 确认文案：trim 并过滤空白来源，全空白时不出现「上次复用来源」。
+        let message = ScheduleRetryUI.freshRetryMessage(
+            target: "2026-12-21",
+            reusedSources: [" claude ", "", "  ", "codex"]
+        )
+        #expect(message.contains("上次复用来源：claude、codex。"))
+        #expect(!message.contains("上次复用来源：、"))
+
+        let blankMessage = ScheduleRetryUI.freshRetryMessage(
+            target: "2026-12-21",
+            reusedSources: [" ", ""]
+        )
+        #expect(!blankMessage.contains("上次复用来源"))
+        #expect(blankMessage.contains("目标日期：2026-12-21。"))
+    }
 }

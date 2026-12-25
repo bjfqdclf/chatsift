@@ -603,7 +603,10 @@ struct ScheduleView: View {
                     .accessibilityLabel(ScheduleRetryUI.defaultReuseAccessibilityLabel)
 
                     Button(ScheduleRetryUI.forceFreshEntryTitle) {
-                        model.requestScheduleFreshRetry(record.target)
+                        model.requestScheduleFreshRetry(
+                            record.target,
+                            reusedSources: record.history?.last?.reused_sources
+                        )
                     }
                     .buttonStyle(.pressable)
                     .disabled(!model.canRequestScheduleFreshRetry)

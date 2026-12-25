@@ -118,9 +118,19 @@ enum ScheduleRetryUI {
         isUnsupportedFreshCLI(exitCode: exitCode, stdout: output, stderr: "")
     }
 
-    /// attempt 复用标注：按 JSON 原顺序展示，空 / nil 返回 nil。
+    /// 展示层来源名归一化：去首尾空白、过滤空串并保持首次出现顺序去重。
+    static func cleanedSourceNames(_ sources: [String]) -> [String] {
+        var seen = Set<String>()
+        return sources.compactMap { raw in
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seen.insert(name).inserted else { return nil }
+            return name
+        }
+    }
+
+    /// attempt 复用标注：按 JSON 原顺序展示，空 / nil 返回 nil；空白名称 trim 后过滤。
     static func attemptReuseLabel(_ sources: [String]?) -> String? {
-        let names = (sources ?? []).filter { !$0.isEmpty }
+        let names = cleanedSourceNames(sources ?? [])
         guard !names.isEmpty else { return nil }
         return "复用 " + names.joined(separator: "、")
     }
@@ -139,10 +149,12 @@ enum ScheduleRetryUI {
         return base + " · " + reuse
     }
 
-    /// 从 `last_run.sources` 筛出值为 `reused` 的来源并按 key 排序。
+    /// 从 `last_run.sources` 筛出值为 `reused` 的来源并按 key 排序；
+    /// key 做 trim 并过滤空白项，防止脏数据出现空名称 / 多余分隔符。
     static func lastRunReusedSources(_ lastRun: ScheduleLastRun?) -> [String] {
         guard let sources = lastRun?.sources else { return [] }
-        return sources.filter { $0.value == "reused" }.map(\.key).sorted()
+        let keys = sources.filter { $0.value == "reused" }.map(\.key)
+        return cleanedSourceNames(keys).sorted()
     }
 
     /// 「最近一次执行」摘要的复用提示；无 `reused` 来源时不显示。
@@ -156,7 +168,7 @@ enum ScheduleRetryUI {
         var lines = [
             "将重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用；自动重试仍复用已成功来源。"
         ]
-        let names = (reusedSources ?? []).filter { !$0.isEmpty }
+        let names = cleanedSourceNames(reusedSources ?? [])
         if !names.isEmpty {
             lines.append("上次复用来源：\(names.joined(separator: "、"))。")
         }

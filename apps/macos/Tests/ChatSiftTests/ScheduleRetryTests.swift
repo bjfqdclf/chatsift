@@ -507,4 +507,106 @@ struct ScheduleRetryTests {
         #expect(!freshAttemptRow.contains("复用"))
         #expect(ScheduleRetryUI.lastRunReusedLabel(model.scheduleState.lastRun) == nil)
     }
+
+    @Test func freshRetryConfirmationUsesTargetRecordSourcesAndFallsBackToLastRun() async throws {
+        var state = failedState(lastSources: ["claude": "reused", "codex": "failed"])
+        var older = ScheduleRecord(
+            target: "2026-12-20",
+            slot_at: nil,
+            state: nil,
+            status: "failed_retry_exhausted",
+            status_label: "失败",
+            attempts: 2,
+            auto_attempts: 1,
+            started_at: nil,
+            finished_at: nil,
+            delay_seconds: nil,
+            last_error: "gemini: 超时",
+            retryable: true,
+            history: [
+                ScheduleAttempt(
+                    started_at: nil, finished_at: nil, trigger: "catchup", exit_code: 1,
+                    errors: ["gemini: 超时"], digest_status: nil, compile_status: nil,
+                    reused_sources: ["claude"]
+                ),
+                ScheduleAttempt(
+                    started_at: nil, finished_at: nil, trigger: "retry", exit_code: 1,
+                    errors: ["gemini: 超时"], digest_status: nil, compile_status: nil,
+                    reused_sources: ["gemini", "claude"]
+                ),
+            ],
+            updated_at: nil
+        )
+        older.last_error = "gemini: 超时"
+        var latest = ScheduleRecord(
+            target: "2026-12-21",
+            slot_at: nil,
+            state: nil,
+            status: "failed_retry_exhausted",
+            status_label: "失败",
+            attempts: 1,
+            auto_attempts: 1,
+            started_at: nil,
+            finished_at: nil,
+            delay_seconds: nil,
+            last_error: "codex: 超时",
+            retryable: true,
+            history: [
+                ScheduleAttempt(
+                    started_at: nil, finished_at: nil, trigger: "catchup", exit_code: 1,
+                    errors: ["codex: 超时"], digest_status: nil, compile_status: nil,
+                    reused_sources: ["claude"]
+                ),
+            ],
+            updated_at: nil
+        )
+        latest.last_error = "codex: 超时"
+        state.records = [older, latest]
+
+        let harness = try await makeHarness(cliVersion: "2.1.0", state: state)
+        defer { cleanup(harness) }
+        let model = harness.model
+        let box = harness.box
+        model.refreshSchedule()
+        try await waitUntil { model.scheduleState == state }
+
+        // 历史记录入口传入该记录最新 attempt 的 reused_sources：不串用全局 last_run / 其他 target。
+        let record = try #require(model.scheduleState.records.first { $0.target == "2026-12-20" })
+        model.requestScheduleFreshRetry("2026-12-20", reusedSources: record.history?.last?.reused_sources)
+        var pending = try #require(model.scheduleFreshRetryConfirmation)
+        #expect(pending.target == "2026-12-20")
+        #expect(pending.reusedSources == ["gemini", "claude"])
+        #expect(pending.message.contains("上次复用来源：gemini、claude。"))
+        #expect(pending.message.contains("目标日期：2026-12-20。"))
+        #expect(!pending.message.contains("上次复用来源：claude。"))
+        #expect(box.calls == 0)
+        model.cancelScheduleFreshRetry()
+
+        // 旧调用兼容：不传 reusedSources 时回退 last_run 派生（最近一次执行入口行为不变）。
+        model.requestScheduleFreshRetry("2026-12-21")
+        pending = try #require(model.scheduleFreshRetryConfirmation)
+        #expect(pending.reusedSources == ["claude"])
+        #expect(pending.message.contains("上次复用来源：claude。"))
+        #expect(box.calls == 0)
+        model.cancelScheduleFreshRetry()
+
+        // 对应记录最新 attempt 无复用来源（显式 []）时不回退全局 last_run，避免误导。
+        model.requestScheduleFreshRetry("2026-12-19", reusedSources: [])
+        pending = try #require(model.scheduleFreshRetryConfirmation)
+        #expect(pending.reusedSources.isEmpty)
+        #expect(!pending.message.contains("上次复用来源"))
+        #expect(box.calls == 0)
+        model.cancelScheduleFreshRetry()
+
+        // 空白来源同样在确认文案中 trim 过滤；确认后只发一次含 --fresh 的命令。
+        box.handler = { _ in FakeCLIResult(code: 0, output: "fresh done\n") }
+        let loadsBefore = harness.statusLoads.count
+        model.requestScheduleFreshRetry("2026-12-20", reusedSources: [" ", " gemini "])
+        pending = try #require(model.scheduleFreshRetryConfirmation)
+        #expect(pending.message.contains("上次复用来源：gemini。"))
+        model.confirmScheduleFreshRetry()
+        #expect(box.calls == 1)
+        #expect(box.argumentsList.first == ["schedule", "retry", "2026-12-20", "--fresh"])
+        try await waitUntil { !model.isRunning && harness.statusLoads.count > loadsBefore }
+    }
 }
