@@ -213,12 +213,15 @@ struct SearchView: View {
 
     private var projectMenu: some View {
         let isActive = activeProject != nil
-        let labelText = activeProject.map { "项目：\($0)" } ?? "项目"
+        let labelText: String = {
+            guard let project = activeProject else { return "项目" }
+            let display = project.count > 16 ? String(project.prefix(15)) + "…" : project
+            return "项目：\(display)"
+        }()
         return FilterPillMenu(
             title: labelText,
             symbol: "folder",
-            isActive: isActive,
-            maxWidth: 160
+            isActive: isActive
         ) {
             Button {
                 model.searchProject = nil
@@ -322,8 +325,7 @@ struct SearchView: View {
             symbol: "person.crop.circle",
             isActive: !current.isEmpty,
             excludeCount: excluded.count,
-            isDisabled: wikiDisabled,
-            maxWidth: 145
+            isDisabled: wikiDisabled
         ) {
             Button {
                 model.searchSources = []
@@ -399,8 +401,7 @@ struct SearchView: View {
             title: title,
             symbol: "tag",
             isActive: !current.isEmpty,
-            excludeCount: excluded.count,
-            maxWidth: 145
+            excludeCount: excluded.count
         ) {
             Button {
                 model.searchKinds = []
@@ -1325,7 +1326,6 @@ private struct FilterPillMenu<MenuContent: View>: View {
     var excludeCount: Int = 0
     var hasWarning: Bool = false
     var isDisabled: Bool = false
-    var maxWidth: CGFloat? = nil
     @ViewBuilder let menuContent: () -> MenuContent
 
     @State private var hovering = false
@@ -1365,7 +1365,6 @@ private struct FilterPillMenu<MenuContent: View>: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .frame(maxWidth: maxWidth, alignment: .leading)
             .foregroundStyle(foreground)
             .tint(foreground)
 
