@@ -365,26 +365,41 @@ struct SummarizeView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(visible.enumerated()), id: \.offset) { offset, item in
-                    HStack(spacing: DS.Space.sm) {
-                        if selectionEnabled {
-                            ingestSelectionControl(item)
+                    VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                        HStack(spacing: DS.Space.sm) {
+                            if selectionEnabled {
+                                ingestSelectionControl(item)
+                            }
+                            if item.isFailed {
+                                ingestBadge(label: "失败", color: DS.StatusColor.fail)
+                            } else {
+                                ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
+                            }
+                            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                                Text(item.title)
+                                    .font(DS.Typo.rowTitle)
+                                    .lineLimit(1)
+                                    .help(item.title)
+                                Text(item.source)
+                                    .font(DS.Typo.mono)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(item.source)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
-                        VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                            Text(item.title)
-                                .font(DS.Typo.rowTitle)
+                        .hoverRow()
+                        if item.isFailed {
+                            Text(IngestCLI.clipSingleLine(item.error))
+                                .font(DS.Typo.caption)
+                                .foregroundStyle(DS.StatusColor.fail)
                                 .lineLimit(1)
-                                .help(item.title)
-                            Text(item.source)
-                                .font(DS.Typo.mono)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(item.source)
+                                .help(item.error)
+                                .padding(.leading, selectionEnabled ? 26 : 0)
+                                .padding(.bottom, DS.Space.xxs)
                         }
-                        Spacer(minLength: 0)
                     }
-                    .hoverRow()
                     if offset < visible.count - 1 {
                         Divider().padding(.leading, DS.Space.sm).opacity(0.35)
                     }
@@ -433,7 +448,13 @@ struct SummarizeView: View {
 
     @ViewBuilder
     private func ingestSelectionControl(_ item: IngestItem) -> some View {
-        if item.status.isPending, let path = item.path {
+        if item.isFailed {
+            Image(systemName: "square")
+                .foregroundStyle(.tertiary)
+                .frame(width: 18, height: 18)
+                .accessibilityLabel("\(item.title)，\(item.source)，读取失败，不参与勾选，不会调用模型")
+                .help("该篇读取失败，不参与勾选，不会调用模型")
+        } else if item.status.isPending, let path = item.path {
             let selected = model.ingestSelectedPaths.contains(path)
             Button {
                 model.toggleIngestSelection(item)
@@ -569,6 +590,7 @@ struct SummarizeView: View {
                     .font(DS.Typo.caption)
                     .foregroundStyle(DS.StatusColor.fail)
                     .lineLimit(1)
+                    .help(item.error)
             } else if item.pages.isEmpty, !item.log.isEmpty {
                 Text(IngestCLI.clipSingleLine(item.log))
                     .font(DS.Typo.caption)

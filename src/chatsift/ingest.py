@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -49,8 +50,11 @@ from chatsift.vault import (
 SKILL_NAME = "sift-wiki-ingest"
 MAX_DOC_CHARS = 60000
 MAX_RELATED = 5
+MAX_READ_ERROR_CHARS = 160
 INGEST_DIRS = ("articles", "clippings", "notes", "personal")
 SKIP_NAMES = {"README.md"}
+
+_ABS_PATH_RE = re.compile(r"""(?<![A-Za-z0-9._/-])(?:~)?/[^\s（）()"'，,；;：:]*""")
 
 
 class IngestError(RuntimeError):
@@ -221,6 +225,69 @@ def _read_doc(path: Path) -> tuple[str, str, tuple[str, ...]]:
     return title, body, _as_tags(meta.get("tags"))
 
 
+def _clip_read_error(text: str) -> str:
+    """错误文案压成单行并限制到 ``MAX_READ_ERROR_CHARS``（超长以 … 结尾）。"""
+    single = " ".join(str(text).split())
+    if len(single) <= MAX_READ_ERROR_CHARS:
+        return single
+    return single[: MAX_READ_ERROR_CHARS - 1].rstrip() + "…"
+
+
+def _read_reason(exc: OSError) -> str:
+    """取脱敏后的简短原因：不含绝对路径、换行与对象 repr。"""
+    reason = ""
+    try:
+        if exc.strerror:
+            reason = str(exc.strerror)
+    except Exception:
+        reason = ""
+    if not reason:
+        try:
+            reason = str(exc)
+        except Exception:
+            reason = ""
+        filename = getattr(exc, "filename", None)
+        if filename:
+            reason = reason.replace(str(filename), "")
+    reason = _ABS_PATH_RE.sub("", reason)
+    reason = reason.replace("''", "").replace('""', "")
+    reason = " ".join(reason.split()).strip(" ：:，,；;")
+    return reason
+
+
+def _read_error(exc: BaseException, relative: str) -> str:
+    """把原文读取异常转成分类、脱敏、单行且不超过 160 字符的错误文案。"""
+    try:
+        if isinstance(exc, UnicodeDecodeError):
+            start = getattr(exc, "start", None)
+            suffix = f"（第 {start} 字节附近）" if isinstance(start, int) else ""
+            text = f"原文不是有效的 UTF-8 编码：{relative}{suffix}"
+        elif isinstance(exc, FileNotFoundError):
+            text = f"原文不存在或已移动：{relative}"
+        elif isinstance(exc, PermissionError):
+            text = f"没有权限读取原文：{relative}"
+        elif isinstance(exc, OSError):
+            text = f"读取原文失败：{relative}"
+            reason = _read_reason(exc)
+            if reason:
+                text += f"：{reason}"
+        else:
+            text = f"读取原文失败：{relative}"
+    except Exception:
+        text = f"读取原文失败：{relative}"
+    return _clip_read_error(text)
+
+
+def _read_doc_safe(
+    path: Path, relative: str
+) -> tuple[tuple[str, str, tuple[str, ...]] | None, str]:
+    """安全读取：成功返回 ``(doc, "")``，读取失败返回 ``(None, 错误文案)``。"""
+    try:
+        return _read_doc(path), ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, _read_error(exc, relative)
+
+
 def _related(pages, title: str, tags: tuple[str, ...]):
     """按标题 / 标签找少量相关现有页，带全文给模型判断合并还是新建。"""
     tokens = {title.strip().lower(), *(tag.lstrip("#").lower() for tag in tags)}
@@ -322,7 +389,23 @@ def ingest(
         relative = _relative_to(path, base)
         if relative is None:  # discover 已挡过，防御性兜底
             continue
-        title, body, tags = _read_doc(path)
+        doc, read_error = _read_doc_safe(path, relative)
+        if doc is None:
+            result.items.append(
+                IngestItem(
+                    source=path,
+                    relative=relative,
+                    title=path.stem or path.name,
+                    digest="",
+                    status="new",
+                    pages=[],
+                    log="",
+                    error=read_error,
+                    prompt_chars=0,
+                )
+            )
+            continue
+        title, body, tags = doc
         digest = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
         key = f"raw:{relative}"
         item = IngestItem(

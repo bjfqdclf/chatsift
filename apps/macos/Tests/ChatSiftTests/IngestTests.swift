@@ -1328,4 +1328,162 @@ struct IngestTests {
         #expect(revealed.count == 1)
         #expect(model.ingestOpenNotice == IngestCLI.rejectedPathHint)
     }
+
+    // MARK: - 读取失败项（IDEA-0036）
+
+    @Test func previewAcceptsNonZeroExitWithJSONItemsAndShowsFailure() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: "new"),
+            itemJSON(
+                source: "raw/articles/c.md",
+                title: "C",
+                status: "new",
+                error: "原文不是有效的 UTF-8 编码：raw/articles/c.md"
+            )
+        ].joined(separator: ",")
+
+        model.refreshIngestPreview()
+        let start = try #require(harness.preview.starts.last)
+        start.onStdout(previewJSON(items: items))
+        start.onExit(1)
+
+        #expect(model.ingestPreviewState == .loaded)
+        #expect(model.ingestPreview?.items.count == 3)
+        #expect(model.ingestPreview?.failureCount == 1)
+        #expect(model.ingestPendingCount == 2)
+        #expect(model.ingestFailureCount == 1)
+        #expect(model.supportsIngestSelection)
+        #expect(model.ingestSelectedPathsInPreviewOrder == [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/articles/b.md"
+        ])
+        #expect(model.ingestSummaryText == "待摄入 2 篇（新增 2 · 有更新 0）· 已选 2 篇，未选待摄入 0 篇 · 未变化 0 篇跳过 · 失败 1 篇")
+        let failed = try #require(model.ingestPreview?.items.last)
+        #expect(failed.isFailed)
+        #expect(!IngestCLI.isSelectable(failed))
+        let logsBefore = model.logs.count
+        model.toggleIngestSelection(failed)
+        #expect(model.ingestSelectedCount == 2)
+        #expect(model.logs.count == logsBefore)
+    }
+
+    @Test func previewNonZeroWithoutUsableJSONKeepsLegacyErrorBranches() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+
+        model.refreshIngestPreview()
+        var start = try #require(harness.preview.starts.last)
+        start.onStdout("not json")
+        start.onStderr("Error: boom\n")
+        start.onExit(1)
+        let failedMessage = try #require(model.ingestPreviewState.errorMessage)
+        #expect(failedMessage.contains("boom"))
+        #expect(model.ingestPreview == nil)
+
+        model.refreshIngestPreview()
+        start = try #require(harness.preview.starts.last)
+        start.onStderr("usage: sift [-h]\nsift: error: argument command: invalid choice: 'ingest'\n")
+        start.onExit(2)
+        #expect(model.ingestPreviewState == .failed(IngestCLI.unsupportedMessage))
+        #expect(model.ingestPreview == nil)
+
+        model.refreshIngestPreview()
+        start = try #require(harness.preview.starts.last)
+        start.onStderr("报错原文已写入 /tmp/x.log\n/kb/raw 下没有可摄入的 Markdown（articles / clippings / notes / personal）\n")
+        start.onExit(1)
+        #expect(model.ingestPreviewState == .empty)
+        #expect(model.ingestPreview == nil)
+
+        model.refreshIngestPreview()
+        start = try #require(harness.preview.starts.last)
+        start.onStdout("not json")
+        start.onExit(0)
+        #expect(model.ingestPreviewState == .failed("无法解析预览结果"))
+    }
+
+    @Test func failedItemsAreExcludedFromCountsSelectionSummaryAndConfirmation() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let items = [
+            itemJSON(source: "raw/articles/a.md", path: "/kb/raw/articles/a.md", title: "A", status: "new"),
+            itemJSON(source: "raw/articles/b.md", path: "/kb/raw/articles/b.md", title: "B", status: "new"),
+            itemJSON(source: "raw/articles/c.md", path: "/kb/raw/articles/c.md", title: "C", status: "changed"),
+            itemJSON(
+                source: "raw/articles/d.md",
+                title: "D",
+                status: "new",
+                error: "原文不是有效的 UTF-8 编码：raw/articles/d.md"
+            ),
+            itemJSON(source: "raw/articles/e.md", path: "/kb/raw/articles/e.md", title: "E", status: "unchanged"),
+            itemJSON(
+                source: "raw/articles/f.md",
+                title: "F",
+                status: "changed",
+                error: "没有权限读取原文：raw/articles/f.md"
+            )
+        ].joined(separator: ",")
+        try loadPreview(harness, items: items)
+
+        let response = try #require(model.ingestPreview)
+        #expect(response.pendingCount == 3)
+        #expect(response.newCount == 2)
+        #expect(response.changedCount == 1)
+        #expect(response.unchangedCount == 1)
+        #expect(response.failureCount == 2)
+        #expect(model.ingestPendingCount == 3)
+        #expect(model.ingestFailureCount == 2)
+        let failed = response.items.filter(\.isFailed)
+        #expect(failed.count == 2)
+        #expect(failed.allSatisfy { !IngestCLI.isSelectable($0) })
+        #expect(IngestCLI.pendingPaths(in: response) == [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/articles/b.md",
+            "/kb/raw/articles/c.md"
+        ])
+        #expect(IngestCLI.supportsSelection(in: response))
+        #expect(IngestCLI.hiddenSelectedCount(in: response, selectedPaths: []) == 0)
+        #expect(model.ingestSummaryText == "待摄入 3 篇（新增 2 · 有更新 1）· 已选 3 篇，未选待摄入 0 篇 · 未变化 1 篇跳过 · 失败 2 篇")
+        #expect(IngestCLI.degradedSummaryText(for: response) == "待摄入 3 篇（新增 2 · 有更新 1）· 未变化 1 篇跳过 · 失败 2 篇")
+        let confirmation = try #require(model.ingestConfirmationSelectionText)
+        #expect(confirmation.contains("另有 2 篇失败，运行时会逐项报错且不阻塞所选原文。"))
+
+        model.toggleIngestSelection(failed[0])
+        #expect(model.ingestSelectedCount == 3)
+        model.clearIngestSelection()
+        model.selectOnlyNewIngest()
+        #expect(model.ingestSelectedPathsInPreviewOrder == [
+            "/kb/raw/articles/a.md",
+            "/kb/raw/articles/b.md"
+        ])
+        model.selectAllIngest()
+        #expect(model.ingestSelectedCount == 3)
+
+        let allFailedItems = [
+            itemJSON(
+                source: "raw/articles/x.md",
+                title: "X",
+                status: "new",
+                error: "读取原文失败：raw/articles/x.md"
+            ),
+            itemJSON(
+                source: "raw/articles/y.md",
+                title: "Y",
+                status: "changed",
+                error: "原文不存在或已移动：raw/articles/y.md"
+            )
+        ].joined(separator: ",")
+        try loadPreview(harness, items: allFailedItems)
+        #expect(model.ingestPendingCount == 0)
+        #expect(model.ingestFailureCount == 2)
+        #expect(!model.canRunIngest)
+        #expect(model.ingestPrimaryTitle == "没有可摄入的原文（2 篇失败）")
+        #expect(model.ingestConfirmationSelectionText?.contains("另有 2 篇失败") == true)
+        #expect(model.ingestSummaryText.contains("失败 2 篇"))
+    }
 }

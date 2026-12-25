@@ -969,8 +969,12 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         return
 
     if result.dry_run:
-        print(style.info(f"将摄入 {len(result.items)} 篇原文（dry-run，不调模型）"))
+        ok_count = len(result.items) - len(result.errors)
+        print(style.info(f"将摄入 {ok_count} 篇原文（dry-run，不调模型）"))
         for item in result.items:
+            if item.error:
+                print(style.error(f"  [失败] {item.relative} — {item.error}"))
+                continue
             if item.status == "unchanged":
                 tag = "未变化"
             elif item.status == "changed":
@@ -978,7 +982,11 @@ def cmd_ingest(args: argparse.Namespace) -> None:
             else:
                 tag = "新增"
             print(style.dim(f"  [{tag}] {item.relative} → 提示词 {item.prompt_chars:,} 字符"))
+        if result.items and not ok_count:
+            print(style.warn(f"没有可摄入内容：{len(result.items)} 篇原文读取或处理失败"))
         print(style.warn("预览：去掉 --dry-run 才会真的调模型、写页面。"))
+        if result.errors:
+            raise SystemExit(1)
         return
 
     for item in result.items:
@@ -991,6 +999,8 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         else:
             print(style.info(f"{item.relative}：{item.log or '没有需要沉淀的页面'}"))
 
+    if result.items and len(result.errors) == len(result.items):
+        print(style.warn(f"没有可摄入内容：{len(result.items)} 篇原文读取或处理失败"))
     if result.pages:
         print(style.dim("索引 / 关系 / 图谱已刷新"))
     if result.errors:

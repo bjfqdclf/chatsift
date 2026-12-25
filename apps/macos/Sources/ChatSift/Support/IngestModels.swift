@@ -60,6 +60,8 @@ struct IngestItem: Decodable, Equatable {
         case source, path, title, status, pages, log, error
     }
 
+    var isFailed: Bool { !error.isEmpty }
+
     init(
         source: String,
         path: String? = nil,
@@ -129,11 +131,11 @@ struct IngestResponse: Decodable, Equatable {
         items = (try? container.decode([IngestItem].self, forKey: .items)) ?? []
     }
 
-    var newCount: Int { items.filter { $0.status == .new }.count }
-    var changedCount: Int { items.filter { $0.status == .changed }.count }
-    var unchangedCount: Int { items.filter { $0.status == .unchanged }.count }
-    var pendingCount: Int { items.filter { $0.status.isPending }.count }
-    var failureCount: Int { items.filter { !$0.error.isEmpty }.count }
+    var newCount: Int { items.filter { !$0.isFailed && $0.status == .new }.count }
+    var changedCount: Int { items.filter { !$0.isFailed && $0.status == .changed }.count }
+    var unchangedCount: Int { items.filter { !$0.isFailed && $0.status == .unchanged }.count }
+    var pendingCount: Int { items.filter { !$0.isFailed && $0.status.isPending }.count }
+    var failureCount: Int { items.filter(\.isFailed).count }
 }
 
 /// 原文摄入卡片的状态。
@@ -175,21 +177,21 @@ enum IngestCLI {
         return ["ingest", "--json"] + paths
     }
 
-    /// 可勾选：待摄入状态（new / changed）且带非空绝对路径。
+    /// 可勾选：非失败、待摄入状态（new / changed）且带非空绝对路径。
     static func isSelectable(_ item: IngestItem) -> Bool {
-        item.status.isPending && item.path != nil
+        !item.isFailed && item.status.isPending && item.path != nil
     }
 
-    /// 当前响应是否支持按篇选择；任一待摄入项缺少 path 即整卡降级。
+    /// 当前响应是否支持按篇选择；任一可摄入待摄入项缺少 path 即整卡降级。
     static func supportsSelection(in response: IngestResponse) -> Bool {
         response.items
-            .filter { $0.status.isPending }
+            .filter { !$0.isFailed && $0.status.isPending }
             .allSatisfy { $0.path != nil }
     }
 
     static func pendingPaths(in response: IngestResponse) -> [String] {
         response.items
-            .filter { $0.status.isPending }
+            .filter { !$0.isFailed && $0.status.isPending }
             .compactMap(\.path)
     }
 
@@ -199,7 +201,7 @@ enum IngestCLI {
         from selectedPaths: Set<String>
     ) -> [String] {
         response.items
-            .filter { $0.status.isPending }
+            .filter { !$0.isFailed && $0.status.isPending }
             .compactMap { item in
                 guard let path = item.path, selectedPaths.contains(path) else { return nil }
                 return path
@@ -212,7 +214,7 @@ enum IngestCLI {
     ) -> Int {
         response.items
             .dropFirst(resultLimit)
-            .filter { $0.status.isPending }
+            .filter { !$0.isFailed && $0.status.isPending }
             .filter { item in item.path.map(selectedPaths.contains) == true }
             .count
     }
@@ -225,11 +227,17 @@ enum IngestCLI {
 
     static func summaryText(for response: IngestResponse, selectedCount: Int) -> String {
         let unselected = max(0, response.pendingCount - selectedCount)
-        return "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 已选 \(selectedCount) 篇，未选待摄入 \(unselected) 篇 · 未变化 \(response.unchangedCount) 篇跳过"
+        let base = "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 已选 \(selectedCount) 篇，未选待摄入 \(unselected) 篇 · 未变化 \(response.unchangedCount) 篇跳过"
+        return base + failureSuffix(for: response)
     }
 
     static func degradedSummaryText(for response: IngestResponse) -> String {
-        "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 未变化 \(response.unchangedCount) 篇跳过"
+        let base = "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 未变化 \(response.unchangedCount) 篇跳过"
+        return base + failureSuffix(for: response)
+    }
+
+    private static func failureSuffix(for response: IngestResponse) -> String {
+        response.failureCount > 0 ? " · 失败 \(response.failureCount) 篇" : ""
     }
 
     static func hiddenNotice(
@@ -248,8 +256,12 @@ enum IngestCLI {
         pending: Int,
         unchanged: Int,
         selected: Int,
-        supportsSelection: Bool
+        supportsSelection: Bool,
+        failureCount: Int = 0
     ) -> String {
+        if pending == 0 && failureCount > 0 {
+            return "没有可摄入的原文（\(failureCount) 篇失败）"
+        }
         if supportsSelection {
             if pending == 0 {
                 return "没有待摄入的原文（\(unchanged) 篇未变化）"
@@ -281,6 +293,9 @@ enum IngestCLI {
             parts.append("将按运行时 raw/ 处理全部待摄入原文（sift ingest --json）。")
         } else {
             parts.append("将只摄入已选的 \(selected.count) 篇原文，未选原文保留在 raw/。")
+        }
+        if response.failureCount > 0 {
+            parts.append("另有 \(response.failureCount) 篇失败，运行时会逐项报错且不阻塞所选原文。")
         }
         return parts.joined()
     }

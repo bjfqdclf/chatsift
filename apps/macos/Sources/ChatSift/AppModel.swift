@@ -1577,6 +1577,7 @@ final class AppModel: ObservableObject {
     var ingestNewCount: Int { ingestPreview?.newCount ?? 0 }
     var ingestChangedCount: Int { ingestPreview?.changedCount ?? 0 }
     var ingestUnchangedCount: Int { ingestPreview?.unchangedCount ?? 0 }
+    var ingestFailureCount: Int { ingestPreview?.failureCount ?? 0 }
     var ingestHiddenItemCount: Int {
         ingestPreview.map { IngestCLI.hiddenItemCount(in: $0) } ?? 0
     }
@@ -1621,7 +1622,8 @@ final class AppModel: ObservableObject {
             pending: ingestPendingCount,
             unchanged: ingestUnchangedCount,
             selected: ingestSelectedCount,
-            supportsSelection: supportsIngestSelection
+            supportsSelection: supportsIngestSelection,
+            failureCount: ingestFailureCount
         )
     }
     var ingestPrimaryHelp: String {
@@ -1687,8 +1689,8 @@ final class AppModel: ObservableObject {
 
     func toggleIngestSelection(_ item: IngestItem) {
         guard let preview = ingestPreview, supportsIngestSelection else { return }
-        guard item.status.isPending, let path = item.path else { return }
-        guard preview.items.contains(where: { $0.status.isPending && $0.path == path }) else {
+        guard IngestCLI.isSelectable(item), let path = item.path else { return }
+        guard preview.items.contains(where: { IngestCLI.isSelectable($0) && $0.path == path }) else {
             return
         }
         var next = ingestSelectedPaths
@@ -1714,7 +1716,7 @@ final class AppModel: ObservableObject {
         guard let preview = ingestPreview, supportsIngestSelection else { return }
         let newPaths = Set(
             preview.items
-                .filter { $0.status == .new }
+                .filter { IngestCLI.isSelectable($0) && $0.status == .new }
                 .compactMap(\.path)
         )
         guard !newPaths.isEmpty else { return }
@@ -1802,6 +1804,12 @@ final class AppModel: ObservableObject {
         ingestPreviewStdout = ""
         ingestPreviewStderr = ""
         guard exitCode == 0 else {
+            if let response = IngestCLI.parseResponse(stdout), !response.items.isEmpty {
+                ingestPreview = response
+                loadIngestSelection(for: response)
+                ingestPreviewState = .loaded
+                return
+            }
             ingestPreview = nil
             resetIngestSelection()
             if IngestCLI.isUnsupportedCLI(exitCode: exitCode, stderr: stderr, stdout: stdout) {
