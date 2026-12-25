@@ -541,6 +541,61 @@ struct TodoOverviewP1Tests {
         #expect(model.snapshot.todoOverview?.openCount == 0)
     }
 
+    @Test @MainActor func completionAndErrorDialogsOnlyTargetInitiatingSurface() async throws {
+        let root = try makeTempDir("surface")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let knowledge = root.appendingPathComponent("chatsift-knowledge", isDirectory: true)
+        let todo = knowledge.appendingPathComponent("raw/todo", isDirectory: true)
+        try writeTodoFile(todo.appendingPathComponent("2026-12-25.md"), "## 待办\n\n- [ ] 待办\n")
+
+        let suite = "ChatSiftTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(root.path, forKey: "siftHomeOverride")
+        let model = AppModel(defaults: defaults)
+        model.binaryResolver = { _ in nil }
+        model.noteOpener = { _ in }
+        model.reload()
+        let deadline = Date().addingTimeInterval(3)
+        while model.snapshot.todoOverview == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let overview = try #require(model.snapshot.todoOverview)
+        let item = try #require(overview.items.first)
+
+        // 从菜单栏发起：只有菜单栏展示确认框，主窗口不弹第二个
+        model.requestCompleteTodo(item, from: .menuBar)
+        #expect(model.pendingTodoCompletion?.surface == .menuBar)
+        #expect(model.isPresentingTodoCompletion(on: .menuBar))
+        #expect(!model.isPresentingTodoCompletion(on: .dashboard))
+        model.cancelTodoCompletion()
+        #expect(model.pendingTodoCompletion == nil)
+
+        model.requestCompleteTodo(item, from: .dashboard)
+        #expect(model.pendingTodoCompletion?.surface == .dashboard)
+        #expect(model.isPresentingTodoCompletion(on: .dashboard))
+        #expect(!model.isPresentingTodoCompletion(on: .menuBar))
+        model.cancelTodoCompletion()
+
+        // 失败弹窗同样只展示在发起界面；非发起界面 clear 不误清
+        let invalid = TodoOverviewItem(
+            day: "2026/12/25",
+            text: "坏日期",
+            priority: "",
+            source: "",
+            url: todo.appendingPathComponent("bad.md")
+        )
+        model.requestCompleteTodo(invalid, from: .menuBar)
+        model.confirmTodoCompletion()
+        #expect(model.todoCompletionError != nil)
+        #expect(model.isPresentingTodoError(on: .menuBar))
+        #expect(!model.isPresentingTodoError(on: .dashboard))
+        model.clearTodoError(for: .dashboard)
+        #expect(model.todoCompletionError != nil)
+        model.clearTodoError(for: .menuBar)
+        #expect(model.todoCompletionError == nil)
+    }
+
     @Test @MainActor func vaultFileMonitorNotifiesOnChangesAndStops() async throws {
         let root = try makeTempDir("monitor")
         defer { try? FileManager.default.removeItem(at: root) }

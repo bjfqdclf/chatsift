@@ -49,7 +49,7 @@ struct DashboardView: View {
             Text(todoCompletionMessage)
         }
         .alert("待办操作失败", isPresented: todoErrorPresented) {
-            Button("知道了", role: .cancel) { model.todoCompletionError = nil }
+            Button("知道了", role: .cancel) { model.clearTodoError(for: .dashboard) }
         } message: {
             Text(model.todoCompletionError ?? "")
         }
@@ -57,8 +57,12 @@ struct DashboardView: View {
 
     private var todoCompletionPresented: Binding<Bool> {
         Binding(
-            get: { model.pendingTodoCompletion != nil },
-            set: { if !$0 { model.cancelTodoCompletion() } }
+            get: { model.isPresentingTodoCompletion(on: .dashboard) },
+            set: {
+                if !$0 && model.isPresentingTodoCompletion(on: .dashboard) {
+                    model.cancelTodoCompletion()
+                }
+            }
         )
     }
 
@@ -69,8 +73,10 @@ struct DashboardView: View {
 
     private var todoErrorPresented: Binding<Bool> {
         Binding(
-            get: { model.todoCompletionError != nil },
-            set: { if !$0 { model.todoCompletionError = nil } }
+            get: { model.isPresentingTodoError(on: .dashboard) },
+            set: {
+                if !$0 { model.clearTodoError(for: .dashboard) }
+            }
         )
     }
 
@@ -213,8 +219,8 @@ struct DashboardView: View {
                             TodoRow(
                                 item: item,
                                 onOpen: { model.openTodoItem(item) },
-                                onComplete: { model.requestCompleteTodo(item) },
-                                onPin: { model.toggleTodoPin(item) }
+                                onComplete: { model.requestCompleteTodo(item, from: .dashboard) },
+                                onPin: { model.toggleTodoPin(item, from: .dashboard) }
                             )
                             if index < shown.count - 1 {
                                 Divider().padding(.leading, 44)
@@ -243,8 +249,8 @@ struct DashboardView: View {
                                 TodoRow(
                                     item: item,
                                     onOpen: { model.openTodoItem(item) },
-                                    onComplete: { model.requestCompleteTodo(item) },
-                                    onPin: { model.toggleTodoPin(item) }
+                                    onComplete: { model.requestCompleteTodo(item, from: .dashboard) },
+                                    onPin: { model.toggleTodoPin(item, from: .dashboard) }
                                 )
                                 if index < section.items.count - 1 {
                                     Divider().padding(.leading, 44)
@@ -283,7 +289,7 @@ struct DashboardView: View {
             Menu("窗口") {
                 ForEach([7, 14, 30], id: \.self) { days in
                     Button {
-                        model.updateTodoConfig { $0.windowDays = days }
+                        model.updateTodoConfig(from: .dashboard) { $0.windowDays = days }
                     } label: {
                         if todo.windowDays == days {
                             Label("最近 \(days) 天", systemImage: "checkmark")
@@ -295,7 +301,7 @@ struct DashboardView: View {
             }
             Menu("优先级") {
                 Button {
-                    model.updateTodoConfig { $0.priority = ""; $0.highOnly = false }
+                    model.updateTodoConfig(from: .dashboard) { $0.priority = ""; $0.highOnly = false }
                 } label: {
                     if config.priority.isEmpty && !config.highOnly {
                         Label("全部", systemImage: "checkmark")
@@ -304,7 +310,7 @@ struct DashboardView: View {
                     }
                 }
                 Button {
-                    model.updateTodoConfig { $0.highOnly.toggle(); if $0.highOnly { $0.priority = "" } }
+                    model.updateTodoConfig(from: .dashboard) { $0.highOnly.toggle(); if $0.highOnly { $0.priority = "" } }
                 } label: {
                     if config.highOnly {
                         Label("仅高优先级", systemImage: "checkmark")
@@ -314,7 +320,7 @@ struct DashboardView: View {
                 }
                 ForEach(["高", "中", "低"], id: \.self) { priority in
                     Button {
-                        model.updateTodoConfig { $0.priority = priority; $0.highOnly = false }
+                        model.updateTodoConfig(from: .dashboard) { $0.priority = priority; $0.highOnly = false }
                     } label: {
                         if config.priority == priority {
                             Label("只看「\(priority)」", systemImage: "checkmark")
@@ -327,7 +333,7 @@ struct DashboardView: View {
             Menu("分组") {
                 ForEach(TodoGrouping.allCases) { grouping in
                     Button {
-                        model.updateTodoConfig { $0.groupBy = grouping }
+                        model.updateTodoConfig(from: .dashboard) { $0.groupBy = grouping }
                     } label: {
                         if config.groupBy == grouping {
                             Label(grouping.title, systemImage: "checkmark")
@@ -338,7 +344,7 @@ struct DashboardView: View {
                 }
             }
             Button {
-                model.updateTodoConfig { $0.remind.toggle() }
+                model.updateTodoConfig(from: .dashboard) { $0.remind.toggle() }
             } label: {
                 if config.remind {
                     Label("每日提醒（已开）", systemImage: "checkmark")
@@ -347,7 +353,7 @@ struct DashboardView: View {
                 }
             }
             Button {
-                model.updateTodoConfig { $0.dedupe.toggle() }
+                model.updateTodoConfig(from: .dashboard) { $0.dedupe.toggle() }
             } label: {
                 if config.dedupe {
                     Label("跨天去重（已开）", systemImage: "checkmark")

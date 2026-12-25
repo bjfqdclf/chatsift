@@ -2,10 +2,17 @@ import AppKit
 import Foundation
 import SwiftUI
 
+/// 待办交互来源：总览卡片与菜单栏面板各自托管弹窗，只让发起方弹出，避免双弹窗。
+enum TodoPresentationSurface: Equatable {
+    case dashboard
+    case menuBar
+}
+
 /// 客户端勾选待办前的确认现场：确认后先备份原文件，再把行改为 `- [x]`。
 struct TodoCompletionRequest: Identifiable, Equatable {
     let id = UUID()
     let item: TodoOverviewItem
+    let surface: TodoPresentationSurface
 }
 
 struct LogEntry: Identifiable, Equatable {
@@ -449,8 +456,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var notificationAuthorizationStatus: NotificationAuthorizationStatus = .notDetermined
     /// 客户端勾选待办的确认弹窗现场；nil 表示没有待确认项。
     @Published var pendingTodoCompletion: TodoCompletionRequest?
-    /// 最近一次勾选失败原因（供界面提示 / 测试断言）。
+    /// 最近一次勾选 / 配置 / 置顶失败原因（供界面提示 / 测试断言）。
     @Published var todoCompletionError: String?
+    /// 最近一次待办错误的发起界面；只有发起界面展示错误弹窗。
+    @Published private(set) var todoErrorSurface: TodoPresentationSurface = .dashboard
     /// 测试可替换子进程执行器；默认走 SiftRunner。
     var runProcessLauncher: ((URL, [String], [String: String], @escaping (String) -> Void, @escaping (Int32) -> Void) throws -> Void)?
     private var taskBatch: TaskNotificationBatch?
@@ -738,8 +747,27 @@ final class AppModel: ObservableObject {
         return TodoConfig.load(todoRoot: root)
     }
 
+    /// 该界面是否应展示待办确认弹窗（只让发起方弹出，避免主窗口与菜单栏双弹窗）。
+    func isPresentingTodoCompletion(on surface: TodoPresentationSurface) -> Bool {
+        pendingTodoCompletion?.surface == surface
+    }
+
+    /// 该界面是否应展示待办错误弹窗。
+    func isPresentingTodoError(on surface: TodoPresentationSurface) -> Bool {
+        todoCompletionError != nil && todoErrorSurface == surface
+    }
+
+    /// 只在错误发起界面关闭错误提示；另一界面不误清。
+    func clearTodoError(for surface: TodoPresentationSurface) {
+        guard todoErrorSurface == surface else { return }
+        todoCompletionError = nil
+    }
+
     /// 从总览页 / 菜单栏修改待办配置并原子写回 `.chatsift-todo.json`，随后重扫。
-    func updateTodoConfig(_ mutate: (inout TodoConfig) -> Void) {
+    func updateTodoConfig(
+        from surface: TodoPresentationSurface = .dashboard,
+        _ mutate: (inout TodoConfig) -> Void
+    ) {
         guard let root = snapshot.todoOverview?.todoRoot else { return }
         var config = TodoConfig.load(todoRoot: root)
         mutate(&config)
@@ -749,16 +777,17 @@ final class AppModel: ObservableObject {
             try config.save(todoRoot: root)
             reload()
         } catch {
+            todoErrorSurface = surface
             todoCompletionError = "保存待办配置失败：\(error.localizedDescription)"
             append("保存待办配置失败：\(error.localizedDescription)", kind: .failure)
         }
     }
 
     /// 切换一条待办的置顶状态（写入 `.chatsift-todo.json` 的 pinned 列表）。
-    func toggleTodoPin(_ item: TodoOverviewItem) {
+    func toggleTodoPin(_ item: TodoOverviewItem, from surface: TodoPresentationSurface = .dashboard) {
         let key = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
-        updateTodoConfig { config in
+        updateTodoConfig(from: surface) { config in
             if let index = config.pinned.firstIndex(of: key) {
                 config.pinned.remove(at: index)
             } else {
@@ -767,9 +796,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 点击客户端待办复选框：先进入确认，不直接写盘。
-    func requestCompleteTodo(_ item: TodoOverviewItem) {
-        pendingTodoCompletion = TodoCompletionRequest(item: item)
+    /// 点击客户端待办复选框：先进入确认，不直接写盘；只让发起界面弹出确认框。
+    func requestCompleteTodo(_ item: TodoOverviewItem, from surface: TodoPresentationSurface = .dashboard) {
+        pendingTodoCompletion = TodoCompletionRequest(item: item, surface: surface)
     }
 
     func cancelTodoCompletion() {
@@ -784,10 +813,12 @@ final class AppModel: ObservableObject {
         do {
             try TodoCompleter.complete(item: request.item, todoRoot: root)
             todoCompletionError = nil
+            todoErrorSurface = request.surface
             append("已标记待办完成：\(request.item.day) · \(request.item.text)", kind: .notice)
             reload()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            todoErrorSurface = request.surface
             todoCompletionError = message
             append("标记待办完成失败：\(message)", kind: .failure)
         }

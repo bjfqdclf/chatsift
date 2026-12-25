@@ -67,7 +67,7 @@ struct MenuBarContent: View {
             Text(todoCompletionMessage)
         }
         .alert("待办操作失败", isPresented: todoErrorPresented) {
-            Button("知道了", role: .cancel) { model.todoCompletionError = nil }
+            Button("知道了", role: .cancel) { model.clearTodoError(for: .menuBar) }
         } message: {
             Text(model.todoCompletionError ?? "")
         }
@@ -75,8 +75,12 @@ struct MenuBarContent: View {
 
     private var todoCompletionPresented: Binding<Bool> {
         Binding(
-            get: { model.pendingTodoCompletion != nil },
-            set: { if !$0 { model.cancelTodoCompletion() } }
+            get: { model.isPresentingTodoCompletion(on: .menuBar) },
+            set: {
+                if !$0 && model.isPresentingTodoCompletion(on: .menuBar) {
+                    model.cancelTodoCompletion()
+                }
+            }
         )
     }
 
@@ -87,8 +91,10 @@ struct MenuBarContent: View {
 
     private var todoErrorPresented: Binding<Bool> {
         Binding(
-            get: { model.todoCompletionError != nil },
-            set: { if !$0 { model.todoCompletionError = nil } }
+            get: { model.isPresentingTodoError(on: .menuBar) },
+            set: {
+                if !$0 { model.clearTodoError(for: .menuBar) }
+            }
         )
     }
 
@@ -496,8 +502,8 @@ struct MenuBarContent: View {
                                 model.openTodoItem(item)
                                 dismiss()
                             },
-                            onComplete: { model.requestCompleteTodo(item) },
-                            onPin: { model.toggleTodoPin(item) }
+                            onComplete: { model.requestCompleteTodo(item, from: .menuBar) },
+                            onPin: { model.toggleTodoPin(item, from: .menuBar) }
                         )
                     }
                 }
