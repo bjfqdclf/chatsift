@@ -596,3 +596,42 @@ def test_search_date_filter_before_limit_and_invalid_updated(tmp_path):
     ):
         with pytest.raises(ValueError):
             index.search("timeword", **kwargs)
+
+
+def test_search_multi_kind_and_exclude_kind_before_limit(tmp_path):
+    root = tmp_path / "SiftWiki"
+    for folder in ("concepts", "entities", "skills"):
+        (root / folder).mkdir(parents=True)
+    (root / "concepts" / "high.md").write_text(
+        "---\ntitle: 高分概念\ntype: concept\nupdated: 2026-12-05\n---\n\nkindword kindword kindword\n",
+        encoding="utf-8",
+    )
+    (root / "entities" / "target.md").write_text(
+        "---\ntitle: 目标实体\ntype: entity\nupdated: 2026-12-01\n---\n\nkindword\n",
+        encoding="utf-8",
+    )
+    (root / "skills" / "skill.md").write_text(
+        "---\ntitle: 技能\ntype: skill\nupdated: 2026-12-01\n---\n\nkindword\n",
+        encoding="utf-8",
+    )
+    index = WikiIndex(root)
+
+    # 多值 kind OR
+    multi = index.search("kindword", limit=50, kind=["concept", "skill"])
+    assert {hit.relative for hit in multi} == {"concepts/high.md", "skills/skill.md"}
+
+    # 排除 kind 与多值 kind 在 limit 截断前生效，仍能取到低分目标
+    filtered = index.search(
+        "kindword",
+        limit=1,
+        kind=["concept", "entity"],
+        exclude_kind="concept",
+    )
+    assert [hit.relative for hit in filtered] == ["entities/target.md"]
+    assert filtered[0].kind == "entity"
+
+    # 别名与未知值：别名归一，未知值忽略（沿用单值宽松语义）
+    alias = index.search("kindword", limit=50, kind=["概念", "entities"], exclude_kind=["技能"])
+    assert {hit.relative for hit in alias} == {"concepts/high.md", "entities/target.md"}
+    with_unknown = index.search("kindword", limit=50, kind=["concept", "bogus"])
+    assert {hit.relative for hit in with_unknown} == {"concepts/high.md"}

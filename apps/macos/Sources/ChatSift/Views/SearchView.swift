@@ -8,6 +8,8 @@ struct SearchView: View {
     @State private var selectionActive = false
     @State private var keyMonitor: Any?
     @State private var lastResponse: SearchResponse?
+    @State private var showSaveSearchPrompt = false
+    @State private var savedSearchName = ""
 
     private var hits: [SearchHit] {
         model.searchState.response?.hits ?? []
@@ -22,8 +24,12 @@ struct SearchView: View {
     private var activeFilters: SearchFilters {
         SearchFilters(
             dateRange: model.searchDateRange,
-            source: model.searchSource,
-            kind: model.searchKind
+            customFrom: model.searchCustomFrom,
+            customTo: model.searchCustomTo,
+            sources: model.searchSources,
+            kinds: model.searchKinds,
+            excludeSources: model.searchExcludeSources,
+            excludeKinds: model.searchExcludeKinds
         )
     }
 
@@ -63,8 +69,22 @@ struct SearchView: View {
         .onChange(of: model.searchScope) { _, _ in resetSelection() }
         .onChange(of: model.searchProject) { _, _ in resetSelection() }
         .onChange(of: model.searchDateRange) { _, _ in resetSelection() }
-        .onChange(of: model.searchSource) { _, _ in resetSelection() }
-        .onChange(of: model.searchKind) { _, _ in resetSelection() }
+        .onChange(of: model.searchCustomFrom) { _, _ in resetSelection() }
+        .onChange(of: model.searchCustomTo) { _, _ in resetSelection() }
+        .onChange(of: model.searchSources) { _, _ in resetSelection() }
+        .onChange(of: model.searchKinds) { _, _ in resetSelection() }
+        .onChange(of: model.searchExcludeSources) { _, _ in resetSelection() }
+        .onChange(of: model.searchExcludeKinds) { _, _ in resetSelection() }
+        .alert("保存当前搜索", isPresented: $showSaveSearchPrompt) {
+            TextField("名称", text: $savedSearchName)
+            Button("保存") {
+                model.saveCurrentSearch(named: savedSearchName)
+                savedSearchName = ""
+            }
+            Button("取消", role: .cancel) { savedSearchName = "" }
+        } message: {
+            Text("保存当前项目与日期、来源、类型筛选（含排除条件），之后可从「保存的搜索」一键应用。")
+        }
         .onChange(of: model.searchState) { _, state in
             switch state {
             case let .loaded(response):
@@ -191,26 +211,115 @@ struct SearchView: View {
     }
 
     private var filterBar: some View {
-        HStack(spacing: DS.Space.sm) {
-            dateMenu
-            sourceMenu
-            kindMenu
-            if activeFilters.hasFacetFilters {
-                Button {
-                    model.clearSearchFilters()
-                } label: {
-                    Label("清除筛选", systemImage: "xmark.circle")
-                        .font(DS.Typo.caption)
-                        .lineLimit(1)
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.sm) {
+                dateMenu
+                sourceMenu
+                kindMenu
+                if activeFilters.hasFacetFilters {
+                    Button {
+                        model.clearSearchFilters()
+                    } label: {
+                        Label("清除筛选", systemImage: "xmark.circle")
+                            .font(DS.Typo.caption)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .help("清除日期、来源、类型与排除筛选（保留项目筛选）")
+                    .accessibilityLabel("清除日期、来源、类型与排除筛选")
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .help("清除日期、来源与类型筛选（保留项目筛选）")
-                .accessibilityLabel("清除日期、来源与类型筛选")
+                Spacer()
+                savedSearchMenu
+            }
+            if model.searchDateRange == .custom {
+                customDateRow
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var customFromBinding: Binding<String> {
+        Binding(
+            get: { model.searchCustomFrom ?? "" },
+            set: { value in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                model.searchCustomFrom = trimmed.isEmpty ? nil : value
+            }
+        )
+    }
+
+    private var customToBinding: Binding<String> {
+        Binding(
+            get: { model.searchCustomTo ?? "" },
+            set: { value in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                model.searchCustomTo = trimmed.isEmpty ? nil : value
+            }
+        )
+    }
+
+    private var customDateRow: some View {
+        HStack(spacing: DS.Space.sm) {
+            Text("起")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            TextField("起始 YYYY-MM-DD", text: customFromBinding)
+                .textFieldStyle(.roundedBorder)
+                .font(DS.Typo.caption)
+                .frame(width: 132)
+                .accessibilityLabel("自定义起始日期，格式 YYYY-MM-DD")
+            Text("止")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            TextField("结束 YYYY-MM-DD", text: customToBinding)
+                .textFieldStyle(.roundedBorder)
+                .font(DS.Typo.caption)
+                .frame(width: 132)
+                .accessibilityLabel("自定义结束日期，格式 YYYY-MM-DD")
+            if let error = activeFilters.validationError() {
+                Text(error)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .help(error)
+            } else {
+                Text("含首尾；每日按记录日期，Wiki 按更新日期；可只填一端")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             Spacer()
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var savedSearchMenu: some View {
+        Menu {
+            Button("保存当前搜索…") {
+                savedSearchName = ""
+                showSaveSearchPrompt = true
+            }
+            if !model.savedSearches.isEmpty {
+                Divider()
+                ForEach(model.savedSearches) { saved in
+                    Button(saved.name) { model.applySavedSearch(saved.id) }
+                }
+                Divider()
+                Menu("删除已保存搜索") {
+                    ForEach(model.savedSearches) { saved in
+                        Button(saved.name) { model.deleteSavedSearch(saved.id) }
+                    }
+                }
+            }
+        } label: {
+            Label("保存的搜索", systemImage: "bookmark")
+                .font(DS.Typo.caption)
+                .lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("保存 / 应用当前项目与日期、来源、类型的筛选组合")
+        .accessibilityLabel("保存的搜索：\(model.savedSearches.count) 条")
     }
 
     private var dateLabel: String {
@@ -218,10 +327,19 @@ struct SearchView: View {
     }
 
     private var dateHelp: String {
-        guard let bounds = model.searchDateRange.bounds(today: Date(), calendar: .current) else {
+        if let error = activeFilters.validationError() {
+            return "自定义日期：\(error)"
+        }
+        guard let bounds = activeFilters.dateBounds(today: Date(), calendar: .current) else {
             return "全部时间（不按日期过滤）"
         }
-        return "\(model.searchDateRange.title)：\(bounds.from) ~ \(bounds.to)（含首尾；每日笔记按记录日期，Wiki 按更新日期）"
+        if model.searchDateRange == .custom {
+            return "自定义日期：\(bounds.from ?? "不限") ~ \(bounds.to ?? "不限")（含首尾；每日笔记按记录日期，Wiki 按更新日期）"
+        }
+        guard let exact = activeFilters.dateRange.bounds(today: Date(), calendar: .current) else {
+            return model.searchDateRange.title
+        }
+        return "\(model.searchDateRange.title)：\(exact.from) ~ \(exact.to)（含首尾；每日笔记按记录日期，Wiki 按更新日期）"
     }
 
     private var dateMenu: some View {
@@ -248,19 +366,46 @@ struct SearchView: View {
         .accessibilityLabel("时间筛选：\(dateLabel)")
     }
 
+    private func contains(_ value: String, in values: [String]) -> Bool {
+        values.contains { $0.lowercased() == value.lowercased() }
+    }
+
+    private func toggled(_ value: String, in values: [String]) -> [String] {
+        var list = values
+        if let index = list.firstIndex(where: { $0.lowercased() == value.lowercased() }) {
+            list.remove(at: index)
+        } else {
+            list.append(value)
+        }
+        return list
+    }
+
+    private func facetLabel(_ title: String, count: Int) -> String {
+        count > 0 ? "\(title)（\(count)）" : title
+    }
+
     private var sourceMenu: some View {
-        let options = SearchFilterOptions.sources(from: lastResponse?.hits ?? [])
-        let current = activeFilters.normalizedSource
+        let hits = lastResponse?.hits ?? []
+        let options = SearchFilterOptions.sources(from: hits)
+        let counts = SearchFilterOptions.sourceCounts(from: hits)
+        let current = activeFilters.normalizedSources
+        let excluded = activeFilters.normalizedExcludeSources
         let wikiDisabled = model.searchScope == .wiki
-        let helpText = wikiDisabled
+        let title = current.isEmpty
+            ? "全部来源（每日会话）"
+            : "来源：\(current.joined(separator: "、"))（每日会话）"
+        var helpText = wikiDisabled
             ? "Wiki 页面没有来源信息；来源筛选仅匹配每日会话"
-            : "按每日会话来源筛选（仅匹配每日会话；Wiki / 日汇总 / 待办无来源信息）"
+            : "按每日会话来源筛选（可多选 OR；仅匹配每日会话；Wiki / 日汇总 / 待办无来源信息）"
+        if !excluded.isEmpty {
+            helpText += "；排除来源：\(excluded.joined(separator: "、"))"
+        }
         return HStack(spacing: DS.Space.xs) {
             Menu {
                 Button {
-                    model.searchSource = nil
+                    model.searchSources = []
                 } label: {
-                    if current == nil {
+                    if current.isEmpty {
                         Label("全部来源", systemImage: "checkmark")
                     } else {
                         Text("全部来源")
@@ -268,18 +413,42 @@ struct SearchView: View {
                 }
                 Divider()
                 ForEach(options, id: \.self) { source in
+                    let label = facetLabel(source, count: counts[source.lowercased()] ?? 0)
                     Button {
-                        model.searchSource = source
+                        model.searchSources = toggled(source, in: model.searchSources)
                     } label: {
-                        if let current, current.lowercased() == source.lowercased() {
-                            Label(source, systemImage: "checkmark")
+                        if contains(source, in: current) {
+                            Label(label, systemImage: "checkmark")
                         } else {
-                            Text(source)
+                            Text(label)
+                        }
+                    }
+                }
+                Divider()
+                Menu("排除来源") {
+                    Button {
+                        model.searchExcludeSources = []
+                    } label: {
+                        if excluded.isEmpty {
+                            Label("不排除来源", systemImage: "checkmark")
+                        } else {
+                            Text("不排除来源")
+                        }
+                    }
+                    ForEach(options, id: \.self) { source in
+                        Button {
+                            model.searchExcludeSources = toggled(source, in: model.searchExcludeSources)
+                        } label: {
+                            if contains(source, in: excluded) {
+                                Label(source, systemImage: "checkmark")
+                            } else {
+                                Text(source)
+                            }
                         }
                     }
                 }
             } label: {
-                Label(current.map { "来源：\($0)（每日会话）" } ?? "全部来源（每日会话）", systemImage: "person.crop.circle")
+                Label(title, systemImage: "person.crop.circle")
                     .font(DS.Typo.caption)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -288,7 +457,10 @@ struct SearchView: View {
             .fixedSize(horizontal: true, vertical: false)
             .disabled(wikiDisabled)
             .help(helpText)
-            .accessibilityLabel("来源筛选（仅每日会话）：\(current ?? "全部来源")")
+            .accessibilityLabel(
+                "来源筛选（仅每日会话，可多选）：\(current.isEmpty ? "全部来源" : current.joined(separator: "、"))"
+                    + (excluded.isEmpty ? "" : "；排除：\(excluded.joined(separator: "、"))")
+            )
             if wikiDisabled {
                 Text("Wiki 页面没有来源信息")
                     .font(DS.Typo.caption)
@@ -301,13 +473,22 @@ struct SearchView: View {
 
     private var kindMenu: some View {
         let options = SearchFilterOptions.kinds(for: model.searchScope)
-        let current = activeFilters.normalizedKind
-        let currentLabel = current.map { SearchKind.label(for: $0) } ?? "全部类型"
+        let hits = lastResponse?.hits ?? []
+        let counts = SearchFilterOptions.kindCounts(from: hits)
+        let current = activeFilters.normalizedKinds
+        let excluded = activeFilters.normalizedExcludeKinds
+        let currentLabel = current.isEmpty
+            ? "全部类型"
+            : current.map { SearchKind.label(for: $0) }.joined(separator: "、")
+        var helpText = "按命中类型筛选（可多选 OR；选项随当前范围变化）"
+        if !excluded.isEmpty {
+            helpText += "；排除类型：\(excluded.map { SearchKind.label(for: $0) }.joined(separator: "、"))"
+        }
         return Menu {
             Button {
-                model.searchKind = nil
+                model.searchKinds = []
             } label: {
-                if current == nil {
+                if current.isEmpty {
                     Label("全部类型", systemImage: "checkmark")
                 } else {
                     Text("全部类型")
@@ -315,14 +496,38 @@ struct SearchView: View {
             }
             Divider()
             ForEach(options, id: \.self) { kind in
+                let label = facetLabel(SearchKind.label(for: kind), count: counts[kind.lowercased()] ?? 0)
                 Button {
-                    model.searchKind = kind
+                    model.searchKinds = toggled(kind, in: model.searchKinds)
                 } label: {
-                    let label = SearchKind.label(for: kind)
-                    if current?.lowercased() == kind.lowercased() {
+                    if contains(kind, in: current) {
                         Label(label, systemImage: "checkmark")
                     } else {
                         Text(label)
+                    }
+                }
+            }
+            Divider()
+            Menu("排除类型") {
+                Button {
+                    model.searchExcludeKinds = []
+                } label: {
+                    if excluded.isEmpty {
+                        Label("不排除类型", systemImage: "checkmark")
+                    } else {
+                        Text("不排除类型")
+                    }
+                }
+                ForEach(options, id: \.self) { kind in
+                    Button {
+                        model.searchExcludeKinds = toggled(kind, in: model.searchExcludeKinds)
+                    } label: {
+                        let label = SearchKind.label(for: kind)
+                        if contains(kind, in: excluded) {
+                            Label(label, systemImage: "checkmark")
+                        } else {
+                            Text(label)
+                        }
                     }
                 }
             }
@@ -333,8 +538,11 @@ struct SearchView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize(horizontal: true, vertical: false)
-        .help("按命中类型筛选（选项随当前范围变化）")
-        .accessibilityLabel("类型筛选：\(currentLabel)")
+        .help(helpText)
+        .accessibilityLabel(
+            "类型筛选（可多选）：\(currentLabel)"
+                + (excluded.isEmpty ? "" : "；排除：\(excluded.map { SearchKind.label(for: $0) }.joined(separator: "、"))")
+        )
     }
 
     @ViewBuilder
@@ -428,6 +636,7 @@ struct SearchView: View {
 
     private func resultList(_ response: SearchResponse, refreshing: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
+            let facets = SearchFilterOptions.facetSummary(from: response.hits)
             HStack {
                 Text("找到 \(response.hits.count) 条结果")
                     .font(DS.Typo.caption)
@@ -482,6 +691,14 @@ struct SearchView: View {
                 Text("↑↓ 选择 · 回车打开 · Esc 清空")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
+            }
+            if !facets.isEmpty {
+                Text("分面：\(facets)")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help("按当前结果统计的类型 / 来源命中数")
+                    .accessibilityLabel("分面计数：\(facets)")
             }
             ScrollViewReader { proxy in
                 ScrollView {

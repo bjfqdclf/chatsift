@@ -186,11 +186,12 @@ enum SearchKind {
     }
 }
 
-/// 搜索日期窗口：全部 / 最近 7 天 / 最近 30 天（均含今天，按本地日历闭区间）。
-enum SearchDateRange: String, CaseIterable, Identifiable, Equatable {
+/// 搜索日期窗口：全部 / 最近 7 天 / 最近 30 天 / 自定义起止日期（均含首尾，按本地日历闭区间）。
+enum SearchDateRange: String, CaseIterable, Identifiable, Equatable, Codable {
     case all
     case last7Days
     case last30Days
+    case custom
 
     var id: String { rawValue }
 
@@ -199,17 +200,18 @@ enum SearchDateRange: String, CaseIterable, Identifiable, Equatable {
         case .all: "全部时间"
         case .last7Days: "最近 7 天"
         case .last30Days: "最近 30 天"
+        case .custom: "自定义日期"
         }
     }
 
-    /// 闭区间 `from` / `to`（POSIX `yyyy-MM-dd`）；全部时间返回 `nil`。
+    /// 闭区间 `from` / `to`（POSIX `yyyy-MM-dd`）；全部时间与自定义返回 `nil`。
     func bounds(
         today: Date = Date(),
         calendar: Calendar = .current
     ) -> (from: String, to: String)? {
         let dayOffset: Int
         switch self {
-        case .all:
+        case .all, .custom:
             return nil
         case .last7Days:
             dayOffset = 6
@@ -229,30 +231,248 @@ enum SearchDateRange: String, CaseIterable, Identifiable, Equatable {
     }
 }
 
-/// 搜索页的日期 / 来源 / 类型筛选值（仅内存状态，不持久化）。
-struct SearchFilters: Equatable {
-    var dateRange: SearchDateRange = .all
-    var source: String? = nil
-    var kind: String? = nil
-
-    var normalizedSource: String? {
-        guard let source else { return nil }
-        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+/// 严格日期文本（`YYYY-MM-DD`）校验与规范化辅助。
+enum SearchDateInput {
+    static func normalized(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    var normalizedKind: String? {
-        guard let kind else { return nil }
-        let trimmed = kind.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    private static func components(_ text: String) -> (year: Int, month: Int, day: Int)? {
+        let chars = Array(text)
+        guard chars.count == 10, chars[4] == "-", chars[7] == "-" else { return nil }
+        for index in [0, 1, 2, 3, 5, 6, 8, 9] {
+            let ch = chars[index]
+            guard ch.isASCII, ch.isNumber else { return nil }
+        }
+        guard let year = Int(String(chars[0...3])),
+              let month = Int(String(chars[5...6])),
+              let day = Int(String(chars[8...9])) else { return nil }
+        return (year, month, day)
     }
 
-    var hasFacetFilters: Bool {
-        dateRange != .all || normalizedSource != nil || normalizedKind != nil
+    /// 仅接受真实存在的 `YYYY-MM-DD` 日期（拒绝 `2026-2-1`、`2026-02-30` 等）。
+    static func isValid(_ raw: String?, calendar: Calendar = .current) -> Bool {
+        guard let text = normalized(raw), let parsed = components(text) else { return false }
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = calendar.timeZone
+        comps.year = parsed.year
+        comps.month = parsed.month
+        comps.day = parsed.day
+        guard let date = calendar.date(from: comps) else { return false }
+        let back = calendar.dateComponents([.year, .month, .day], from: date)
+        return back.year == parsed.year && back.month == parsed.month && back.day == parsed.day
     }
 }
 
-/// 搜索结果页的筛选选项与摘要纯逻辑。
+/// 搜索页的日期 / 来源 / 类型筛选值（支持多值 OR、排除与自定义日期；macOS 偏好持久化）。
+struct SearchFilters: Equatable, Codable {
+    var dateRange: SearchDateRange = .all
+    var customFrom: String? = nil
+    var customTo: String? = nil
+    var sources: [String] = []
+    var kinds: [String] = []
+    var excludeSources: [String] = []
+    var excludeKinds: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case dateRange, customFrom, customTo, sources, kinds, excludeSources, excludeKinds
+    }
+
+    init(
+        dateRange: SearchDateRange = .all,
+        customFrom: String? = nil,
+        customTo: String? = nil,
+        sources: [String] = [],
+        kinds: [String] = [],
+        excludeSources: [String] = [],
+        excludeKinds: [String] = [],
+        source: String? = nil,
+        kind: String? = nil
+    ) {
+        self.dateRange = dateRange
+        self.customFrom = SearchDateInput.normalized(customFrom)
+        self.customTo = SearchDateInput.normalized(customTo)
+        self.sources = Self.normalizeSources(sources + (source.map { [$0] } ?? []))
+        self.kinds = Self.normalizeKinds(kinds + (kind.map { [$0] } ?? []))
+        self.excludeSources = Self.normalizeSources(excludeSources)
+        self.excludeKinds = Self.normalizeKinds(excludeKinds)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rangeRaw = try container.decodeIfPresent(String.self, forKey: .dateRange) ?? SearchDateRange.all.rawValue
+        self.init(
+            dateRange: SearchDateRange(rawValue: rangeRaw) ?? .all,
+            customFrom: try container.decodeIfPresent(String.self, forKey: .customFrom),
+            customTo: try container.decodeIfPresent(String.self, forKey: .customTo),
+            sources: try container.decodeIfPresent([String].self, forKey: .sources) ?? [],
+            kinds: try container.decodeIfPresent([String].self, forKey: .kinds) ?? [],
+            excludeSources: try container.decodeIfPresent([String].self, forKey: .excludeSources) ?? [],
+            excludeKinds: try container.decodeIfPresent([String].self, forKey: .excludeKinds) ?? []
+        )
+    }
+
+    static func normalizeList(_ values: [String], lowercased: Bool = false) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in values {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let value = lowercased ? trimmed.lowercased() : trimmed
+            if seen.insert(value.lowercased()).inserted {
+                result.append(value)
+            }
+        }
+        return result
+    }
+
+    static func normalizeSources(_ values: [String]) -> [String] {
+        normalizeList(values)
+    }
+
+    static func normalizeKinds(_ values: [String]) -> [String] {
+        normalizeList(values, lowercased: true)
+    }
+
+    var normalizedSources: [String] { Self.normalizeSources(sources) }
+    var normalizedKinds: [String] { Self.normalizeKinds(kinds) }
+    var normalizedExcludeSources: [String] { Self.normalizeSources(excludeSources) }
+    var normalizedExcludeKinds: [String] { Self.normalizeKinds(excludeKinds) }
+    var normalizedCustomFrom: String? { SearchDateInput.normalized(customFrom) }
+    var normalizedCustomTo: String? { SearchDateInput.normalized(customTo) }
+
+    /// 兼容旧单值访问：取第一个有效值。
+    var normalizedSource: String? { normalizedSources.first }
+    var normalizedKind: String? { normalizedKinds.first }
+
+    var hasFacetFilters: Bool {
+        dateRange != .all
+            || !normalizedSources.isEmpty
+            || !normalizedKinds.isEmpty
+            || !normalizedExcludeSources.isEmpty
+            || !normalizedExcludeKinds.isEmpty
+    }
+
+    /// 自定义日期校验失败时给出可读原因；其他范围返回 `nil`。
+    func validationError(calendar: Calendar = .current) -> String? {
+        guard dateRange == .custom else { return nil }
+        let from = normalizedCustomFrom
+        let to = normalizedCustomTo
+        if from == nil && to == nil {
+            return "自定义日期需填写起始或结束日期（YYYY-MM-DD）"
+        }
+        if let from, !SearchDateInput.isValid(from, calendar: calendar) {
+            return "起始日期格式应为 YYYY-MM-DD 且为有效日期"
+        }
+        if let to, !SearchDateInput.isValid(to, calendar: calendar) {
+            return "结束日期格式应为 YYYY-MM-DD 且为有效日期"
+        }
+        if let from, let to, from > to {
+            return "起始日期不能晚于结束日期"
+        }
+        return nil
+    }
+
+    /// 当前有效的起止日期（自定义可为单边）；全部时间 / 自定义无效返回 `nil`。
+    func dateBounds(
+        today: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (from: String?, to: String?)? {
+        switch dateRange {
+        case .all:
+            return nil
+        case .last7Days, .last30Days:
+            guard let bounds = dateRange.bounds(today: today, calendar: calendar) else { return nil }
+            return (bounds.from, bounds.to)
+        case .custom:
+            if validationError(calendar: calendar) != nil { return nil }
+            let from = normalizedCustomFrom
+            let to = normalizedCustomTo
+            if from == nil && to == nil { return nil }
+            return (from, to)
+        }
+    }
+
+    func normalized() -> SearchFilters {
+        SearchFilters(
+            dateRange: dateRange,
+            customFrom: normalizedCustomFrom,
+            customTo: normalizedCustomTo,
+            sources: normalizedSources,
+            kinds: normalizedKinds,
+            excludeSources: normalizedExcludeSources,
+            excludeKinds: normalizedExcludeKinds
+        )
+    }
+}
+
+/// 保存的搜索：项目 + 日期 / 来源 / 类型（含排除）组合，可命名后重复应用。
+struct SavedSearch: Codable, Equatable, Identifiable {
+    var id: UUID
+    var name: String
+    var project: String?
+    var filters: SearchFilters
+}
+
+enum SavedSearchStore {
+    static func decode(_ data: Data?) -> [SavedSearch] {
+        guard let data,
+              let items = try? JSONDecoder().decode([SavedSearch].self, from: data) else {
+            return []
+        }
+        return items.filter {
+            !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    static func encode(_ items: [SavedSearch]) -> Data? {
+        try? JSONEncoder().encode(items)
+    }
+
+    /// 同名（大小写不敏感）覆盖保留原 id；否则追加新条目。
+    static func upsert(
+        _ items: [SavedSearch],
+        name: String,
+        project: String?,
+        filters: SearchFilters
+    ) -> [SavedSearch] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return items }
+        let normalizedProject: String? = {
+            guard let project else { return nil }
+            let value = project.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }()
+        let normalizedFilters = filters.normalized()
+        var result = items
+        if let index = result.firstIndex(where: {
+            $0.name.lowercased() == trimmed.lowercased()
+        }) {
+            result[index].name = trimmed
+            result[index].project = normalizedProject
+            result[index].filters = normalizedFilters
+            return result
+        }
+        result.append(
+            SavedSearch(
+                id: UUID(),
+                name: trimmed,
+                project: normalizedProject,
+                filters: normalizedFilters
+            )
+        )
+        return result
+    }
+
+    static func remove(_ items: [SavedSearch], id: UUID) -> [SavedSearch] {
+        items.filter { $0.id != id }
+    }
+}
+
+/// 搜索结果页的筛选选项、facet 计数与摘要纯逻辑。
 enum SearchFilterOptions {
     static let commonSources = ["claude", "codex", "opencode", "gemini"]
     static let wikiKinds = ["concept", "entity", "skill", "synthesis"]
@@ -286,6 +506,55 @@ enum SearchFilterOptions {
         return result
     }
 
+    /// 当前响应命中的类型计数（键为规范化小写 kind）。
+    static func kindCounts(from hits: [SearchHit]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for hit in hits {
+            let key = hit.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            counts[key, default: 0] += 1
+        }
+        return counts
+    }
+
+    /// 当前响应命中的来源计数（键为规范化小写 source，仅非空来源）。
+    static func sourceCounts(from hits: [SearchHit]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for hit in hits {
+            let key = hit.source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            counts[key, default: 0] += 1
+        }
+        return counts
+    }
+
+    /// 结果头部展示的分面摘要（按类型 / 来源计数，固定顺序便于阅读）。
+    static func facetSummary(from hits: [SearchHit]) -> String {
+        let kindCounts = kindCounts(from: hits)
+        let sourceCounts = sourceCounts(from: hits)
+        var parts: [String] = []
+        if !kindCounts.isEmpty {
+            let orderedKinds = allKinds.filter { kindCounts[$0] != nil }
+                + kindCounts.keys.filter { !allKinds.contains($0) }.sorted()
+            parts.append(
+                "类型 "
+                    + orderedKinds.map { "\(SearchKind.label(for: $0)) \(kindCounts[$0] ?? 0)" }
+                    .joined(separator: " / ")
+            )
+        }
+        if !sourceCounts.isEmpty {
+            let orderedSources = sourceCounts.keys.sorted {
+                let left = sourceCounts[$0] ?? 0
+                let right = sourceCounts[$1] ?? 0
+                return left == right ? $0 < $1 : left > right
+            }
+            parts.append(
+                "来源 " + orderedSources.map { "\($0) \(sourceCounts[$0] ?? 0)" }.joined(separator: " / ")
+            )
+        }
+        return parts.joined(separator: " · ")
+    }
+
     static func hasActiveFilters(_ filters: SearchFilters, project: String? = nil) -> Bool {
         if filters.hasFacetFilters { return true }
         guard let project else { return false }
@@ -300,17 +569,48 @@ enum SearchFilterOptions {
     ) -> [String] {
         var parts: [String] = []
         if filters.dateRange != .all {
-            if let bounds = filters.dateRange.bounds(today: today, calendar: calendar) {
-                parts.append("时间：\(filters.dateRange.title)（\(bounds.from) ~ \(bounds.to)）")
-            } else {
-                parts.append("时间：\(filters.dateRange.title)")
+            switch filters.dateRange {
+            case .all:
+                break
+            case .last7Days, .last30Days:
+                if let bounds = filters.dateRange.bounds(today: today, calendar: calendar) {
+                    parts.append("时间：\(filters.dateRange.title)（\(bounds.from) ~ \(bounds.to)）")
+                } else {
+                    parts.append("时间：\(filters.dateRange.title)")
+                }
+            case .custom:
+                let from = filters.normalizedCustomFrom
+                let to = filters.normalizedCustomTo
+                let rangeText: String
+                if let from, let to {
+                    rangeText = "\(from) ~ \(to)"
+                } else if let from {
+                    rangeText = "≥ \(from)"
+                } else if let to {
+                    rangeText = "≤ \(to)"
+                } else {
+                    rangeText = "未填写日期"
+                }
+                parts.append("时间：自定义（\(rangeText)）")
             }
         }
-        if let source = filters.normalizedSource {
-            parts.append("来源：\(source)（仅每日会话）")
+        let sources = filters.normalizedSources
+        if !sources.isEmpty {
+            parts.append("来源：\(sources.joined(separator: "、"))（仅每日会话）")
         }
-        if let kind = filters.normalizedKind {
-            parts.append("类型：\(SearchKind.label(for: kind))")
+        let excludedSources = filters.normalizedExcludeSources
+        if !excludedSources.isEmpty {
+            parts.append("排除来源：\(excludedSources.joined(separator: "、"))")
+        }
+        let kinds = filters.normalizedKinds
+        if !kinds.isEmpty {
+            parts.append("类型：\(kinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))")
+        }
+        let excludedKinds = filters.normalizedExcludeKinds
+        if !excludedKinds.isEmpty {
+            parts.append(
+                "排除类型：\(excludedKinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))"
+            )
         }
         return parts
     }
@@ -346,14 +646,26 @@ enum SearchCLI {
                 arguments.append(contentsOf: ["--project", trimmed])
             }
         }
-        if let bounds = filters.dateRange.bounds(today: today, calendar: calendar) {
-            arguments.append(contentsOf: ["--from", bounds.from, "--to", bounds.to])
+        let normalized = filters.normalized()
+        if let bounds = normalized.dateBounds(today: today, calendar: calendar) {
+            if let from = bounds.from {
+                arguments.append(contentsOf: ["--from", from])
+            }
+            if let to = bounds.to {
+                arguments.append(contentsOf: ["--to", to])
+            }
         }
-        if let source = filters.normalizedSource {
+        for source in normalized.normalizedSources {
             arguments.append(contentsOf: ["--source", source])
         }
-        if let kind = filters.normalizedKind {
+        for source in normalized.normalizedExcludeSources {
+            arguments.append(contentsOf: ["--exclude-source", source])
+        }
+        for kind in normalized.normalizedKinds {
             arguments.append(contentsOf: ["--kind", kind])
+        }
+        for kind in normalized.normalizedExcludeKinds {
+            arguments.append(contentsOf: ["--exclude-kind", kind])
         }
         arguments.append(contentsOf: ["--", query])
         return arguments

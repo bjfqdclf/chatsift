@@ -1089,3 +1089,141 @@ def test_filtered_search_readonly_and_no_model_calls(tmp_path, monkeypatch):
     assert search_mod.render_text(payload)
     assert snapshot(base) == before
     assert calls == []
+
+
+def test_multi_source_and_kind_or_with_exclusions(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _facet_layout(base)
+
+    # 来源多值 OR：codex + claude 会话合并，不含其他来源
+    both_sources = search_mod.search(
+        "facetword", scope="all", limit=50, source=["codex", "  CLAUDE ", "codex"]
+    )
+    assert {hit["source"] for hit in both_sources["hits"]} == {"codex", "claude"}
+    assert all(hit["kind"] == "session" for hit in both_sources["hits"])
+    codex_only = search_mod.search("facetword", scope="all", limit=50, source="codex")
+    assert len(both_sources["hits"]) > len(codex_only["hits"])
+
+    # 排除来源：只排除对应会话，不影响无来源的 Wiki / 日汇总 / 待办
+    excluded = search_mod.search(
+        "facetword", scope="all", limit=50, exclude_source=["CODEX", "claude"]
+    )
+    assert all(
+        not (hit["kind"] == "session" and hit["source"] in {"codex", "claude"})
+        for hit in excluded["hits"]
+    )
+    kinds = {hit["kind"] for hit in excluded["hits"]}
+    assert {"concept", "todo", "daily-source", "session"} <= kinds
+    assert any(hit["source"] == "my-custom-source" for hit in excluded["hits"])
+
+    # 类型多值 OR
+    kinds_payload = search_mod.search(
+        "facetword", scope="all", limit=50, kind=["concept", "TODO"]
+    )
+    assert {hit["kind"] for hit in kinds_payload["hits"]} == {"concept", "todo"}
+
+    # 排除类型
+    no_wiki = search_mod.search(
+        "facetword", scope="all", limit=50,
+        exclude_kind=["concept", "entity", "skill", "synthesis"],
+    )
+    assert {hit["kind"] for hit in no_wiki["hits"]} <= {
+        "session", "todo", "daily-source"
+    }
+    assert "concept-b.md" not in _hit_names(no_wiki)
+
+    # 包含 + 排除与项目 / 日期仍为 AND，且在 limit 前生效
+    combined = search_mod.search(
+        "facetword", scope="all", limit=50,
+        source=["codex", "claude"],
+        exclude_source="claude",
+        exclude_kind="todo",
+        date_from="2026-12-01", date_to="2026-12-02",
+    )
+    assert {hit["source"] for hit in combined["hits"]} == {"codex"}
+    assert all(
+        "2026-12-01" <= hit["day"] <= "2026-12-02" for hit in combined["hits"]
+    )
+    # 排除来源与包含来源同时命中同一来源时为空
+    conflict = search_mod.search(
+        "facetword", scope="all", limit=50, source="codex", exclude_source="codex"
+    )
+    assert conflict["hits"] == []
+
+    # Wiki 侧多值 / 排除 kind 同样在 limit 前生效
+    wiki_kinds = search_mod.search(
+        "facetword", scope="wiki", limit=50,
+        kind=["concept", "skill"], exclude_kind="concept",
+    )
+    assert {hit["kind"] for hit in wiki_kinds["hits"]} == {"skill"}
+    wiki_limit, meta = search_mod.search_detailed(
+        "facetword", scope="wiki", limit=1,
+        kind=["concept", "entity"], exclude_kind="concept",
+    )
+    assert wiki_limit["hits"][0]["kind"] == "entity"
+    assert wiki_limit["truncated"] is False
+
+    # 旧单值非法值仍报错；多值里出现非法值也报错
+    with pytest.raises(ValueError):
+        search_mod.search("facetword", kind=["concept", "bogus"])
+    with pytest.raises(ValueError):
+        search_mod.search("facetword", exclude_kind="bogus")
+
+
+def test_search_facets_summary_and_render_text_compatibility(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _facet_layout(base)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    payload, meta = search_mod.search_detailed(
+        "facetword", scope="all", limit=2, include_facets=True
+    )
+    assert set(payload) == {"query", "scope", "hits", "truncated"}
+    assert payload["truncated"] is True
+    assert set(meta) == {"wiki_searched", "wiki_hits", "daily_hits", "facets"}
+    facets = meta["facets"]
+    assert set(facets) == {"kind", "source"}
+    # 分面统计覆盖全部候选（截断前），而非仅最终 2 条
+    assert facets["kind"]["concept"] == 4  # concept-a / concept-b / bad-updated / missing-updated
+    assert facets["source"]["codex"] == 3
+    assert list(facets["source"]) == sorted(
+        facets["source"], key=lambda name: (-facets["source"][name], name)
+    )
+
+    plain_payload, plain_meta = search_mod.search_detailed("facetword", scope="all", limit=2)
+    assert set(plain_meta) == {"wiki_searched", "wiki_hits", "daily_hits"}
+
+    # 无筛选摘要为空；筛选摘要包含日期 / 来源 / 类型 / 排除
+    assert search_mod.describe_search_filters() == ""
+    summary = search_mod.describe_search_filters(
+        date_from="2026-12-01", date_to="2026-12-03",
+        source=["CODEX", "claude"], exclude_source="gemini",
+        kind=["session", "概念"], exclude_kind="todo",
+    )
+    assert "2026-12-01 ~ 2026-12-03" in summary
+    assert "来源 codex / claude" in summary
+    assert "排除来源 gemini" in summary
+    assert "类型 每日笔记 / 概念" in summary
+    assert "排除类型 待办" in summary
+    assert "日期 ≥ 2026-12-02" in search_mod.describe_search_filters(date_from="2026-12-02")
+    with_projects = search_mod.describe_search_filters(
+        project=["ChatSift", "chatsift", " CollectBox "], exclude_project="Legacy"
+    )
+    assert with_projects == "项目 ChatSift / CollectBox · 排除项目 Legacy"
+
+    # 不传摘要 / 分面时 render_text 与旧输出一致
+    assert search_mod.render_text(payload) == search_mod.render_text(plain_payload)
+    with_summary = search_mod.render_text(
+        payload,
+        filter_summary=summary,
+        facets=meta["facets"],
+    )
+    assert "筛选：" in with_summary
+    assert "分面：" in with_summary
+    assert "来源 codex" in with_summary
+
+    empty = search_mod.search("facetword", scope="all", kind="todo", date_from="2027-01-01")
+    empty_text = search_mod.render_text(
+        empty, filter_summary="日期 ≥ 2027-01-01", facets={"kind": {}, "source": {}}
+    )
+    assert "没有找到" in empty_text and "筛选：" in empty_text and "分面：" not in empty_text

@@ -230,5 +230,51 @@ def test_search_projects_display_and_filter(tmp_path):
 
     tool = anyio.run(check_description)
     assert "项目" in (tool.description or "")
+    assert "日期" in (tool.description or "")
     properties = (tool.input_schema or {}).get("properties", {})
     assert "project" in properties
+    assert "date_from" in properties
+    assert "date_to" in properties
+
+
+def test_search_date_filter_and_invalid_dates(tmp_path):
+    index = _build_index(tmp_path)
+
+    everything = _text(_call(index, "wiki_search", query="git"))
+    assert "git-dual-push.md" in everything
+
+    today = date.today()
+    yesterday = (today - timedelta(days=1)).isoformat()
+    two_days_ago = (today - timedelta(days=2)).isoformat()
+
+    only_yesterday = _text(
+        _call(
+            index,
+            "wiki_search",
+            query="git",
+            date_from=yesterday,
+            date_to=yesterday,
+        )
+    )
+    # hook 页 updated = 昨天，但正文有 git 吗？用无匹配查询验证日期过滤与文案
+    assert "git-dual-push.md" not in only_yesterday
+
+    both = _text(
+        _call(index, "wiki_search", query="git", date_from=two_days_ago, date_to=yesterday)
+    )
+    assert "git-dual-push.md" in both
+
+    only_from = _text(_call(index, "wiki_search", query="git", date_from=yesterday))
+    assert "git-dual-push.md" not in only_from
+    only_to = _text(_call(index, "wiki_search", query="git", date_to=two_days_ago))
+    assert "git-dual-push.md" in only_to
+
+    empty = _text(_call(index, "wiki_search", query="git", date_from="2099-01-01"))
+    assert "没有找到" in empty and "日期" in empty
+
+    invalid_year = _text(_call(index, "wiki_search", query="git", date_from="2026-2-1"))
+    assert "日期过滤参数无效" in invalid_year
+    reversed_range = _text(
+        _call(index, "wiki_search", query="git", date_from="2026-12-02", date_to="2026-12-01")
+    )
+    assert "日期过滤参数无效" in reversed_range

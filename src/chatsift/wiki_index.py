@@ -218,6 +218,19 @@ def resolve_date_range(
     return start, end
 
 
+def _kind_filter_set(value: str | Iterable[str] | None) -> set[str]:
+    """把单个或多值 kind 规范化为集合；未知值 / 空值忽略（沿用旧版宽松语义）。"""
+    if value is None:
+        return set()
+    items = [value] if isinstance(value, str) else list(value)
+    result: set[str] = set()
+    for item in items:
+        normalized = _norm_kind(item)
+        if normalized:
+            result.add(normalized)
+    return result
+
+
 def _as_tuple(value: object) -> tuple[str, ...]:
     """frontmatter 里的 tags / sources 可能是列表，也可能是逗号分隔字符串。"""
     if isinstance(value, list):
@@ -454,7 +467,8 @@ class WikiIndex:
         query: str,
         *,
         tags: list[str] | None = None,
-        kind: str | None = None,
+        kind: str | Iterable[str] | None = None,
+        exclude_kind: str | Iterable[str] | None = None,
         limit: int = 8,
         project: str | Iterable[str] | None = None,
         exclude_projects: str | Iterable[str] | None = None,
@@ -463,6 +477,7 @@ class WikiIndex:
     ) -> list[SearchHit]:
         """词法检索：标签 > 标题 > 路径 > 正文，中文用二元组兜底。
 
+        ``kind`` / ``exclude_kind`` 支持单个值或可迭代多值（包含 OR、排除任一）；
         ``project`` 支持单个名称或名称列表（OR 匹配）；``exclude_projects`` 命中的
         任何项目会被排除。过滤在打分与 ``limit`` 截断之前执行，按大小写不敏感精确匹配。
         ``date_from`` / ``date_to`` 按 ``updated`` 前 10 位（``YYYY-MM-DD``）闭区间
@@ -478,14 +493,17 @@ class WikiIndex:
         terms = list(dict.fromkeys([normalized, *terms]))
         grams = _bigrams(normalized)
         tag_filter = {_norm(tag) for tag in (tags or []) if tag}
-        kind_filter = _norm_kind(kind) if kind else ""
+        kind_filter = _kind_filter_set(kind)
+        exclude_kind_filter = _kind_filter_set(exclude_kind)
         wanted_projects = project_filter_keys(project)
         excluded_projects = project_filter_keys(exclude_projects)
         date_filter_active = start is not None or end is not None
 
         hits: list[SearchHit] = []
         for page in self._pages.values():
-            if kind_filter and page.kind != kind_filter:
+            if kind_filter and page.kind not in kind_filter:
+                continue
+            if exclude_kind_filter and page.kind in exclude_kind_filter:
                 continue
             if date_filter_active:
                 prefix = (page.updated or "")[:10]

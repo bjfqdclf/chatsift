@@ -254,31 +254,53 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    /// 日期 / 来源 / 类型筛选：仅在内存中保留，不写入 UserDefaults。
+    /// 日期 / 来源 / 类型筛选（含多值、排除与自定义日期）：持久化到 UserDefaults，启动恢复。
     @Published var searchDateRange: SearchDateRange = .all {
         didSet {
-            if searchDateRange != oldValue, !isBatchUpdatingSearchFilters {
-                searchFiltersDidChange()
-            }
+            guard searchDateRange != oldValue else { return }
+            searchFilterPreferenceDidChange()
         }
     }
-    @Published var searchSource: String? = nil {
+    @Published var searchCustomFrom: String? = nil {
         didSet {
-            guard normalizedSearchSource(oldValue) != normalizedSearchSource(searchSource) else { return }
-            if !isBatchUpdatingSearchFilters {
-                searchFiltersDidChange()
-            }
+            guard normalizedSearchDateString(oldValue) != normalizedSearchDateString(searchCustomFrom) else { return }
+            searchFilterPreferenceDidChange()
         }
     }
-    @Published var searchKind: String? = nil {
+    @Published var searchCustomTo: String? = nil {
         didSet {
-            guard normalizedSearchKind(oldValue) != normalizedSearchKind(searchKind) else { return }
-            if !isBatchUpdatingSearchFilters {
-                searchFiltersDidChange()
-            }
+            guard normalizedSearchDateString(oldValue) != normalizedSearchDateString(searchCustomTo) else { return }
+            searchFilterPreferenceDidChange()
         }
     }
+    @Published var searchSources: [String] = [] {
+        didSet {
+            guard normalizedSearchSources(oldValue) != normalizedSearchSources(searchSources) else { return }
+            searchFilterPreferenceDidChange()
+        }
+    }
+    @Published var searchKinds: [String] = [] {
+        didSet {
+            guard normalizedSearchKinds(oldValue) != normalizedSearchKinds(searchKinds) else { return }
+            searchFilterPreferenceDidChange()
+        }
+    }
+    @Published var searchExcludeSources: [String] = [] {
+        didSet {
+            guard normalizedSearchSources(oldValue) != normalizedSearchSources(searchExcludeSources) else { return }
+            searchFilterPreferenceDidChange()
+        }
+    }
+    @Published var searchExcludeKinds: [String] = [] {
+        didSet {
+            guard normalizedSearchKinds(oldValue) != normalizedSearchKinds(searchExcludeKinds) else { return }
+            searchFilterPreferenceDidChange()
+        }
+    }
+    /// 保存的搜索（项目 + 筛选组合），持久化在 UserDefaults。
+    @Published private(set) var savedSearches: [SavedSearch] = []
     private var isBatchUpdatingSearchFilters = false
+    private var isRestoringSearchFilters = false
     /// 全量项目词典（`sift projects list --json`），供搜索入口自动补全 / 筛选。
     @Published private(set) var searchProjectDictionary: [String] = []
     @Published private(set) var searchState: SearchState = .idle
@@ -462,6 +484,14 @@ final class AppModel: ObservableObject {
         static let notificationsEnabled = "notificationsEnabled"
         static let includeIngestInPipeline = "includeIngestInPipeline"
         static let searchProject = "searchProjectPreference"
+        static let searchDateRange = "searchDateRangePreference"
+        static let searchCustomFrom = "searchCustomFromPreference"
+        static let searchCustomTo = "searchCustomToPreference"
+        static let searchSources = "searchSourcesPreference"
+        static let searchKinds = "searchKindsPreference"
+        static let searchExcludeSources = "searchExcludeSourcesPreference"
+        static let searchExcludeKinds = "searchExcludeKindsPreference"
+        static let searchSavedSearches = "searchSavedSearchesPreference"
     }
 
     /// 单个来源一轮总结的结局。
@@ -522,6 +552,36 @@ final class AppModel: ObservableObject {
         if let saved = defaults.string(forKey: Keys.searchProject) {
             let trimmed = saved.trimmingCharacters(in: .whitespacesAndNewlines)
             searchProject = trimmed.isEmpty ? nil : trimmed
+        }
+        isRestoringSearchFilters = true
+        defer { isRestoringSearchFilters = false }
+        if let rawRange = defaults.string(forKey: Keys.searchDateRange),
+           let range = SearchDateRange(rawValue: rawRange) {
+            searchDateRange = range
+        }
+        let loadedFrom = defaults.string(forKey: Keys.searchCustomFrom)
+        if SearchDateInput.isValid(loadedFrom) {
+            searchCustomFrom = SearchDateInput.normalized(loadedFrom)
+        }
+        let loadedTo = defaults.string(forKey: Keys.searchCustomTo)
+        if SearchDateInput.isValid(loadedTo) {
+            searchCustomTo = SearchDateInput.normalized(loadedTo)
+        }
+        searchSources = SearchFilters.normalizeSources(
+            defaults.stringArray(forKey: Keys.searchSources) ?? []
+        )
+        searchKinds = SearchFilters.normalizeKinds(
+            defaults.stringArray(forKey: Keys.searchKinds) ?? []
+        ).filter { SearchFilterOptions.allKinds.contains($0) }
+        searchExcludeSources = SearchFilters.normalizeSources(
+            defaults.stringArray(forKey: Keys.searchExcludeSources) ?? []
+        )
+        searchExcludeKinds = SearchFilters.normalizeKinds(
+            defaults.stringArray(forKey: Keys.searchExcludeKinds) ?? []
+        ).filter { SearchFilterOptions.allKinds.contains($0) }
+        savedSearches = SavedSearchStore.decode(defaults.data(forKey: Keys.searchSavedSearches))
+        if searchDateRange == .custom && searchCustomFrom == nil && searchCustomTo == nil {
+            searchDateRange = .all
         }
         notifications.onAuthorizationChanged = { [weak self] status in
             self?.notificationAuthorizationStatus = status
@@ -3083,24 +3143,69 @@ final class AppModel: ObservableObject {
         normalizedSearchProject(searchProject)
     }
 
-    private func normalizedSearchSource(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    private func normalizedSearchDateString(_ value: String?) -> String? {
+        SearchDateInput.normalized(value)
     }
 
-    private func normalizedSearchKind(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    private func normalizedSearchSources(_ values: [String]) -> [String] {
+        SearchFilters.normalizeSources(values)
+    }
+
+    private func normalizedSearchKinds(_ values: [String]) -> [String] {
+        SearchFilters.normalizeKinds(values)
     }
 
     private var currentSearchFilters: SearchFilters {
         SearchFilters(
             dateRange: searchDateRange,
-            source: normalizedSearchSource(searchSource),
-            kind: normalizedSearchKind(searchKind)
+            customFrom: searchCustomFrom,
+            customTo: searchCustomTo,
+            sources: searchSources,
+            kinds: searchKinds,
+            excludeSources: searchExcludeSources,
+            excludeKinds: searchExcludeKinds
         )
+    }
+
+    private func persistSearchPreferences() {
+        let filters = currentSearchFilters.normalized()
+        defaults.set(filters.dateRange.rawValue, forKey: Keys.searchDateRange)
+        if let from = filters.normalizedCustomFrom {
+            defaults.set(from, forKey: Keys.searchCustomFrom)
+        } else {
+            defaults.removeObject(forKey: Keys.searchCustomFrom)
+        }
+        if let to = filters.normalizedCustomTo {
+            defaults.set(to, forKey: Keys.searchCustomTo)
+        } else {
+            defaults.removeObject(forKey: Keys.searchCustomTo)
+        }
+        func persistList(_ values: [String], _ key: String) {
+            if values.isEmpty {
+                defaults.removeObject(forKey: key)
+            } else {
+                defaults.set(values, forKey: key)
+            }
+        }
+        persistList(filters.normalizedSources, Keys.searchSources)
+        persistList(filters.normalizedKinds, Keys.searchKinds)
+        persistList(filters.normalizedExcludeSources, Keys.searchExcludeSources)
+        persistList(filters.normalizedExcludeKinds, Keys.searchExcludeKinds)
+    }
+
+    private func persistSavedSearches() {
+        if let data = SavedSearchStore.encode(savedSearches) {
+            defaults.set(data, forKey: Keys.searchSavedSearches)
+        } else {
+            defaults.removeObject(forKey: Keys.searchSavedSearches)
+        }
+    }
+
+    private func searchFilterPreferenceDidChange() {
+        guard !isRestoringSearchFilters else { return }
+        persistSearchPreferences()
+        guard !isBatchUpdatingSearchFilters else { return }
+        searchFiltersDidChange()
     }
 
     private func searchQueryDidChange() {
@@ -3135,15 +3240,26 @@ final class AppModel: ObservableObject {
         let wasBatchUpdating = isBatchUpdatingSearchFilters
         isBatchUpdatingSearchFilters = true
         if searchScope == .wiki {
-            searchSource = nil
+            searchSources = []
+            searchExcludeSources = []
         }
-        if let kind = normalizedSearchKind(searchKind),
-           !SearchFilterOptions.kinds(for: searchScope).contains(kind.lowercased()) {
-            searchKind = nil
+        let allowedKinds = SearchFilterOptions.kinds(for: searchScope)
+        let filteredKinds = normalizedSearchKinds(searchKinds).filter {
+            allowedKinds.contains($0.lowercased())
+        }
+        if filteredKinds != searchKinds {
+            searchKinds = filteredKinds
+        }
+        let filteredExcludedKinds = normalizedSearchKinds(searchExcludeKinds).filter {
+            allowedKinds.contains($0.lowercased())
+        }
+        if filteredExcludedKinds != searchExcludeKinds {
+            searchExcludeKinds = filteredExcludedKinds
         }
         isBatchUpdatingSearchFilters = wasBatchUpdating
+        persistSearchPreferences()
         guard !trimmedSearchQuery.isEmpty else { return }
-        beginSearch()
+        searchFiltersDidChange()
     }
 
     private func searchProjectDidChange() {
@@ -3158,33 +3274,91 @@ final class AppModel: ObservableObject {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
         guard !trimmedSearchQuery.isEmpty else { return }
+        if let error = currentSearchFilters.validationError(calendar: searchCalendar) {
+            // 自定义日期不完整 / 非法：不发送无效请求，终止旧进程并丢弃旧代次。
+            _ = error
+            searchGeneration += 1
+            searchRunner.terminateAll()
+            if searchState.isLoading {
+                searchState = .idle
+            }
+            return
+        }
         beginSearch()
     }
 
-    /// 清空日期 / 来源 / 类型三项（保留项目筛选）。
+    /// 清空日期 / 来源 / 类型 / 排除 / 自定义日期（保留项目筛选）。
     func clearSearchFilters() {
         guard currentSearchFilters.hasFacetFilters else { return }
         isBatchUpdatingSearchFilters = true
         searchDateRange = .all
-        searchSource = nil
-        searchKind = nil
+        searchCustomFrom = nil
+        searchCustomTo = nil
+        searchSources = []
+        searchKinds = []
+        searchExcludeSources = []
+        searchExcludeKinds = []
         isBatchUpdatingSearchFilters = false
+        persistSearchPreferences()
         searchFiltersDidChange()
     }
 
-    /// 清空全部筛选（日期 / 来源 / 类型 + 项目），供无结果一键清除入口使用。
+    /// 清空全部筛选（日期 / 来源 / 类型 / 排除 / 自定义日期 + 项目），供无结果一键清除入口使用。
     func clearAllSearchFilters() {
         guard currentSearchFilters.hasFacetFilters || trimmedSearchProject != nil else { return }
         isBatchUpdatingSearchFilters = true
         searchDateRange = .all
-        searchSource = nil
-        searchKind = nil
+        searchCustomFrom = nil
+        searchCustomTo = nil
+        searchSources = []
+        searchKinds = []
+        searchExcludeSources = []
+        searchExcludeKinds = []
         searchProject = nil
         isBatchUpdatingSearchFilters = false
+        persistSearchPreferences()
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
         guard !trimmedSearchQuery.isEmpty else { return }
         beginSearch()
+    }
+
+    /// 保存当前项目 + 日期 / 来源 / 类型（含排除）筛选组合；同名覆盖。
+    func saveCurrentSearch(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        savedSearches = SavedSearchStore.upsert(
+            savedSearches,
+            name: trimmed,
+            project: trimmedSearchProject,
+            filters: currentSearchFilters
+        )
+        persistSavedSearches()
+    }
+
+    /// 应用一条保存的搜索（一次性批量更新后仅发起一次搜索）。
+    func applySavedSearch(_ id: UUID) {
+        guard let saved = savedSearches.first(where: { $0.id == id }) else { return }
+        isBatchUpdatingSearchFilters = true
+        searchProject = saved.project
+        searchDateRange = saved.filters.dateRange
+        searchCustomFrom = saved.filters.customFrom
+        searchCustomTo = saved.filters.customTo
+        searchSources = saved.filters.sources
+        searchKinds = saved.filters.kinds
+        searchExcludeSources = saved.filters.excludeSources
+        searchExcludeKinds = saved.filters.excludeKinds
+        isBatchUpdatingSearchFilters = false
+        persistSearchPreferences()
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        guard !trimmedSearchQuery.isEmpty else { return }
+        searchFiltersDidChange()
+    }
+
+    func deleteSavedSearch(_ id: UUID) {
+        savedSearches = SavedSearchStore.remove(savedSearches, id: id)
+        persistSavedSearches()
     }
 
     /// 回车立即搜索（跳过 300ms 防抖）。
@@ -3265,6 +3439,12 @@ final class AppModel: ObservableObject {
         searchStderr = ""
         guard !query.isEmpty else {
             searchState = .idle
+            return
+        }
+        if currentSearchFilters.validationError(calendar: searchCalendar) != nil {
+            searchGeneration += 1
+            searchRunner.terminateAll()
+            if searchState.isLoading { searchState = .idle }
             return
         }
         guard let binary = binaryURL else {

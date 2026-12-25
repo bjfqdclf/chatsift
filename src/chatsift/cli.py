@@ -169,15 +169,19 @@ def cmd_search(args: argparse.Namespace) -> None:
     exclude_projects = getattr(args, "exclude_project", None)
     date_from = getattr(args, "date_from", None)
     date_to = getattr(args, "date_to", None)
-    source = getattr(args, "source", None)
-    kind = getattr(args, "kind", None)
+    sources = getattr(args, "source", None)
+    exclude_sources = getattr(args, "exclude_source", None)
+    kinds = getattr(args, "kind", None)
+    exclude_kinds = getattr(args, "exclude_kind", None)
     if date_from and date_to and date_from > date_to:
         print(
             f"sift search: error: 起始日期不能晚于结束日期：{date_from} > {date_to}",
             file=sys.stderr,
         )
         raise SystemExit(2)
-    if gap_pilot.is_enabled():
+    facets_enabled = bool(getattr(args, "facets", False))
+    meta: dict[str, object] = {}
+    if gap_pilot.is_enabled() or facets_enabled:
         payload, meta = search_mod.search_detailed(
             args.query,
             scope=args.scope,
@@ -186,18 +190,22 @@ def cmd_search(args: argparse.Namespace) -> None:
             exclude_projects=exclude_projects,
             date_from=date_from,
             date_to=date_to,
-            source=source,
-            kind=kind,
+            source=sources,
+            exclude_source=exclude_sources,
+            kind=kinds,
+            exclude_kind=exclude_kinds,
+            include_facets=facets_enabled,
         )
-        try:
-            gap_pilot.record_search(
-                args.query,
-                scope=args.scope,
-                wiki_hits=int(meta.get("wiki_hits", 0)),
-                daily_hits=int(meta.get("daily_hits", 0)),
-            )
-        except Exception:  # noqa: BLE001 - 记录失败绝不能影响搜索
-            pass
+        if gap_pilot.is_enabled():
+            try:
+                gap_pilot.record_search(
+                    args.query,
+                    scope=args.scope,
+                    wiki_hits=int(meta.get("wiki_hits", 0)),
+                    daily_hits=int(meta.get("daily_hits", 0)),
+                )
+            except Exception:  # noqa: BLE001 - 记录失败绝不能影响搜索
+                pass
     else:
         payload = search_mod.search(
             args.query,
@@ -207,13 +215,26 @@ def cmd_search(args: argparse.Namespace) -> None:
             exclude_projects=exclude_projects,
             date_from=date_from,
             date_to=date_to,
-            source=source,
-            kind=kind,
+            source=sources,
+            exclude_source=exclude_sources,
+            kind=kinds,
+            exclude_kind=exclude_kinds,
         )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
         return
-    print(search_mod.render_text(payload))
+    summary = search_mod.describe_search_filters(
+        project=project,
+        exclude_project=exclude_projects,
+        date_from=date_from,
+        date_to=date_to,
+        source=sources,
+        exclude_source=exclude_sources,
+        kind=kinds,
+        exclude_kind=exclude_kinds,
+    )
+    facets = meta.get("facets") if isinstance(meta.get("facets"), dict) else None
+    print(search_mod.render_text(payload, filter_summary=summary or None, facets=facets))
 
 
 # ---------------------------------------------------------------- 项目治理
@@ -2165,20 +2186,48 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_search.add_argument(
         "--source",
+        action="append",
         type=_search_source_value,
         default=None,
         metavar="NAME",
-        help="只返回该来源的每日会话（大小写不敏感精确匹配；Wiki 无来源信息不命中）",
+        help=(
+            "只返回该来源的每日会话（大小写不敏感精确匹配；可重复指定多个来源 OR；"
+            "Wiki / 日汇总 / 待办无来源信息不命中）"
+        ),
+    )
+    p_search.add_argument(
+        "--exclude-source",
+        dest="exclude_source",
+        action="append",
+        type=_search_source_value,
+        default=None,
+        metavar="NAME",
+        help="排除该来源的每日会话（大小写不敏感；可重复指定多个；不影响无来源文档）",
     )
     p_search.add_argument(
         "--kind",
+        action="append",
         choices=list(search_mod.SEARCH_KINDS),
         default=None,
         metavar="KIND",
         help=(
-            "只返回该类型的命中："
+            "只返回该类型的命中（可重复指定多个类型 OR）："
             + " / ".join(search_mod.SEARCH_KINDS)
         ),
+    )
+    p_search.add_argument(
+        "--exclude-kind",
+        dest="exclude_kind",
+        action="append",
+        choices=list(search_mod.SEARCH_KINDS),
+        default=None,
+        metavar="KIND",
+        help="排除该类型的命中（可重复指定多个）",
+    )
+    p_search.add_argument(
+        "--facets",
+        action="store_true",
+        help="文本输出附加筛选后候选的分面计数（类型 / 来源）；JSON 契约保持不变",
     )
     p_search.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_search.set_defaults(func=cmd_search)

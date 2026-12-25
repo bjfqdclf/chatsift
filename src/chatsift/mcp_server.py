@@ -117,11 +117,12 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         name="wiki_search",
         title="检索 SiftWiki",
         description=(
-            "按关键词、标签、页面类型或项目名检索用户的 SiftWiki（概念 / 实体 / 技能 / 合成页）。"
+            "按关键词、标签、页面类型、项目名或更新日期检索用户的 SiftWiki（概念 / 实体 / 技能 / 合成页）。"
             "返回相对路径、标题、类型、标签、项目、更新日期与命中片段。"
             "不知道有什么页面时先调用它；可用 kind 限定 concept / entity / skill / synthesis，"
             "可用 project 按项目名精确过滤；projects 可传多个项目（任一命中），"
-            "exclude_projects 可排除指定项目。"
+            "exclude_projects 可排除指定项目；date_from / date_to 按 updated 更新日期"
+            "闭区间过滤（YYYY-MM-DD，可只传一端）。"
         ),
         annotations=READ_ONLY,
     )
@@ -133,25 +134,35 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         project: str | None = None,
         projects: list[str] | None = None,
         exclude_projects: list[str] | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
     ) -> str:
         wanted: list[str] = []
         if project:
             wanted.append(project)
         if projects:
             wanted.extend(projects)
-        hits = idx.search(
-            query,
-            tags=tags,
-            kind=kind,
-            limit=limit,
-            project=wanted or None,
-            exclude_projects=exclude_projects,
-        )
+        try:
+            hits = idx.search(
+                query,
+                tags=tags,
+                kind=kind,
+                limit=limit,
+                project=wanted or None,
+                exclude_projects=exclude_projects,
+                date_from=date_from,
+                date_to=date_to,
+            )
+        except ValueError as exc:
+            return f"日期过滤参数无效：{exc}"
         if not hits:
-            return (
-                f"没有找到与「{query}」相关的页面。"
+            filtered = any(
+                (tags, kind, wanted, exclude_projects, date_from, date_to)
+            )
+            suffix = "可以换更短的关键词，或去掉标签 / 类型 / 项目 / 日期过滤再试。" if filtered else (
                 "可以换更短的关键词，或去掉标签 / 类型过滤再试。"
             )
+            return f"没有找到与「{query}」相关的页面。" + suffix
         header = f"找到 {len(hits)} 页（相关度从高到低）："
         return "\n".join([header, *(_format_hit(i, hit) for i, hit in enumerate(hits, 1))])
 

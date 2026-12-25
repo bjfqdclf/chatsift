@@ -1876,14 +1876,33 @@ def test_search_filters_parser_validation_and_errors(capsys):
     assert args.query == "-dash query"
     assert args.date_from == "2026-12-01"
     assert args.date_to == "2026-12-03"
-    assert args.source == "codex"
-    assert args.kind == "session"
+    assert args.source == ["codex"]
+    assert args.kind == ["session"]
+
+    multi = parser.parse_args(
+        [
+            "search",
+            "--source", "codex", "--source", "CLAUDE",
+            "--exclude-source", "gemini",
+            "--kind", "session", "--kind", "todo",
+            "--exclude-kind", "daily-source",
+            "--facets",
+            "--", "git",
+        ]
+    )
+    assert multi.source == ["codex", "CLAUDE"]
+    assert multi.exclude_source == ["gemini"]
+    assert multi.kind == ["session", "todo"]
+    assert multi.exclude_kind == ["daily-source"]
+    assert multi.facets is True
 
     invalid = [
         (["--from", "2026-2-1"], "日期必须是 YYYY-MM-DD"),
         (["--to", "2026-02-30"], "日期无效"),
         (["--kind", "bogus"], "invalid choice"),
+        (["--exclude-kind", "bogus"], "invalid choice"),
         (["--source", "  "], "来源名不能为空"),
+        (["--exclude-source", "  "], "来源名不能为空"),
     ]
     for extra, expected in invalid:
         with pytest.raises(SystemExit) as excinfo:
@@ -2014,4 +2033,74 @@ def test_search_cli_gap_pilot_uses_filtered_counts_without_filter_values(
     assert len(events) == 1 and events[0]["topic"] == "facetword"
     status = gap_pilot.status()
     assert status["wiki_searches"] == 1 and status["wiki_misses"] == 1
+    search_mod.clear_cache()
+
+
+def test_search_cli_multi_filters_exclude_facets_and_text_summary(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, search as search_mod
+
+    _facet_cli_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    common = [
+        "sift", "search", "facetword",
+        "--source", "codex", "--source", "claude",
+        "--kind", "session",
+    ]
+    monkeypatch.setattr(cli.sys, "argv", [*common, "--json"])
+    cli.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == {"query", "scope", "hits", "truncated"}
+    assert {hit["source"] for hit in payload["hits"]} == {"codex", "claude"}
+
+    # 排除来源：只剩 codex；排除类型 todo 不影响会话
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            *common,
+            "--exclude-source", "CLAUDE",
+            "--exclude-kind", "todo",
+            "--json",
+        ],
+    )
+    cli.main()
+    excluded = json.loads(capsys.readouterr().out)
+    assert {hit["source"] for hit in excluded["hits"]} == {"codex"}
+
+    # --facets 只影响文本输出；JSON 顶层仍严格四键且不含分面
+    monkeypatch.setattr(cli.sys, "argv", [*common, "--facets", "--json"])
+    cli.main()
+    json_with_facets = json.loads(capsys.readouterr().out)
+    assert set(json_with_facets) == {"query", "scope", "hits", "truncated"}
+    assert "facets" not in json_with_facets
+
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            *common,
+            "--exclude-source", "CLAUDE",
+            "--exclude-kind", "todo",
+            "--facets",
+        ],
+    )
+    cli.main()
+    text = capsys.readouterr().out
+    assert "筛选：" in text
+    assert "来源 codex / claude" in text
+    assert "排除来源 claude" in text
+    assert "排除类型 待办" in text
+    assert "分面：" in text
+    assert "每日笔记 1" in text
+    assert "codex 1" in text
+
+    # 无筛选文本输出保持旧句式（不出现筛选项）
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "search", "facetword", "--facets"])
+    cli.main()
+    plain = capsys.readouterr().out
+    assert "筛选：" not in plain
+    assert "分面：" in plain
     search_mod.clear_cache()
