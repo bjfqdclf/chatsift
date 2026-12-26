@@ -1227,3 +1227,84 @@ def test_search_facets_summary_and_render_text_compatibility(tmp_path, monkeypat
         empty, filter_summary="日期 ≥ 2027-01-01", facets={"kind": {}, "source": {}}
     )
     assert "没有找到" in empty_text and "筛选：" in empty_text and "分面：" not in empty_text
+
+
+def test_search_offset_pagination_and_filter_options(tmp_path, monkeypatch):
+    base = _knowledge(tmp_path, monkeypatch)
+    _facet_layout(base)
+
+    full = search_mod.search("facetword", scope="all", limit=50)
+    expected_paths = [hit["path"] for hit in full["hits"]]
+    assert len(expected_paths) >= 5
+    assert full["truncated"] is False
+
+    first_payload, first_meta = search_mod.search_detailed(
+        "facetword", scope="all", limit=2, offset=0
+    )
+    public_first = search_mod.search("facetword", scope="all", limit=2)
+    assert first_payload == public_first
+    assert set(first_payload) == {"query", "scope", "hits", "truncated"}
+    assert set(first_meta) == {"wiki_searched", "wiki_hits", "daily_hits"}
+    assert first_payload["truncated"] is True
+    assert [hit["path"] for hit in first_payload["hits"]] == expected_paths[:2]
+
+    collected: list[str] = []
+    offset = 0
+    while True:
+        page, meta = search_mod.search_detailed(
+            "facetword", scope="all", limit=2, offset=offset
+        )
+        assert meta["wiki_hits"] + meta["daily_hits"] >= len(page["hits"])
+        collected.extend(hit["path"] for hit in page["hits"])
+        if not page["truncated"]:
+            break
+        offset += len(page["hits"])
+    assert collected == expected_paths
+
+    beyond = search_mod.search_detailed(
+        "facetword", scope="all", limit=2, offset=len(expected_paths) + 5
+    )[0]
+    assert beyond["hits"] == []
+    assert beyond["truncated"] is False
+
+    facets_only, meta = search_mod.search_detailed(
+        "facetword", scope="all", limit=2, include_facets=True
+    )
+    assert set(meta) == {"wiki_searched", "wiki_hits", "daily_hits", "facets"}
+    assert "filter_options" not in meta
+    assert len(facets_only["hits"]) == 2
+
+    paged, meta = search_mod.search_detailed(
+        "facetword",
+        scope="all",
+        limit=1,
+        offset=1,
+        include_facets=True,
+        include_filter_options=True,
+    )
+    assert len(paged["hits"]) == 1
+    assert paged["hits"][0]["path"] == expected_paths[1]
+    assert set(meta) == {
+        "wiki_searched",
+        "wiki_hits",
+        "daily_hits",
+        "facets",
+        "filter_options",
+    }
+    assert meta["facets"]["kind"]["session"] >= 1
+    assert meta["facets"]["source"]
+    options = meta["filter_options"]
+    assert [item["value"] for item in options["scopes"]] == list(search_mod.SCOPES)
+    assert [item["value"] for item in options["kinds"]] == list(search_mod.SEARCH_KINDS)
+    assert {item["value"]: item["count"] for item in options["kinds"]} == {
+        kind: meta["facets"]["kind"].get(kind, 0) for kind in search_mod.SEARCH_KINDS
+    }
+    assert [item["value"] for item in options["sources"]] == list(
+        meta["facets"]["source"]
+    )
+
+    # 生成器输入也能完整统计（内部先物化）
+    generator_options = search_mod.compute_filter_options(
+        hit for hit in paged["hits"]
+    )
+    assert generator_options["kinds"]

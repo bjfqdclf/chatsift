@@ -2,7 +2,8 @@
 
 - **没有命中就说没有。** 返回「未找到」时直接告诉用户没有沉淀，不要编造页面，也不要假装检索过。
   换一个更短的关键词可以再试一次，最多两次。
-- **只用检索返回过的路径。** `wiki_read` / `wiki_links` 的 path 必须是 `wiki_search` / `wiki_list` 返回过的。
+- **只用检索返回过的路径。** `wiki_read` / `wiki_links` 的 path 必须是 `wiki_search` / `wiki_list`
+  或 `sift_search` 返回过的 Wiki 相对路径；`sift_search` 返回的每日路径（如 `raw/sessions/...`）只能作为出处，不要交给 `wiki_read`。
 - **保留可执行细节。** 命令、参数、版本号、路径逐字保留，不要概括成「类似 xxx」。
 - **标注出处。** 来自页面的事实后面用 `[[相对路径]]` 标出来，例如 `[[concepts/keychain-update-then-add]]`。
 - **区分沉淀与推断。** 页面里写了的叫沉淀，你补充的叫推断，两类不要混在一句话里。

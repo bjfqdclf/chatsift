@@ -64,6 +64,16 @@ def _clear_search_cache():
     search_mod.clear_cache()
 
 
+@pytest.fixture(autouse=True)
+def _clear_mcp_search_env(monkeypatch):
+    for key in (
+        "SIFT_MCP_SEARCH_SCOPE",
+        "SIFT_MCP_SEARCH_LIMIT",
+        "SIFT_MCP_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 def _build_index(tmp_path) -> WikiIndex:
     root = tmp_path / "SiftWiki"
     (root / "concepts").mkdir(parents=True)
@@ -485,6 +495,9 @@ def test_sift_search_schema_annotations_description_and_instructions(tmp_path):
         "query",
         "scope",
         "limit",
+        "offset",
+        "format",
+        "include_facets",
         "date_from",
         "date_to",
         "source",
@@ -499,6 +512,9 @@ def test_sift_search_schema_annotations_description_and_instructions(tmp_path):
     }
     assert properties["scope"].get("default") == "all"
     assert properties["limit"].get("default") == 8
+    assert properties["offset"].get("default") == 0
+    assert properties["format"].get("default") == "text"
+    assert properties["include_facets"].get("default") is False
     description = tool.description or ""
     for keyword in (
         "SiftWiki",
@@ -1237,3 +1253,366 @@ def test_sift_search_reflects_file_updates_and_deletions(tmp_path, monkeypatch):
     assert after_files == [
         name for name in before_files if name != "raw/todo/2026-12-01.md"
     ]
+
+
+def test_sift_search_json_output_fields_pagination_validation_and_no_abs_path(
+    tmp_path, monkeypatch
+):
+    import json
+
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    first_text = _sift_text(index, query="searchword", limit=3, format="json")
+    first = json.loads(first_text)
+    assert set(first) == {
+        "query",
+        "scope",
+        "limit",
+        "offset",
+        "returned",
+        "truncated",
+        "next_offset",
+        "filter_summary",
+        "hits",
+    }
+    assert first["query"] == "searchword"
+    assert first["scope"] == "all"
+    assert first["limit"] == 3
+    assert first["offset"] == 0
+    assert first["returned"] == 3
+    assert first["truncated"] is True
+    assert first["next_offset"] == 3
+    assert first["filter_summary"] == ""
+    assert [hit["rank"] for hit in first["hits"]] == [1, 2, 3]
+    for hit in first["hits"]:
+        assert set(hit) == {
+            "rank",
+            "scope",
+            "kind",
+            "label",
+            "title",
+            "path",
+            "date",
+            "day",
+            "updated",
+            "source",
+            "projects",
+            "score",
+            "snippet",
+        }
+        assert hit["path"] and not hit["path"].startswith("/")
+        assert ".." not in hit["path"].split("/")
+    paths: list[str] = []
+    cursor = 0
+    while True:
+        page = json.loads(
+            _sift_text(
+                index,
+                query="searchword",
+                limit=3,
+                offset=cursor,
+                format="json",
+            )
+        )
+        paths.extend(hit["path"] for hit in page["hits"])
+        if not page["truncated"]:
+            assert page["next_offset"] is None
+            break
+        assert page["next_offset"] == cursor + page["returned"]
+        cursor = page["next_offset"]
+    assert len(paths) == 9 and len(set(paths)) == 9
+    assert "concepts/git-worktree.md" in paths
+    assert "raw/sessions/2026-12-01/codex.md" in paths
+
+    concept = json.loads(
+        _sift_text(
+            index, query="searchword", scope="wiki", kind="concept", limit=50, format="json"
+        )
+    )["hits"][0]
+    assert concept["updated"] == "2026-12-05"
+    assert concept["day"] == ""
+    assert concept["date"] == "2026-12-05"
+    assert concept["source"] == ""
+    assert concept["projects"] == ["ChatSift"]
+    assert concept["label"] == "概念"
+    session = json.loads(
+        _sift_text(
+            index,
+            query="searchword",
+            scope="daily",
+            source="codex",
+            limit=50,
+            format="json",
+        )
+    )["hits"][0]
+    assert session["day"] == "2026-12-01"
+    assert session["updated"] == "2026-12-01"
+    assert session["date"] == "2026-12-01"
+    assert session["source"] == "codex"
+    assert session["label"] == "每日笔记"
+
+    all_text = "\n".join(
+        _sift_text(
+            index,
+            query="searchword",
+            scope=scope,
+            limit=50,
+            format="json",
+        )
+        for scope in ("all", "wiki", "daily")
+    )
+    for forbidden in (str(tmp_path), str(base), "articles/", "bad.md", "hiddenmarker"):
+        assert forbidden not in all_text
+
+    assert _sift_text(index, query="searchword", format="bad") == "format 只能为 text 或 json。"
+    for offset in (-1, -100):
+        assert (
+            _sift_text(index, query="searchword", offset=offset)
+            == "offset 需为 ≥0 的整数。"
+        )
+
+    empty_page = json.loads(
+        _sift_text(index, query="searchword", offset=99, limit=3, format="json")
+    )
+    assert empty_page["hits"] == []
+    assert empty_page["returned"] == 0
+    assert empty_page["truncated"] is False
+    assert empty_page["next_offset"] is None
+
+
+def test_sift_search_offset_text_pagination_and_ranks(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    page_two = _sift_text(index, query="searchword", limit=2, offset=3)
+    assert page_two.startswith("找到 2 条（范围：全部，从第 4 条开始）：\n")
+    hit_lines = [line for line in page_two.splitlines() if ". [" in line]
+    assert len(hit_lines) == 2
+    assert hit_lines[0].startswith("4. [")
+    assert hit_lines[1].startswith("5. [")
+    assert "结果已截断：当前从第 4 条起显示 2 条（limit=2，最多 50），下一页可传 offset=5。" in page_two
+
+    last = _sift_text(index, query="searchword", limit=2, offset=8)
+    assert last.startswith("找到 1 条（范围：全部，从第 9 条开始）：\n")
+    assert "结果已截断" not in last
+
+    # 默认文本（offset=0、无分面）与 P0 完全一致
+    default = _sift_text(index, query="searchword", limit=1)
+    assert default.startswith("找到 1 条（范围：全部）：\n")
+    assert "结果已截断：仅显示前 1 条，可提高 limit（最多 50）或收窄筛选范围。\n\n1. [" in default
+
+
+def test_sift_search_facets_and_filter_options_json_and_text(tmp_path, monkeypatch):
+    import json
+
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    payload = json.loads(
+        _sift_text(
+            index,
+            query="searchword",
+            limit=2,
+            format="json",
+            include_facets=True,
+        )
+    )
+    assert payload["returned"] == 2
+    assert payload["truncated"] is True
+    assert payload["next_offset"] == 2
+    facets = payload["facets"]
+    assert facets["kind"] == {
+        "session": 3,
+        "concept": 1,
+        "daily-source": 1,
+        "entity": 1,
+        "skill": 1,
+        "synthesis": 1,
+        "todo": 1,
+    }
+    assert facets["source"] == {"claude": 1, "codex": 1, "my-custom-source": 1}
+    options = payload["filter_options"]
+    assert [item["value"] for item in options["scopes"]] == ["wiki", "daily", "all"]
+    assert options["scopes"][0] == {"value": "wiki", "label": "Wiki"}
+    assert [item["value"] for item in options["kinds"]] == list(search_mod.SEARCH_KINDS)
+    assert {item["value"]: item["count"] for item in options["kinds"]}["session"] == 3
+    assert options["kinds"][0]["label"] == "概念"
+    assert options["sources"] == [
+        {"value": "claude", "count": 1},
+        {"value": "codex", "count": 1},
+        {"value": "my-custom-source", "count": 1},
+    ]
+    assert options["projects"] == [
+        {"value": "ChatSift", "count": 4},
+        {"value": "CollectBox", "count": 3},
+    ]
+    assert str(tmp_path) not in json.dumps(payload, ensure_ascii=False)
+
+    text = _sift_text(index, query="searchword", limit=2, include_facets=True)
+    assert "分面·类型：" in text and "每日笔记 3" in text and "概念 1" in text
+    assert "分面·来源：" in text and "codex 1" in text
+    assert "过滤选项·项目：ChatSift 4、CollectBox 3" in text
+    assert "结果已截断：仅显示前 2 条" in text
+
+
+def test_sift_search_saved_defaults_apply_to_schema_and_calls(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+    monkeypatch.setenv("SIFT_MCP_SEARCH_SCOPE", "wiki")
+    monkeypatch.setenv("SIFT_MCP_SEARCH_LIMIT", "2")
+
+    async def run():
+        async with Client(create_server(index)) as client:
+            tools = await client.list_tools()
+            result = await client.call_tool("sift_search", {"query": "searchword"})
+            override = await client.call_tool(
+                "sift_search",
+                {"query": "searchword", "scope": "daily", "limit": 50},
+            )
+            return tools, result, override
+
+    tools, result, override = anyio.run(run)
+    tool = next(item for item in tools.tools if item.name == "sift_search")
+    properties = (tool.input_schema or {}).get("properties", {})
+    assert properties["scope"].get("default") == "wiki"
+    assert properties["limit"].get("default") == 2
+    assert "默认 wiki" in (tool.description or "")
+    assert "默认 2" in (tool.description or "")
+    text = _text(result)
+    assert text.startswith("找到 2 条（范围：Wiki）：")
+    assert "raw/sessions" not in text
+    assert "结果已截断：仅显示前 2 条，可提高 limit（最多 50）或收窄筛选范围。" in text
+    override_text = _text(override)
+    assert override_text.startswith("找到 5 条（范围：每日笔记）：")
+
+    # 非法持久化值回退内置默认 all / 8
+    monkeypatch.setenv("SIFT_MCP_SEARCH_SCOPE", "bad")
+    monkeypatch.setenv("SIFT_MCP_SEARCH_LIMIT", "99")
+
+    async def run_fallback():
+        async with Client(create_server(index)) as client:
+            return await client.list_tools()
+
+    fallback = anyio.run(run_fallback)
+    tool2 = next(item for item in fallback.tools if item.name == "sift_search")
+    properties2 = (tool2.input_schema or {}).get("properties", {})
+    assert properties2["scope"].get("default") == "all"
+    assert properties2["limit"].get("default") == 8
+
+
+def test_sift_search_filters_resource_and_template_prompt(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    async def run():
+        async with Client(create_server(index)) as client:
+            resource = await client.read_resource("siftsearch://filters")
+            prompt = await client.get_prompt(
+                "sift_search_template", {"topic": "部署流程", "scope": "daily"}
+            )
+            return resource, prompt
+
+    resource, prompt = anyio.run(run)
+    resource_text = "\n".join(item.text for item in resource.contents)
+    for keyword in (
+        "sift_search",
+        "scope=all",
+        "limit=8",
+        "`wiki`",
+        "`daily`",
+        "`all`",
+        "`session`",
+        "`todo`",
+        "`daily-source`",
+        "include_facets",
+        "next_offset",
+        "date_from",
+        "exclude_sources",
+    ):
+        assert keyword in resource_text, keyword
+    assert str(tmp_path) not in resource_text
+    assert prompt.messages
+    prompt_text = prompt.messages[0].content.text
+    for keyword in (
+        "sift_search",
+        "部署流程",
+        "daily",
+        "format=\"json\"",
+        "include_facets=true",
+        "offset",
+        "next_offset",
+        "wiki_read",
+        "出处",
+        "日志或遥测",
+    ):
+        assert keyword in prompt_text, keyword
+
+
+def test_bearer_token_middleware_and_http_app(tmp_path):
+    from chatsift.mcp_server import BearerTokenMiddleware, _build_http_app
+
+    index = _build_index(tmp_path)
+    server = create_server(index)
+    with_token = _build_http_app(server, host="127.0.0.1", path="/mcp", token="secret-token")
+    assert isinstance(with_token, BearerTokenMiddleware)
+    without_token = _build_http_app(server, host="127.0.0.1", path="/mcp")
+    assert not isinstance(without_token, BearerTokenMiddleware)
+
+    called: list[str] = []
+
+    async def downstream(scope, receive, send):
+        called.append(scope.get("type", ""))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = BearerTokenMiddleware(downstream, " secret-token ")
+
+    async def invoke(headers, scope_type="http"):
+        messages: list[dict[str, object]] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": scope_type,
+            "method": "POST",
+            "path": "/mcp",
+            "query_string": b"",
+            "headers": headers,
+        }
+        await middleware(scope, receive, send)
+        return messages
+
+    missing = anyio.run(invoke, [])
+    assert missing[0]["status"] == 401
+    start_headers = dict(missing[0]["headers"])
+    assert b"www-authenticate" in start_headers
+    body = missing[1]["body"]
+    assert b"invalid_token" in body
+    assert called == []
+
+    wrong = anyio.run(invoke, [(b"authorization", b"Bearer nope")])
+    assert wrong[0]["status"] == 401
+    assert called == []
+
+    wrong_scheme = anyio.run(invoke, [(b"authorization", b"Basic secret-token")])
+    assert wrong_scheme[0]["status"] == 401
+    assert called == []
+
+    allowed = anyio.run(invoke, [(b"authorization", b"Bearer secret-token")])
+    assert allowed[0]["status"] == 200
+    assert allowed[1]["body"] == b"ok"
+    assert called == ["http"]
+
+    lifespan = anyio.run(invoke, [], "lifespan")
+    assert lifespan[0]["status"] == 200
+    assert called == ["http", "lifespan"]

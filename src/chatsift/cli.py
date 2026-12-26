@@ -3,6 +3,7 @@
 import argparse
 import functools
 import json
+import os
 import sys
 import traceback
 from contextlib import contextmanager
@@ -2349,17 +2350,32 @@ def cmd_mcp_serve(args: argparse.Namespace) -> None:
     """启动 MCP 服务。
 
     stdio 模式下 stdout 就是协议流，任何提示都不能打印；HTTP 模式才显示监听地址。
+    HTTP 可选 Bearer Token 鉴权：``--token`` 优先，其次环境变量 ``SIFT_MCP_TOKEN``。
     """
     from chatsift import mcp_server
 
     transport = "http" if args.transport in ("http", "streamable-http") else "stdio"
+    token = (getattr(args, "token", None) or os.getenv("SIFT_MCP_TOKEN", "")).strip()
     if transport == "http":
         host = args.host
         if host not in ("127.0.0.1", "localhost", "::1"):
+            if token:
+                print(
+                    style.warn(
+                        f"⚠️ MCP 服务将监听 {host}：只读，已启用 Bearer Token 鉴权"
+                    ),
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    style.warn(
+                        f"⚠️ MCP 服务将监听 {host}：只读但无鉴权，请只在可信网络使用"
+                    ),
+                    file=sys.stderr,
+                )
+        if token:
             print(
-                style.warn(
-                    f"⚠️ MCP 服务将监听 {host}：只读但无鉴权，请只在可信网络使用"
-                ),
+                style.dim("HTTP 鉴权：Bearer Token 已启用（请求需带 Authorization 头）"),
                 file=sys.stderr,
             )
         print(
@@ -2367,9 +2383,57 @@ def cmd_mcp_serve(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
     try:
-        mcp_server.serve(transport=transport, host=args.host, port=args.port, path=args.path)
+        mcp_server.serve(
+            transport=transport,
+            host=args.host,
+            port=args.port,
+            path=args.path,
+            token=(token or None) if transport == "http" else None,
+        )
     except KeyboardInterrupt:
         pass
+
+
+def cmd_mcp_defaults(args: argparse.Namespace) -> None:
+    """查看或保存 MCP sift_search 的默认 scope / limit（写前备份）。"""
+    from chatsift import config
+
+    if args.clear and (args.scope is not None or args.limit is not None):
+        print(
+            style.error("--clear 不能与 --scope / --limit 同时使用"),
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    try:
+        if args.clear:
+            path = config.set_mcp_search_defaults(clear=True)
+            print(
+                style.ok(
+                    "已清除 MCP 搜索默认值（回退 scope=all、limit=8）："
+                    f"{path}"
+                )
+            )
+            return
+        if args.scope is None and args.limit is None:
+            scope = config.mcp_search_default_scope()
+            limit = config.mcp_search_default_limit()
+            origins = config.mcp_search_defaults_origin()
+            print(
+                f"MCP 搜索默认：scope={scope}（来源：{origins[config.MCP_SEARCH_SCOPE_ENV]}）"
+                f"、limit={limit}（来源：{origins[config.MCP_SEARCH_LIMIT_ENV]}）"
+            )
+            print(style.dim(f"配置文件：{config.user_config_path()}"))
+            return
+        path = config.set_mcp_search_defaults(scope=args.scope, limit=args.limit)
+    except (ValueError, OSError) as exc:
+        print(style.error(f"保存 MCP 搜索默认值失败：{exc}"), file=sys.stderr)
+        raise SystemExit(2) from exc
+    print(
+        style.ok(
+            f"已保存 MCP 搜索默认值：scope={config.mcp_search_default_scope()}、"
+            f"limit={config.mcp_search_default_limit()}（{path}）"
+        )
+    )
 
 
 def cmd_mcp_print(args: argparse.Namespace) -> None:
@@ -3168,7 +3232,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp_serve.add_argument("--host", default="127.0.0.1", help="HTTP 监听地址，默认 127.0.0.1")
     p_mcp_serve.add_argument("--port", type=int, default=8765, help="HTTP 监听端口，默认 8765")
     p_mcp_serve.add_argument("--path", default="/mcp", help="HTTP 端点路径，默认 /mcp")
+    p_mcp_serve.add_argument(
+        "--token",
+        default=None,
+        help="HTTP 模式 Bearer Token 鉴权；缺省读环境变量 SIFT_MCP_TOKEN（未设置则不启用）",
+    )
     p_mcp_serve.set_defaults(func=cmd_mcp_serve)
+
+    p_mcp_defaults = mcp_sub.add_parser(
+        "defaults", help="查看或设置 sift_search 默认 scope / limit（写前备份）"
+    )
+    p_mcp_defaults.add_argument(
+        "--scope",
+        choices=["wiki", "daily", "all"],
+        default=None,
+        help="sift_search 默认范围",
+    )
+    p_mcp_defaults.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="sift_search 默认条数 1–50",
+    )
+    p_mcp_defaults.add_argument(
+        "--clear", action="store_true", help="清除已保存的默认值（回退 scope=all、limit=8）"
+    )
+    p_mcp_defaults.set_defaults(func=cmd_mcp_defaults)
 
     p_mcp_print = mcp_sub.add_parser("print", help="打印各 agent 的 MCP 配置片段（不写盘）")
     p_mcp_print.add_argument(

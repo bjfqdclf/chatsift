@@ -633,11 +633,56 @@ def _dedupe(hits: list[dict[str, object]]) -> list[dict[str, object]]:
     return unique
 
 
+def compute_filter_options(candidates: Iterable[dict[str, object]]) -> dict[str, object]:
+    """发现可用过滤选项：范围 / 类型清单与候选中的类型 / 来源 / 项目计数。
+
+    计数基于过滤后的全部候选（截断前），与 :func:`compute_facets` 一致；
+    未出现的类型计数为 0，来源 / 项目按次数降序、名称升序。
+    """
+    candidates = list(candidates)
+    facets = compute_facets(candidates)
+    project_counts: dict[str, int] = {}
+    for hit in candidates:
+        projects = hit.get("projects") or []
+        if not isinstance(projects, (list, tuple)):
+            continue
+        for raw in projects:
+            name = str(raw).strip()
+            if not name:
+                continue
+            project_counts[name] = project_counts.get(name, 0) + 1
+    return {
+        "scopes": [
+            {"value": scope, "label": SCOPE_LABELS.get(scope, scope)}
+            for scope in SCOPES
+        ],
+        "kinds": [
+            {
+                "value": kind,
+                "label": TYPE_LABELS.get(kind, kind),
+                "count": facets["kind"].get(kind, 0),
+            }
+            for kind in SEARCH_KINDS
+        ],
+        "sources": [
+            {"value": name, "count": count}
+            for name, count in facets["source"].items()
+        ],
+        "projects": [
+            {"value": name, "count": count}
+            for name, count in sorted(
+                project_counts.items(), key=lambda item: (-item[1], item[0])
+            )
+        ],
+    }
+
+
 def search_detailed(
     query: str,
     *,
     scope: str = "all",
     limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
     project: str | Iterable[str] | None = None,
     exclude_projects: str | Iterable[str] | None = None,
     date_from: str | date | None = None,
@@ -647,13 +692,18 @@ def search_detailed(
     kind: str | Iterable[str] | None = None,
     exclude_kind: str | Iterable[str] | None = None,
     include_facets: bool = False,
+    include_filter_options: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """只读搜索，返回 ``(payload, meta)``。
 
     ``payload`` 与 :func:`search` 完全相同；``meta`` 是仅供内部记录器使用的
     未截断命中元信息 ``{wiki_searched, wiki_hits, daily_hits}``（``include_facets``
-    为真时追加 ``facets``）。公开 :func:`search` 仍只返回 ``payload``，JSON 契约不变。
+    为真时追加 ``facets``；``include_filter_options`` 为真时追加
+    ``filter_options``）。公开 :func:`search` 仍只返回 ``payload``，JSON 契约不变。
 
+    ``offset`` 为可选分页偏移（≥0，默认 0），在过滤、排序、去重后跳过前
+    ``offset`` 条再取 ``limit`` 条；``truncated`` 仍表示当前页之后还有未显示
+    候选（或触发扫描限额）。``offset=0`` 时输出与旧版逐字节一致。
     ``date_from`` / ``date_to`` 为闭区间（每日取 ``day``，Wiki 取 ``updated``）；
     ``source`` / ``kind`` / ``exclude_source`` / ``exclude_kind`` 均支持单个值或
     可迭代多值：包含条件内部为 OR、排除命中任一即排除；``source`` 仅匹配每日会话，
@@ -675,6 +725,12 @@ def search_detailed(
     except (TypeError, ValueError):
         wanted = DEFAULT_LIMIT
     wanted = max(1, min(wanted, MAX_LIMIT))
+    try:
+        start_offset = int(offset)
+    except (TypeError, ValueError):
+        start_offset = 0
+    start_offset = max(0, start_offset)
+    page_end = start_offset + wanted
     payload: dict[str, object] = {
         "query": raw_query,
         "scope": scope,
@@ -715,8 +771,8 @@ def search_detailed(
                 exclude_kind_keys=exclude_kind_keys,
             )
         meta["wiki_hits"] = len(wiki_hits)
-        # WikiIndex.search 内部上限为 50（即 MAX_LIMIT）；超过 wanted 即视为截断。
-        if len(wiki_hits) > wanted:
+        # WikiIndex.search 内部上限为 50（即 MAX_LIMIT）；超过本页末尾即视为截断。
+        if len(wiki_hits) > page_end:
             truncated = True
         candidates.extend(wiki_hits)
 
@@ -739,17 +795,19 @@ def search_detailed(
             exclude_kind_keys=exclude_kind_keys,
         )
         meta["daily_hits"] = len(daily_hits)
-        if len(daily_hits) > wanted:
+        if len(daily_hits) > page_end:
             truncated = True
         daily_docs = {doc.path: doc for doc in docs}
         candidates.extend(daily_hits)
 
     if include_facets:
         meta["facets"] = compute_facets(candidates)
+    if include_filter_options:
+        meta["filter_options"] = compute_filter_options(candidates)
     ordered = _sort_hits(_dedupe(candidates))
-    if len(ordered) > wanted:
+    if len(ordered) > page_end:
         truncated = True
-    selected = ordered[:wanted]
+    selected = ordered[start_offset:page_end]
     for hit in selected:
         if hit["snippet"]:
             continue
@@ -940,6 +998,7 @@ __all__ = [
     "MAX_SNIPPET_CHARS",
     "clear_cache",
     "compute_facets",
+    "compute_filter_options",
     "describe_search_filters",
     "format_facets",
     "normalize_search_kind",

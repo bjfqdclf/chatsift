@@ -92,11 +92,123 @@ def test_mcp_defaults_to_serve():
     assert args.func.__name__ == "cmd_mcp_serve"
     assert args.transport == "stdio"
     assert args.port == 8765
+    assert getattr(args, "token", None) is None
 
     args = build_parser().parse_args(["mcp", "serve", "--transport", "http", "--port", "9100"])
     assert args.func.__name__ == "cmd_mcp_serve"
     assert args.command == "mcp"
     assert args.port == 9100
+
+
+def test_mcp_serve_token_flag_env_and_warnings(monkeypatch, capsys):
+    from chatsift import cli, mcp_server
+
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(mcp_server, "serve", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.delenv("SIFT_MCP_TOKEN", raising=False)
+
+    args = cli.build_parser().parse_args(
+        ["mcp", "serve", "--transport", "http", "--host", "0.0.0.0", "--token", "abc"]
+    )
+    args.func(args)
+    err = capsys.readouterr().err
+    assert "只读，已启用 Bearer Token 鉴权" in err
+    assert "HTTP 鉴权：Bearer Token 已启用" in err
+    assert calls[-1]["token"] == "abc"
+    assert calls[-1]["host"] == "0.0.0.0"
+
+    monkeypatch.setenv("SIFT_MCP_TOKEN", "env-token")
+    args = cli.build_parser().parse_args(["mcp", "serve", "--transport", "http"])
+    args.func(args)
+    err = capsys.readouterr().err
+    assert "无鉴权" not in err
+    assert "Bearer Token 已启用" in err
+    assert calls[-1]["token"] == "env-token"
+
+    args = cli.build_parser().parse_args(
+        ["mcp", "serve", "--transport", "http", "--token", "flag-wins"]
+    )
+    args.func(args)
+    capsys.readouterr()
+    assert calls[-1]["token"] == "flag-wins"
+
+    # stdio 模式忽略 token，也不向 stderr 打印提示
+    args = cli.build_parser().parse_args(["mcp", "serve", "--token", "ignored"])
+    args.func(args)
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+    assert calls[-1]["token"] is None
+
+
+def test_mcp_defaults_view_save_backup_clear(monkeypatch, tmp_path, capsys):
+    import pytest
+
+    from chatsift import cli, config
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    for key in ("SIFT_MCP_SEARCH_SCOPE", "SIFT_MCP_SEARCH_LIMIT"):
+        monkeypatch.delenv(key, raising=False)
+
+    args = cli.build_parser().parse_args(["mcp", "defaults"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "scope=all（来源：未设置）" in out
+    assert "limit=8（来源：未设置）" in out
+    assert not (tmp_path / "chatsift" / ".env").exists()
+
+    args = cli.build_parser().parse_args(
+        ["mcp", "defaults", "--scope", "daily", "--limit", "12"]
+    )
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已保存 MCP 搜索默认值：scope=daily、limit=12" in out
+    config_file = tmp_path / "chatsift" / ".env"
+    content = config_file.read_text(encoding="utf-8")
+    assert 'SIFT_MCP_SEARCH_SCOPE="daily"' in content
+    assert 'SIFT_MCP_SEARCH_LIMIT="12"' in content
+
+    # 修改前备份到同目录 .codex-backups/，只改一个键时另一个键保留
+    args = cli.build_parser().parse_args(["mcp", "defaults", "--scope", "wiki"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "scope=wiki、limit=12" in out
+    backups = list((tmp_path / "chatsift" / ".codex-backups").glob(".env.*"))
+    assert len(backups) == 1
+    assert 'SIFT_MCP_SEARCH_SCOPE="daily"' in backups[0].read_text(encoding="utf-8")
+    content = config_file.read_text(encoding="utf-8")
+    assert 'SIFT_MCP_SEARCH_SCOPE="wiki"' in content
+    assert 'SIFT_MCP_SEARCH_LIMIT="12"' in content
+
+    args = cli.build_parser().parse_args(["mcp", "defaults"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "scope=wiki" in out and "limit=12" in out
+    assert str(config_file) in out
+
+    # 非法值报错退出 2 且不写盘
+    before = config_file.read_bytes()
+    args = cli.build_parser().parse_args(["mcp", "defaults", "--limit", "0"])
+    with pytest.raises(SystemExit) as exc:
+        args.func(args)
+    assert exc.value.code == 2
+    assert "保存 MCP 搜索默认值失败" in capsys.readouterr().err
+    assert config_file.read_bytes() == before
+
+    args = cli.build_parser().parse_args(["mcp", "defaults", "--clear", "--scope", "wiki"])
+    with pytest.raises(SystemExit) as exc:
+        args.func(args)
+    assert exc.value.code == 2
+    assert "--clear 不能与 --scope / --limit 同时使用" in capsys.readouterr().err
+
+    args = cli.build_parser().parse_args(["mcp", "defaults", "--clear"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已清除 MCP 搜索默认值（回退 scope=all、limit=8）" in out
+    content = config_file.read_text(encoding="utf-8")
+    assert "SIFT_MCP_SEARCH_SCOPE" not in content
+    assert "SIFT_MCP_SEARCH_LIMIT" not in content
+    assert config.mcp_search_default_scope() == "all"
+    assert config.mcp_search_default_limit() == 8
 
 
 def test_mcp_install_dispatch_and_dry_run(monkeypatch, tmp_path, capsys):

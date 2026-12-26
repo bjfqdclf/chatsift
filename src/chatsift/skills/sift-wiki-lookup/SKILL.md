@@ -9,6 +9,7 @@ allowed-tools:
   - mcp__chatsift-wiki__wiki_read
   - mcp__chatsift-wiki__wiki_links
   - mcp__chatsift-wiki__wiki_recent
+  - mcp__chatsift-wiki__sift_search
 ---
 
 # 先查沉淀，再作答

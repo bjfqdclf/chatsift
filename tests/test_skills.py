@@ -80,7 +80,10 @@ def test_render_skill_document_keeps_allowed_tools_list():
         "mcp__chatsift-wiki__wiki_read",
         "mcp__chatsift-wiki__wiki_links",
         "mcp__chatsift-wiki__wiki_recent",
+        "mcp__chatsift-wiki__sift_search",
     ]
+    assert "sift_search" in doc
+    assert "next_offset" in doc
 
 
 def test_wiki_lookup_keeps_when_to_use_under_claude_cap():

@@ -300,6 +300,83 @@ def clear_api_config() -> Path:
     """删掉三项接口配置（其他键与注释都保留）。"""
     return update_env(remove=(API_BASE_URL_ENV, API_KEY_ENV, API_MODEL_ENV))
 
+
+# MCP ``sift_search`` 可选的默认筛选偏好（scope / limit）。
+MCP_SEARCH_SCOPE_ENV = "SIFT_MCP_SEARCH_SCOPE"
+MCP_SEARCH_LIMIT_ENV = "SIFT_MCP_SEARCH_LIMIT"
+MCP_SEARCH_DEFAULT_SCOPE = "all"
+MCP_SEARCH_DEFAULT_LIMIT = 8
+MCP_SEARCH_SCOPES = ("wiki", "daily", "all")
+MCP_SEARCH_LIMIT_MIN = 1
+MCP_SEARCH_LIMIT_MAX = 50
+
+
+def mcp_search_default_scope() -> str:
+    """MCP 搜索默认范围；未配置 / 非法值回退 ``all``。"""
+    raw = os.getenv(MCP_SEARCH_SCOPE_ENV, "").strip().lower()
+    return raw if raw in MCP_SEARCH_SCOPES else MCP_SEARCH_DEFAULT_SCOPE
+
+
+def mcp_search_default_limit() -> int:
+    """MCP 搜索默认条数；未配置 / 非法值回退 8，范围 1–50。"""
+    raw = os.getenv(MCP_SEARCH_LIMIT_ENV, "").strip()
+    if not raw:
+        return MCP_SEARCH_DEFAULT_LIMIT
+    try:
+        value = int(raw)
+    except ValueError:
+        return MCP_SEARCH_DEFAULT_LIMIT
+    if MCP_SEARCH_LIMIT_MIN <= value <= MCP_SEARCH_LIMIT_MAX:
+        return value
+    return MCP_SEARCH_DEFAULT_LIMIT
+
+
+def mcp_search_defaults_origin() -> dict[str, str]:
+    """默认 scope / limit 的来源（环境变量 / .env / 未设置），供 CLI 展示。"""
+    return {
+        MCP_SEARCH_SCOPE_ENV: _env_origin(MCP_SEARCH_SCOPE_ENV),
+        MCP_SEARCH_LIMIT_ENV: _env_origin(MCP_SEARCH_LIMIT_ENV),
+    }
+
+
+def set_mcp_search_defaults(
+    *,
+    scope: str | None = None,
+    limit: int | None = None,
+    clear: bool = False,
+) -> Path:
+    """保存 MCP 搜索默认 scope / limit 到用户级 .env（写前备份）。
+
+    ``clear=True`` 删除这两个键，回退内置默认（scope=all、limit=8）；
+    未提供任何修改项时直接返回配置文件路径、不写盘。
+    """
+    if clear:
+        return update_env(remove=(MCP_SEARCH_SCOPE_ENV, MCP_SEARCH_LIMIT_ENV))
+    values: dict[str, str] = {}
+    if scope is not None:
+        normalized = str(scope).strip().lower()
+        if normalized not in MCP_SEARCH_SCOPES:
+            raise ValueError(
+                f"MCP 搜索默认 scope 只能是 {' / '.join(MCP_SEARCH_SCOPES)}"
+            )
+        values[MCP_SEARCH_SCOPE_ENV] = normalized
+    if limit is not None:
+        try:
+            number = int(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("MCP 搜索默认 limit 必须是整数") from exc
+        if isinstance(limit, bool) or not (
+            MCP_SEARCH_LIMIT_MIN <= number <= MCP_SEARCH_LIMIT_MAX
+        ):
+            raise ValueError(
+                f"MCP 搜索默认 limit 需在 {MCP_SEARCH_LIMIT_MIN}–{MCP_SEARCH_LIMIT_MAX} 之间"
+            )
+        values[MCP_SEARCH_LIMIT_ENV] = str(number)
+    if not values:
+        return user_config_path()
+    return update_env(values)
+
+
 def schedule_config_path() -> Path:
     """定时任务配置文件的路径：与用户级 .env 同目录的 schedule.json。"""
     return user_config_path().parent / "schedule.json"

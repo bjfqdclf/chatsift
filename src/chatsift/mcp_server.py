@@ -16,6 +16,8 @@ sift mcp serve --transport http    # Streamable HTTP，默认 127.0.0.1:8765/mcp
 
 from __future__ import annotations
 
+import hmac
+import json
 import os
 import re
 from pathlib import Path
@@ -23,7 +25,7 @@ from pathlib import Path
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from chatsift import ingest as wiki_ingest, kb, package_version, search as search_mod
+from chatsift import config, ingest as wiki_ingest, kb, package_version, search as search_mod
 from chatsift.vault import data_root, wiki_root
 from chatsift.wiki_index import Page, SearchHit, WikiIndex
 
@@ -51,7 +53,9 @@ SiftWiki 是用户从日常 AI 对话里沉淀下来的知识页（Obsidian）�
 3. 回答时保留页面里的可执行细节（命令、参数、版本），并用 `[[相对路径]]` 标注出处；
 4. 检索不到就直说没有沉淀，不要编造；
 5. 回溯每日会话 / 日汇总 / 待办，或按日期 / 来源 / 类型 / 项目搜索时用 sift_search；
-   命中 Wiki 页的相对路径可直接交给 wiki_read；查询不写入日志或遥测。
+   命中 Wiki 页的相对路径可直接交给 wiki_read；查询不写入日志或遥测；
+6. sift_search 可传 format="json" 获取结构化结果、include_facets=true 查看分面计数与
+   可过滤选项、offset 翻页；资源 siftsearch://filters 列出可选过滤值。
 
 所有工具都是只读的，不会修改用户的笔记。
 """
@@ -194,8 +198,14 @@ def _format_sift_search_result(
     wiki_root: Path,
     filter_summary: str,
     limit: int,
+    offset: int = 0,
+    facets: dict[str, object] | None = None,
+    filter_options: dict[str, object] | None = None,
 ) -> str:
-    """格式化 sift_search 的完整返回文本。"""
+    """格式化 sift_search 的完整返回文本。
+
+    ``offset=0`` 且不带分面时与 P0 文本逐字节一致；后续页与分面只追加提示。
+    """
     query = str(payload.get("query") or "")
     scope = str(payload.get("scope") or "all")
     hits = payload.get("hits") or []
@@ -209,25 +219,142 @@ def _format_sift_search_result(
         )
         return f"没有找到与「{query}」相关的内容。" + suffix
     scope_label = search_mod.SCOPE_LABELS.get(scope, scope)
-    lines = [f"找到 {len(hits)} 条（范围：{scope_label}）："]
+    if offset > 0:
+        lines = [
+            f"找到 {len(hits)} 条（范围：{scope_label}，从第 {offset + 1} 条开始）："
+        ]
+    else:
+        lines = [f"找到 {len(hits)} 条（范围：{scope_label}）："]
     if filter_summary:
         lines.append(f"筛选：{filter_summary}")
-    if payload.get("truncated"):
+    if facets:
+        kind_counts = facets.get("kind")
+        source_counts = facets.get("source")
+        if isinstance(kind_counts, dict):
+            if kind_counts:
+                parts = [
+                    f"{search_mod.TYPE_LABELS.get(str(kind), str(kind))} {count}"
+                    for kind, count in kind_counts.items()
+                ]
+            else:
+                parts = []
+            lines.append("分面·类型：" + ("、".join(parts) if parts else "无"))
+        if isinstance(source_counts, dict):
+            if source_counts:
+                parts = [f"{name} {count}" for name, count in source_counts.items()]
+            else:
+                parts = []
+            lines.append("分面·来源：" + ("、".join(parts) if parts else "无"))
+    if filter_options:
+        projects = filter_options.get("projects") or []
+        if isinstance(projects, list) and projects:
+            project_parts = [
+                f"{item.get('value')} {item.get('count')}"
+                for item in projects
+                if isinstance(item, dict)
+            ]
+        else:
+            project_parts = []
         lines.append(
-            f"结果已截断：仅显示前 {limit} 条，可提高 limit（最多 50）或收窄筛选范围。"
+            "过滤选项·项目：" + ("、".join(project_parts) if project_parts else "无")
         )
+    if payload.get("truncated"):
+        if offset > 0:
+            lines.append(
+                f"结果已截断：当前从第 {offset + 1} 条起显示 {len(hits)} 条"
+                f"（limit={limit}，最多 50），下一页可传 offset={offset + len(hits)}。"
+            )
+        else:
+            lines.append(
+                f"结果已截断：仅显示前 {limit} 条，可提高 limit（最多 50）或收窄筛选范围。"
+            )
     lines.append("")
-    for rank, hit in enumerate(hits, start=1):
+    for index, hit in enumerate(hits, start=1):
         if isinstance(hit, dict):
             lines.append(
                 _format_sift_search_hit(
-                    rank,
+                    offset + index,
                     hit,
                     data_root=data_root,
                     wiki_root=wiki_root,
                 )
             )
     return "\n".join(lines)
+
+
+def _sift_search_hit_dict(
+    rank: int,
+    hit: dict[str, object],
+    *,
+    data_root: Path,
+    wiki_root: Path,
+) -> dict[str, object]:
+    """把搜索层命中转成脱敏的结构化 JSON 命中。"""
+    kind = str(hit.get("kind") or "")
+    day = str(hit.get("day") or "").strip()
+    updated = str(hit.get("updated") or "").strip()
+    projects = hit.get("projects") or []
+    if not isinstance(projects, (list, tuple)):
+        projects = []
+    return {
+        "rank": rank,
+        "scope": str(hit.get("scope") or ""),
+        "kind": kind,
+        "label": search_mod.TYPE_LABELS.get(kind, kind),
+        "title": _single_line(hit.get("title")).strip(),
+        "path": _display_search_path(hit, data_root, wiki_root),
+        "date": day or updated or "",
+        "day": day,
+        "updated": updated,
+        "source": _single_line(hit.get("source")).strip(),
+        "projects": [str(project) for project in projects],
+        "score": int(hit.get("score") or 0),
+        "snippet": str(hit.get("snippet") or ""),
+    }
+
+
+def _build_sift_search_json(
+    payload: dict[str, object],
+    *,
+    data_root: Path,
+    wiki_root: Path,
+    filter_summary: str,
+    limit: int,
+    offset: int,
+    facets: dict[str, object] | None = None,
+    filter_options: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """构造 sift_search 的结构化 JSON 返回，保证无绝对路径。"""
+    raw_hits = payload.get("hits") or []
+    if not isinstance(raw_hits, list):
+        raw_hits = []
+    hits = [
+        _sift_search_hit_dict(
+            offset + index,
+            hit,
+            data_root=data_root,
+            wiki_root=wiki_root,
+        )
+        for index, hit in enumerate(raw_hits, start=1)
+        if isinstance(hit, dict)
+    ]
+    truncated = bool(payload.get("truncated"))
+    result: dict[str, object] = {
+        "query": str(payload.get("query") or ""),
+        "scope": str(payload.get("scope") or "all"),
+        "limit": limit,
+        "offset": offset,
+        "returned": len(hits),
+        "truncated": truncated,
+        "next_offset": offset + len(hits) if truncated and hits else None,
+        "filter_summary": filter_summary,
+        "hits": hits,
+    }
+    if facets is not None:
+        result["facets"] = facets
+    if filter_options is not None:
+        result["filter_options"] = filter_options
+    return result
 
 
 def _not_found(ref: str) -> str:
@@ -265,6 +392,8 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
     根目录在第一次调用工具时才解析，构造阶段不会读盘。
     """
     idx = index if index is not None else WikiIndex()
+    default_scope = config.mcp_search_default_scope()
+    default_limit = config.mcp_search_default_limit()
     server = MCPServer(
         SERVER_NAME,
         title="ChatSift Wiki",
@@ -334,8 +463,11 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
         description=(
             "只读搜索用户的 SiftWiki 编译页与每日笔记：检索范围为 SiftWiki 编译页"
             "（概念 / 实体 / 技能 / 合成）与每日 / 会话 / 日汇总 / 待办，等价于 sift search 的只读 MCP 入口。"
-            "scope 默认 all（wiki 仅 Wiki 编译页 / daily 仅每日笔记 / all 合并去重）；"
-            "limit 默认 8、上限 50；date_from / date_to 为 YYYY-MM-DD 闭区间（可只传一端，"
+            f"scope 默认 {default_scope}（wiki 仅 Wiki 编译页 / daily 仅每日笔记 / all 合并去重）；"
+            f"limit 默认 {default_limit}、上限 50；offset 为分页偏移（默认 0，用 next_offset 翻页）；"
+            "format 为 text（默认文本）或 json（结构化：含 updated / day / source / projects / score / snippet / next_offset）；"
+            "include_facets=true 追加分面计数（kind / source）与当前可过滤选项 filter_options；"
+            "date_from / date_to 为 YYYY-MM-DD 闭区间（可只传一端，"
             "每日按 day、Wiki 按 updated）；source / sources 按来源过滤每日会话（单值 + 多值 OR），"
             "exclude_sources 排除；kind / kinds 按类型过滤（concept / entity / skill / synthesis / "
             "session / todo / daily-source，单值 + 多值 OR），exclude_kinds 排除；"
@@ -353,8 +485,11 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
     )
     def sift_search(
         query: str,
-        scope: str = "all",
-        limit: int = 8,
+        scope: str = default_scope,
+        limit: int = default_limit,
+        offset: int = 0,
+        format: str = "text",
+        include_facets: bool = False,
         date_from: str | None = None,
         date_to: str | None = None,
         source: str | None = None,
@@ -379,14 +514,17 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
             or limit > 50
         ):
             return "limit 需在 1–50 之间。"
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            return "offset 需为 ≥0 的整数。"
+        if format not in ("text", "json"):
+            return "format 只能为 text 或 json。"
         wanted_sources = _merge_search_filter(source, sources)
         wanted_kinds = _merge_search_filter(kind, kinds)
         wanted_projects = _merge_search_filter(project, projects)
         start_date = _normalize_date_arg(date_from)
         end_date = _normalize_date_arg(date_to)
         try:
-            payload = search_mod.search(
-                cleaned,
+            search_kwargs = dict(
                 scope=scope,
                 limit=limit,
                 project=wanted_projects,
@@ -398,6 +536,17 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
                 kind=wanted_kinds,
                 exclude_kind=exclude_kinds,
             )
+            meta: dict[str, object] = {}
+            if offset == 0 and not include_facets:
+                payload = search_mod.search(cleaned, **search_kwargs)
+            else:
+                payload, meta = search_mod.search_detailed(
+                    cleaned,
+                    offset=offset,
+                    include_facets=include_facets,
+                    include_filter_options=include_facets,
+                    **search_kwargs,
+                )
             filter_summary = search_mod.describe_search_filters(
                 project=wanted_projects,
                 exclude_project=exclude_projects,
@@ -416,12 +565,33 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
             return _SIFT_SEARCH_NO_CONFIG
         except OSError:
             return _SIFT_SEARCH_READ_FAILED
+        facets = meta.get("facets") if include_facets else None
+        filter_options = meta.get("filter_options") if include_facets else None
+        if not isinstance(facets, dict):
+            facets = None
+        if not isinstance(filter_options, dict):
+            filter_options = None
+        if format == "json":
+            structured = _build_sift_search_json(
+                payload,
+                data_root=base,
+                wiki_root=wiki,
+                filter_summary=filter_summary,
+                limit=limit,
+                offset=offset,
+                facets=facets,
+                filter_options=filter_options,
+            )
+            return json.dumps(structured, ensure_ascii=False, indent=2)
         return _format_sift_search_result(
             payload,
             data_root=base,
             wiki_root=wiki,
             filter_summary=filter_summary,
             limit=limit,
+            offset=offset,
+            facets=facets,
+            filter_options=filter_options,
         )
 
     @server.tool(
@@ -666,6 +836,65 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
     def todo_list_resource() -> str:
         return sift_todo_list()
 
+    @server.resource(
+        "siftsearch://filters",
+        name="sift_search 过滤选项与模板",
+        description=(
+            "sift_search 可用的范围 / 类型 / 过滤参数、分面与分页用法、返回字段说明；"
+            "实际计数请调用 sift_search(format=\"json\", include_facets=true)。"
+        ),
+        mime_type="text/markdown",
+    )
+    def sift_search_filters_resource() -> str:
+        current_scope = config.mcp_search_default_scope()
+        current_limit = config.mcp_search_default_limit()
+        scope_lines = [
+            f"- `{scope}`：{search_mod.SCOPE_LABELS.get(scope, scope)}"
+            for scope in search_mod.SCOPES
+        ]
+        kind_lines = [
+            f"- `{kind}`：{search_mod.TYPE_LABELS.get(kind, kind)}"
+            for kind in search_mod.SEARCH_KINDS
+        ]
+        lines = [
+            "# sift_search 过滤选项与搜索模板",
+            "",
+            f"默认值：`scope={current_scope}`、`limit={current_limit}`（可用 `sift mcp defaults` 查看或修改）。",
+            "",
+            "## scope",
+            "",
+            *scope_lines,
+            "",
+            "## kind / kinds",
+            "",
+            *kind_lines,
+            "",
+            "## 过滤参数",
+            "",
+            "- 日期：`date_from` / `date_to`（YYYY-MM-DD 闭区间，每日按 `day`、Wiki 按 `updated`）",
+            "- 来源：`source` / `sources`（匹配每日会话来源，多值 OR）、`exclude_sources`",
+            "- 类型：`kind` / `kinds`（多值 OR）、`exclude_kinds`",
+            "- 项目：`project` / `projects`（多值 OR）、`exclude_projects`",
+            "- 分页：`offset`（默认 0）+ `limit`（1–50）；JSON 返回 `next_offset`，非空即还有下一页",
+            "- 结构化输出：`format=\"json\"`；`include_facets=true` 追加 `facets` 与 `filter_options`",
+            "",
+            "## 模板",
+            "",
+            "```json",
+            '{',
+            '  "query": "关键词",',
+            '  "scope": "all",',
+            '  "limit": 8,',
+            '  "offset": 0,',
+            '  "format": "json",',
+            '  "include_facets": true',
+            '}',
+            "```",
+            "",
+            "结果只包含相对路径（Wiki 相对 wiki 根、每日相对数据根），不写盘、不调模型、不写日志或遥测。",
+        ]
+        return "\n".join(lines)
+
     # -- 提示 ---------------------------------------------------------
 
     @server.prompt(
@@ -684,7 +913,91 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
             "- 可以顺带用 wiki_links 找相关页面补充上下文。"
         )
 
+    @server.prompt(
+        name="sift_search_template",
+        title="用 sift_search 回溯 Wiki 与每日会话",
+        description=(
+            "生成一段提示词：按范围 / 日期 / 来源 / 类型 / 项目调用 sift_search，"
+            "需要结构化结果时分页并读取分面，最后按返回的相对路径标注出处。"
+        ),
+    )
+    def sift_search_template(topic: str, scope: str = "all") -> str:
+        return (
+            f"请先用 sift_search 检索「{topic}」（建议 scope={scope}），"
+            "需要按日期、来源、类型或项目收窄时传入对应过滤参数；"
+            "结果较多时用 format=\"json\"、include_facets=true 与 offset 分页，"
+            "根据 next_offset 继续翻页，不要遗漏后续页。\n\n"
+            "要求：\n"
+            "- Wiki 命中返回的相对路径可直接交给 wiki_read 读全文；\n"
+            "- 每日会话 / 日汇总 / 待办命中保留其相对路径与日期作为出处；\n"
+            "- 保留命令、参数、版本号等可执行细节，不要概括掉；\n"
+            "- 引用时保留出处，不要编造未检索到的内容；\n"
+            "- 每日原文可能包含敏感信息，仅在本地响应中使用；查询本身只读且不写入日志或遥测。"
+        )
+
     return server
+
+
+class BearerTokenMiddleware:
+    """HTTP 模式的只读 Bearer Token 鉴权（ASGI 中间件，无外部依赖）。"""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.token = token.strip()
+
+    async def _reject(self, send) -> None:
+        body = json.dumps(
+            {"error": "invalid_token", "error_description": "需要有效的 Bearer Token"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"www-authenticate", b"Bearer"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") == "http":
+            header = ""
+            for key, value in scope.get("headers") or []:
+                if key.lower() == b"authorization":
+                    header = value.decode("latin-1")
+                    break
+            scheme, _, provided = header.partition(" ")
+            provided = provided.strip()
+            valid = (
+                scheme.lower() == "bearer"
+                and bool(provided)
+                and hmac.compare_digest(
+                    provided.encode("utf-8"), self.token.encode("utf-8")
+                )
+            )
+            if not valid:
+                await self._reject(send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _build_http_app(
+    server: MCPServer,
+    *,
+    host: str = DEFAULT_HTTP_HOST,
+    path: str = DEFAULT_HTTP_PATH,
+    token: str | None = None,
+):
+    """构造 Streamable HTTP ASGI 应用；有 token 时外包 Bearer 鉴权。"""
+    app = server.streamable_http_app(streamable_http_path=path, host=host)
+    cleaned = (token or "").strip()
+    if cleaned:
+        return BearerTokenMiddleware(app, cleaned)
+    return app
 
 
 def serve(
@@ -693,20 +1006,25 @@ def serve(
     host: str = DEFAULT_HTTP_HOST,
     port: int = DEFAULT_HTTP_PORT,
     path: str = DEFAULT_HTTP_PATH,
+    token: str | None = None,
 ) -> None:
-    """按传输方式启动服务器，阻塞到进程退出。"""
+    """按传输方式启动服务器，阻塞到进程退出。
+
+    HTTP 模式可选 ``token``：设置后每个请求都需带 ``Authorization: Bearer <token>``，
+    未带或错误返回 401；stdio 模式忽略该参数。
+    """
     server = create_server()
     if transport == "stdio":
         server.run("stdio")
         return
     if transport not in ("http", "streamable-http"):
         raise SystemExit(f"不支持的传输方式：{transport}（可选 stdio / http）")
-    server.run(
-        "streamable-http",
-        host=host,
-        port=port,
-        streamable_http_path=path,
-    )
+    app = _build_http_app(server, host=host, path=path, token=token)
+    import uvicorn
+
+    uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, log_level="warning")
+    ).run()
 
 
 def vault_location() -> Path:
