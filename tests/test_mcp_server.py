@@ -1,11 +1,21 @@
 """mcp_server 测试：用 SDK 的内存客户端直接连服务器对象，不起进程、不占端口。"""
 
 from datetime import date, timedelta
+from pathlib import Path
 
 import anyio
+import pytest
 from mcp import Client
 
-from chatsift.mcp_server import SERVER_NAME, create_server
+from chatsift import search as search_mod
+from chatsift.mcp_server import (
+    INSTRUCTIONS,
+    SERVER_NAME,
+    _display_search_path,
+    _format_sift_search_hit,
+    _format_sift_search_result,
+    create_server,
+)
 from chatsift.wiki_index import WikiIndex
 
 HOOK_PAGE = """\
@@ -45,6 +55,13 @@ updated: 2026-11-30
 
 - `git remote set-url --add --push origin <url>` 给 origin 挂多个推送地址。
 """
+
+
+@pytest.fixture(autouse=True)
+def _clear_search_cache():
+    search_mod.clear_cache()
+    yield
+    search_mod.clear_cache()
 
 
 def _build_index(tmp_path) -> WikiIndex:
@@ -98,10 +115,14 @@ def test_tools_are_listed_read_only(tmp_path):
         "wiki_recent",
         "wiki_ingest_preview",
         "sift_todo_list",
+        "sift_search",
     }
     for tool in result.tools:
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is True
+        assert tool.annotations.destructive_hint is False
+        assert tool.annotations.idempotent_hint is True
+        assert tool.annotations.open_world_hint is False
         assert tool.description
     assert SERVER_NAME == "chatsift-wiki"
 
@@ -353,3 +374,866 @@ def test_sift_todo_list_tool_and_resource(tmp_path):
     resource = anyio.run(read_todo_resource)
     text = "\n".join(item.text for item in resource.contents)
     assert "未完成待办" in text
+
+
+# ---------------------------------------------------------------------------
+# sift_search（IDEA-0037）
+# ---------------------------------------------------------------------------
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _set_env(monkeypatch, **values):
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_WIKI_DIR", "SIFT_VAULT"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in values.items():
+        if value is not None:
+            monkeypatch.setenv(key, str(value))
+
+
+def _knowledge_env(tmp_path, monkeypatch) -> Path:
+    home = tmp_path / "home"
+    _set_env(monkeypatch, SIFT_HOME=home)
+    return home / "chatsift-knowledge"
+
+
+def _unrelated_index(tmp_path) -> WikiIndex:
+    return WikiIndex(tmp_path / "unrelated-index")
+
+
+def _sift_text(index: WikiIndex, **arguments) -> str:
+    return _text(_call(index, "sift_search", **arguments))
+
+
+def _build_search_kb(base: Path) -> None:
+    _write(
+        base / "wiki" / "concepts" / "git-worktree.md",
+        "---\ntitle: Git Worktree 多分支\ntype: concept\nprojects: [ChatSift]\n"
+        "updated: 2026-12-05\n---\n\n## 一句话\n\n用 git worktree 同时开多个分支 searchword。\n",
+    )
+    _write(
+        base / "wiki" / "entities" / "codex.md",
+        "---\ntitle: Codex 实体\ntype: entity\nprojects: [CollectBox]\n"
+        "updated: 2026-12-04\n---\n\nsearchword 工具实体。\n",
+    )
+    _write(
+        base / "wiki" / "skills" / "git-push.md",
+        "---\ntitle: Git 推送\ntype: skill\nupdated: 2026-12-03\n---\n\nsearchword 技能。\n",
+    )
+    _write(
+        base / "wiki" / "synthesis" / "compare.md",
+        "---\ntitle: 对比\ntype: synthesis\nprojects: [CollectBox]\n"
+        "updated: 2026-12-02\n---\n\nsearchword 合成。\n",
+    )
+    _write(
+        base / "wiki" / "sources" / "2026-12-01.md",
+        "---\ntitle: 12 月 1 日汇总\nprojects: [ChatSift]\nupdated: 2026-12-01\n---\n\n"
+        "# 来源页标题\n\nsearchword 日汇总。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-01" / "codex.md",
+        "---\ntitle: Codex 12-01\nprojects: [ChatSift]\nupdated: 2026-12-01\n---\n\n"
+        "searchword codex 会话。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-02" / "claude.md",
+        "---\ntitle: Claude 12-02\nprojects: [CollectBox]\nupdated: 2026-12-02\n---\n\n"
+        "searchword claude 会话。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-03" / "my-custom-source.md",
+        "---\ntitle: 自定义来源\nupdated: 2026-12-03\n---\n\nsearchword 自定义来源。\n",
+    )
+    _write(
+        base / "raw" / "todo" / "2026-12-02.md",
+        "---\ntitle: 2026-12-02 待办\nprojects: [ChatSift]\nupdated: 2026-12-02\n---\n\n"
+        "# 待办\n\n- [ ] searchword todo 待办关键词\n",
+    )
+    _write(
+        base / "raw" / "articles" / "2026-12-01.md",
+        "articlemarker searchword 资料目录不参与检索。\n",
+    )
+    _write(base / "raw" / "todo" / ".hidden.md", "hiddenmarker searchword")
+    bad = base / "raw" / "sessions" / "2026-12-03" / "bad.md"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"\xff\xfe invalid utf8 searchword")
+
+
+def test_sift_search_schema_annotations_description_and_instructions(tmp_path):
+    index = _build_index(tmp_path)
+
+    async def run():
+        async with Client(create_server(index)) as client:
+            return await client.list_tools()
+
+    tools = anyio.run(run).tools
+    tool = next(item for item in tools if item.name == "sift_search")
+    assert tool.title == "只读搜索 Wiki 与每日笔记"
+    assert tool.annotations is not None
+    assert tool.annotations.read_only_hint is True
+    assert tool.annotations.destructive_hint is False
+    assert tool.annotations.idempotent_hint is True
+    assert tool.annotations.open_world_hint is False
+    schema = tool.input_schema or {}
+    assert schema.get("required") == ["query"]
+    properties = schema.get("properties", {})
+    assert set(properties) == {
+        "query",
+        "scope",
+        "limit",
+        "date_from",
+        "date_to",
+        "source",
+        "sources",
+        "exclude_sources",
+        "kind",
+        "kinds",
+        "exclude_kinds",
+        "project",
+        "projects",
+        "exclude_projects",
+    }
+    assert properties["scope"].get("default") == "all"
+    assert properties["limit"].get("default") == 8
+    description = tool.description or ""
+    for keyword in (
+        "SiftWiki",
+        "每日 / 会话 / 日汇总 / 待办",
+        "只读",
+        "不写",
+        "日志 / 遥测",
+        "gap_pilot",
+        "raw/sessions",
+        "敏感",
+        "wiki_search",
+        "相对路径",
+        "过滤",
+        "打分",
+        "默认",
+        "50",
+    ):
+        assert keyword in description, keyword
+    for keyword in ("sift_search", "wiki_search", "wiki_read", "不要编造", "没有沉淀", "日志或遥测"):
+        assert keyword in INSTRUCTIONS, keyword
+
+
+def test_sift_search_scopes_default_limit_and_truncation(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    everything = _sift_text(index, query="searchword", limit=50)
+    assert everything.startswith("找到 9 条（范围：全部）：")
+    assert "筛选：" not in everything
+    assert "结果已截断" not in everything
+    for expected in (
+        "[概念]",
+        "[实体]",
+        "[技能]",
+        "[合成]",
+        "[每日笔记]",
+        "[待办]",
+        "[日汇总]",
+        "concepts/git-worktree.md",
+        "entities/codex.md",
+        "skills/git-push.md",
+        "synthesis/compare.md",
+        "raw/sessions/2026-12-01/codex.md",
+        "raw/sessions/2026-12-02/claude.md",
+        "raw/sessions/2026-12-03/my-custom-source.md",
+        "wiki/sources/2026-12-01.md",
+        "raw/todo/2026-12-02.md",
+        "更新 2026-12-05",
+        "匹配度 ",
+        "来源：codex",
+        "项目：ChatSift",
+        "searchword",
+    ):
+        assert expected in everything, expected
+    for forbidden in ("articles/", "bad.md", "hiddenmarker", str(tmp_path), str(base)):
+        assert forbidden not in everything, forbidden
+
+    wiki_only = _sift_text(index, query="searchword", scope="wiki", limit=50)
+    assert wiki_only.startswith("找到 4 条（范围：Wiki）：")
+    assert "[概念]" in wiki_only and "[技能]" in wiki_only
+    assert "concepts/git-worktree.md" in wiki_only
+    for forbidden in ("raw/sessions", "raw/todo", "wiki/sources", "[每日笔记]", "[待办]"):
+        assert forbidden not in wiki_only, forbidden
+
+    daily_only = _sift_text(index, query="searchword", scope="daily", limit=50)
+    assert daily_only.startswith("找到 5 条（范围：每日笔记）：")
+    assert "[每日笔记]" in daily_only and "[待办]" in daily_only and "[日汇总]" in daily_only
+    assert "raw/sessions/2026-12-01/codex.md" in daily_only
+    for forbidden in ("concepts/", "entities/", "skills/", "synthesis/", "[概念]"):
+        assert forbidden not in daily_only, forbidden
+
+    default_limit = _sift_text(index, query="searchword")
+    assert default_limit.startswith("找到 8 条（范围：全部）：")
+    assert "结果已截断：仅显示前 8 条，可提高 limit（最多 50）或收窄筛选范围。" in default_limit
+
+    limited = _sift_text(index, query="searchword", limit=1)
+    assert limited.startswith("找到 1 条（范围：全部）：")
+    assert "结果已截断：仅显示前 1 条，可提高 limit（最多 50）或收窄筛选范围。" in limited
+    hit_lines = [
+        line
+        for line in limited.splitlines()
+        if line[:1].isdigit() and ". [" in line
+    ]
+    assert len(hit_lines) == 1
+
+
+def test_sift_search_empty_query_and_invalid_scope_or_limit(tmp_path, monkeypatch):
+    _knowledge_env(tmp_path, monkeypatch)
+    index = _unrelated_index(tmp_path)
+
+    for blank in ("", "   ", "\t\n"):
+        result = _call(index, "sift_search", query=blank)
+        assert result.is_error is False
+        assert _text(result) == "查询不能为空，请提供搜索关键词。"
+
+    bad_scope = _call(index, "sift_search", query="x", scope="bad")
+    assert bad_scope.is_error is False
+    assert _text(bad_scope) == "搜索范围无效：bad（可选 wiki / daily / all）。"
+
+    for value in (0, 51, -3):
+        result = _call(index, "sift_search", query="x", limit=value)
+        assert result.is_error is False
+        assert _text(result) == "limit 需在 1–50 之间。"
+
+
+def test_sift_search_empty_query_does_not_read_disk_or_call_search(tmp_path, monkeypatch):
+    _knowledge_env(tmp_path, monkeypatch)
+    index = _unrelated_index(tmp_path)
+    calls: list[object] = []
+    original = search_mod.search
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(search_mod, "search", counting)
+    result = _call(index, "sift_search", query="   ")
+    assert _text(result) == "查询不能为空，请提供搜索关键词。"
+    assert calls == []
+
+
+def test_sift_search_date_filters_and_invalid_dates(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    both_bounds = _sift_text(
+        index,
+        query="searchword",
+        date_from="2026-12-01",
+        date_to="2026-12-01",
+        limit=50,
+    )
+    assert "找到 2 条（范围：全部）：" in both_bounds
+    assert "筛选：日期 2026-12-01 ~ 2026-12-01" in both_bounds
+    assert "wiki/sources/2026-12-01.md" in both_bounds
+    assert "raw/sessions/2026-12-01/codex.md" in both_bounds
+    assert "concepts/git-worktree.md" not in both_bounds
+    assert "raw/sessions/2026-12-02/claude.md" not in both_bounds
+
+    wiki_date = _sift_text(
+        index,
+        query="searchword",
+        scope="wiki",
+        date_from="2026-12-05",
+        date_to="2026-12-05",
+        limit=50,
+    )
+    assert "concepts/git-worktree.md" in wiki_date
+    assert "更新 2026-12-05" in wiki_date
+    assert "concepts/" in wiki_date
+    assert "skills/git-push.md" not in wiki_date
+
+    daily_day = _sift_text(
+        index,
+        query="searchword",
+        scope="daily",
+        date_from="2026-12-03",
+        date_to="2026-12-03",
+        limit=50,
+    )
+    assert "raw/sessions/2026-12-03/my-custom-source.md" in daily_day
+    assert "raw/sessions/2026-12-01/codex.md" not in daily_day
+
+    only_from = _sift_text(index, query="searchword", date_from="2026-12-03", limit=50)
+    assert "筛选：日期 ≥ 2026-12-03" in only_from
+    assert "skills/git-push.md" in only_from
+    assert "wiki/sources/2026-12-01.md" not in only_from
+    only_to = _sift_text(index, query="searchword", date_to="2026-12-01", limit=50)
+    assert "筛选：日期 ≤ 2026-12-01" in only_to
+    assert "wiki/sources/2026-12-01.md" in only_to
+    assert "skills/git-push.md" not in only_to
+
+    unfiltered = _sift_text(index, query="searchword", limit=50)
+    blank_dates = _sift_text(
+        index,
+        query="searchword",
+        date_from="  ",
+        date_to="",
+        limit=50,
+    )
+    assert blank_dates == unfiltered
+
+    for kwargs, fragment in (
+        ({"date_from": "2026-2-1"}, "起始日期"),
+        ({"date_to": "2026-02-30"}, "结束日期"),
+        ({"date_from": "2026-12-02", "date_to": "2026-12-01"}, "起始日期不能晚于结束日期"),
+    ):
+        result = _call(index, "sift_search", query="searchword", **kwargs)
+        assert result.is_error is False
+        text = _text(result)
+        assert text.startswith("搜索参数无效：")
+        assert fragment in text
+        assert str(tmp_path) not in text
+
+
+def test_sift_search_source_and_kind_filters_and_exclusions(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    codex = _sift_text(index, query="searchword", source="CODEX", limit=50)
+    assert codex.startswith("找到 1 条（范围：全部）：")
+    assert "筛选：来源 codex（仅每日会话）" in codex
+    assert "raw/sessions/2026-12-01/codex.md" in codex
+    assert "来源：codex" in codex
+    assert "concepts/git-worktree.md" not in codex
+    assert "raw/sessions/2026-12-02/claude.md" not in codex
+
+    both_sources = _sift_text(
+        index,
+        query="searchword",
+        sources=["codex", "claude"],
+        limit=50,
+    )
+    assert "筛选：来源 codex / claude（仅每日会话）" in both_sources
+    assert "raw/sessions/2026-12-01/codex.md" in both_sources
+    assert "raw/sessions/2026-12-02/claude.md" in both_sources
+    assert "my-custom-source.md" not in both_sources
+    merged_sources = _sift_text(
+        index,
+        query="searchword",
+        source="codex",
+        sources=["claude"],
+        limit=50,
+    )
+    assert "raw/sessions/2026-12-01/codex.md" in merged_sources
+    assert "raw/sessions/2026-12-02/claude.md" in merged_sources
+
+    excluded = _sift_text(
+        index,
+        query="searchword",
+        exclude_sources=["claude"],
+        limit=50,
+    )
+    assert "筛选：排除来源 claude" in excluded
+    assert "raw/sessions/2026-12-02/claude.md" not in excluded
+    assert "raw/sessions/2026-12-01/codex.md" in excluded
+    assert "concepts/git-worktree.md" in excluded
+    assert "raw/todo/2026-12-02.md" in excluded
+
+    todo = _sift_text(index, query="searchword", kind="todo", limit=50)
+    assert todo.startswith("找到 1 条（范围：全部）：")
+    assert "筛选：类型 待办" in todo
+    assert "[待办]" in todo
+    assert "raw/todo/2026-12-02.md" in todo
+    assert "concepts/" not in todo and "raw/sessions" not in todo
+
+    kinds_payload = _sift_text(
+        index,
+        query="searchword",
+        kinds=["session", "daily-source"],
+        limit=50,
+    )
+    assert "筛选：类型 每日笔记 / 日汇总" in kinds_payload
+    assert "[每日笔记]" in kinds_payload and "[日汇总]" in kinds_payload
+    assert "raw/sessions/2026-12-01/codex.md" in kinds_payload
+    assert "wiki/sources/2026-12-01.md" in kinds_payload
+    assert "[待办]" not in kinds_payload and "[概念]" not in kinds_payload
+
+    merged_kinds = _sift_text(
+        index,
+        query="searchword",
+        kind="daily-source",
+        kinds=["session"],
+        limit=50,
+    )
+    assert "raw/sessions/2026-12-01/codex.md" in merged_kinds
+    assert "wiki/sources/2026-12-01.md" in merged_kinds
+
+    no_todo = _sift_text(
+        index,
+        query="searchword",
+        exclude_kinds=["todo"],
+        limit=50,
+    )
+    assert "筛选：排除类型 待办" in no_todo
+    assert "raw/todo/2026-12-02.md" not in no_todo
+    assert "concepts/git-worktree.md" in no_todo
+    assert "raw/sessions/2026-12-01/codex.md" in no_todo
+
+    bogus = _sift_text(index, query="searchword", kind="bogus")
+    assert bogus == "搜索参数无效：未知搜索类型：bogus"
+    bogus_list = _sift_text(index, query="searchword", kinds=["concept", "bogus"])
+    assert bogus_list.startswith("搜索参数无效：未知搜索类型：bogus")
+
+    empty_combo = _sift_text(index, query="searchword", scope="wiki", kind="todo")
+    assert empty_combo == (
+        "没有找到与「searchword」相关的内容。"
+        "可以换更短的关键词，或放宽日期 / 来源 / 类型 / 项目筛选再试。"
+    )
+
+
+def test_sift_search_project_filters_before_limit_and_truncation(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    for rank in range(1, 4):
+        _write(
+            base / "wiki" / "concepts" / f"non-target-{rank}.md",
+            f"---\ntitle: 非目标 {rank}\ntype: concept\nprojects: [CollectBox]\n"
+            f"updated: 2026-12-0{rank}\n---\n\nprojectword projectword projectword\n",
+        )
+    _write(
+        base / "wiki" / "concepts" / "target.md",
+        "---\ntitle: 目标页\ntype: concept\nprojects: [ChatSift]\n"
+        "updated: 2026-12-01\n---\n\nprojectword\n",
+    )
+    index = _unrelated_index(tmp_path)
+
+    unfiltered = _sift_text(index, query="projectword", limit=1)
+    assert "non-target-" in unfiltered
+    assert "concepts/target.md" not in unfiltered
+
+    filtered = _sift_text(index, query="projectword", project="chatsift", limit=1)
+    assert filtered.startswith("找到 1 条（范围：全部）：")
+    assert "筛选：项目 chatsift" in filtered
+    assert "concepts/target.md" in filtered
+    assert "结果已截断" not in filtered
+
+    both_projects = _sift_text(
+        index,
+        query="projectword",
+        projects=["ChatSift", "CollectBox"],
+        limit=50,
+    )
+    assert both_projects.startswith("找到 4 条（范围：全部）：")
+    assert "concepts/target.md" in both_projects
+    assert "concepts/non-target-1.md" in both_projects
+
+    merged_projects = _sift_text(
+        index,
+        query="projectword",
+        project="ChatSift",
+        projects=["CollectBox"],
+        limit=50,
+    )
+    assert "concepts/target.md" in merged_projects
+    assert "concepts/non-target-1.md" in merged_projects
+
+    excluded = _sift_text(
+        index,
+        query="projectword",
+        exclude_projects=["CollectBox"],
+        limit=50,
+    )
+    assert "筛选：排除项目 CollectBox" in excluded
+    assert "concepts/target.md" in excluded
+    assert "non-target" not in excluded
+
+    unknown = _sift_text(index, query="projectword", project="未知项目")
+    assert unknown.startswith("没有找到与「projectword」相关的内容。")
+    assert "放宽日期 / 来源 / 类型 / 项目筛选再试" in unknown
+
+    placeholder = _sift_text(index, query="projectword", project="无", limit=50)
+    assert "concepts/target.md" in placeholder
+    assert "concepts/non-target-1.md" in placeholder
+
+
+def test_sift_search_combined_filters_and_filter_summary(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    index = _unrelated_index(tmp_path)
+
+    combined = _sift_text(
+        index,
+        query="searchword",
+        date_from="2026-12-01",
+        date_to="2026-12-01",
+        source="codex",
+        kind="session",
+        project="ChatSift",
+        limit=50,
+    )
+    assert combined.startswith("找到 1 条（范围：全部）：")
+    assert "raw/sessions/2026-12-01/codex.md" in combined
+    summary_line = next(
+        line for line in combined.splitlines() if line.startswith("筛选：")
+    )
+    assert "项目 ChatSift" in summary_line
+    assert "日期 2026-12-01 ~ 2026-12-01" in summary_line
+    assert "来源 codex（仅每日会话）" in summary_line
+    assert "类型 每日笔记" in summary_line
+    assert str(tmp_path) not in combined
+
+    none = _sift_text(
+        index,
+        query="searchword",
+        date_from="2026-12-01",
+        date_to="2026-12-01",
+        source="claude",
+        kind="session",
+        project="ChatSift",
+    )
+    assert none == (
+        "没有找到与「searchword」相关的内容。"
+        "可以换更短的关键词，或放宽日期 / 来源 / 类型 / 项目筛选再试。"
+    )
+
+
+def test_sift_search_legacy_layout_paths(tmp_path, monkeypatch):
+    root = tmp_path / "legacy-vault"
+    _set_env(monkeypatch, SIFT_VAULT=root)
+    _write(
+        root / "SiftWiki" / "concepts" / "old.md",
+        "---\ntitle: 旧概念\ntype: concept\nupdated: 2026-12-01\n---\n\nlegacyword 旧概念。\n",
+    )
+    _write(
+        root / "Daily" / "2026-12-01" / "claude.md",
+        "---\ntitle: 旧会话\nupdated: 2026-12-01\n---\n\nlegacyword 嵌套会话。\n",
+    )
+    _write(
+        root / "Daily" / "2026-12-01-codex.md",
+        "---\ntitle: 旧扁平会话\nupdated: 2026-12-01\n---\n\nlegacyword 扁平会话。\n",
+    )
+    _write(
+        root / "DailySiftWiki" / "2026-12-01.md",
+        "---\ntitle: 旧来源页\nupdated: 2026-12-01\n---\n\nlegacyword 旧来源。\n",
+    )
+    _write(
+        root / "DailySiftTODO" / "2026-12-03.md",
+        "---\ntitle: 旧待办\nupdated: 2026-12-03\n---\n\nlegacyword 旧待办。\n",
+    )
+    index = _unrelated_index(tmp_path)
+
+    text = _sift_text(index, query="legacyword", limit=50)
+    assert text.startswith("找到 5 条（范围：全部）：")
+    for expected in (
+        "concepts/old.md",
+        "Daily/2026-12-01/claude.md",
+        "Daily/2026-12-01-codex.md",
+        "DailySiftWiki/2026-12-01.md",
+        "DailySiftTODO/2026-12-03.md",
+        "[概念]",
+        "[每日笔记]",
+        "[日汇总]",
+        "[待办]",
+    ):
+        assert expected in text, expected
+    assert str(root) not in text
+    assert str(tmp_path) not in text
+
+
+def test_sift_search_external_wiki_dir_and_unicode_paths(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _write(
+        base / "wiki" / "concepts" / "中文 概念.md",
+        "---\ntitle: 中文 概念\ntype: concept\nupdated: 2026-12-05\n---\n\nspacetoken 概念。\n",
+    )
+    _write(
+        base / "raw" / "sessions" / "2026-12-04" / "我的 来源.md",
+        "---\ntitle: 我的 来源\nupdated: 2026-12-04\n---\n\nspacetoken 会话。\n",
+    )
+    index = _unrelated_index(tmp_path)
+    unicode_text = _sift_text(index, query="spacetoken", limit=50)
+    assert "concepts/中文 概念.md" in unicode_text
+    assert "raw/sessions/2026-12-04/我的 来源.md" in unicode_text
+    assert str(tmp_path) not in unicode_text
+
+    external = tmp_path / "external-wiki"
+    _write(
+        external / "concepts" / "external.md",
+        "---\ntitle: 外部概念\ntype: concept\nupdated: 2026-12-05\n---\n\n"
+        "externaltoken 外部内容。\n",
+    )
+    _set_env(monkeypatch, SIFT_HOME=tmp_path / "home")
+    monkeypatch.setenv("SIFT_WIKI_DIR", str(external))
+    search_mod.clear_cache()
+    external_text = _sift_text(index, query="externaltoken", scope="wiki")
+    assert "concepts/external.md" in external_text
+    assert "[概念]" in external_text
+    assert str(external) not in external_text
+    assert str(tmp_path) not in external_text
+
+
+def test_display_search_path_fallback_and_format_helpers():
+    data = Path("/tmp/kb")
+    wiki = Path("/tmp/kb/wiki")
+    assert (
+        _display_search_path(
+            {"scope": "wiki", "path": str(wiki / "concepts" / "a.md")},
+            data,
+            wiki,
+        )
+        == "concepts/a.md"
+    )
+    assert (
+        _display_search_path(
+            {
+                "scope": "daily",
+                "path": str(data / "raw" / "sessions" / "2026-12-01" / "codex.md"),
+            },
+            data,
+            wiki,
+        )
+        == "raw/sessions/2026-12-01/codex.md"
+    )
+    assert (
+        _display_search_path(
+            {"scope": "daily", "path": "/outside/secret/leak.md"},
+            data,
+            wiki,
+        )
+        == "leak.md"
+    )
+    assert (
+        _display_search_path(
+            {"scope": "wiki", "path": "/outside/../secret.md"},
+            data,
+            wiki,
+        )
+        == "secret.md"
+    )
+
+    wiki_hit = {
+        "scope": "wiki",
+        "path": str(wiki / "concepts" / "x.md"),
+        "title": "标题\n第二行",
+        "kind": "concept",
+        "source": "",
+        "day": "",
+        "updated": "",
+        "score": 7,
+        "snippet": "",
+        "projects": ["A", "B"],
+    }
+    assert _format_sift_search_hit(1, wiki_hit, data_root=data, wiki_root=wiki) == (
+        "1. [概念] 标题 第二行 · 更新 未知 · concepts/x.md\n"
+        "   项目：A、B · 匹配度 7"
+    )
+    daily_hit = {
+        "scope": "daily",
+        "path": str(data / "raw" / "sessions" / "2026-12-01" / "codex.md"),
+        "title": "会话",
+        "kind": "session",
+        "source": "code\nx",
+        "day": "",
+        "updated": "",
+        "score": 3,
+        "snippet": "片段内容",
+        "projects": [],
+    }
+    assert _format_sift_search_hit(2, daily_hit, data_root=data, wiki_root=wiki) == (
+        "2. [每日笔记] 会话 · 未知日期 · raw/sessions/2026-12-01/codex.md\n"
+        "   来源：code x · 匹配度 3\n"
+        "   片段内容"
+    )
+    unknown_kind = dict(wiki_hit, kind="weird", title="未知", updated="2026-12-05")
+    assert "[weird]" in _format_sift_search_hit(
+        3, unknown_kind, data_root=data, wiki_root=wiki
+    )
+
+    empty = {"query": "x", "scope": "all", "hits": [], "truncated": False}
+    assert _format_sift_search_result(
+        empty,
+        data_root=data,
+        wiki_root=wiki,
+        filter_summary="",
+        limit=8,
+    ) == "没有找到与「x」相关的内容。可以换更短的关键词再试。"
+    assert _format_sift_search_result(
+        empty,
+        data_root=data,
+        wiki_root=wiki,
+        filter_summary="类型 待办",
+        limit=8,
+    ) == (
+        "没有找到与「x」相关的内容。"
+        "可以换更短的关键词，或放宽日期 / 来源 / 类型 / 项目筛选再试。"
+    )
+    truncated_payload = {
+        "query": "x",
+        "scope": "all",
+        "hits": [wiki_hit],
+        "truncated": True,
+    }
+    rendered = _format_sift_search_result(
+        truncated_payload,
+        data_root=data,
+        wiki_root=wiki,
+        filter_summary="类型 概念",
+        limit=1,
+    )
+    assert rendered.startswith(
+        "找到 1 条（范围：全部）：\n"
+        "筛选：类型 概念\n"
+        "结果已截断：仅显示前 1 条，可提高 limit（最多 50）或收窄筛选范围。\n"
+        "\n"
+        "1. [概念] 标题 第二行 · 更新 未知 · concepts/x.md"
+    )
+
+
+def test_sift_search_no_config_and_oserror_are_sanitized(tmp_path, monkeypatch):
+    _set_env(monkeypatch)
+    index = _unrelated_index(tmp_path)
+    server = create_server(index)
+
+    async def run_no_config():
+        async with Client(server) as client:
+            result = await client.call_tool("sift_search", {"query": "x"})
+            tools = await client.list_tools()
+            return result, tools
+
+    result, tools = anyio.run(run_no_config)
+    assert result.is_error is False
+    assert _text(result) == (
+        "当前未配置知识库，无法搜索。请先设置 SIFT_HOME（或 SIFT_VAULT）后重试。"
+    )
+    assert "sift_search" in {tool.name for tool in tools.tools}
+    assert str(tmp_path) not in _text(result)
+
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    recovered = _sift_text(index, query="searchword", limit=1)
+    assert recovered.startswith("找到 1 条（范围：全部）：")
+
+    original = search_mod.search
+
+    def boom(*args, **kwargs):
+        raise OSError("/secret/abs/path")
+
+    monkeypatch.setattr(search_mod, "search", boom)
+    server2 = create_server(index)
+
+    async def run_oserror():
+        async with Client(server2) as client:
+            failed = await client.call_tool("sift_search", {"query": "searchword"})
+            tools2 = await client.list_tools()
+            return failed, tools2
+
+    failed, tools2 = anyio.run(run_oserror)
+    assert failed.is_error is False
+    failed_text = _text(failed)
+    assert failed_text == "搜索失败：读取知识库时出错，请检查访问权限后重试。"
+    assert "/secret" not in failed_text
+    assert str(tmp_path) not in failed_text
+    assert "sift_search" in {tool.name for tool in tools2.tools}
+
+    monkeypatch.setattr(search_mod, "search", original)
+    recovered_again = _sift_text(index, query="searchword", limit=1)
+    assert recovered_again.startswith("找到 1 条（范围：全部）：")
+
+
+def test_sift_search_readonly_no_model_network_subprocess_or_gap_pilot(tmp_path, monkeypatch):
+    import socket
+    import subprocess
+    import urllib.request
+
+    from chatsift import api, gap_pilot, summarize
+
+    base = _knowledge_env(tmp_path, monkeypatch)
+    _build_search_kb(base)
+    config_root = tmp_path / "isolated-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    index = _unrelated_index(tmp_path)
+    calls: list[str] = []
+
+    def forbidden(label):
+        def _fail(*args, **kwargs):
+            calls.append(label)
+            raise AssertionError(f"sift_search must not call {label}")
+
+        return _fail
+
+    monkeypatch.setattr(summarize, "summarize", forbidden("summarize"))
+    monkeypatch.setattr(api, "chat", forbidden("api.chat"))
+    monkeypatch.setattr(api, "list_models", forbidden("api.list_models"))
+    monkeypatch.setattr(subprocess, "Popen", forbidden("subprocess.Popen"))
+    monkeypatch.setattr(subprocess, "run", forbidden("subprocess.run"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden("socket.connect"))
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden("urllib.urlopen"))
+    monkeypatch.setattr(
+        gap_pilot, "record_search", forbidden("gap_pilot.record_search")
+    )
+
+    def snapshot(root: Path):
+        return [
+            (
+                str(path.relative_to(root)),
+                path.read_bytes(),
+                path.stat().st_mtime_ns,
+            )
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+        ]
+
+    before = snapshot(base)
+    config_existed = config_root.exists()
+    results = [
+        _call(index, "sift_search", query="searchword", limit=10),
+        _call(index, "sift_search", query="searchword", scope="daily", kind="todo"),
+        _call(index, "sift_search", query="  "),
+        _call(index, "sift_search", query="searchword", date_from="bad"),
+        _call(index, "sift_search", query="searchword", limit=0),
+    ]
+    for result in results:
+        assert result.is_error is False
+        assert _text(result)
+    assert calls == []
+    assert snapshot(base) == before
+    assert config_root.exists() is config_existed
+    assert not (config_root / "chatsift" / "gap-pilot").exists()
+    assert not gap_pilot.gap_pilot_dir().exists()
+
+
+def test_sift_search_reflects_file_updates_and_deletions(tmp_path, monkeypatch):
+    base = _knowledge_env(tmp_path, monkeypatch)
+    doc = _write(
+        base / "raw" / "todo" / "2026-12-01.md",
+        "---\ntitle: 缓存待办\nupdated: 2026-12-01\n---\n\ncacheword 旧内容\n",
+    )
+    index = _unrelated_index(tmp_path)
+
+    first = _sift_text(index, query="cacheword")
+    assert first.startswith("找到 1 条（范围：全部）：")
+    assert "raw/todo/2026-12-01.md" in first
+    assert "旧内容" in first
+    assert _sift_text(index, query="cacheword") == first
+    before_files = sorted(
+        str(path.relative_to(base)) for path in base.rglob("*") if path.is_file()
+    )
+
+    doc.write_text(
+        "---\ntitle: 缓存待办\nupdated: 2026-12-01\n---\n\ncacheword 新内容更长一些\n",
+        encoding="utf-8",
+    )
+    updated = _sift_text(index, query="cacheword")
+    assert "新内容" in updated
+    assert "旧内容" not in updated
+
+    doc.unlink()
+    deleted = _sift_text(index, query="cacheword")
+    assert deleted == "没有找到与「cacheword」相关的内容。可以换更短的关键词再试。"
+    after_files = sorted(
+        str(path.relative_to(base)) for path in base.rglob("*") if path.is_file()
+    )
+    assert after_files == [
+        name for name in before_files if name != "raw/todo/2026-12-01.md"
+    ]

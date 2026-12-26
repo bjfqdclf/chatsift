@@ -16,13 +16,16 @@ sift mcp serve --transport http    # Streamable HTTP，默认 127.0.0.1:8765/mcp
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from chatsift import ingest as wiki_ingest, kb, package_version
-from chatsift.wiki_index import Page, SearchHit, WikiIndex, wiki_root
+from chatsift import ingest as wiki_ingest, kb, package_version, search as search_mod
+from chatsift.vault import data_root, wiki_root
+from chatsift.wiki_index import Page, SearchHit, WikiIndex
 
 SERVER_NAME = "chatsift-wiki"
 SERVER_VERSION = package_version()
@@ -46,7 +49,9 @@ SiftWiki 是用户从日常 AI 对话里沉淀下来的知识页（Obsidian）�
 1. 先用 wiki_search 按关键词 / 标签检索，不要凭空猜页面路径；
 2. 命中后用 wiki_read 读整页；需要顺着关系走时用 wiki_links；
 3. 回答时保留页面里的可执行细节（命令、参数、版本），并用 `[[相对路径]]` 标注出处；
-4. 检索不到就直说没有沉淀，不要编造。
+4. 检索不到就直说没有沉淀，不要编造；
+5. 回溯每日会话 / 日汇总 / 待办，或按日期 / 来源 / 类型 / 项目搜索时用 sift_search；
+   命中 Wiki 页的相对路径可直接交给 wiki_read；查询不写入日志或遥测。
 
 所有工具都是只读的，不会修改用户的笔记。
 """
@@ -82,6 +87,147 @@ def _format_page_line(page: Page) -> str:
         f"- `{page.relative}` — {page.title}"
         f"（{page.kind} · {_tags_text(page.tags)} · 更新 {page.updated or '未知'}）"
     )
+
+
+_SIFT_SEARCH_EMPTY_QUERY = "查询不能为空，请提供搜索关键词。"
+_SIFT_SEARCH_NO_CONFIG = (
+    "当前未配置知识库，无法搜索。请先设置 SIFT_HOME（或 SIFT_VAULT）后重试。"
+)
+_SIFT_SEARCH_READ_FAILED = "搜索失败：读取知识库时出错，请检查访问权限后重试。"
+_NEWLINES_RE = re.compile(r"[\r\n]+")
+
+
+def _merge_search_filter(single: str | None, many: list[str] | None) -> list[str] | None:
+    """把单值与多值过滤合并为包含列表，保持传入顺序；空则返回 None。"""
+    merged: list[str] = []
+    if single is not None:
+        merged.append(single)
+    if many:
+        merged.extend(many)
+    return merged or None
+
+
+def _normalize_date_arg(value: str | None) -> str | None:
+    """空白日期参数视为未提供，不启用日期过滤。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return value
+
+
+def _single_line(value: object) -> str:
+    """把标题 / 来源中的换行折叠为单个空格。"""
+    return _NEWLINES_RE.sub(" ", str(value or ""))
+
+
+def _display_search_path(
+    hit: dict[str, object],
+    data_root: Path,
+    wiki_root: Path,
+) -> str:
+    """命中路径转相对路径（Wiki 相对 wiki 根、每日相对数据根），失败回退文件名。"""
+    raw_path = str(hit.get("path") or "").strip()
+    if not raw_path:
+        return ""
+    root = wiki_root if str(hit.get("scope") or "") == "wiki" else data_root
+    relative: Path | None = None
+    try:
+        relative = Path(os.path.abspath(raw_path)).relative_to(
+            Path(os.path.abspath(str(root)))
+        )
+    except (OSError, ValueError, RuntimeError):
+        relative = None
+    if relative is not None:
+        relative_text = relative.as_posix()
+        if (
+            relative_text
+            and relative_text != "."
+            and not relative.is_absolute()
+            and ".." not in relative.parts
+        ):
+            return relative_text
+    return Path(raw_path).name
+
+
+def _format_sift_search_hit(
+    rank: int,
+    hit: dict[str, object],
+    *,
+    data_root: Path,
+    wiki_root: Path,
+) -> str:
+    """格式化单条 sift_search 命中（固定格式、逐字节确定）。"""
+    scope = str(hit.get("scope") or "")
+    kind = str(hit.get("kind") or "")
+    label = search_mod.TYPE_LABELS.get(kind, kind)
+    title = _single_line(hit.get("title"))
+    if scope == "wiki":
+        updated = str(hit.get("updated") or "").strip()
+        date_part = f"更新 {updated or '未知'}"
+    else:
+        day = str(hit.get("day") or "").strip() or str(hit.get("updated") or "").strip()
+        date_part = day or "未知日期"
+    path_text = _display_search_path(hit, data_root, wiki_root)
+    lines = [f"{rank}. [{label}] {title} · {date_part} · {path_text}"]
+
+    meta_parts: list[str] = []
+    source = _single_line(hit.get("source")).strip()
+    if source:
+        meta_parts.append(f"来源：{source}")
+    projects = hit.get("projects") or []
+    if isinstance(projects, (list, tuple)) and projects:
+        meta_parts.append("项目：" + "、".join(str(project) for project in projects))
+    meta_parts.append(f"匹配度 {int(hit.get('score') or 0)}")
+    lines.append("   " + " · ".join(meta_parts))
+    snippet = str(hit.get("snippet") or "")
+    if snippet:
+        lines.append(f"   {snippet}")
+    return "\n".join(lines)
+
+
+def _format_sift_search_result(
+    payload: dict[str, object],
+    *,
+    data_root: Path,
+    wiki_root: Path,
+    filter_summary: str,
+    limit: int,
+) -> str:
+    """格式化 sift_search 的完整返回文本。"""
+    query = str(payload.get("query") or "")
+    scope = str(payload.get("scope") or "all")
+    hits = payload.get("hits") or []
+    if not isinstance(hits, list):
+        hits = []
+    if not hits:
+        suffix = (
+            "可以换更短的关键词，或放宽日期 / 来源 / 类型 / 项目筛选再试。"
+            if filter_summary
+            else "可以换更短的关键词再试。"
+        )
+        return f"没有找到与「{query}」相关的内容。" + suffix
+    scope_label = search_mod.SCOPE_LABELS.get(scope, scope)
+    lines = [f"找到 {len(hits)} 条（范围：{scope_label}）："]
+    if filter_summary:
+        lines.append(f"筛选：{filter_summary}")
+    if payload.get("truncated"):
+        lines.append(
+            f"结果已截断：仅显示前 {limit} 条，可提高 limit（最多 50）或收窄筛选范围。"
+        )
+    lines.append("")
+    for rank, hit in enumerate(hits, start=1):
+        if isinstance(hit, dict):
+            lines.append(
+                _format_sift_search_hit(
+                    rank,
+                    hit,
+                    data_root=data_root,
+                    wiki_root=wiki_root,
+                )
+            )
+    return "\n".join(lines)
 
 
 def _not_found(ref: str) -> str:
@@ -181,6 +327,102 @@ def create_server(index: WikiIndex | None = None) -> MCPServer:
             return f"没有找到与「{query}」相关的页面。" + suffix
         header = f"找到 {len(hits)} 页（相关度从高到低）："
         return "\n".join([header, *(_format_hit(i, hit) for i, hit in enumerate(hits, 1))])
+
+    @server.tool(
+        name="sift_search",
+        title="只读搜索 Wiki 与每日笔记",
+        description=(
+            "只读搜索用户的 SiftWiki 编译页与每日笔记：检索范围为 SiftWiki 编译页"
+            "（概念 / 实体 / 技能 / 合成）与每日 / 会话 / 日汇总 / 待办，等价于 sift search 的只读 MCP 入口。"
+            "scope 默认 all（wiki 仅 Wiki 编译页 / daily 仅每日笔记 / all 合并去重）；"
+            "limit 默认 8、上限 50；date_from / date_to 为 YYYY-MM-DD 闭区间（可只传一端，"
+            "每日按 day、Wiki 按 updated）；source / sources 按来源过滤每日会话（单值 + 多值 OR），"
+            "exclude_sources 排除；kind / kinds 按类型过滤（concept / entity / skill / synthesis / "
+            "session / todo / daily-source，单值 + 多值 OR），exclude_kinds 排除；"
+            "project / projects 按项目过滤（单值 + 多值 OR），exclude_projects 排除。"
+            "不同类别之间为 AND，包含多值内部为 OR，排除命中任一即排除；"
+            "所有过滤都在打分与 limit 截断之前生效。"
+            "返回相对路径（Wiki 相对 wiki 根，如 concepts/x.md，可直接交给 wiki_read；"
+            "每日相对数据根，如 raw/sessions/... / raw/todo/... / wiki/sources/...）、"
+            "中文类型、日期、来源、项目、匹配度与片段。"
+            "只读、本地、不调模型、不联网、不写盘、不写日志 / 遥测 / gap_pilot；"
+            "raw/sessions 等会话与待办原文可能包含敏感信息，仅在用户已授权的本地 agent 会话中使用，"
+            "回复引用时保留出处。只要整理后的 Wiki 结论时可继续用 wiki_search。"
+        ),
+        annotations=READ_ONLY,
+    )
+    def sift_search(
+        query: str,
+        scope: str = "all",
+        limit: int = 8,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        source: str | None = None,
+        sources: list[str] | None = None,
+        exclude_sources: list[str] | None = None,
+        kind: str | None = None,
+        kinds: list[str] | None = None,
+        exclude_kinds: list[str] | None = None,
+        project: str | None = None,
+        projects: list[str] | None = None,
+        exclude_projects: list[str] | None = None,
+    ) -> str:
+        cleaned = str(query or "").strip()
+        if not cleaned:
+            return _SIFT_SEARCH_EMPTY_QUERY
+        if scope not in ("wiki", "daily", "all"):
+            return f"搜索范围无效：{scope}（可选 wiki / daily / all）。"
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or limit < 1
+            or limit > 50
+        ):
+            return "limit 需在 1–50 之间。"
+        wanted_sources = _merge_search_filter(source, sources)
+        wanted_kinds = _merge_search_filter(kind, kinds)
+        wanted_projects = _merge_search_filter(project, projects)
+        start_date = _normalize_date_arg(date_from)
+        end_date = _normalize_date_arg(date_to)
+        try:
+            payload = search_mod.search(
+                cleaned,
+                scope=scope,
+                limit=limit,
+                project=wanted_projects,
+                exclude_projects=exclude_projects,
+                date_from=start_date,
+                date_to=end_date,
+                source=wanted_sources,
+                exclude_source=exclude_sources,
+                kind=wanted_kinds,
+                exclude_kind=exclude_kinds,
+            )
+            filter_summary = search_mod.describe_search_filters(
+                project=wanted_projects,
+                exclude_project=exclude_projects,
+                date_from=start_date,
+                date_to=end_date,
+                source=wanted_sources,
+                exclude_source=exclude_sources,
+                kind=wanted_kinds,
+                exclude_kind=exclude_kinds,
+            )
+            base = data_root()
+            wiki = wiki_root()
+        except ValueError as exc:
+            return f"搜索参数无效：{exc}"
+        except SystemExit:
+            return _SIFT_SEARCH_NO_CONFIG
+        except OSError:
+            return _SIFT_SEARCH_READ_FAILED
+        return _format_sift_search_result(
+            payload,
+            data_root=base,
+            wiki_root=wiki,
+            filter_summary=filter_summary,
+            limit=limit,
+        )
 
     @server.tool(
         name="wiki_read",
