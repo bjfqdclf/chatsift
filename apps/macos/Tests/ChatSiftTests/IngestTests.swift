@@ -415,6 +415,7 @@ struct IngestTests {
         #expect(start.arguments == ["ingest", "--dry-run", "--json"])
         #expect(start.environment["NO_COLOR"] == "1")
         #expect(start.environment["TERM"] == "dumb")
+        #expect(start.environment["PYTHONUNBUFFERED"] == "1")
         #expect(start.environment["CHATSIFT_NO_MACOS_NOTIFY_WAKE"] == "1")
 
         start.onStdout(previewJSON(items: itemJSON(source: "raw/articles/a.md", title: "A", status: "new")))

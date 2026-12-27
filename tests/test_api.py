@@ -346,6 +346,71 @@ def test_chat_reports_reasoning_only(monkeypatch):
         api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
 
 
+def test_chat_retries_reasoning_only_with_thinking_disabled(monkeypatch):
+    bodies: list[dict] = []
+
+    def opener(request, timeout=None):
+        body = json.loads(request.data)
+        bodies.append(body)
+        if len(bodies) == 1:
+            return _sse([_delta(reasoning="想了很久"), "[DONE]"])
+        return _sse([_delta("最终正文"), "[DONE]"])
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    text = api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+    assert text == "最终正文"
+    assert len(bodies) == 2
+    assert "enable_thinking" not in bodies[0]
+    assert bodies[1]["enable_thinking"] is False
+
+
+def test_chat_retries_reasoning_only_plain_when_enable_thinking_rejected(monkeypatch):
+    bodies: list[dict] = []
+
+    def opener(request, timeout=None):
+        body = json.loads(request.data)
+        bodies.append(body)
+        if len(bodies) == 1:
+            return _sse([_delta(reasoning="想了很久"), "[DONE]"])
+        if len(bodies) == 2:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":"unknown field enable_thinking"}'),
+            )
+        return _sse([_delta("重试成功"), "[DONE]"])
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", opener)
+
+    text = api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+    assert text == "重试成功"
+    assert len(bodies) == 3
+    assert bodies[1]["enable_thinking"] is False
+    assert "enable_thinking" not in bodies[2]
+
+
+def test_chat_stream_reasoning_only_reports_finish_reason(monkeypatch):
+    monkeypatch.setattr(
+        api.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _sse(
+            [
+                _delta(reasoning="想了很久"),
+                {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                "[DONE]",
+            ]
+        ),
+    )
+
+    with pytest.raises(api.ApiError, match="finish_reason=length"):
+        api.chat([{"role": "user", "content": "hi"}], base_url="https://x/v1", api_key="k", model="m")
+
+
 def test_chat_rejects_empty_choices(monkeypatch):
     monkeypatch.setattr(api.urllib.request, "urlopen", _fake_urlopen({"choices": []}))
 

@@ -55,6 +55,45 @@ struct WindowReopenerTests {
         #expect(!window.titlebarAppearsTransparent)
     }
 
+    @Test func repeatedReopenDoesNotCreateAdditionalWindow() {
+        let window = makeWindow()
+        var rebuilds = 0
+        WindowReopener.mainWindow = window
+        WindowReopener.openMain = { rebuilds += 1 }
+        defer {
+            WindowReopener.mainWindow = nil
+            WindowReopener.openMain = nil
+            window.close()
+        }
+
+        window.orderFront(nil)
+        window.orderOut(nil)
+        WindowReopener.reopenMain()
+        WindowReopener.reopenMain()
+
+        #expect(window.isVisible)
+        #expect(rebuilds == 0)
+        #expect(WindowReopener.mainWindow === window)
+    }
+
+    @Test func lateAttachDoesNotReplaceVisibleMainWindow() {
+        let first = makeWindow()
+        let second = makeWindow()
+        defer {
+            TitlebarAligner.detach()
+            WindowReopener.mainWindow = nil
+            first.close()
+            second.close()
+        }
+        first.orderFront(nil)
+        second.orderFront(nil)
+
+        WindowReopener.attach(first)
+        WindowReopener.attach(second)
+
+        #expect(WindowReopener.mainWindow === first)
+    }
+
     @Test func asksSwiftUIToRebuildWhenWindowIsGone() {
         var rebuilt = false
         WindowReopener.mainWindow = nil

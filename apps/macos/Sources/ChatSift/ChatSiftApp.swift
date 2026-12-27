@@ -21,7 +21,8 @@ struct ChatSiftApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("ChatSift", id: "main") {
+        // 单实例 Window 场景：同一时刻只允许一扇主窗口，openWindow(id:) 也只把它找回 / 前置。
+        Window("ChatSift", id: "main") {
             RootView()
                 .environmentObject(model)
                 .frame(minWidth: 940, minHeight: 620)

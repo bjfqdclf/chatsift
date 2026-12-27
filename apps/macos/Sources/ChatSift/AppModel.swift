@@ -663,6 +663,9 @@ final class AppModel: ObservableObject {
         env["PATH"] = dirs.joined(separator: ":")
         env["TERM"] = "dumb"
         env["NO_COLOR"] = "1"
+        // 子进程 stdout 走管道，Python 默认块缓冲会把过程日志憋到进程退出才出来；
+        // 定时任务重跑的阶段日志要实时进「本次执行输出」。
+        env["PYTHONUNBUFFERED"] = "1"
         // App 发起的子进程由客户端自己负责通知，CLI 不再后台唤醒。
         env["CHATSIFT_NO_MACOS_NOTIFY_WAKE"] = "1"
         return env

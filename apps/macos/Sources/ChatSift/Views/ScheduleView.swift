@@ -35,7 +35,7 @@ struct ScheduleView: View {
         .overlay(alignment: .bottom) {
             if model.isRunningSchedule {
                 LogConsole(minHeight: 160, title: "本次执行输出")
-                    .frame(maxWidth: DS.Layout.contentMaxWidth)
+                    .frame(maxWidth: DS.Layout.contentMaxWidth, maxHeight: 260)
                     .background {
                         RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
                             .fill(Color(nsColor: .windowBackgroundColor))

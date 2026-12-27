@@ -3321,7 +3321,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def configure_stdio() -> None:
+    """管道 / launchd 下也按行刷新，让桌面端实时看到过程日志。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(line_buffering=True)
+        except (ValueError, OSError):
+            pass
+
+
 def main() -> None:
+    configure_stdio()
     parser = build_parser()
     args = parser.parse_args()
 

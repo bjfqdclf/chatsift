@@ -18,6 +18,10 @@ enum WindowReopener {
     /// 登记主窗口，并顺手把系统标题栏那 2pt 的错位对平（见 `TitlebarAligner`）。
     static func attach(_ window: NSWindow?) {
         guard let window else { return }
+        // 只让真正的主窗口登记：已有一扇可见主窗口时，迟到的窗口不能覆盖它。
+        if let existing = mainWindow, existing !== window, existing.isVisible {
+            return
+        }
         mainWindow = window
         // 标题栏里改用居中的标题（见 `RootView` 的 principal toolbar item），
         // 系统那枚左对齐标题藏起来，免得同一个标题出现两次。

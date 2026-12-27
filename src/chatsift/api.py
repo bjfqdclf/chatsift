@@ -31,9 +31,17 @@ class ApiError(Exception):
     决定要不要换参数重试。
     """
 
-    def __init__(self, message: str, *, status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        reasoning_only: bool = False,
+    ):
         super().__init__(message)
         self.status = status
+        # 推理模型只返回了 reasoning_content、没有正文；chat() 据此自动重试。
+        self.reasoning_only = reasoning_only
 
 
 def normalize_base(url: str) -> str:
@@ -249,8 +257,24 @@ def _extract_content(payload: object) -> str:
 
     reasoning = message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning.strip():
-        raise ApiError("模型只返回了 reasoning_content，没有正文；换一个非推理模型或关闭思考模式")
+        finish_reason = first.get("finish_reason") if isinstance(first, dict) else None
+        raise _reasoning_only_error(
+            len(reasoning.strip()),
+            finish_reason if isinstance(finish_reason, str) else None,
+        )
     raise ApiError("模型返回了空内容")
+
+
+def _reasoning_only_error(thinking_chars: int, finish_reason: str | None = None) -> ApiError:
+    """推理模型只给了思考过程、没有正文；带上诊断信息方便判断是否被截断。"""
+    if finish_reason:
+        message = (
+            f"模型只返回了 reasoning_content（思考 {thinking_chars} 字，"
+            f"finish_reason={finish_reason}），没有正文；换一个非推理模型或关闭思考模式"
+        )
+    else:
+        message = "模型只返回了 reasoning_content，没有正文；换一个非推理模型或关闭思考模式"
+    return ApiError(message, reasoning_only=True)
 
 
 def _iter_lines(response):
@@ -299,6 +323,7 @@ def _read_completion(response, url: str, on_progress: ProgressFn | None = None) 
     plain: list[str] = []
     content_chars = 0
     thinking_chars = 0
+    finish_reason: str | None = None
 
     for raw in _iter_lines(response):
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
@@ -334,6 +359,8 @@ def _read_completion(response, url: str, on_progress: ProgressFn | None = None) 
         if not isinstance(choices, list) or not choices:
             continue
         first = choices[0] if isinstance(choices[0], dict) else {}
+        if isinstance(first.get("finish_reason"), str) and first["finish_reason"]:
+            finish_reason = first["finish_reason"]
         delta = first.get("delta")
         piece = _delta_text(delta, "content")
         thought = _delta_text(delta, "reasoning_content")
@@ -357,7 +384,7 @@ def _read_completion(response, url: str, on_progress: ProgressFn | None = None) 
     if content:
         return content
     if "".join(reasoning).strip():
-        raise ApiError("模型只返回了 reasoning_content，没有正文；换一个非推理模型或关闭思考模式")
+        raise _reasoning_only_error(thinking_chars, finish_reason)
     raise ApiError("模型返回了空内容")
 
 
@@ -408,35 +435,63 @@ def chat(
         body["response_format"] = {"type": "json_object"}
 
     stream = True
-    while True:
-        body["stream"] = stream
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream" if stream else "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return _read_completion(response, url, on_progress)
-        except urllib.error.HTTPError as exc:
-            error = _http_error(url, exc)
-        except urllib.error.URLError as exc:
-            raise ApiError(f"连不上 {url}：{exc.reason}") from exc
-        except TimeoutError as exc:
-            raise ApiError(f"请求 {url} 超时（{timeout:.0f} 秒没收到新数据）") from exc
-        except ValueError as exc:
-            raise ApiError(f"接口地址无效：{url}") from exc
 
-        # 服务端不认 stream 参数：退回非流式再来一次
-        if stream and error.status in (400, 422) and "stream" in str(error).lower():
-            stream = False
-            continue
-        raise error
+    def send(payload: dict) -> str:
+        nonlocal stream
+        while True:
+            body_to_send = dict(payload)
+            body_to_send["stream"] = stream
+            request = urllib.request.Request(
+                url,
+                data=json.dumps(body_to_send).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream" if stream else "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    return _read_completion(response, url, on_progress)
+            except urllib.error.HTTPError as exc:
+                error = _http_error(url, exc)
+            except urllib.error.URLError as exc:
+                raise ApiError(f"连不上 {url}：{exc.reason}") from exc
+            except TimeoutError as exc:
+                raise ApiError(f"请求 {url} 超时（{timeout:.0f} 秒没收到新数据）") from exc
+            except ValueError as exc:
+                raise ApiError(f"接口地址无效：{url}") from exc
+
+            # 服务端不认 stream 参数：退回非流式再来一次
+            if stream and error.status in (400, 422) and "stream" in str(error).lower():
+                stream = False
+                continue
+            raise error
+
+    try:
+        return send(body)
+    except ApiError as exc:
+        if not exc.reasoning_only:
+            raise
+        # 推理模型偶发只想不答：关闭思考模式重试一次，仍失败才报错。
+        retry_body = dict(body)
+        retry_body["enable_thinking"] = False
+        try:
+            return send(retry_body)
+        except ApiError as retry_exc:
+            if retry_exc.status in (400, 422):
+                # 不是所有兼容接口都认 enable_thinking：原样再试一次偶发失败。
+                try:
+                    return send(body)
+                except ApiError:
+                    raise exc from retry_exc
+            if retry_exc.reasoning_only:
+                raise ApiError(
+                    f"{exc}；关闭思考模式重试后仍未返回正文",
+                    reasoning_only=True,
+                ) from retry_exc
+            raise
 
 
 def test_connection(

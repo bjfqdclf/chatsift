@@ -143,7 +143,7 @@ apps/macos/
 ├── Resources/Info.plist
 ├── scripts/build-app.sh
 └── Sources/ChatSift/
-    ├── ChatSiftApp.swift        # @main：WindowGroup + MenuBarExtra + 菜单命令
+    ├── ChatSiftApp.swift        # @main：单实例 Window + MenuBarExtra + 菜单命令
     ├── AppModel.swift           # 状态、设置持久化、子进程调度、图谱生命周期
     ├── Support/
     │   ├── SiftEnvironment.swift  # 来源枚举、.env 解析、sift 定位、日期

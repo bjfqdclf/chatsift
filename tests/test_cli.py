@@ -1,6 +1,22 @@
 import json
 
 
+def test_configure_stdio_enables_line_buffering_for_piped_output(monkeypatch):
+    from chatsift import cli
+
+    calls: list[dict] = []
+
+    class FakeStream:
+        def reconfigure(self, **kwargs):
+            calls.append(kwargs)
+
+    monkeypatch.setattr(cli.sys, "stdout", FakeStream())
+    monkeypatch.setattr(cli.sys, "stderr", FakeStream())
+    cli.configure_stdio()
+
+    assert calls == [{"line_buffering": True}, {"line_buffering": True}]
+
+
 def test_setup_hooks_command_does_not_clobber_subcommand_name():
     """--command 曾把子命令名覆盖成 None，导致 `sift` 误判为无子命令而打印帮助。"""
     from chatsift.cli import build_parser
