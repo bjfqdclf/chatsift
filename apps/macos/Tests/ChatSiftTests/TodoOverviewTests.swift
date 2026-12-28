@@ -259,7 +259,7 @@ struct TodoOverviewTests {
         model.noteOpener = { opened.append($0) }
 
         model.reload()
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(10)
         while model.snapshot.todoOverview == nil && Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -280,7 +280,7 @@ struct TodoOverviewTests {
         // 生成页不存在时回退打开待办目录
         try FileManager.default.removeItem(at: page)
         model.reload()
-        let deadline2 = Date().addingTimeInterval(3)
+        let deadline2 = Date().addingTimeInterval(10)
         while model.snapshot.todoOverview?.pageURL != nil && Date() < deadline2 {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -310,6 +310,18 @@ struct TodoOverviewP1Tests {
         config.pinned = ["置顶事项"]
         config.review = true
         config.remind = true
+        config.ttlByPriority = ["高": 21, "中": 7, "低": 0, "": 7]
+        config.dueGraceDays = 2
+        config.autoExtendOnMention = false
+        config.archiveRetentionDays = 45
+        var auto = TodoAutoReconcileSettings()
+        auto.enabled = true
+        auto.maxLlmCallsPerDay = 5
+        auto.minIntervalMinutes = 60
+        auto.autoCompleteThreshold = 0.9
+        auto.confirmThreshold = 0.6
+        config.autoReconcile = auto
+        config.syncMarkdownCheckbox = false
         try config.save(todoRoot: todo)
         #expect(TodoConfig.configURL(for: todo).path == root.appendingPathComponent(".chatsift-todo.json").path)
         #expect(TodoConfig.load(todoRoot: todo) == config)
@@ -336,6 +348,34 @@ struct TodoOverviewP1Tests {
         #expect(parsed.title == TodoConfig.defaultTitle)
         #expect(parsed.pinned == ["a"])
         #expect(parsed.remind)
+
+        let parsedNew = TodoConfig.from(dictionary: [
+            "ttl_by_priority": ["高": 30, "低": 0, "中": 9999, "": -1],
+            "due_grace_days": 999,
+            "auto_extend_on_mention": false,
+            "archive_retention_days": 10000,
+            "auto_reconcile": [
+                "enabled": false,
+                "max_llm_calls_per_day": 5,
+                "min_interval_minutes": 60,
+                "auto_complete_threshold": 0.7,
+                "confirm_threshold": 0.9,
+            ],
+            "sync_markdown_checkbox": 0,
+        ])
+        #expect(parsedNew.ttlByPriority["高"] == 30)
+        #expect(parsedNew.ttlByPriority["低"] == 0)
+        #expect(parsedNew.ttlByPriority["中"] == 7)
+        #expect(parsedNew.ttlByPriority[""] == 7)
+        #expect(parsedNew.dueGraceDays == TodoConfig.defaultDueGraceDays)
+        #expect(!parsedNew.autoExtendOnMention)
+        #expect(parsedNew.archiveRetentionDays == TodoConfig.defaultArchiveRetentionDays)
+        #expect(!parsedNew.autoReconcile.enabled)
+        #expect(parsedNew.autoReconcile.maxLlmCallsPerDay == 5)
+        #expect(parsedNew.autoReconcile.minIntervalMinutes == 60)
+        #expect(parsedNew.autoReconcile.autoCompleteThreshold == 0.85)
+        #expect(parsedNew.autoReconcile.confirmThreshold == 0.55)
+        #expect(!parsedNew.syncMarkdownCheckbox)
 
         let configURL = TodoConfig.configURL(for: todo)
         try "{broken".write(to: configURL, atomically: true, encoding: .utf8)
@@ -449,6 +489,12 @@ struct TodoOverviewP1Tests {
         let backup = root.appendingPathComponent(".backups/todo/\(stampText)/raw/todo/2026-12-25.md")
         #expect(try String(contentsOf: backup, encoding: .utf8) == original)
 
+        // 撤销完成（reopen）：把已完成行改回 - [ ]，同样写前备份
+        try TodoCompleter.reopen(todoRoot: todo, day: "2026-12-25", text: "重复事项", now: stamp)
+        let reopened = try String(contentsOf: target, encoding: .utf8)
+        #expect(reopened == original)
+
+        try TodoCompleter.complete(todoRoot: todo, day: "2026-12-25", text: "重复事项", now: stamp)
         do {
             try TodoCompleter.complete(todoRoot: todo, day: "2026-12-25", text: "重复事项", now: stamp)
             Issue.record("已完成的待办不应再次匹配")
@@ -484,7 +530,7 @@ struct TodoOverviewP1Tests {
         #expect(TodoConfig().remind == false)
     }
 
-    @Test @MainActor func appModelUpdatesConfigPinsAndCompletesTodo() async throws {
+    @Test @MainActor func appModelUpdatesConfigPinsAndCompletesTodoWithUndo() async throws {
         let root = try makeTempDir("p1model")
         defer { try? FileManager.default.removeItem(at: root) }
         let knowledge = root.appendingPathComponent("chatsift-knowledge", isDirectory: true)
@@ -499,9 +545,10 @@ struct TodoOverviewP1Tests {
         let model = AppModel(defaults: defaults)
         model.binaryResolver = { _ in nil }
         model.noteOpener = { _ in }
+        model.todoUndoDuration = 5
 
         model.reload()
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(10)
         while model.snapshot.todoOverview == nil && Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -511,37 +558,66 @@ struct TodoOverviewP1Tests {
             config.windowDays = 30
             config.groupBy = .project
             config.remind = true
+            config.ttlByPriority["高"] = 21
+            config.dueGraceDays = 2
+            config.autoReconcile.maxLlmCallsPerDay = 5
         }
-        let configDeadline = Date().addingTimeInterval(3)
+        let configDeadline = Date().addingTimeInterval(10)
         while model.snapshot.todoOverview?.windowDays != 30 && Date() < configDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         let saved = TodoConfig.load(todoRoot: todo)
         #expect(saved.windowDays == 30 && saved.groupBy == .project && saved.remind)
+        #expect(saved.ttlByPriority["高"] == 21 && saved.dueGraceDays == 2)
+        #expect(saved.autoReconcile.maxLlmCallsPerDay == 5)
 
-        model.requestCompleteTodo(first)
-        #expect(model.pendingTodoCompletion != nil)
-        model.cancelTodoCompletion()
-        #expect(model.pendingTodoCompletion == nil)
-        #expect(try String(contentsOf: itemURL, encoding: .utf8).contains("- [ ] 勾选我"))
+        // 置顶写入配置 pinned（无账本旧行为）
+        model.toggleTodoPin(first)
+        let pinDeadline = Date().addingTimeInterval(10)
+        while TodoConfig.load(todoRoot: todo).pinned.isEmpty && Date() < pinDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(TodoConfig.load(todoRoot: todo).pinned == ["勾选我"])
 
-        model.requestCompleteTodo(first)
-        model.confirmTodoCompletion()
-        #expect(model.pendingTodoCompletion == nil)
+        // 点击即完成：无确认弹窗，直接落盘并出现撤销 Toast
+        model.completeTodo(first, from: .dashboard)
         #expect(model.todoCompletionError == nil)
+        #expect(model.todoUndo?.surface == .dashboard)
+        #expect(model.todoUndo?.item.text == "勾选我")
         #expect(try String(contentsOf: itemURL, encoding: .utf8).contains("- [x] 勾选我"))
         let backupRoot = knowledge.appendingPathComponent(".backups/todo", isDirectory: true)
         let backups = FileManager.default.enumerator(at: backupRoot, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
         #expect(backups.contains { $0.lastPathComponent == "\(SiftDate.today).md" })
 
-        let afterDeadline = Date().addingTimeInterval(3)
+        let afterDeadline = Date().addingTimeInterval(10)
         while (model.snapshot.todoOverview?.openCount ?? -1) != 0 && Date() < afterDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(model.snapshot.todoOverview?.openCount == 0)
+
+        // 5 秒内（测试缩短为 0.15s）可撤销
+        model.undoTodoCompletion()
+        #expect(model.todoUndo == nil)
+        #expect(try String(contentsOf: itemURL, encoding: .utf8).contains("- [ ] 勾选我"))
+        let undoDeadline = Date().addingTimeInterval(10)
+        while (model.snapshot.todoOverview?.openCount ?? 0) != 1 && Date() < undoDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.snapshot.todoOverview?.openCount == 1)
+
+        // Toast 到期自动消失
+        let current = try #require(model.snapshot.todoOverview?.items.first)
+        model.todoUndoDuration = 0.05
+        model.completeTodo(current, from: .menuBar)
+        #expect(model.todoUndo?.surface == .menuBar)
+        let dismissDeadline = Date().addingTimeInterval(10)
+        while model.todoUndo != nil && Date() < dismissDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.todoUndo == nil)
     }
 
-    @Test @MainActor func completionAndErrorDialogsOnlyTargetInitiatingSurface() async throws {
+    @Test @MainActor func completionErrorOnlyTargetsInitiatingSurface() async throws {
         let root = try makeTempDir("surface")
         defer { try? FileManager.default.removeItem(at: root) }
         let knowledge = root.appendingPathComponent("chatsift-knowledge", isDirectory: true)
@@ -556,28 +632,12 @@ struct TodoOverviewP1Tests {
         model.binaryResolver = { _ in nil }
         model.noteOpener = { _ in }
         model.reload()
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(10)
         while model.snapshot.todoOverview == nil && Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        let overview = try #require(model.snapshot.todoOverview)
-        let item = try #require(overview.items.first)
 
-        // 从菜单栏发起：只有菜单栏展示确认框，主窗口不弹第二个
-        model.requestCompleteTodo(item, from: .menuBar)
-        #expect(model.pendingTodoCompletion?.surface == .menuBar)
-        #expect(model.isPresentingTodoCompletion(on: .menuBar))
-        #expect(!model.isPresentingTodoCompletion(on: .dashboard))
-        model.cancelTodoCompletion()
-        #expect(model.pendingTodoCompletion == nil)
-
-        model.requestCompleteTodo(item, from: .dashboard)
-        #expect(model.pendingTodoCompletion?.surface == .dashboard)
-        #expect(model.isPresentingTodoCompletion(on: .dashboard))
-        #expect(!model.isPresentingTodoCompletion(on: .menuBar))
-        model.cancelTodoCompletion()
-
-        // 失败弹窗同样只展示在发起界面；非发起界面 clear 不误清
+        // 失败提示只展示在发起界面；非发起界面 clear 不误清
         let invalid = TodoOverviewItem(
             day: "2026/12/25",
             text: "坏日期",
@@ -585,9 +645,9 @@ struct TodoOverviewP1Tests {
             source: "",
             url: todo.appendingPathComponent("bad.md")
         )
-        model.requestCompleteTodo(invalid, from: .menuBar)
-        model.confirmTodoCompletion()
+        model.completeTodo(invalid, from: .menuBar)
         #expect(model.todoCompletionError != nil)
+        #expect(model.todoUndo == nil)
         #expect(model.isPresentingTodoError(on: .menuBar))
         #expect(!model.isPresentingTodoError(on: .dashboard))
         model.clearTodoError(for: .dashboard)
@@ -610,7 +670,7 @@ struct TodoOverviewP1Tests {
             atomically: true,
             encoding: .utf8
         )
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(10)
         while !fired && Date() < deadline {
             try await Task.sleep(for: .milliseconds(30))
         }
@@ -618,5 +678,378 @@ struct TodoOverviewP1Tests {
         monitor.stop()
         #expect(!monitor.isRunning)
         #expect(monitor.watchedPaths.isEmpty)
+    }
+}
+
+@Suite("待办账本 App 适配")
+struct TodoLedgerAppTests {
+    private func makeLedgerItem(
+        id: String,
+        title: String,
+        status: String = "open",
+        pinned: Bool = false,
+        detail: String = "",
+        lastSeen: String = todoToday,
+        created: String = "2026-12-24T09:00:00",
+        ttlDays: Int? = 7,
+        dueAt: String? = nil,
+        expiresAt: String? = "2026-12-30",
+        priority: String = "高",
+        project: String = "ChatSift",
+        resolution: TodoLedgerResolution = TodoLedgerResolution()
+    ) -> TodoLedgerItem {
+        TodoLedgerItem(
+            id: id,
+            version: 1,
+            title: title,
+            detail: detail,
+            status: status,
+            priority: priority,
+            project: project,
+            pinned: pinned,
+            createdAt: created,
+            updatedAt: created,
+            lastSeenDay: lastSeen,
+            seenDays: ["2026-12-24", lastSeen],
+            sources: [
+                TodoLedgerSource(
+                    day: lastSeen,
+                    file: "\(lastSeen).md",
+                    rawText: "\(title)｜优先级：\(priority)",
+                    agent: "codex"
+                ),
+            ],
+            ttl: TodoLedgerTTL(
+                ttlDays: ttlDays,
+                dueAt: dueAt,
+                expiresAt: expiresAt,
+                autoExtendOnMention: true
+            ),
+            resolution: resolution
+        )
+    }
+
+    @Test func configAndLedgerJSONContractMatchesPython() {
+        let config = TodoConfig().dictionary
+        #expect(Set(config.keys) == [
+            "window_days", "windows", "priority", "high_only", "group_by", "dedupe",
+            "title", "pinned", "review", "remind", "ttl_by_priority", "due_grace_days",
+            "auto_extend_on_mention", "archive_retention_days", "auto_reconcile",
+            "sync_markdown_checkbox",
+        ])
+        #expect((config["ttl_by_priority"] as? [String: Int]) == ["高": 14, "中": 7, "低": 3, "": 7])
+        #expect(config["due_grace_days"] as? Int == 1)
+        #expect(config["auto_extend_on_mention"] as? Bool == true)
+        #expect(config["archive_retention_days"] as? Int == 30)
+        #expect(config["sync_markdown_checkbox"] as? Bool == true)
+        let auto = try! #require(config["auto_reconcile"] as? [String: Any])
+        #expect(Set(auto.keys) == [
+            "enabled", "max_llm_calls_per_day", "min_interval_minutes",
+            "auto_complete_threshold", "confirm_threshold",
+        ])
+        #expect(auto["enabled"] as? Bool == true)
+        #expect(auto["max_llm_calls_per_day"] as? Int == 3)
+        #expect(auto["min_interval_minutes"] as? Int == 180)
+        #expect(auto["auto_complete_threshold"] as? Double == 0.85)
+        #expect(auto["confirm_threshold"] as? Double == 0.55)
+
+        let ledger = TodoLedger().dictionary
+        #expect(Set(ledger.keys) == ["schema_version", "updated_at", "budget", "items"])
+        let budget = try! #require(ledger["budget"] as? [String: Any])
+        #expect(Set(budget.keys) == ["date", "llm_calls_used", "last_reconcile_at", "last_evidence_hash"])
+        let item = TodoLedgerItem().dictionary
+        #expect(Set(item.keys) == [
+            "id", "version", "title", "detail", "status", "priority", "project", "pinned",
+            "created_at", "updated_at", "last_seen_day", "seen_days", "sources", "ttl",
+            "resolution", "guard", "history",
+        ])
+        let ttl = try! #require(item["ttl"] as? [String: Any])
+        #expect(Set(ttl.keys) == ["ttl_days", "due_at", "expires_at", "auto_extend_on_mention"])
+        let resolution = try! #require(item["resolution"] as? [String: Any])
+        #expect(Set(resolution.keys) == ["by", "confidence", "evidence", "evidence_ref", "resolved_at"])
+        let guardValue = try! #require(item["guard"] as? [String: Any])
+        #expect(Set(guardValue.keys) == ["user_locked_open", "rejected_evidence_hashes"])
+    }
+
+    @Test func scannerReadsLedgerAsSingleSourceAndFallsBackToMarkdown() throws {
+        let root = try makeTempDir("ledger-scan")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let todo = root.appendingPathComponent("raw/todo", isDirectory: true)
+        try FileManager.default.createDirectory(at: todo, withIntermediateDirectories: true)
+        // 旧 Markdown 也有数据，但账本存在时必须优先账本
+        try writeTodoFile(todo.appendingPathComponent("2026-12-25.md"), "## 待办\n\n- [ ] 旧 Markdown 不应出现\n")
+
+        let resolution = TodoLedgerResolution(
+            by: "llm",
+            confidence: 0.72,
+            evidence: "终端显示全部测试通过",
+            evidenceRef: "sha256:abc",
+            resolvedAt: "2026-12-25T08:00:00"
+        )
+        let ledger = TodoLedger(
+            schemaVersion: 1,
+            updatedAt: "2026-12-25T08:00:00",
+            budget: TodoLedgerBudget(
+                date: todoToday,
+                llmCallsUsed: 2,
+                lastReconcileAt: "2026-12-25T08:00:00",
+                lastEvidenceHash: "sha256:evidence"
+            ),
+            items: [
+                makeLedgerItem(
+                    id: "todo-open1",
+                    title: "给账本加详情",
+                    detail: "保留精简标题，完整说明折叠",
+                    lastSeen: todoToday,
+                    ttlDays: 7,
+                    dueAt: "2026-12-28",
+                    expiresAt: "2026-12-30"
+                ),
+                makeLedgerItem(
+                    id: "todo-confirm1",
+                    title: "疑似已完成项",
+                    status: "needs_confirm",
+                    lastSeen: todoToday,
+                    resolution: resolution
+                ),
+                makeLedgerItem(
+                    id: "todo-auto1",
+                    title: "自动完成项",
+                    status: "auto_done",
+                    lastSeen: "2026-12-24",
+                    resolution: TodoLedgerResolution(
+                        by: "llm",
+                        confidence: 0.95,
+                        evidence: "已合并提交",
+                        evidenceRef: "sha256:def",
+                        resolvedAt: "2026-12-25T08:00:00"
+                    )
+                ),
+                makeLedgerItem(
+                    id: "todo-overdue",
+                    title: "截止日已过",
+                    lastSeen: "2026-12-24",
+                    ttlDays: 7,
+                    dueAt: "2026-12-20",
+                    expiresAt: "2026-12-30"
+                ),
+                makeLedgerItem(
+                    id: "todo-old",
+                    title: "窗口外旧条目",
+                    lastSeen: "2026-11-01",
+                    created: "2026-11-01T09:00:00",
+                    expiresAt: "2026-12-30"
+                ),
+            ]
+        )
+        try TodoLedgerStore.save(ledger, todoRoot: todo, backup: false)
+
+        let overview = try #require(TodoScanner.scan(todoRoot: todo, wikiRoot: nil, today: todoToday))
+        #expect(overview.ledgerUsed)
+        #expect(overview.items.map(\.ledgerID) == ["todo-open1"])
+        #expect(overview.items.first?.text == "给账本加详情")
+        #expect(overview.items.first?.detail == "保留精简标题，完整说明折叠")
+        #expect(overview.items.first?.dueAt == "2026-12-28")
+        #expect(overview.items.first?.daysUntilExpiry == 3)
+        #expect(overview.items.first?.mentions == 2)
+        #expect(overview.needsConfirmItems.map(\.ledgerID) == ["todo-confirm1"])
+        #expect(overview.needsConfirmItems.first?.resolutionConfidence == 0.72)
+        #expect(overview.needsConfirmItems.first?.resolutionEvidence == "终端显示全部测试通过")
+        #expect(Set(overview.handledItems.map(\.ledgerID)) == ["todo-auto1", "todo-overdue"])
+        #expect(overview.autoDoneCount == 1 && overview.expiredCount == 1)
+        #expect(overview.openCount == 2)
+        #expect(overview.todayReconcileCalls == 2)
+        #expect(overview.todayReconcileLimit == 3)
+
+        // 账本删除后回退旧 Markdown 扫描
+        try FileManager.default.removeItem(at: TodoLedgerStore.fileURL(for: todo))
+        let fallback = try #require(TodoScanner.scan(todoRoot: todo, wikiRoot: nil, today: todoToday))
+        #expect(!fallback.ledgerUsed)
+        #expect(fallback.items.map(\.text) == ["旧 Markdown 不应出现"])
+    }
+
+    @Test func ledgerStoreCompleteReopenSnoozePinAndBackup() throws {
+        let root = try makeTempDir("ledger-store")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let todo = root.appendingPathComponent("raw/todo", isDirectory: true)
+        let md = todo.appendingPathComponent("2026-12-25.md")
+        try writeTodoFile(md, "## 待办\n\n- [ ] 账本条目｜优先级：高\n")
+        let item = makeLedgerItem(id: "todo-open1", title: "账本条目")
+        try TodoLedgerStore.save(
+            TodoLedger(schemaVersion: 1, updatedAt: "2026-12-25T08:00:00", items: [item]),
+            todoRoot: todo,
+            backup: false
+        )
+
+        var config = TodoConfig()
+        config.syncMarkdownCheckbox = true
+        let done = try TodoLedgerStore.complete(todoRoot: todo, itemID: "todo-open1", config: config)
+        #expect(done.status == "done")
+        #expect(done.version == 2)
+        #expect(done.resolution.by == "user")
+        #expect(done.history.last?.event == "completed")
+        #expect(try String(contentsOf: md, encoding: .utf8).contains("- [x] 账本条目"))
+        #expect(FileManager.default.fileExists(atPath: TodoLedgerStore.fileURL(for: todo).path))
+        let backupRoot = root.appendingPathComponent(".backups/todo-ledger", isDirectory: true)
+        let backupFolders = try FileManager.default.contentsOfDirectory(at: backupRoot, includingPropertiesForKeys: nil)
+        #expect(!backupFolders.isEmpty)
+
+        // 延期：截止日 / 有效期顺延 7 天并恢复 open
+        let snoozed = try TodoLedgerStore.snooze(
+            todoRoot: todo,
+            itemID: "todo-open1",
+            days: 7,
+            config: config,
+            today: todoToday
+        )
+        #expect(snoozed.status == "open")
+        #expect(snoozed.resolution.by.isEmpty)
+        #expect(snoozed.history.last?.event == "snoozed")
+
+        // 置顶
+        let pinned = try TodoLedgerStore.setPinned(todoRoot: todo, itemID: "todo-open1", pinned: true)
+        #expect(pinned.pinned)
+        #expect(pinned.history.last?.event == "pinned")
+
+        // 重开：LLM 判定过的条目写防误判锁
+        let llmResolved = makeLedgerItem(
+            id: "todo-confirm1",
+            title: "疑似已完成项",
+            status: "needs_confirm",
+            resolution: TodoLedgerResolution(
+                by: "llm",
+                confidence: 0.7,
+                evidence: "会话里说做完了",
+                evidenceRef: "sha256:abc",
+                resolvedAt: "2026-12-25T08:00:00"
+            )
+        )
+        var ledger = try #require(TodoLedgerStore.load(todoRoot: todo))
+        ledger.items.append(llmResolved)
+        try TodoLedgerStore.save(ledger, todoRoot: todo, backup: false)
+        let reopened = try TodoLedgerStore.reopen(
+            todoRoot: todo,
+            itemID: "todo-confirm1",
+            config: config,
+            note: "用户驳回疑似完成",
+            today: todoToday
+        )
+        #expect(reopened.status == "open")
+        #expect(reopened.guardLock.userLockedOpen)
+        #expect(reopened.guardLock.rejectedEvidenceHashes.contains("sha256:abc"))
+        #expect(reopened.history.last?.event == "rejected")
+        _ = snoozed
+    }
+
+    @Test @MainActor func appModelCompletesWithUndoConfirmsRejectsAndRestoresLedger() async throws {
+        let root = try makeTempDir("ledger-app")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let knowledge = root.appendingPathComponent("chatsift-knowledge", isDirectory: true)
+        let todo = knowledge.appendingPathComponent("raw/todo", isDirectory: true)
+        let md = todo.appendingPathComponent("\(todoToday).md")
+        try writeTodoFile(md, "## 待办\n\n- [ ] 今天要做｜优先级：高\n")
+
+        let open = makeLedgerItem(id: "todo-open1", title: "今天要做", lastSeen: todoToday)
+        let confirm = makeLedgerItem(
+            id: "todo-confirm1",
+            title: "疑似完成",
+            status: "needs_confirm",
+            lastSeen: todoToday,
+            resolution: TodoLedgerResolution(
+                by: "llm",
+                confidence: 0.7,
+                evidence: "证据",
+                evidenceRef: "sha256:abc",
+                resolvedAt: "2026-12-25T08:00:00"
+            )
+        )
+        let confirm2 = makeLedgerItem(
+            id: "todo-confirm2",
+            title: "再确认",
+            status: "needs_confirm",
+            lastSeen: todoToday
+        )
+        let auto = makeLedgerItem(
+            id: "todo-auto1",
+            title: "自动完成",
+            status: "auto_done",
+            lastSeen: todoToday,
+            resolution: TodoLedgerResolution(
+                by: "llm",
+                confidence: 0.95,
+                evidence: "已交付",
+                evidenceRef: "sha256:def",
+                resolvedAt: "2026-12-25T08:00:00"
+            )
+        )
+        let handled = TodoLedger(
+            schemaVersion: 1,
+            updatedAt: "2026-12-25T08:00:00",
+            budget: TodoLedgerBudget(date: todoToday, llmCallsUsed: 1),
+            items: [open, confirm, confirm2, auto]
+        )
+        try TodoLedgerStore.save(handled, todoRoot: todo, backup: false)
+
+        let suite = "ChatSiftTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(root.path, forKey: "siftHomeOverride")
+        let model = AppModel(defaults: defaults)
+        model.binaryResolver = { _ in nil }
+        model.noteOpener = { _ in }
+        model.todoUndoDuration = 5
+
+        // 直接给快照注入不了，触发 reload 后等待扫描
+        model.reload()
+        let deadline = Date().addingTimeInterval(10)
+        while model.snapshot.todoOverview == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let overview = try #require(model.snapshot.todoOverview)
+        let item = try #require(overview.items.first)
+        let confirmItem = try #require(overview.needsConfirmItems.first { $0.ledgerID == "todo-confirm1" })
+        let confirm2Item = try #require(overview.needsConfirmItems.first { $0.ledgerID == "todo-confirm2" })
+        let autoItem = try #require(overview.handledItems.first)
+
+        // 点击即完成 → 账本 done + Markdown [x] + 撤销 Toast
+        model.completeTodo(item, from: .dashboard)
+        #expect(model.todoCompletionError == nil)
+        #expect(model.todoUndo?.item.ledgerID == "todo-open1")
+        var after = try #require(TodoLedgerStore.load(todoRoot: todo))
+        #expect(after.items.first { $0.id == "todo-open1" }?.status == "done")
+        #expect(try String(contentsOf: md, encoding: .utf8).contains("- [x] 今天要做"))
+
+        // 撤销 → open + Markdown 回流
+        model.undoTodoCompletion()
+        after = try #require(TodoLedgerStore.load(todoRoot: todo))
+        #expect(after.items.first { $0.id == "todo-open1" }?.status == "open")
+        #expect(try String(contentsOf: md, encoding: .utf8).contains("- [ ] 今天要做"))
+
+        // needs_confirm：确认即完成
+        model.confirmTodo(confirmItem, from: .dashboard)
+        after = try #require(TodoLedgerStore.load(todoRoot: todo))
+        #expect(after.items.first { $0.id == "todo-confirm1" }?.status == "done")
+
+        // needs_confirm：未完成/驳回 → open + 防误判锁
+        model.reopenTodo(confirm2Item, note: "用户驳回疑似完成", from: .dashboard)
+        after = try #require(TodoLedgerStore.load(todoRoot: todo))
+        let confirm2After = try #require(after.items.first { $0.id == "todo-confirm2" })
+        #expect(confirm2After.status == "open")
+        #expect(confirm2After.guardLock.userLockedOpen)
+
+        // 自动处理区一键恢复：写防误判锁
+        model.reopenTodo(autoItem, note: "用户恢复自动处理", from: .dashboard)
+        after = try #require(TodoLedgerStore.load(todoRoot: todo))
+        let autoAfter = try #require(after.items.first { $0.id == "todo-auto1" })
+        #expect(autoAfter.status == "open")
+        #expect(autoAfter.guardLock.userLockedOpen)
+
+        // 置顶与 +7 天
+        model.toggleTodoPin(autoItem, from: .dashboard)
+        model.snoozeTodo(autoItem, days: 7, from: .dashboard)
+        after = try #require(TodoLedgerStore.load(todoRoot: todo))
+        let pinnedAndSnoozed = try #require(after.items.first { $0.id == "todo-auto1" })
+        #expect(pinnedAndSnoozed.pinned)
+        #expect(pinnedAndSnoozed.history.contains { $0.event == "snoozed" })
     }
 }

@@ -2,17 +2,19 @@ import AppKit
 import Foundation
 import SwiftUI
 
-/// 待办交互来源：总览卡片与菜单栏面板各自托管弹窗，只让发起方弹出，避免双弹窗。
+/// 待办交互来源：总览卡片与菜单栏面板各自展示轻提示 / 错误，避免双弹窗。
 enum TodoPresentationSurface: Equatable {
     case dashboard
     case menuBar
 }
 
-/// 客户端勾选待办前的确认现场：确认后先备份原文件，再把行改为 `- [x]`。
-struct TodoCompletionRequest: Identifiable, Equatable {
+/// 点击即完成后的 5 秒撤销现场：只记录最近一次操作与发起界面。
+struct TodoUndoState: Identifiable, Equatable {
     let id = UUID()
     let item: TodoOverviewItem
     let surface: TodoPresentationSurface
+    let message: String
+    let expiresAt: Date
 }
 
 struct LogEntry: Identifiable, Equatable {
@@ -454,10 +456,13 @@ final class AppModel: ObservableObject {
     let notifications: NotificationCoordinator
     @Published private(set) var notificationsEnabled = true
     @Published private(set) var notificationAuthorizationStatus: NotificationAuthorizationStatus = .notDetermined
-    /// 客户端勾选待办的确认弹窗现场；nil 表示没有待确认项。
-    @Published var pendingTodoCompletion: TodoCompletionRequest?
+    /// 最近一次点击完成后的撤销 Toast；nil 表示没有可撤销操作。
+    @Published var todoUndo: TodoUndoState?
     /// 最近一次勾选 / 配置 / 置顶失败原因（供界面提示 / 测试断言）。
     @Published var todoCompletionError: String?
+    /// 撤销 Toast 停留时长（默认 5 秒；测试可缩短）。
+    var todoUndoDuration: TimeInterval = 5
+    private var todoUndoTimer: Task<Void, Never>?
     /// 最近一次待办错误的发起界面；只有发起界面展示错误弹窗。
     @Published private(set) var todoErrorSurface: TodoPresentationSurface = .dashboard
     /// 测试可替换子进程执行器；默认走 SiftRunner。
@@ -750,12 +755,7 @@ final class AppModel: ObservableObject {
         return TodoConfig.load(todoRoot: root)
     }
 
-    /// 该界面是否应展示待办确认弹窗（只让发起方弹出，避免主窗口与菜单栏双弹窗）。
-    func isPresentingTodoCompletion(on surface: TodoPresentationSurface) -> Bool {
-        pendingTodoCompletion?.surface == surface
-    }
-
-    /// 该界面是否应展示待办错误弹窗。
+    /// 该界面是否应展示待办错误提示。
     func isPresentingTodoError(on surface: TodoPresentationSurface) -> Bool {
         todoCompletionError != nil && todoErrorSurface == surface
     }
@@ -786,45 +786,189 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 切换一条待办的置顶状态（写入 `.chatsift-todo.json` 的 pinned 列表）。
+    /// 切换一条待办的置顶状态：有账本时写账本，同时同步 `.chatsift-todo.json` 的 pinned。
     func toggleTodoPin(_ item: TodoOverviewItem, from surface: TodoPresentationSurface = .dashboard) {
         let key = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
-        updateTodoConfig(from: surface) { config in
-            if let index = config.pinned.firstIndex(of: key) {
-                config.pinned.remove(at: index)
-            } else {
+        guard let root = snapshot.todoOverview?.todoRoot ?? (item.isLedgerItem ? nil : item.url.deletingLastPathComponent()) else {
+            return
+        }
+        do {
+            if item.isLedgerItem, TodoLedgerStore.load(todoRoot: root) != nil {
+                _ = try TodoLedgerStore.setPinned(todoRoot: root, itemID: item.ledgerID, pinned: !item.pinned)
+            }
+            var config = TodoConfig.load(todoRoot: root)
+            if item.pinned {
+                config.pinned.removeAll { $0 == key }
+            } else if !config.pinned.contains(key) {
                 config.pinned.append(key)
+            }
+            try config.save(todoRoot: root)
+            todoCompletionError = nil
+            append(item.pinned ? "已取消置顶：\(item.text)" : "已置顶：\(item.text)", kind: .notice)
+            reload()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            todoErrorSurface = surface
+            todoCompletionError = message
+            append("更新待办置顶失败：\(message)", kind: .failure)
+        }
+    }
+
+    /// 点击复选框即完成：账本条目写账本并回写 Markdown，无账本时沿用旧 Markdown 回写；
+    /// 完成后弹出 5 秒撤销 Toast（不再使用确认弹窗）。
+    func completeTodo(_ item: TodoOverviewItem, from surface: TodoPresentationSurface = .dashboard) {
+        let root = snapshot.todoOverview?.todoRoot ?? item.url.deletingLastPathComponent()
+        do {
+            if item.isLedgerItem, TodoLedgerStore.load(todoRoot: root) != nil {
+                let config = TodoConfig.load(todoRoot: root)
+                _ = try TodoLedgerStore.complete(
+                    todoRoot: root,
+                    itemID: item.ledgerID,
+                    config: config
+                )
+            } else {
+                try TodoCompleter.complete(item: item, todoRoot: root)
+            }
+            todoCompletionError = nil
+            todoErrorSurface = surface
+            presentTodoUndo(
+                item: item,
+                surface: surface,
+                message: "已完成：\(item.text)"
+            )
+            append("已标记待办完成：\(item.day) · \(item.text)", kind: .notice)
+            reload()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            todoErrorSurface = surface
+            todoCompletionError = message
+            append("标记待办完成失败：\(message)", kind: .failure)
+        }
+    }
+
+    /// 兼容旧调用名：现在直接完成，不再进入确认弹窗。
+    func requestCompleteTodo(_ item: TodoOverviewItem, from surface: TodoPresentationSurface = .dashboard) {
+        completeTodo(item, from: surface)
+    }
+
+    /// 撤销最近一次点击完成：恢复为 open（账本 + 按配置回写 Markdown）。
+    func undoTodoCompletion() {
+        guard let undo = todoUndo else { return }
+        todoUndoTimer?.cancel()
+        todoUndoTimer = nil
+        todoUndo = nil
+        let root = snapshot.todoOverview?.todoRoot ?? undo.item.url.deletingLastPathComponent()
+        let today = snapshot.todoOverview?.today ?? SiftDate.today
+        do {
+            if undo.item.isLedgerItem, TodoLedgerStore.load(todoRoot: root) != nil {
+                let config = TodoConfig.load(todoRoot: root)
+                _ = try TodoLedgerStore.reopen(
+                    todoRoot: root,
+                    itemID: undo.item.ledgerID,
+                    config: config,
+                    note: "用户撤销完成",
+                    today: today
+                )
+            } else {
+                try TodoCompleter.reopen(item: undo.item, todoRoot: root)
+            }
+            todoCompletionError = nil
+            append("已撤销完成：\(undo.item.text)", kind: .notice)
+            reload()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            todoErrorSurface = undo.surface
+            todoCompletionError = message
+            append("撤销待办完成失败：\(message)", kind: .failure)
+        }
+    }
+
+    func dismissTodoUndo() {
+        todoUndoTimer?.cancel()
+        todoUndoTimer = nil
+        todoUndo = nil
+    }
+
+    private func presentTodoUndo(item: TodoOverviewItem, surface: TodoPresentationSurface, message: String) {
+        todoUndoTimer?.cancel()
+        let state = TodoUndoState(
+            item: item,
+            surface: surface,
+            message: message,
+            expiresAt: Date().addingTimeInterval(todoUndoDuration)
+        )
+        todoUndo = state
+        let targetID = state.id
+        let delay = max(0, todoUndoDuration)
+        todoUndoTimer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if self?.todoUndo?.id == targetID {
+                self?.todoUndo = nil
+                self?.todoUndoTimer = nil
             }
         }
     }
 
-    /// 点击客户端待办复选框：先进入确认，不直接写盘；只让发起界面弹出确认框。
-    func requestCompleteTodo(_ item: TodoOverviewItem, from surface: TodoPresentationSurface = .dashboard) {
-        pendingTodoCompletion = TodoCompletionRequest(item: item, surface: surface)
+    /// 确认 `needs_confirm` 条目已完成（写账本 done，不弹确认框）。
+    func confirmTodo(_ item: TodoOverviewItem, from surface: TodoPresentationSurface = .dashboard) {
+        completeTodo(item, from: surface)
     }
 
-    func cancelTodoCompletion() {
-        pendingTodoCompletion = nil
-    }
-
-    /// 用户确认后：备份原文件 → 把匹配行改为 `- [x]` → 重扫快照。
-    func confirmTodoCompletion() {
-        guard let request = pendingTodoCompletion else { return }
-        pendingTodoCompletion = nil
-        let root = snapshot.todoOverview?.todoRoot ?? request.item.url.deletingLastPathComponent()
+    /// 驳回 `needs_confirm` 或恢复系统自动处理的条目：回到 open 并写入防误判锁。
+    func reopenTodo(_ item: TodoOverviewItem, note: String = "", from surface: TodoPresentationSurface = .dashboard) {
+        guard item.isLedgerItem else { return }
+        let root = snapshot.todoOverview?.todoRoot ?? item.url.deletingLastPathComponent()
+        let today = snapshot.todoOverview?.today ?? SiftDate.today
         do {
-            try TodoCompleter.complete(item: request.item, todoRoot: root)
+            let config = TodoConfig.load(todoRoot: root)
+            _ = try TodoLedgerStore.reopen(
+                todoRoot: root,
+                itemID: item.ledgerID,
+                config: config,
+                note: note,
+                today: today
+            )
             todoCompletionError = nil
-            todoErrorSurface = request.surface
-            append("已标记待办完成：\(request.item.day) · \(request.item.text)", kind: .notice)
+            append("已恢复为未完成：\(item.text)", kind: .notice)
             reload()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            todoErrorSurface = request.surface
+            todoErrorSurface = surface
             todoCompletionError = message
-            append("标记待办完成失败：\(message)", kind: .failure)
+            append("恢复待办失败：\(message)", kind: .failure)
         }
+    }
+
+    /// `+7天` 延期并恢复 open（账本条目）。
+    func snoozeTodo(_ item: TodoOverviewItem, days: Int = 7, from surface: TodoPresentationSurface = .dashboard) {
+        guard item.isLedgerItem else { return }
+        let root = snapshot.todoOverview?.todoRoot ?? item.url.deletingLastPathComponent()
+        let today = snapshot.todoOverview?.today ?? SiftDate.today
+        do {
+            let config = TodoConfig.load(todoRoot: root)
+            _ = try TodoLedgerStore.snooze(
+                todoRoot: root,
+                itemID: item.ledgerID,
+                days: days,
+                config: config,
+                today: today
+            )
+            todoCompletionError = nil
+            append("已延期 \(days) 天：\(item.text)", kind: .notice)
+            reload()
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            todoErrorSurface = surface
+            todoCompletionError = message
+            append("延期待办失败：\(message)", kind: .failure)
+        }
+    }
+
+    /// 立即核对：跑 `sift todo reconcile`，完成后自动重扫快照。
+    func runTodoReconcileNow() {
+        run("核对待办", arguments: ["todo", "reconcile"])
     }
 
     /// 浏览器 / 菜单栏勾选后重新扫描当前快照，保持界面即时更新。

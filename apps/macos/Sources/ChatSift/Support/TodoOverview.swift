@@ -28,11 +28,72 @@ enum TodoGrouping: String, CaseIterable, Identifiable {
     }
 }
 
+/// 自动对账预算与阈值（`.chatsift-todo.json` 的 `auto_reconcile`）。
+struct TodoAutoReconcileSettings: Equatable {
+    static let defaultMaxCallsPerDay = 3
+    static let defaultMinIntervalMinutes = 180
+    static let defaultAutoCompleteThreshold = 0.85
+    static let defaultConfirmThreshold = 0.55
+
+    var enabled: Bool = true
+    var maxLlmCallsPerDay: Int = defaultMaxCallsPerDay
+    var minIntervalMinutes: Int = defaultMinIntervalMinutes
+    var autoCompleteThreshold: Double = defaultAutoCompleteThreshold
+    var confirmThreshold: Double = defaultConfirmThreshold
+
+    init() {}
+
+    var dictionary: [String: Any] {
+        [
+            "enabled": enabled,
+            "max_llm_calls_per_day": maxLlmCallsPerDay,
+            "min_interval_minutes": minIntervalMinutes,
+            "auto_complete_threshold": autoCompleteThreshold,
+            "confirm_threshold": confirmThreshold,
+        ]
+    }
+
+    static func from(dictionary: Any?) -> TodoAutoReconcileSettings {
+        guard let payload = dictionary as? [String: Any] else { return TodoAutoReconcileSettings() }
+        let fallback = TodoAutoReconcileSettings()
+        var settings = TodoAutoReconcileSettings()
+        if payload.keys.contains("enabled") {
+            settings.enabled = jsonBool(payload["enabled"]) ?? fallback.enabled
+        }
+        if let calls = jsonInt(payload["max_llm_calls_per_day"]),
+           (0...100).contains(calls) {
+            settings.maxLlmCallsPerDay = calls
+        }
+        if let interval = jsonInt(payload["min_interval_minutes"]),
+           (0...(7 * 24 * 60)).contains(interval) {
+            settings.minIntervalMinutes = interval
+        }
+        if let auto = jsonDouble(payload["auto_complete_threshold"]),
+           (0.0...1.0).contains(auto) {
+            settings.autoCompleteThreshold = auto
+        }
+        if let confirm = jsonDouble(payload["confirm_threshold"]),
+           (0.0...1.0).contains(confirm) {
+            settings.confirmThreshold = confirm
+        }
+        if settings.confirmThreshold > settings.autoCompleteThreshold {
+            settings.confirmThreshold = fallback.confirmThreshold
+            settings.autoCompleteThreshold = fallback.autoCompleteThreshold
+        }
+        return settings
+    }
+}
+
 /// 客户端读取 / 写回的待办配置（与 CLI `.chatsift-todo.json` 共用）。
 struct TodoConfig: Equatable {
     static let fileName = ".chatsift-todo.json"
     static let defaultWindowDays = 14
     static let defaultTitle = "跨天未完成待办"
+    static let defaultTTLByPriority: [String: Int] = ["高": 14, "中": 7, "低": 3, "": 7]
+    static let defaultDueGraceDays = 1
+    static let defaultAutoExtendOnMention = true
+    static let defaultArchiveRetentionDays = 30
+    static let defaultSyncMarkdownCheckbox = true
 
     var windowDays: Int = defaultWindowDays
     var windows: [Int] = []
@@ -44,6 +105,12 @@ struct TodoConfig: Equatable {
     var pinned: [String] = []
     var review: Bool = false
     var remind: Bool = false
+    var ttlByPriority: [String: Int] = TodoConfig.defaultTTLByPriority
+    var dueGraceDays: Int = TodoConfig.defaultDueGraceDays
+    var autoExtendOnMention: Bool = TodoConfig.defaultAutoExtendOnMention
+    var archiveRetentionDays: Int = TodoConfig.defaultArchiveRetentionDays
+    var autoReconcile: TodoAutoReconcileSettings = TodoAutoReconcileSettings()
+    var syncMarkdownCheckbox: Bool = TodoConfig.defaultSyncMarkdownCheckbox
 
     init() {}
 
@@ -105,6 +172,23 @@ struct TodoConfig: Equatable {
         if let remind = boolValue(dictionary["remind"]) {
             config.remind = remind
         }
+        config.ttlByPriority = parseTTLByPriority(dictionary["ttl_by_priority"])
+        if let grace = intValue(dictionary["due_grace_days"]), (0...365).contains(grace) {
+            config.dueGraceDays = grace
+        }
+        if dictionary.keys.contains("auto_extend_on_mention") {
+            config.autoExtendOnMention = boolValue(dictionary["auto_extend_on_mention"])
+                ?? TodoConfig.defaultAutoExtendOnMention
+        }
+        if let retention = intValue(dictionary["archive_retention_days"]),
+           (0...3650).contains(retention) {
+            config.archiveRetentionDays = retention
+        }
+        config.autoReconcile = TodoAutoReconcileSettings.from(dictionary: dictionary["auto_reconcile"])
+        if dictionary.keys.contains("sync_markdown_checkbox") {
+            config.syncMarkdownCheckbox = boolValue(dictionary["sync_markdown_checkbox"])
+                ?? TodoConfig.defaultSyncMarkdownCheckbox
+        }
         return config
     }
 
@@ -120,6 +204,12 @@ struct TodoConfig: Equatable {
             "pinned": pinned,
             "review": review,
             "remind": remind,
+            "ttl_by_priority": ttlByPriority,
+            "due_grace_days": dueGraceDays,
+            "auto_extend_on_mention": autoExtendOnMention,
+            "archive_retention_days": archiveRetentionDays,
+            "auto_reconcile": autoReconcile.dictionary,
+            "sync_markdown_checkbox": syncMarkdownCheckbox,
         ]
     }
 
@@ -137,16 +227,27 @@ struct TodoConfig: Equatable {
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    private static func intValue(_ value: Any?) -> Int? {
-        if let number = value as? NSNumber, !(number is Bool) { return number.intValue }
-        if let value = value as? Int { return value }
-        return nil
+    static func intValue(_ value: Any?) -> Int? {
+        jsonInt(value)
     }
 
-    private static func boolValue(_ value: Any?) -> Bool? {
-        if let bool = value as? Bool { return bool }
-        if let number = value as? NSNumber { return number.boolValue }
-        return nil
+    static func boolValue(_ value: Any?) -> Bool? {
+        jsonBool(value)
+    }
+
+    private static func parseTTLByPriority(_ value: Any?) -> [String: Int] {
+        var result = defaultTTLByPriority
+        guard let payload = value as? [String: Any] else { return result }
+        for key in defaultTTLByPriority.keys {
+            guard let raw = payload[key], !(raw is NSNull) else {
+                if payload.keys.contains(key) { result[key] = 0 }
+                continue
+            }
+            if let number = jsonInt(raw), (0...3650).contains(number) {
+                result[key] = number
+            }
+        }
+        return result
     }
 
     private static func normalizeWindows(_ raw: [Any]) -> [Int] {
@@ -170,6 +271,17 @@ struct TodoOverviewItem: Equatable, Hashable, Identifiable {
     let pinned: Bool
     /// 跨天去重合并时记录的重复日期（不含保留的最新日期）。
     let duplicateDays: [String]
+    let detail: String
+    let status: String
+    let ledgerID: String
+    let version: Int
+    let mentions: Int
+    let daysUntilExpiry: Int?
+    let dueAt: String
+    let expiresAt: String
+    let resolutionEvidence: String
+    let resolutionBy: String
+    let resolutionConfidence: Double?
 
     init(
         day: String,
@@ -179,7 +291,18 @@ struct TodoOverviewItem: Equatable, Hashable, Identifiable {
         url: URL,
         project: String = "",
         pinned: Bool = false,
-        duplicateDays: [String] = []
+        duplicateDays: [String] = [],
+        detail: String = "",
+        status: String = "open",
+        ledgerID: String = "",
+        version: Int = 1,
+        mentions: Int = 1,
+        daysUntilExpiry: Int? = nil,
+        dueAt: String = "",
+        expiresAt: String = "",
+        resolutionEvidence: String = "",
+        resolutionBy: String = "",
+        resolutionConfidence: Double? = nil
     ) {
         self.day = day
         self.text = text
@@ -189,15 +312,35 @@ struct TodoOverviewItem: Equatable, Hashable, Identifiable {
         self.url = url
         self.pinned = pinned
         self.duplicateDays = duplicateDays
+        self.detail = detail
+        self.status = status
+        self.ledgerID = ledgerID
+        self.version = version
+        self.mentions = mentions
+        self.daysUntilExpiry = daysUntilExpiry
+        self.dueAt = dueAt
+        self.expiresAt = expiresAt
+        self.resolutionEvidence = resolutionEvidence
+        self.resolutionBy = resolutionBy
+        self.resolutionConfidence = resolutionConfidence
     }
 
     var id: String {
-        "\(day)|\(url.path)|\(text)|\(priority)|\(source)|\(project)|\(pinned)"
+        if !ledgerID.isEmpty { return ledgerID }
+        return "\(day)|\(url.path)|\(text)|\(priority)|\(source)|\(project)|\(pinned)"
     }
 
     var displayText: String {
         if duplicateDays.isEmpty { return text }
         return "\(text)（另见 \(duplicateDays.joined(separator: "、"))）"
+    }
+
+    var isLedgerItem: Bool { !ledgerID.isEmpty }
+    var isNeedsConfirm: Bool { status == "needs_confirm" }
+    var isAutoHandled: Bool { ["auto_done", "superseded", "expired"].contains(status) }
+    var isExpiringSoon: Bool {
+        guard let daysUntilExpiry else { return false }
+        return (0...2).contains(daysUntilExpiry)
     }
 }
 
@@ -220,6 +363,13 @@ struct TodoOverview: Equatable {
     let config: TodoConfig
     /// 过滤前的原始未完成总数（用于界面提示已筛选）。
     let unfilteredCount: Int
+    let ledgerUsed: Bool
+    /// LLM 中置信度判定完成、等待用户轻确认的条目。
+    let needsConfirmItems: [TodoOverviewItem]
+    /// 系统已自动处理的条目（auto_done / superseded / expired），默认折叠。
+    let handledItems: [TodoOverviewItem]
+    let budget: TodoLedgerBudget?
+    let today: String
 
     init(
         todoRoot: URL,
@@ -228,7 +378,12 @@ struct TodoOverview: Equatable {
         items: [TodoOverviewItem],
         pageURL: URL?,
         config: TodoConfig = TodoConfig(),
-        unfilteredCount: Int? = nil
+        unfilteredCount: Int? = nil,
+        ledgerUsed: Bool = false,
+        needsConfirmItems: [TodoOverviewItem] = [],
+        handledItems: [TodoOverviewItem] = [],
+        budget: TodoLedgerBudget? = nil,
+        today: String = ""
     ) {
         self.todoRoot = todoRoot
         self.openCount = openCount
@@ -237,6 +392,28 @@ struct TodoOverview: Equatable {
         self.pageURL = pageURL
         self.config = config
         self.unfilteredCount = unfilteredCount ?? openCount
+        self.ledgerUsed = ledgerUsed
+        self.needsConfirmItems = needsConfirmItems
+        self.handledItems = handledItems
+        self.budget = budget
+        self.today = today
+    }
+
+    var autoDoneCount: Int {
+        handledItems.filter { $0.status == "auto_done" || $0.status == "superseded" }.count
+    }
+
+    var expiredCount: Int {
+        handledItems.filter { $0.status == "expired" }.count
+    }
+
+    var todayReconcileCalls: Int {
+        guard let budget, !today.isEmpty, budget.date == today else { return 0 }
+        return budget.llmCallsUsed
+    }
+
+    var todayReconcileLimit: Int {
+        config.autoReconcile.maxLlmCallsPerDay
     }
 
     func recentItems(limit: Int) -> [TodoOverviewItem] {
@@ -315,6 +492,23 @@ enum TodoScanner {
         let cfg = config ?? TodoConfig.load(todoRoot: todoRoot)
         guard let anchor = parseDay(today) else { return nil }
         let fm = FileManager.default
+        let window = max(1, min(cfg.windowDays, 366))
+        var pageURL: URL?
+        if let wikiRoot {
+            let candidate = wikiRoot.appendingPathComponent("TODO.md")
+            if fm.fileExists(atPath: candidate.path) { pageURL = candidate }
+        }
+        if let ledger = TodoLedgerStore.load(todoRoot: todoRoot) {
+            return scanLedger(
+                ledger,
+                todoRoot: todoRoot,
+                config: cfg,
+                today: today,
+                anchor: anchor,
+                window: window,
+                pageURL: pageURL
+            )
+        }
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: todoRoot.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return nil
@@ -332,7 +526,6 @@ enum TodoScanner {
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = SiftDate.shanghai
-        let window = max(1, min(cfg.windowDays, 366))
         guard let start = calendar.date(byAdding: .day, value: -(window - 1), to: anchor) else {
             return nil
         }
@@ -364,11 +557,6 @@ enum TodoScanner {
         }
 
         let filtered = apply(config: cfg, to: scanned)
-        var pageURL: URL?
-        if let wikiRoot {
-            let candidate = wikiRoot.appendingPathComponent("TODO.md")
-            if fm.fileExists(atPath: candidate.path) { pageURL = candidate }
-        }
         return TodoOverview(
             todoRoot: todoRoot,
             openCount: filtered.count,
@@ -376,8 +564,143 @@ enum TodoScanner {
             items: filtered,
             pageURL: pageURL,
             config: cfg,
-            unfilteredCount: scanned.count
+            unfilteredCount: scanned.count,
+            today: today
         )
+    }
+
+    /// 账本存在时以 `.chatsift-todo-ledger.json` 为 SSOT，按 TTL 派生展示状态。
+    private static func scanLedger(
+        _ ledger: TodoLedger,
+        todoRoot: URL,
+        config cfg: TodoConfig,
+        today: String,
+        anchor: Date,
+        window: Int,
+        pageURL: URL?
+    ) -> TodoOverview {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = SiftDate.shanghai
+        let start = calendar.date(byAdding: .day, value: -(window - 1), to: anchor)
+        var openItems: [TodoOverviewItem] = []
+        var confirmItems: [TodoOverviewItem] = []
+        var handledItems: [TodoOverviewItem] = []
+        for entry in ledger.items {
+            let effective = TodoLedgerStore.effectiveStatus(for: entry, config: cfg, today: today)
+            let day = entry.lastSeenDay.isEmpty
+                ? String(entry.createdAt.prefix(10))
+                : entry.lastSeenDay
+            let source = entry.sources.last
+            let fileURL: URL
+            if let rawFile = source?.file, !rawFile.isEmpty {
+                fileURL = rawFile.hasPrefix("/") ? URL(fileURLWithPath: rawFile)
+                    : todoRoot.appendingPathComponent(rawFile)
+            } else {
+                fileURL = todoRoot.appendingPathComponent("\(day).md")
+            }
+            let duplicateDays = entry.seenDays.filter { $0 != day }
+            let mapped = TodoOverviewItem(
+                day: day,
+                text: entry.title,
+                priority: entry.priority,
+                source: source?.agent ?? "",
+                url: fileURL,
+                project: entry.project,
+                pinned: entry.pinned,
+                duplicateDays: duplicateDays,
+                detail: entry.detail,
+                status: effective.status,
+                ledgerID: entry.id,
+                version: entry.version,
+                mentions: max(1, max(entry.seenDays.count, entry.sources.count)),
+                daysUntilExpiry: TodoLedgerStore.daysUntilExpiry(for: entry, today: today),
+                dueAt: entry.ttl.dueAt ?? "",
+                expiresAt: entry.ttl.expiresAt ?? "",
+                resolutionEvidence: effective.status == "expired" ? effective.reason : entry.resolution.evidence,
+                resolutionBy: entry.resolution.by,
+                resolutionConfidence: entry.resolution.confidence
+            )
+            if effective.status == "expired" {
+                handledItems.append(mapped)
+                continue
+            }
+            guard TodoLedgerStore.activeStatuses.contains(effective.status) else {
+                handledItems.append(mapped)
+                continue
+            }
+            if let start, let dayDate = parseDay(day), dayDate < start || dayDate > anchor {
+                continue
+            }
+            if effective.status == "needs_confirm" {
+                confirmItems.append(mapped)
+            } else {
+                openItems.append(mapped)
+            }
+        }
+        openItems.sort { left, right in
+            if left.pinned != right.pinned { return left.pinned }
+            if left.day != right.day { return left.day > right.day }
+            return left.text < right.text
+        }
+        confirmItems.sort { left, right in
+            if left.day != right.day { return left.day > right.day }
+            return left.text < right.text
+        }
+        handledItems.sort { left, right in
+            if left.day != right.day { return left.day > right.day }
+            return left.text < right.text
+        }
+        let rawActive = openItems.count + confirmItems.count
+        let filteredOpen = applyLedger(config: cfg, to: openItems)
+        return TodoOverview(
+            todoRoot: todoRoot,
+            openCount: filteredOpen.count + confirmItems.count,
+            windowDays: window,
+            items: filteredOpen,
+            pageURL: pageURL,
+            config: cfg,
+            unfilteredCount: rawActive,
+            ledgerUsed: true,
+            needsConfirmItems: confirmItems,
+            handledItems: handledItems,
+            budget: ledger.budget,
+            today: today
+        )
+    }
+
+    private static func applyLedger(
+        config: TodoConfig,
+        to items: [TodoOverviewItem]
+    ) -> [TodoOverviewItem] {
+        var filtered = items
+        let priority = config.priority.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !priority.isEmpty {
+            filtered = filtered.filter { $0.priority == priority }
+        }
+        if config.highOnly {
+            filtered = filtered.filter { $0.priority == "高" }
+        }
+        let pinned = config.pinned
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !pinned.isEmpty {
+            var order: [String: Int] = [:]
+            for (index, text) in pinned.enumerated() where order[text] == nil {
+                order[text] = index
+            }
+            filtered = filtered.map { item in
+                guard order[item.text] != nil, !item.pinned else { return item }
+                return itemWith(item, pinned: true)
+            }
+            filtered.sort { left, right in
+                let lp = left.pinned ? (order[left.text] ?? 0) : Int.max
+                let rp = right.pinned ? (order[right.text] ?? 0) : Int.max
+                if lp != rp { return lp < rp }
+                if left.day != right.day { return left.day > right.day }
+                return left.text < right.text
+            }
+        }
+        return filtered
     }
 
     /// 对扫描结果应用优先级过滤、跨天去重与置顶排序（与 Python 一致）。
@@ -401,14 +724,11 @@ enum TodoScanner {
                     if item.day != existing.day && !repeats.contains(item.day) {
                         repeats.append(item.day)
                     }
-                    unique[index] = TodoOverviewItem(
-                        day: existing.day,
-                        text: existing.text,
+                    unique[index] = itemWith(
+                        existing,
                         priority: existing.priority.isEmpty ? item.priority : existing.priority,
                         source: existing.source.isEmpty ? item.source : existing.source,
-                        url: existing.url,
                         project: existing.project.isEmpty ? item.project : existing.project,
-                        pinned: existing.pinned,
                         duplicateDays: repeats
                     )
                     continue
@@ -428,16 +748,7 @@ enum TodoScanner {
             }
             var marked = filtered.enumerated().map { index, item -> (Int, Int, TodoOverviewItem) in
                 guard let pinIndex = order[item.text] else { return (1, 0, item) }
-                let pinnedItem = TodoOverviewItem(
-                    day: item.day,
-                    text: item.text,
-                    priority: item.priority,
-                    source: item.source,
-                    url: item.url,
-                    project: item.project,
-                    pinned: true,
-                    duplicateDays: item.duplicateDays
-                )
+                let pinnedItem = itemWith(item, pinned: true)
                 return (0, pinIndex, pinnedItem)
             }
             marked.sort { left, right in
@@ -483,6 +794,8 @@ enum TodoScanner {
             var priority: String?
             var source: String?
             var project: String?
+            var detail: String?
+            var dueAt: String?
             for part in parts.dropFirst() {
                 let segment = part.trimmingCharacters(in: .whitespacesAndNewlines)
                 if priority == nil, segment.hasPrefix("优先级：") || segment.hasPrefix("优先级:") {
@@ -494,6 +807,12 @@ enum TodoScanner {
                 if project == nil, segment.hasPrefix("项目：") || segment.hasPrefix("项目:") {
                     project = String(segment.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
+                if detail == nil, segment.hasPrefix("说明：") || segment.hasPrefix("说明:") {
+                    detail = String(segment.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if dueAt == nil, segment.hasPrefix("截止：") || segment.hasPrefix("截止:") {
+                    dueAt = String(segment.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
             items.append(
                 TodoOverviewItem(
@@ -502,7 +821,9 @@ enum TodoScanner {
                     priority: priority ?? "",
                     source: source ?? "",
                     url: fileURL,
-                    project: project ?? ""
+                    project: project ?? "",
+                    detail: detail ?? "",
+                    dueAt: dueAt ?? ""
                 )
             )
         }
@@ -516,6 +837,38 @@ enum TodoScanner {
         let rest = trimmed.dropFirst(2)
         guard let first = rest.first, first.isWhitespace else { return nil }
         return rest.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func itemWith(
+        _ item: TodoOverviewItem,
+        priority: String? = nil,
+        source: String? = nil,
+        project: String? = nil,
+        pinned: Bool? = nil,
+        duplicateDays: [String]? = nil,
+        status: String? = nil
+    ) -> TodoOverviewItem {
+        TodoOverviewItem(
+            day: item.day,
+            text: item.text,
+            priority: priority ?? item.priority,
+            source: source ?? item.source,
+            url: item.url,
+            project: project ?? item.project,
+            pinned: pinned ?? item.pinned,
+            duplicateDays: duplicateDays ?? item.duplicateDays,
+            detail: item.detail,
+            status: status ?? item.status,
+            ledgerID: item.ledgerID,
+            version: item.version,
+            mentions: item.mentions,
+            daysUntilExpiry: item.daysUntilExpiry,
+            dueAt: item.dueAt,
+            expiresAt: item.expiresAt,
+            resolutionEvidence: item.resolutionEvidence,
+            resolutionBy: item.resolutionBy,
+            resolutionConfidence: item.resolutionConfidence
+        )
     }
 
     /// 严格解析 `YYYY-MM-DD` 为上海时区自然日，非法日期返回 nil。
@@ -574,6 +927,27 @@ enum TodoCompleter {
         text: String,
         now: Date = Date()
     ) throws -> URL {
+        try setCheckbox(todoRoot: todoRoot, day: day, text: text, checked: true, now: now)
+    }
+
+    /// 把指定日期待办里的第一条匹配已完成行恢复为 `- [ ]`（写前备份）。
+    @discardableResult
+    static func reopen(
+        todoRoot: URL,
+        day: String,
+        text: String,
+        now: Date = Date()
+    ) throws -> URL {
+        try setCheckbox(todoRoot: todoRoot, day: day, text: text, checked: false, now: now)
+    }
+
+    private static func setCheckbox(
+        todoRoot: URL,
+        day: String,
+        text: String,
+        checked: Bool,
+        now: Date
+    ) throws -> URL {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard TodoScanner.parseDay(day) != nil, day.count == 10 else {
             throw TodoCompletionError.invalidDay(day)
@@ -619,14 +993,16 @@ enum TodoCompleter {
                 inside = heading == "待办"
                 continue
             }
-            guard inside, line.hasPrefix("- [ ]") else { continue }
+            let sourceMarker = checked ? "- [ ]" : "- [x]"
+            let targetMarker = checked ? "- [x]" : "- [ ]"
+            guard inside, line.hasPrefix(sourceMarker) else { continue }
             let after = line.dropFirst(5)
             guard let first = after.first, first.isWhitespace else { continue }
             let body = after.drop(while: { $0.isWhitespace })
             let itemText = body.components(separatedBy: "｜")[0]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard itemText == trimmedText else { continue }
-            lines[index] = "- [x]" + line.dropFirst(5) + (hasCR ? "\r" : "")
+            lines[index] = targetMarker + line.dropFirst(5) + (hasCR ? "\r" : "")
             changedIndex = index
             break
         }
@@ -677,5 +1053,10 @@ enum TodoCompleter {
     @discardableResult
     static func complete(item: TodoOverviewItem, todoRoot: URL, now: Date = Date()) throws -> URL {
         try complete(todoRoot: todoRoot, day: item.day, text: item.text, now: now)
+    }
+
+    @discardableResult
+    static func reopen(item: TodoOverviewItem, todoRoot: URL, now: Date = Date()) throws -> URL {
+        try reopen(todoRoot: todoRoot, day: item.day, text: item.text, now: now)
     }
 }

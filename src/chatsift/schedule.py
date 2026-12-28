@@ -34,7 +34,7 @@ from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import api, compile as wiki_compile, digest, summarize
+from chatsift import api, compile as wiki_compile, digest, summarize, todo_ledger, todo_reconcile
 from chatsift.config import (
     _backup_config,
     schedule_config_path,
@@ -49,7 +49,7 @@ from chatsift.locking import (
     OperationLockError,
     operation_lock,
 )
-from chatsift.vault import day_dir, note_path
+from chatsift.vault import compiled_dir, day_dir, note_path, todo_summary_path
 
 TZ_NAME = "Asia/Shanghai"
 TZ = ZoneInfo(TZ_NAME)
@@ -2783,10 +2783,41 @@ def _run_scheduled_impl(
             result.compile_status = "ok"
             out(f"  页面：{len(compiled.pages)}")
 
+    _maybe_reconcile_todos(target, out)
+
     if any(v == "failed" for v in result.sources.values()) or result.compile_status == "failed":
         result.exit_code = 1
     out("完成" if result.exit_code == 0 else "结束：有失败项")
     return result
+
+
+def _maybe_reconcile_todos(target: date, out: Callable[[str], None]) -> None:
+    """定时流水线汇总 / 编译后顺带跑一次待办对账；失败不拖垮主流程。"""
+    try:
+        todo_dir = todo_summary_path(target).parent
+        has_files = todo_dir.is_dir() and (
+            todo_ledger.has_ledger(todo_dir)
+            or any(todo_dir.glob("*.md"))
+        )
+        if not has_files:
+            return
+        wanted = todo_reconcile.reconcile(
+            todo_dir, today=target, wiki_dir=compiled_dir()
+        )
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - 对账是附加能力，不阻断定时任务
+        message = str(exc) or type(exc).__name__
+        out(f"  待办对账失败：{message}")
+        return
+    if wanted.skipped and wanted.reason in ("no_active", "disabled", "unchanged"):
+        return
+    if wanted.skipped:
+        out(f"  待办对账跳过：{wanted.reason}")
+        return
+    out(
+        "  待办对账："
+        f"自动完成 {len(wanted.auto_done)} · 待确认 {len(wanted.needs_confirm)} · "
+        f"合并 {len(wanted.merged)} · 精炼 {len(wanted.refined)}"
+    )
 
 
 def trim_log(path: Path | None = None, max_bytes: int = 512 * 1024) -> None:

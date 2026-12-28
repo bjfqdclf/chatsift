@@ -22,7 +22,7 @@ from datetime import date
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, kb
+from chatsift import api, kb, todo_ledger, todo_reconcile
 from chatsift.parse import (
     parse_frontmatter,
     parse_summary,
@@ -448,7 +448,11 @@ def _detect_conflicts(
 
 
 def _refresh_todo_overview(todo: Path) -> None:
-    """汇总写入成功后刷新编译层 TODO.md；失败不回滚两份汇总。"""
+    """汇总写入成功后同步本地账本并刷新编译层 TODO.md；失败不回滚两份汇总。"""
+    try:
+        todo_reconcile.sync_local(todo)
+    except (OSError, todo_ledger.LedgerError) as exc:
+        raise DigestError(f"同步待办账本失败：{exc}") from exc
     try:
         kb.write_todo_overview(compiled_dir(), todo)
     except OSError as exc:

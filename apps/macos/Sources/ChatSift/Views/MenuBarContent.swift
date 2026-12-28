@@ -10,6 +10,7 @@ struct MenuBarContent: View {
     @State private var hoveringMissingCLI = false
     @State private var hoveringGraph = false
     @State private var hoveringSchedule = false
+    @State private var handledExpanded = false
 
     private var todayDoneSources: [(source: AgentSource, note: NoteInfo)] {
         model.orderedDefaults.compactMap { source in
@@ -25,6 +26,7 @@ struct MenuBarContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             header
+            TodoUndoToast(surface: .menuBar)
             if model.isRunning {
                 runningBanner
             }
@@ -35,7 +37,8 @@ struct MenuBarContent: View {
             }
             quickGrid
             todaySection
-            if let todo = model.snapshot.todoOverview, todo.openCount > 0 {
+            if let todo = model.snapshot.todoOverview,
+               todo.openCount > 0 || !todo.needsConfirmItems.isEmpty || !todo.handledItems.isEmpty {
                 todoSection(todo)
             }
             Divider().opacity(0.45)
@@ -60,33 +63,11 @@ struct MenuBarContent: View {
             model.reload()
             model.refreshSchedule()
         }
-        .alert("标记为完成？", isPresented: todoCompletionPresented) {
-            Button("取消", role: .cancel) { model.cancelTodoCompletion() }
-            Button("完成") { model.confirmTodoCompletion() }
-        } message: {
-            Text(todoCompletionMessage)
-        }
         .alert("待办操作失败", isPresented: todoErrorPresented) {
             Button("知道了", role: .cancel) { model.clearTodoError(for: .menuBar) }
         } message: {
             Text(model.todoCompletionError ?? "")
         }
-    }
-
-    private var todoCompletionPresented: Binding<Bool> {
-        Binding(
-            get: { model.isPresentingTodoCompletion(on: .menuBar) },
-            set: {
-                if !$0 && model.isPresentingTodoCompletion(on: .menuBar) {
-                    model.cancelTodoCompletion()
-                }
-            }
-        )
-    }
-
-    private var todoCompletionMessage: String {
-        guard let item = model.pendingTodoCompletion?.item else { return "" }
-        return item.text
     }
 
     private var todoErrorPresented: Binding<Bool> {
@@ -483,6 +464,22 @@ struct MenuBarContent: View {
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
+                if todo.ledgerUsed {
+                    Text("\(todo.todayReconcileCalls)/\(todo.todayReconcileLimit)")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .help("今日已自动核对次数")
+                    Button {
+                        model.runTodoReconcileNow()
+                    } label: {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(model.isRunning || model.binaryURL == nil)
+                    .help("立即核对：运行 sift todo reconcile")
+                    .accessibilityLabel("立即核对")
+                }
                 Button {
                     model.openAllTodos()
                     dismiss()
@@ -493,6 +490,39 @@ struct MenuBarContent: View {
                 .buttonStyle(.pressable)
                 .help(todo.pageURL == nil ? "在访达中打开待办目录" : "打开跨天未完成待办总览")
             }
+            if !todo.needsConfirmItems.isEmpty {
+                VStack(spacing: 2) {
+                    ForEach(todo.needsConfirmItems) { item in
+                        HStack(spacing: DS.Space.xs) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.displayText)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .lineLimit(1)
+                                if !item.resolutionEvidence.isEmpty {
+                                    Text("证据：\(item.resolutionEvidence)")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            Button("确认") { model.confirmTodo(item, from: .menuBar) }
+                                .buttonStyle(.pressable)
+                            Button("未完成") {
+                                model.reopenTodo(item, note: "用户驳回疑似完成", from: .menuBar)
+                            }
+                            .buttonStyle(.pressable)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                    }
+                }
+                .padding(4)
+                .background {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .fill(DS.StatusColor.warn.opacity(0.09))
+                }
+            }
             if !shown.isEmpty {
                 VStack(spacing: 2) {
                     ForEach(Array(shown.enumerated()), id: \.element.id) { _, item in
@@ -502,8 +532,9 @@ struct MenuBarContent: View {
                                 model.openTodoItem(item)
                                 dismiss()
                             },
-                            onComplete: { model.requestCompleteTodo(item, from: .menuBar) },
-                            onPin: { model.toggleTodoPin(item, from: .menuBar) }
+                            onComplete: { model.completeTodo(item, from: .menuBar) },
+                            onPin: { model.toggleTodoPin(item, from: .menuBar) },
+                            onSnooze: { model.snoozeTodo(item, days: 7, from: .menuBar) }
                         )
                     }
                 }
@@ -512,6 +543,45 @@ struct MenuBarContent: View {
                     RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
                         .fill(Color.primary.opacity(0.035))
                 }
+            }
+            if !todo.handledItems.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { handledExpanded.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: handledExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("系统已自动处理（完成 \(todo.autoDoneCount) · 过期 \(todo.expiredCount)）")
+                                .font(.system(size: 10.5))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(.secondary)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if handledExpanded {
+                        ForEach(todo.handledItems) { item in
+                            HStack(spacing: DS.Space.xs) {
+                                Text(item.status == "expired" ? "已过期" : "已完成")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                Text(item.text)
+                                    .font(.system(size: 11))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                Button("恢复") {
+                                    model.reopenTodo(item, note: "用户恢复自动处理", from: .menuBar)
+                                }
+                                .buttonStyle(.pressable)
+                                .help("恢复为未完成（防误判锁）")
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+                .padding(.horizontal, 4)
             }
         }
     }
@@ -652,14 +722,16 @@ private struct SummarizeTriggerButton: View {
     }
 }
 
-/// 菜单栏未完成待办行：显示日期、可选优先级与最多 2 行文本，点击只读跳转到源待办。
+/// 菜单栏未完成待办行：单行精炼标题，点击只读跳转到源待办；支持详情展开、置顶与 +7 天。
 private struct TodoMenuBarRow: View {
     let item: TodoOverviewItem
     let onOpen: () -> Void
     let onComplete: () -> Void
     let onPin: () -> Void
+    let onSnooze: () -> Void
 
     @State private var hovering = false
+    @State private var detailsExpanded = false
 
     private var priorityColor: Color {
         switch item.priority {
@@ -670,8 +742,14 @@ private struct TodoMenuBarRow: View {
         }
     }
 
+    private var hasDetails: Bool {
+        !item.detail.isEmpty || !item.duplicateDays.isEmpty || !item.dueAt.isEmpty
+            || !item.expiresAt.isEmpty || item.mentions > 1
+    }
+
     private var accessibilityText: String {
         var parts = [item.day]
+        if item.pinned { parts.append("已置顶") }
         if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
         if !item.source.isEmpty { parts.append("来源 \(item.source)") }
         if !item.project.isEmpty { parts.append("项目 \(item.project)") }
@@ -680,74 +758,148 @@ private struct TodoMenuBarRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 2) {
-            Button(action: onComplete) {
-                Image(systemName: "circle")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 26)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("标记为完成（先备份并确认）")
-            .accessibilityLabel("标记完成：\(item.text)")
-
-            Button(action: onOpen) {
-                HStack(alignment: .top, spacing: DS.Space.sm) {
-                    Image(systemName: item.pinned ? "pin.fill" : "checklist")
-                        .font(.system(size: 12))
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 2) {
+                Button(action: onComplete) {
+                    Image(systemName: "circle")
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 18)
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        HStack(spacing: 5) {
-                            Text(item.day)
-                                .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            if !item.priority.isEmpty {
-                                StatusDot(color: priorityColor, size: 5.5)
-                                Text(item.priority)
-                                    .font(.system(size: 10.5))
+                        .frame(width: 22, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("标记为完成（点击即完成，5 秒内可撤销）")
+                .accessibilityLabel("标记完成：\(item.text)")
+
+                Button(action: onOpen) {
+                    HStack(alignment: .top, spacing: DS.Space.sm) {
+                        Image(systemName: item.pinned ? "pin.fill" : "checklist")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            HStack(spacing: 5) {
+                                Text(item.day)
+                                    .font(.system(size: 10.5).monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                if !item.priority.isEmpty {
+                                    StatusDot(color: priorityColor, size: 5.5)
+                                    Text(item.priority)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !item.source.isEmpty {
+                                    Text(item.source)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                }
+                                if item.isExpiringSoon {
+                                    Text("临期")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(DS.StatusColor.warn)
+                                } else if !item.dueAt.isEmpty {
+                                    Text("截止 \(item.dueAt)")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
-                            if !item.source.isEmpty {
-                                Text(item.source)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
-                            }
+                            Text(item.displayText)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .multilineTextAlignment(.leading)
                         }
-                        Text(item.displayText)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 2)
+                            .accessibilityHidden(true)
                     }
-                    Spacer(minLength: 0)
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .padding(.top, 2)
-                        .accessibilityHidden(true)
+                    .padding(.horizontal, DS.Space.sm)
+                    .padding(.vertical, 5)
+                    .background {
+                        RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                            .fill(Color.primary.opacity(hovering ? 0.07 : 0))
+                    }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, DS.Space.sm)
-                .padding(.vertical, 5)
-                .background {
-                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                        .fill(Color.primary.opacity(hovering ? 0.07 : 0))
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+                .help("\(item.text)\n原待办：\(item.url.path)")
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(accessibilityText)
+                .accessibilityHint("打开 \(item.day) 的待办笔记")
+
+                if item.isLedgerItem {
+                    Button(action: onSnooze) {
+                        Text("+7")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(hovering ? 1 : 0.55)
+                    .help("延期 7 天")
+                    .accessibilityLabel("延期 7 天：\(item.text)")
                 }
-                .contentShape(Rectangle())
+                Button(action: onPin) {
+                    Image(systemName: item.pinned ? "pin.fill" : "pin")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(item.pinned ? DS.StatusColor.warn : .secondary)
+                        .frame(width: 20, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(hovering || item.pinned ? 1 : 0.55)
+                .help(item.pinned ? "取消置顶" : "置顶这条待办")
+
+                if hasDetails {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { detailsExpanded.toggle() }
+                    } label: {
+                        Image(systemName: detailsExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(detailsExpanded ? "收起详情" : "展开详情")
+                }
             }
-            .buttonStyle(.plain)
-            .onHover { hovering = $0 }
-            .help("\(item.text)\n原待办：\(item.url.path)")
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(accessibilityText)
-            .accessibilityHint("打开 \(item.day) 的待办笔记")
+            if detailsExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    if !item.detail.isEmpty {
+                        Text(item.detail)
+                    }
+                    if !item.dueAt.isEmpty || !item.expiresAt.isEmpty {
+                        HStack(spacing: DS.Space.sm) {
+                            if !item.dueAt.isEmpty { Text("截止：\(item.dueAt)") }
+                            if !item.expiresAt.isEmpty { Text("有效期至：\(item.expiresAt)") }
+                        }
+                        .monospacedDigit()
+                    }
+                    if !item.duplicateDays.isEmpty {
+                        Text("另见：\(item.duplicateDays.joined(separator: "、"))")
+                    }
+                }
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 32)
+                .padding(.trailing, DS.Space.sm)
+                .padding(.vertical, 4)
+            }
         }
         .contextMenu {
             Button(item.pinned ? "取消置顶" : "置顶这条待办") { onPin() }
-            Button("标记为完成…") { onComplete() }
+            if item.isLedgerItem {
+                Button("延期 7 天") { onSnooze() }
+            }
+            Button("标记为完成") { onComplete() }
         }
     }
 }

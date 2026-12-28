@@ -7,7 +7,7 @@ import os
 import sys
 import traceback
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -28,6 +28,8 @@ from chatsift import (
     status,
     style,
     summarize,
+    todo_ledger,
+    todo_reconcile,
     wiki_link,
     wiki_map,
     wiki_view,
@@ -47,6 +49,7 @@ from chatsift.hook import (
     is_summary,
     normalize_summary,
     parse_frontmatter,
+    reconcile_after_summary,
     today,
 )
 from chatsift.hook_setup import configure
@@ -124,6 +127,26 @@ def valid_date(value: str) -> str:
             f"日期格式应为 YYYY-MM-DD，收到：{value}"
         ) from exc
     return value
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"需要非负整数：{value}") from exc
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"需要非负整数：{value}")
+    return number
+
+
+def _threshold(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"需要 0–1 之间的小数：{value}") from exc
+    if number < 0 or number > 1:
+        raise argparse.ArgumentTypeError(f"需要 0–1 之间的小数：{value}")
+    return number
 
 
 def _positive_int(value: str) -> int:
@@ -242,10 +265,10 @@ def cmd_search(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------- 项目治理
 
 
-def _todo_context(args: argparse.Namespace):
+def _todo_settings(args: argparse.Namespace):
     root = vault_path()
     todo = root / layout().todo
-    settings = kb.load_todo_settings(todo)
+    loaded = kb.load_todo_settings(todo)
     anchor = date.fromisoformat(args.today) if getattr(args, "today", None) else date.today()
     days = getattr(args, "days", None)
     priority = getattr(args, "priority", None)
@@ -253,17 +276,20 @@ def _todo_context(args: argparse.Namespace):
     group_by = getattr(args, "group_by", None)
     dedupe = getattr(args, "dedupe", None)
     settings = kb.TodoSettings(
-        window_days=days if days is not None else settings.window_days,
-        windows=settings.windows,
-        priority=priority.strip() if priority is not None else settings.priority,
-        high_only=settings.high_only if high_only is None else bool(high_only),
-        group_by=group_by or settings.group_by,
-        dedupe=settings.dedupe if dedupe is None else bool(dedupe),
-        title=settings.title,
-        pinned=settings.pinned,
-        review=settings.review,
-        remind=settings.remind,
+        **{
+            **loaded.as_dict(),
+            "window_days": days if days is not None else loaded.window_days,
+            "priority": priority.strip() if priority is not None else loaded.priority,
+            "high_only": loaded.high_only if high_only is None else bool(high_only),
+            "group_by": group_by or loaded.group_by,
+            "dedupe": loaded.dedupe if dedupe is None else bool(dedupe),
+        }
     )
+    return root, todo, settings, anchor
+
+
+def _todo_context(args: argparse.Namespace):
+    root, todo, settings, anchor = _todo_settings(args)
     items = kb.scan_open_todos(
         todo,
         today=anchor,
@@ -296,8 +322,165 @@ def _todo_grouped(items, group_by):
     return groups
 
 
+def _ledger_status_filter(args: argparse.Namespace) -> tuple[str, set[str] | None]:
+    if getattr(args, "show_all", False):
+        return "all", None
+    if getattr(args, "auto_done", False):
+        return "auto_done", {todo_ledger.STATUS_AUTO_DONE}
+    if getattr(args, "expired", False):
+        return "expired", {todo_ledger.STATUS_EXPIRED}
+    if getattr(args, "needs_confirm", False):
+        return "needs_confirm", {todo_ledger.STATUS_NEEDS_CONFIRM}
+    return "active", None
+
+
+def _ledger_day(item: todo_ledger.LedgerItem) -> str:
+    if item.last_seen_day:
+        return item.last_seen_day
+    return item.sources[-1].day if item.sources else ""
+
+
+def _ledger_grouped(items: list[todo_ledger.LedgerItem], group_by: str):
+    groups: dict[str, list[todo_ledger.LedgerItem]] = {}
+    pinned_items = [item for item in items if item.pinned]
+    rest = [item for item in items if not item.pinned]
+    if pinned_items:
+        groups["置顶"] = pinned_items
+    for item in rest:
+        if group_by == "source":
+            label = (item.sources[-1].agent if item.sources else "") or "未标注来源"
+        elif group_by == "project":
+            label = item.project or "未标注项目"
+        elif group_by in ("week", "month"):
+            label = kb._todo_period_label(_ledger_day(item), group_by)
+        else:
+            label = _ledger_day(item) or "未知日期"
+        groups.setdefault(label, []).append(item)
+    return groups
+
+
+def _ledger_list_payload(
+    args: argparse.Namespace,
+    todo: Path,
+    settings: kb.TodoSettings,
+    anchor: date,
+) -> dict | None:
+    ledger, _changes = todo_ledger.refresh_ledger(todo, settings, today=anchor)
+    if ledger is None:
+        return None
+    filter_name, statuses = _ledger_status_filter(args)
+    if statuses is None and filter_name == "active":
+        statuses = set(todo_ledger.ACTIVE_STATUSES)
+    items = [
+        item
+        for item in ledger.items
+        if statuses is None or item.status in statuses
+    ]
+    if settings.priority:
+        items = [item for item in items if item.priority == settings.priority]
+    if settings.high_only:
+        items = [item for item in items if item.priority == "高"]
+    if args.days is not None:
+        start_day = anchor - timedelta(days=settings.window_days - 1)
+        filtered = []
+        for item in items:
+            day_text = _ledger_day(item)
+            try:
+                item_day = date.fromisoformat(day_text[:10]) if day_text else anchor
+            except ValueError:
+                item_day = anchor
+            if start_day <= item_day <= anchor:
+                filtered.append(item)
+        items = filtered
+    # 最近提及日倒序，同时置顶永远在最前（稳定排序保留同日内次序）
+    items.sort(key=lambda item: item.last_seen_day or _ledger_day(item), reverse=True)
+    items.sort(key=lambda item: 0 if item.pinned else 1)
+    groups = _ledger_grouped(items, settings.group_by)
+    counts = {status: 0 for status in todo_ledger.STATUSES}
+    for entry in ledger.items:
+        counts[entry.status] = counts.get(entry.status, 0) + 1
+    public_items = []
+    for entry in items:
+        data = todo_ledger.public_item(entry, todo_dir=todo)
+        data["expires_in"] = todo_ledger.days_until_expiry(entry, anchor)
+        public_items.append(data)
+    return {
+        "schema_version": ledger.schema_version,
+        "ledger": str(todo_ledger.ledger_path(todo)),
+        "date": anchor.isoformat(),
+        "todo_root": str(todo),
+        "window_days": settings.window_days,
+        "priority": settings.priority,
+        "high_only": settings.high_only,
+        "group_by": settings.group_by,
+        "dedupe": settings.dedupe,
+        "pinned": list(settings.pinned),
+        "review": settings.review,
+        "remind": settings.remind,
+        "filter": filter_name,
+        "open_count": len(public_items),
+        "counts": counts,
+        "items": public_items,
+        "groups": {
+            label: [entry.title for entry in members] for label, members in groups.items()
+        },
+    }
+
+
 def cmd_todo_list(args: argparse.Namespace) -> None:
-    """只读列出窗口内未完成待办，支持筛选 / 分组 / JSON（P1）。"""
+    """只读列出待办：有账本时优先读账本，无账本回退旧 Markdown 扫描。"""
+    root, todo, settings, anchor = _todo_settings(args)
+    ledger_payload = _ledger_list_payload(args, todo, settings, anchor)
+    if ledger_payload is not None:
+        items = ledger_payload["items"]
+        if args.json:
+            print(json.dumps(ledger_payload, ensure_ascii=False))
+            return
+        print(
+            f"待办 {len(items)} 条（账本，筛选：{ledger_payload['filter']}，"
+            f"{anchor.isoformat()}）"
+        )
+        groups: dict[str, list[dict]] = {}
+        pinned_entries = [entry for entry in items if entry["pinned"]]
+        if pinned_entries:
+            groups["置顶"] = pinned_entries
+        for entry in items:
+            if entry["pinned"]:
+                continue
+            if settings.group_by == "source":
+                label = entry.get("source") or "未标注来源"
+            elif settings.group_by == "project":
+                label = entry.get("project") or "未标注项目"
+            elif settings.group_by in ("week", "month"):
+                label = kb._todo_period_label(entry.get("day") or "", settings.group_by)
+            else:
+                label = entry.get("day") or "未知日期"
+            groups.setdefault(label, []).append(entry)
+        for label, members in groups.items():
+            print(f"\n[{label}]")
+            for entry in members:
+                meta = [f"ID：{entry['id']}"]
+                if entry.get("priority"):
+                    meta.append(f"优先级：{entry['priority']}")
+                if entry.get("source"):
+                    meta.append(f"来源：{entry['source']}")
+                if entry.get("project"):
+                    meta.append(f"项目：{entry['project']}")
+                if entry["status"] != todo_ledger.STATUS_OPEN:
+                    meta.append(f"状态：{entry['status']}")
+                if entry.get("ttl", {}).get("due_at"):
+                    meta.append(f"截止：{entry['ttl']['due_at']}")
+                if entry.get("pinned"):
+                    meta.append("置顶")
+                duplicate = entry.get("duplicate_days") or []
+                seen = f"，另见：{'、'.join(duplicate)}" if duplicate else ""
+                mark = "x" if entry["status"] in ("done", "auto_done") else " "
+                print(
+                    f"- [{mark}] {entry['title']}｜{'｜'.join(meta)}"
+                    f"（{entry.get('day') or anchor.isoformat()}{seen}）"
+                )
+        return
+
     root, todo, settings, anchor, items = _todo_context(args)
     groups = _todo_grouped(items, settings.group_by)
     if args.json:
@@ -409,6 +592,54 @@ def cmd_todo_config(args: argparse.Namespace) -> None:
         if pinned != settings.pinned:
             settings = kb.TodoSettings(**{**settings.as_dict(), "pinned": pinned})
             changed = True
+    if getattr(args, "due_grace_days", None) is not None:
+        settings = kb.TodoSettings(
+            **{**settings.as_dict(), "due_grace_days": args.due_grace_days}
+        )
+        changed = True
+    if getattr(args, "archive_retention_days", None) is not None:
+        settings = kb.TodoSettings(
+            **{**settings.as_dict(), "archive_retention_days": args.archive_retention_days}
+        )
+        changed = True
+    if getattr(args, "auto_extend_on_mention", None) is not None:
+        settings = kb.TodoSettings(
+            **{**settings.as_dict(), "auto_extend_on_mention": args.auto_extend_on_mention}
+        )
+        changed = True
+    if getattr(args, "sync_markdown_checkbox", None) is not None:
+        settings = kb.TodoSettings(
+            **{**settings.as_dict(), "sync_markdown_checkbox": args.sync_markdown_checkbox}
+        )
+        changed = True
+    reconcile_changed = False
+    reconcile_data = settings.auto_reconcile.as_dict()
+    if getattr(args, "auto_reconcile", None) is not None:
+        reconcile_data["enabled"] = bool(args.auto_reconcile)
+        reconcile_changed = True
+    if getattr(args, "max_llm_calls_per_day", None) is not None:
+        reconcile_data["max_llm_calls_per_day"] = args.max_llm_calls_per_day
+        reconcile_changed = True
+    if getattr(args, "min_interval_minutes", None) is not None:
+        reconcile_data["min_interval_minutes"] = args.min_interval_minutes
+        reconcile_changed = True
+    if getattr(args, "auto_complete_threshold", None) is not None:
+        reconcile_data["auto_complete_threshold"] = args.auto_complete_threshold
+        reconcile_changed = True
+    if getattr(args, "confirm_threshold", None) is not None:
+        reconcile_data["confirm_threshold"] = args.confirm_threshold
+        reconcile_changed = True
+    if reconcile_changed:
+        updated_reconcile = kb.AutoReconcileSettings.from_dict(reconcile_data)
+        if updated_reconcile.as_dict() != reconcile_data:
+            raise SystemExit(
+                "sift todo config: 阈值需在 0–1 且 confirm_threshold <= auto_complete_threshold；"
+                "调用次数 / 间隔需在合法范围内"
+            )
+        settings = kb.TodoSettings(
+            **{**settings.as_dict(), "auto_reconcile": updated_reconcile}
+        )
+        changed = True
     if changed:
         kb.save_todo_settings(root, settings)
     payload = settings.as_dict()
@@ -424,6 +655,19 @@ def cmd_todo_config(args: argparse.Namespace) -> None:
     print(f"联合总览 REVIEW.md：{'开' if settings.review else '关'}")
     print(f"客户端每日提醒：{'开' if settings.remind else '关'}")
     print(f"置顶：{len(settings.pinned)} 条" + (f"（{'；'.join(settings.pinned)}）" if settings.pinned else ""))
+    ttl_text = "，".join(f"{key or '默认'}:{value}" for key, value in settings.ttl_by_priority.items())
+    print(
+        f"TTL：{ttl_text}；截止宽限：{settings.due_grace_days} 天；"
+        f"滑动续期：{'开' if settings.auto_extend_on_mention else '关'}；"
+        f"归档保留：{settings.archive_retention_days} 天"
+    )
+    print(
+        f"自动对账：{'开' if settings.auto_reconcile.enabled else '关'}；"
+        f"调用上限：{settings.auto_reconcile.max_llm_calls_per_day} 次/天；"
+        f"间隔：{settings.auto_reconcile.min_interval_minutes} 分钟；"
+        f"阈值：{settings.auto_reconcile.confirm_threshold} / {settings.auto_reconcile.auto_complete_threshold}"
+    )
+    print(f"回写 Markdown 勾选：{'开' if settings.sync_markdown_checkbox else '关'}")
 
 
 def cmd_todo_pin(args: argparse.Namespace) -> None:
@@ -440,10 +684,26 @@ def cmd_todo_pin(args: argparse.Namespace) -> None:
         pinned = [item for item in pinned if item != text]
     updated = kb.TodoSettings(**{**settings.as_dict(), "pinned": tuple(pinned)})
     kb.save_todo_settings(root, updated)
+    ledger_updated = None
+    if todo_ledger.has_ledger(root / layout().todo):
+        try:
+            item = todo_ledger.pin_item(
+                root / layout().todo,
+                text,
+                pinned=args.action == "pin",
+            )
+            ledger_updated = item.id
+        except todo_ledger.LedgerError:
+            ledger_updated = None
     if args.json:
-        print(json.dumps(updated.as_dict(), ensure_ascii=False))
+        payload = updated.as_dict()
+        if ledger_updated:
+            payload["ledger_item_id"] = ledger_updated
+        print(json.dumps(payload, ensure_ascii=False))
         return
     print(f"已{'置顶' if args.action == 'pin' else '取消置顶'}：{text}")
+    if ledger_updated:
+        print(f"账本条目：{ledger_updated}")
 
 
 def cmd_todo_build(args: argparse.Namespace) -> None:
@@ -455,6 +715,7 @@ def cmd_todo_build(args: argparse.Namespace) -> None:
     settings = kb.load_todo_settings(todo)
     if getattr(args, "review", False):
         settings = kb.TodoSettings(**{**settings.as_dict(), "review": True})
+    todo_ledger.refresh_ledger(todo, settings, today=anchor)
     written = kb.write_todo_overview(wiki, todo, today=anchor, settings=settings)
     payload = {
         "path": str(written),
@@ -474,21 +735,310 @@ def cmd_todo_build(args: argparse.Namespace) -> None:
         print(f"联合总览：{wiki / 'REVIEW.md'}")
 
 
+def _is_day_token(token: str) -> bool:
+    if len(token) != 10:
+        return False
+    try:
+        date.fromisoformat(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _find_ledger_item_by_source(
+    ledger: todo_ledger.TodoLedger,
+    day: str,
+    text: str,
+) -> todo_ledger.LedgerItem | None:
+    wanted = text.strip()
+    for item in ledger.items:
+        for source in item.sources:
+            if source.day != day:
+                continue
+            raw = source.raw_text.strip()
+            if raw == wanted or raw.split("｜")[0].strip() == wanted:
+                return item
+    return None
+
+
 def cmd_todo_complete(args: argparse.Namespace) -> None:
-    """把指定待办勾选为完成（写前备份，原子替换原文件）。"""
+    """勾选一条待办为完成：有账本走账本并回写 Markdown；兼容旧 `<day> <text>`。"""
     root = vault_path()
     todo = root / layout().todo
+    targets = list(getattr(args, "targets", []) or [])
+    if not targets:
+        raise SystemExit("sift todo complete: 需要 <id|text>（或旧格式 <YYYY-MM-DD> <文本>）")
+    legacy_shape = len(targets) >= 2 and _is_day_token(targets[0])
+    has_ledger = todo_ledger.has_ledger(todo)
+
+    if legacy_shape:
+        day = targets[0]
+        text = " ".join(targets[1:])
+        if has_ledger:
+            ledger = todo_ledger.load_ledger(todo)
+            match = (
+                _find_ledger_item_by_source(ledger, day, text)
+                if ledger is not None
+                else None
+            )
+            if match is not None:
+                if args.dry_run:
+                    if args.json:
+                        print(json.dumps({
+                            "dry_run": True,
+                            "id": match.id,
+                            "title": match.title,
+                            "status": match.status,
+                            "day": day,
+                            "text": text,
+                            "ledger": str(todo_ledger.ledger_path(todo)),
+                        }, ensure_ascii=False))
+                    else:
+                        print(f"将把账本待办标记为完成：{match.title}（{match.id}）")
+                    return
+                try:
+                    item = todo_ledger.complete_item(todo, match.id)
+                except todo_ledger.LedgerError as exc:
+                    raise SystemExit(f"sift todo complete: {exc}") from exc
+                markdown_path = todo / f"{day}.md"
+                if args.json:
+                    payload = {
+                        "path": str(markdown_path if markdown_path.exists() else todo_ledger.ledger_path(todo)),
+                        "day": day,
+                        "text": item.title,
+                        "id": item.id,
+                        "status": item.status,
+                        "ledger": str(todo_ledger.ledger_path(todo)),
+                        "item": todo_ledger.public_item(item, todo_dir=todo),
+                    }
+                    print(json.dumps(payload, ensure_ascii=False))
+                    return
+                print(f"已勾选完成：{item.title}（{item.id}）｜账本：{todo_ledger.ledger_path(todo)}")
+                return
+        if args.dry_run:
+            print(f"将把 {day} 的待办标记为完成：{text}")
+            return
+        try:
+            path = kb.complete_open_todo(todo, day, text)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"sift todo complete: {exc}") from exc
+        if args.json:
+            print(json.dumps({"path": str(path), "day": day, "text": text}, ensure_ascii=False))
+            return
+        print(f"已勾选完成（已备份原文件）：{path}")
+        return
+
+    query = " ".join(targets).strip()
+    if not has_ledger:
+        raise SystemExit(
+            "sift todo complete: 还没有待办账本，先运行 sift todo migrate；"
+            "或使用旧格式：sift todo complete <YYYY-MM-DD> <文本>"
+        )
+    ledger = todo_ledger.load_ledger(todo)
+    if ledger is None:
+        raise SystemExit("sift todo complete: 待办账本无法读取，请检查 .chatsift-todo-ledger.json")
+    try:
+        item = todo_ledger.find_item(ledger, query)
+    except todo_ledger.LedgerError as exc:
+        raise SystemExit(f"sift todo complete: {exc}") from exc
     if args.dry_run:
-        print(f"将把 {args.day} 的待办标记为完成：{args.text}")
+        if args.json:
+            print(json.dumps({
+                "dry_run": True,
+                "id": item.id,
+                "title": item.title,
+                "status": item.status,
+                "ledger": str(todo_ledger.ledger_path(todo)),
+            }, ensure_ascii=False))
+        else:
+            print(f"将把账本待办标记为完成：{item.title}（{item.id}）")
         return
     try:
-        path = kb.complete_open_todo(todo, args.day, args.text)
-    except (OSError, ValueError) as exc:
+        completed = todo_ledger.complete_item(todo, item.id)
+    except todo_ledger.LedgerError as exc:
         raise SystemExit(f"sift todo complete: {exc}") from exc
+    ledger_file = todo_ledger.ledger_path(todo)
     if args.json:
-        print(json.dumps({"path": str(path), "day": args.day, "text": args.text}, ensure_ascii=False))
+        payload = {
+            "path": str(ledger_file),
+            "id": completed.id,
+            "text": completed.title,
+            "status": completed.status,
+            "ledger": str(ledger_file),
+            "item": todo_ledger.public_item(completed, todo_dir=todo),
+        }
+        print(json.dumps(payload, ensure_ascii=False))
         return
-    print(f"已勾选完成（已备份原文件）：{path}")
+    print(f"已勾选完成：{completed.title}（{completed.id}）｜账本：{ledger_file}")
+
+
+def _require_ledger(todo: Path) -> todo_ledger.TodoLedger:
+    ledger = todo_ledger.load_ledger(todo)
+    if ledger is None:
+        raise SystemExit("sift todo: 还没有待办账本，先运行 sift todo migrate")
+    return ledger
+
+
+def cmd_todo_reopen(args: argparse.Namespace) -> None:
+    """撤回 / 驳回到 open；LLM 判定过的条目会写入防误判锁。"""
+    root = vault_path()
+    todo = root / layout().todo
+    query = " ".join(getattr(args, "targets", []) or []).strip()
+    if not query:
+        raise SystemExit("sift todo reopen: 需要待办 ID 或文本")
+    ledger = _require_ledger(todo)
+    try:
+        current = todo_ledger.find_item(ledger, query)
+    except todo_ledger.LedgerError as exc:
+        raise SystemExit(f"sift todo reopen: {exc}") from exc
+    anchor = date.fromisoformat(args.today) if getattr(args, "today", None) else date.today()
+    if args.dry_run:
+        if args.json:
+            print(json.dumps({
+                "dry_run": True,
+                "id": current.id,
+                "title": current.title,
+                "status": current.status,
+            }, ensure_ascii=False))
+        else:
+            print(f"将重开待办：{current.title}（{current.id}，当前状态：{current.status}）")
+        return
+    try:
+        item = todo_ledger.reopen_item(
+            todo,
+            current.id,
+            today=anchor,
+            note=getattr(args, "note", "") or "",
+        )
+    except todo_ledger.LedgerError as exc:
+        raise SystemExit(f"sift todo reopen: {exc}") from exc
+    if args.json:
+        payload = {
+            "id": item.id,
+            "status": item.status,
+            "ledger": str(todo_ledger.ledger_path(todo)),
+            "item": todo_ledger.public_item(item, todo_dir=todo),
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    locked = "（已写入防误判锁）" if item.guard.user_locked_open else ""
+    print(f"已重开：{item.title}（{item.id}）{locked}")
+
+
+def cmd_todo_snooze(args: argparse.Namespace) -> None:
+    """延期 N 天并恢复 open（默认 7 天）。"""
+    root = vault_path()
+    todo = root / layout().todo
+    query = " ".join(getattr(args, "targets", []) or []).strip()
+    if not query:
+        raise SystemExit("sift todo snooze: 需要待办 ID 或文本")
+    days = args.days
+    if days <= 0:
+        raise SystemExit("sift todo snooze: --days 必须大于 0")
+    _require_ledger(todo)
+    anchor = date.fromisoformat(args.today) if getattr(args, "today", None) else date.today()
+    try:
+        item = todo_ledger.snooze_item(todo, query, days=days, today=anchor)
+    except todo_ledger.LedgerError as exc:
+        raise SystemExit(f"sift todo snooze: {exc}") from exc
+    if args.json:
+        payload = {
+            "id": item.id,
+            "status": item.status,
+            "ttl": item.ttl.to_dict(),
+            "ledger": str(todo_ledger.ledger_path(todo)),
+            "item": todo_ledger.public_item(item, todo_dir=todo),
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    print(
+        f"已延期 {days} 天：{item.title}（{item.id}）｜"
+        f"到期：{item.ttl.due_at or item.ttl.expires_at or '无'}"
+    )
+
+
+def cmd_todo_history(args: argparse.Namespace) -> None:
+    """查看一条待办的版本历史。"""
+    root = vault_path()
+    todo = root / layout().todo
+    query = " ".join(getattr(args, "targets", []) or []).strip()
+    if not query:
+        raise SystemExit("sift todo history: 需要待办 ID 或文本")
+    ledger = _require_ledger(todo)
+    try:
+        item = todo_ledger.find_item(ledger, query)
+    except todo_ledger.LedgerError as exc:
+        raise SystemExit(f"sift todo history: {exc}") from exc
+    if args.json:
+        payload = {
+            "id": item.id,
+            "title": item.title,
+            "status": item.status,
+            "version": item.version,
+            "history": [entry.to_dict() for entry in item.history],
+            "item": todo_ledger.public_item(item, todo_dir=todo),
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    print(f"待办历史：{item.title}（{item.id}，当前 v{item.version}，状态：{item.status}）")
+    for entry in item.history:
+        note = f"｜{entry.note}" if entry.note else ""
+        print(f"- v{entry.v} {entry.at} {entry.event}（{entry.by}）{note}")
+
+
+def cmd_todo_migrate(args: argparse.Namespace) -> None:
+    """把旧 Markdown 未完成待办幂等迁移到待办账本。"""
+    root = vault_path()
+    todo = root / layout().todo
+    anchor = date.fromisoformat(args.today) if getattr(args, "today", None) else date.today()
+    try:
+        result = todo_ledger.migrate_legacy(
+            todo, today=anchor, dry_run=bool(args.dry_run)
+        )
+    except todo_ledger.LedgerError as exc:
+        raise SystemExit(f"sift todo migrate: {exc}") from exc
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    prefix = "预览迁移" if result["dry_run"] else "已迁移待办账本"
+    print(
+        f"{prefix}：{result['ledger']}（新增 {len(result['created'])}，"
+        f"合并 {len(result['merged'])}，跳过 {len(result['skipped'])}，"
+        f"过期 {len(result['expired'])}，清理 {len(result['pruned'])}，"
+        f"共 {result['item_count']} 条）"
+    )
+
+
+@_locked_model_command
+def cmd_todo_reconcile(args: argparse.Namespace) -> None:
+    """执行一次待办自动对账：本地 L1 合并 + TTL，再按闸门/预算调一次模型。"""
+    root = vault_path()
+    todo = root / layout().todo
+    wiki = root / layout().wiki
+    anchor = date.fromisoformat(args.today) if getattr(args, "today", None) else None
+    try:
+        result = todo_reconcile.reconcile(
+            todo,
+            today=anchor,
+            force=bool(args.force),
+            dry_run=bool(args.dry_run),
+            wiki_dir=wiki,
+        )
+    except (todo_reconcile.ReconcileError, todo_ledger.LedgerError) as exc:
+        raise SystemExit(f"sift todo reconcile: {exc}") from exc
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        return
+    prefix = "预览对账" if result.dry_run else "待办对账"
+    if result.skipped:
+        print(f"{prefix}：跳过（{result.reason}），LLM 调用 {result.calls_used}/{result.max_calls}")
+        return
+    print(
+        f"{prefix}：自动完成 {len(result.auto_done)}，待确认 {len(result.needs_confirm)}，"
+        f"覆盖 {len(result.superseded)}，合并 {len(result.merged)}，精炼 {len(result.refined)}，"
+        f"拦截 {len(result.blocked)}；LLM 调用 {result.calls_used}/{result.max_calls}"
+    )
+    print(f"账本：{result.ledger_path}")
 
 
 def cmd_projects_list(args: argparse.Namespace) -> None:
@@ -774,6 +1324,30 @@ def cmd_prompt(args: argparse.Namespace) -> None:
     print(rendered, end="")
 
 
+def _hook_reconcile_todos(anchor: date | None = None) -> None:
+    """hook 写完当日总结后顺带做一次待办对账（失败只告警，不影响总结落盘）。"""
+    try:
+        root = vault_path()
+        todo = root / layout().todo
+        if not todo.is_dir():
+            return
+    except (SystemExit, OSError):
+        return
+    result, error = reconcile_after_summary(
+        anchor or today(), todo=todo, wiki=root / layout().wiki
+    )
+    if error is not None:
+        print(style.dim(f"待办对账跳过：{error}", stream=sys.stderr), file=sys.stderr)
+        return
+    if result is not None and not result.skipped:
+        print(
+            style.info(
+                f"待办对账：自动完成 {len(result.auto_done)} · 待确认 {len(result.needs_confirm)}"
+            ),
+            stream=sys.stderr,
+        )
+
+
 def cmd_hook(args: argparse.Namespace) -> None:
     """作为 agent 的 Stop hook 被调用：从 stdin 的 JSON 里提取当日总结并写入 Obsidian。
 
@@ -813,6 +1387,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
         print(style.error(str(exc), stream=sys.stderr), file=sys.stderr)
         raise SystemExit(1) from exc
     print(style.ok(f"已写入 {path}", stream=sys.stderr), file=sys.stderr)
+    _hook_reconcile_todos(target)
 
 
 def _selected_agents(args: argparse.Namespace) -> set[str]:
@@ -1134,6 +1709,33 @@ def cmd_digest(args: argparse.Namespace) -> None:
     print(style.ok(f"TODO：{result.todo_path}"))
     print(style.info(f"来源：{'、'.join(result.sources)}"))
     print(style.info(f"素材：{result.input_chars:,} 字符 · 输出 {result.output_chars:,} 字符"))
+    _cli_auto_reconcile(target)
+
+
+def _cli_auto_reconcile(anchor: date | None = None) -> None:
+    """digest / pipeline 成功后的自动待办对账；只在对账成功或已调用模型时打印。"""
+    root = vault_path()
+    todo = root / layout().todo
+    if not todo.is_dir():
+        return
+    try:
+        result = todo_reconcile.reconcile(
+            todo, today=anchor, wiki_dir=root / layout().wiki
+        )
+    except Exception as exc:  # noqa: BLE001 - 对账失败不影响汇总结果
+        print(style.warn(f"待办对账失败：{exc}"), file=sys.stderr)
+        return
+    if result.skipped and result.reason in ("no_active", "disabled", "unchanged"):
+        return
+    if result.skipped:
+        print(style.info(f"待办对账：跳过（{result.reason}）"))
+        return
+    print(
+        style.info(
+            f"待办对账：自动完成 {len(result.auto_done)} · 待确认 {len(result.needs_confirm)} · "
+            f"合并 {len(result.merged)} · 精炼 {len(result.refined)}"
+        )
+    )
 
 
 @_locked_model_command
@@ -2038,6 +2640,7 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                 if compiled.linked:
                     print(style.dim(f"      相关页面：{len(compiled.linked)} 页已刷新"))
 
+    _cli_auto_reconcile(target)
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
 
@@ -2627,6 +3230,10 @@ def build_parser() -> argparse.ArgumentParser:
         group_by=None,
         dedupe=None,
         today=None,
+        show_all=False,
+        auto_done=False,
+        expired=False,
+        needs_confirm=False,
     )
     todo_sub = p_todo.add_subparsers(dest="todo_command")
 
@@ -2647,6 +3254,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="跨天去重（保留最新一天）",
     )
     p_todo_list.add_argument("--today", type=valid_date, default=None, help="基准日期 YYYY-MM-DD，默认今天")
+    status_group = p_todo_list.add_mutually_exclusive_group()
+    status_group.add_argument("--all", dest="show_all", action="store_true", help="显示全部状态的账本条目（仅账本模式）")
+    status_group.add_argument("--auto-done", action="store_true", help="只看 LLM 自动完成的条目（仅账本模式）")
+    status_group.add_argument("--expired", action="store_true", help="只看已过期归档的条目（仅账本模式）")
+    status_group.add_argument("--needs-confirm", action="store_true", help="只看待确认的条目（仅账本模式）")
     p_todo_list.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_todo_list.set_defaults(func=cmd_todo_list)
 
@@ -2682,6 +3294,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_todo_config.add_argument("--pin", default=None, help="置顶一条待办（按文本匹配）")
     p_todo_config.add_argument("--unpin", default=None, help="取消置顶一条待办")
+    p_todo_config.add_argument("--due-grace-days", type=_non_negative_int, default=None, help="截止日后的过期宽限天数（默认 1）")
+    p_todo_config.add_argument("--archive-retention-days", type=_non_negative_int, default=None, help="终态条目归档保留天数（默认 30）")
+    p_todo_config.add_argument(
+        "--auto-extend-on-mention",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="后续日期再次提及时自动滑动续期",
+    )
+    p_todo_config.add_argument(
+        "--sync-markdown-checkbox",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="账本完成时回写原 Markdown 的 - [x]（写前备份）",
+    )
+    p_todo_config.add_argument(
+        "--auto-reconcile",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否允许每日 LLM 自动对账",
+    )
+    p_todo_config.add_argument("--max-llm-calls-per-day", type=_non_negative_int, default=None, help="每日自动对账 LLM 调用硬上限（默认 3）")
+    p_todo_config.add_argument("--min-interval-minutes", type=_non_negative_int, default=None, help="两次自动对账最小间隔分钟（默认 180）")
+    p_todo_config.add_argument("--auto-complete-threshold", type=_threshold, default=None, help="高置信度自动完成阈值（默认 0.85）")
+    p_todo_config.add_argument("--confirm-threshold", type=_threshold, default=None, help="进入待确认的置信度下限（默认 0.55）")
     p_todo_config.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_todo_config.set_defaults(func=cmd_todo_config)
 
@@ -2701,12 +3337,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_todo_build.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_todo_build.set_defaults(func=cmd_todo_build)
 
-    p_todo_complete = todo_sub.add_parser("complete", help="勾选一条待办为完成（写前备份原文件）")
-    p_todo_complete.add_argument("day", help="待办日期 YYYY-MM-DD")
-    p_todo_complete.add_argument("text", help="待办事项文本")
+    p_todo_complete = todo_sub.add_parser(
+        "complete",
+        help="勾选一条待办为完成：sift todo complete <id|text>（兼容旧 <YYYY-MM-DD> <文本>）",
+    )
+    p_todo_complete.add_argument(
+        "targets",
+        nargs="+",
+        metavar="ID_OR_TEXT",
+        help="账本待办 ID 或文本；兼容旧格式：先传日期 YYYY-MM-DD 再传待办文本",
+    )
     p_todo_complete.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
     p_todo_complete.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
     p_todo_complete.set_defaults(func=cmd_todo_complete)
+
+    p_todo_reopen = todo_sub.add_parser("reopen", help="撤回 / 驳回一条待办并回到 open（防误判加锁）")
+    p_todo_reopen.add_argument("targets", nargs="+", metavar="ID_OR_TEXT", help="待办 ID 或文本")
+    p_todo_reopen.add_argument("--note", default="", help="写入历史的备注")
+    p_todo_reopen.add_argument("--today", type=valid_date, default=None, help="基准日期 YYYY-MM-DD，默认今天")
+    p_todo_reopen.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
+    p_todo_reopen.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_reopen.set_defaults(func=cmd_todo_reopen)
+
+    p_todo_snooze = todo_sub.add_parser("snooze", help="延期一条待办 N 天并回到 open（默认 +7 天）")
+    p_todo_snooze.add_argument("targets", nargs="+", metavar="ID_OR_TEXT", help="待办 ID 或文本")
+    p_todo_snooze.add_argument("--days", type=_positive_int, default=7, help="延期天数，默认 7")
+    p_todo_snooze.add_argument("--today", type=valid_date, default=None, help="基准日期 YYYY-MM-DD，默认今天")
+    p_todo_snooze.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_snooze.set_defaults(func=cmd_todo_snooze)
+
+    p_todo_history = todo_sub.add_parser("history", help="查看一条待办的版本历史")
+    p_todo_history.add_argument("targets", nargs="+", metavar="ID_OR_TEXT", help="待办 ID 或文本")
+    p_todo_history.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_history.set_defaults(func=cmd_todo_history)
+
+    p_todo_migrate = todo_sub.add_parser("migrate", help="把旧 raw/todo Markdown 未完成待办幂等迁移到账本")
+    p_todo_migrate.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
+    p_todo_migrate.add_argument("--today", type=valid_date, default=None, help="基准日期 YYYY-MM-DD，默认今天")
+    p_todo_migrate.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_migrate.set_defaults(func=cmd_todo_migrate)
+
+    p_todo_reconcile = todo_sub.add_parser(
+        "reconcile",
+        help="自动对账：本地 L1 合并 + TTL，再按变更闸门 / 日内预算调一次模型",
+    )
+    p_todo_reconcile.add_argument("--force", action="store_true", help="突破变更闸门、间隔与日内预算限制")
+    p_todo_reconcile.add_argument("--dry-run", action="store_true", help="只预览，不写盘")
+    p_todo_reconcile.add_argument("--today", type=valid_date, default=None, help="基准日期 YYYY-MM-DD，默认今天")
+    p_todo_reconcile.add_argument("--json", action="store_true", help="输出单个 JSON 对象")
+    p_todo_reconcile.set_defaults(func=cmd_todo_reconcile)
 
     p_gaps = subparsers.add_parser(
         "gaps", help="检索缺口试点记录（实验性；本地、默认关闭，仅 sift search 采集）"

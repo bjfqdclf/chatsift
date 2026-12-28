@@ -206,3 +206,19 @@ def is_summary(markdown: str) -> bool:
     if not _FRONTMATTER_DATE.search(markdown):
         return False
     return any(header in markdown for header in _SECTION_HEADERS)
+
+
+def reconcile_after_summary(
+    target: date,
+    *,
+    todo: Path,
+    wiki: Path | None = None,
+) -> tuple[object | None, Exception | None]:
+    """写完当日总结后的轻量待办对账入口：失败不抛出，交给调用方决定告警方式。"""
+    from chatsift import todo_reconcile
+
+    try:
+        result = todo_reconcile.reconcile(todo, today=target, wiki_dir=wiki)
+    except Exception as exc:  # noqa: BLE001 - hook 路径不能因对账失败丢总结
+        return None, exc
+    return result, None

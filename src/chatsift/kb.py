@@ -358,12 +358,118 @@ if (!root) {
 
 
 @dataclass(frozen=True)
-class TodoSettings:
-    """`wiki/TODO.md` 与客户端共用的可配置项（P1）。
+class AutoReconcileSettings:
+    """LLM 自动对账的预算与置信度阈值（`.chatsift-todo.json` 的 `auto_reconcile`）。"""
 
-    配置文件存放在数据根 `.chatsift-todo.json`（新布局知识库根 / 旧布局库根），
-    缺省或字段非法时回退到默认值，保持 P0 行为不变。
-    """
+    enabled: bool = True
+    max_llm_calls_per_day: int = 3
+    min_interval_minutes: int = 180
+    auto_complete_threshold: float = 0.85
+    confirm_threshold: float = 0.55
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "max_llm_calls_per_day": self.max_llm_calls_per_day,
+            "min_interval_minutes": self.min_interval_minutes,
+            "auto_complete_threshold": self.auto_complete_threshold,
+            "confirm_threshold": self.confirm_threshold,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> AutoReconcileSettings:
+        if not isinstance(data, dict):
+            return cls()
+        default = cls()
+        enabled = (
+            _valid_optional_bool(data.get("enabled"), default.enabled)
+            if "enabled" in data
+            else default.enabled
+        )
+        calls = _valid_non_negative_int(
+            data.get("max_llm_calls_per_day"), default.max_llm_calls_per_day, maximum=100
+        )
+        interval = _valid_non_negative_int(
+            data.get("min_interval_minutes"), default.min_interval_minutes, maximum=7 * 24 * 60
+        )
+        auto_threshold = _valid_threshold(
+            data.get("auto_complete_threshold"), default.auto_complete_threshold
+        )
+        confirm_threshold = _valid_threshold(
+            data.get("confirm_threshold"), default.confirm_threshold
+        )
+        if confirm_threshold > auto_threshold:
+            confirm_threshold = default.confirm_threshold
+            auto_threshold = default.auto_complete_threshold
+        return cls(
+            enabled=enabled,
+            max_llm_calls_per_day=calls,
+            min_interval_minutes=interval,
+            auto_complete_threshold=auto_threshold,
+            confirm_threshold=confirm_threshold,
+        )
+
+
+DEFAULT_TTL_BY_PRIORITY = {"高": 14, "中": 7, "低": 3, "": 7}
+
+
+def _valid_non_negative_int(value: Any, default: int, *, maximum: int = 3650) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if number < 0 or number > maximum:
+        return default
+    return number
+
+
+def _valid_optional_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    return default
+
+
+def _valid_threshold(value: Any, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if number < 0 or number > 1:
+        return default
+    return number
+
+
+def _valid_ttl_by_priority(value: Any) -> dict[str, int]:
+    result = dict(DEFAULT_TTL_BY_PRIORITY)
+    if not isinstance(value, dict):
+        return result
+    for key in DEFAULT_TTL_BY_PRIORITY:
+        if key not in value:
+            continue
+        raw = value.get(key)
+        if isinstance(raw, bool):
+            continue
+        if raw is None:
+            result[key] = 0
+            continue
+        try:
+            number = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= number <= 3650:
+            result[key] = number
+    return result
+
+
+@dataclass(frozen=True)
+class TodoSettings:
+    """`wiki/TODO.md` 与客户端共用的可配置项（P1 + v2.1.2 账本）。"""
 
     window_days: int = TODO_WINDOW_DAYS
     windows: tuple[int, ...] = ()
@@ -375,11 +481,37 @@ class TodoSettings:
     pinned: tuple[str, ...] = ()
     review: bool = False
     remind: bool = False
+    ttl_by_priority: dict[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_TTL_BY_PRIORITY)
+    )
+    due_grace_days: int = 1
+    auto_extend_on_mention: bool = True
+    archive_retention_days: int = 30
+    auto_reconcile: AutoReconcileSettings = field(
+        default_factory=AutoReconcileSettings
+    )
+    sync_markdown_checkbox: bool = True
+
+    def __post_init__(self) -> None:
+        if isinstance(self.auto_reconcile, dict):
+            object.__setattr__(
+                self, "auto_reconcile", AutoReconcileSettings.from_dict(self.auto_reconcile)
+            )
+        if not isinstance(self.ttl_by_priority, dict):
+            object.__setattr__(
+                self, "ttl_by_priority", dict(DEFAULT_TTL_BY_PRIORITY)
+            )
+        else:
+            object.__setattr__(
+                self, "ttl_by_priority", _valid_ttl_by_priority(self.ttl_by_priority)
+            )
 
     def as_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["windows"] = list(self.windows)
         payload["pinned"] = list(self.pinned)
+        payload["ttl_by_priority"] = dict(self.ttl_by_priority)
+        payload["auto_reconcile"] = self.auto_reconcile.as_dict()
         return payload
 
 
@@ -395,6 +527,8 @@ class OpenTodo:
     project: str = ""
     pinned: bool = False
     duplicate_days: tuple[str, ...] = ()
+    detail: str = ""
+    due_at: str = ""
 
 
 @dataclass
@@ -675,6 +809,7 @@ def todo_settings_from_dict(data: dict[str, Any] | None) -> TodoSettings:
         title = TODO_TITLE
     raw_priority = data.get("priority")
     priority = raw_priority.strip() if isinstance(raw_priority, str) else ""
+    default = TodoSettings()
     return TodoSettings(
         window_days=_valid_window(data.get("window_days")),
         windows=_valid_windows(data.get("windows")),
@@ -686,6 +821,28 @@ def todo_settings_from_dict(data: dict[str, Any] | None) -> TodoSettings:
         pinned=_valid_pinned(data.get("pinned")),
         review=_valid_bool(data.get("review")),
         remind=_valid_bool(data.get("remind")),
+        ttl_by_priority=_valid_ttl_by_priority(data.get("ttl_by_priority")),
+        due_grace_days=_valid_non_negative_int(
+            data.get("due_grace_days"), default.due_grace_days, maximum=365
+        ),
+        auto_extend_on_mention=(
+            _valid_optional_bool(
+                data.get("auto_extend_on_mention"), default.auto_extend_on_mention
+            )
+            if "auto_extend_on_mention" in data
+            else default.auto_extend_on_mention
+        ),
+        archive_retention_days=_valid_non_negative_int(
+            data.get("archive_retention_days"), default.archive_retention_days, maximum=3650
+        ),
+        auto_reconcile=AutoReconcileSettings.from_dict(data.get("auto_reconcile")),
+        sync_markdown_checkbox=(
+            _valid_optional_bool(
+                data.get("sync_markdown_checkbox"), default.sync_markdown_checkbox
+            )
+            if "sync_markdown_checkbox" in data
+            else default.sync_markdown_checkbox
+        ),
     )
 
 
@@ -811,11 +968,13 @@ def _todo_heading(line: str) -> str | None:
     return rest.strip()
 
 
-def _todo_fields(rest: list[str]) -> tuple[str, str, str]:
-    """从 `｜` 切出的后续段里取首个 优先级 / 来源 / 项目 字段。"""
+def _todo_fields_full(rest: list[str]) -> tuple[str, str, str, str, str]:
+    """从 `｜` 切出的后续段里取首个 优先级 / 来源 / 项目 / 说明 / 截止 字段。"""
     priority: str | None = None
     source: str | None = None
     project: str | None = None
+    detail: str | None = None
+    due_at: str | None = None
     for part in rest:
         segment = part.strip()
         if priority is None and segment.startswith(("优先级：", "优先级:")):
@@ -824,7 +983,17 @@ def _todo_fields(rest: list[str]) -> tuple[str, str, str]:
             source = segment[len("来源：") :].strip()
         if project is None and segment.startswith(("项目：", "项目:")):
             project = segment[len("项目：") :].strip()
-    return priority or "", source or "", project or ""
+        if detail is None and segment.startswith(("说明：", "说明:")):
+            detail = segment[len("说明：") :].strip()
+        if due_at is None and segment.startswith(("截止：", "截止:")):
+            due_at = segment[len("截止：") :].strip()
+    return priority or "", source or "", project or "", detail or "", due_at or ""
+
+
+def _todo_fields(rest: list[str]) -> tuple[str, str, str]:
+    """从 `｜` 切出的后续段里取首个 优先级 / 来源 / 项目 字段。"""
+    priority, source, project, _, _ = _todo_fields_full(rest)
+    return priority, source, project
 
 
 def _parse_open_todos(text: str, day: str, path: Path) -> list[OpenTodo]:
@@ -860,7 +1029,7 @@ def _parse_open_todos(text: str, day: str, path: Path) -> list[OpenTodo]:
         item_text = parts[0].strip()
         if not item_text or item_text in TODO_PLACEHOLDERS:
             continue
-        priority, source, project = _todo_fields(parts[1:])
+        priority, source, project, detail, due_at = _todo_fields_full(parts[1:])
         items.append(
             OpenTodo(
                 day=day,
@@ -869,6 +1038,8 @@ def _parse_open_todos(text: str, day: str, path: Path) -> list[OpenTodo]:
                 source=source,
                 file=path,
                 project=project,
+                detail=detail,
+                due_at=due_at,
             )
         )
     return items
@@ -1012,6 +1183,72 @@ def _render_todo_groups(
     return lines
 
 
+def _ledger_open_todos(
+    todo: Path,
+    anchor: date,
+    cfg: TodoSettings,
+    *,
+    window: int | None = None,
+) -> list[OpenTodo] | None:
+    """账本存在时从 SSOT 派生公开待办；不存在返回 None（回退旧扫描）。"""
+    from chatsift import todo_ledger
+
+    ledger = todo_ledger.load_ledger(todo)
+    if ledger is None:
+        return None
+    todo_ledger.apply_ttl(ledger, cfg, today=anchor)
+    mapped: list[OpenTodo] = []
+    for entry in ledger.items:
+        if entry.status not in todo_ledger.ACTIVE_STATUSES:
+            continue
+        day = entry.last_seen_day or (entry.sources[-1].day if entry.sources else "")
+        if window is not None and day:
+            try:
+                day_value = date.fromisoformat(day[:10])
+            except ValueError:
+                day_value = anchor
+            start = anchor - timedelta(days=window - 1)
+            if day_value < start or day_value > anchor:
+                continue
+        source = entry.sources[-1] if entry.sources else None
+        file_path = todo / f"{day}.md" if day else todo
+        if source is not None and source.file:
+            candidate = Path(source.file)
+            file_path = candidate if candidate.is_absolute() else (todo / candidate)
+        duplicate_days = tuple(
+            day_item for day_item in entry.seen_days if day_item != day
+        )
+        mapped.append(
+            OpenTodo(
+                day=day,
+                text=entry.title,
+                priority=entry.priority,
+                source=source.agent if source is not None else "",
+                file=file_path,
+                project=entry.project,
+                pinned=entry.pinned,
+                duplicate_days=duplicate_days,
+                detail=entry.detail,
+                due_at=entry.ttl.due_at or "",
+            )
+        )
+    mapped.sort(
+        key=lambda item: (
+            0 if item.pinned else 1,
+            item.day,
+        )
+    )
+    mapped.sort(key=lambda item: item.day, reverse=True)
+    mapped.sort(key=lambda item: 0 if item.pinned else 1)
+    return filter_open_todos(
+        mapped,
+        priority=cfg.priority,
+        high_only=cfg.high_only,
+        dedupe=False,
+        pinned=cfg.pinned,
+    )
+
+
 def render_todo_overview(
     todo: Path,
     wiki: Path,
@@ -1022,22 +1259,26 @@ def render_todo_overview(
     title: str | None = None,
     group_by: str | None = None,
 ) -> str:
-    """生成 ``wiki/TODO.md``：最近 N 天未勾选待办总览（只读派生元数据）。"""
+    """生成 ``wiki/TODO.md``：优先从账本派生，没有账本时回退旧扫描。"""
     anchor = today or date.today()
     cfg = settings or load_todo_settings(todo)
     window = _valid_window(days if days is not None else cfg.window_days)
     heading = (title or cfg.title or TODO_TITLE).strip() or TODO_TITLE
     grouping = group_by if group_by in TODO_GROUPINGS else cfg.group_by
     start = anchor - timedelta(days=window - 1)
-    items = scan_open_todos(
-        todo,
-        today=anchor,
-        days=window,
-        priority=cfg.priority,
-        high_only=cfg.high_only,
-        dedupe=cfg.dedupe,
-        pinned=cfg.pinned,
-    )
+    ledger_items = _ledger_open_todos(todo, anchor, cfg, window=window)
+    if ledger_items is not None:
+        items = ledger_items
+    else:
+        items = scan_open_todos(
+            todo,
+            today=anchor,
+            days=window,
+            priority=cfg.priority,
+            high_only=cfg.high_only,
+            dedupe=cfg.dedupe,
+            pinned=cfg.pinned,
+        )
     wiki_dir = Path(wiki)
     lines = [
         "---",
@@ -1082,15 +1323,19 @@ def render_review_overview(
     cfg = settings or load_todo_settings(todo)
     window = _valid_window(cfg.window_days)
     wiki_dir = Path(wiki)
-    items = scan_open_todos(
-        todo,
-        today=anchor,
-        days=window,
-        priority=cfg.priority,
-        high_only=cfg.high_only,
-        dedupe=cfg.dedupe,
-        pinned=cfg.pinned,
-    )
+    ledger_items = _ledger_open_todos(todo, anchor, cfg, window=window)
+    if ledger_items is not None:
+        items = ledger_items
+    else:
+        items = scan_open_todos(
+            todo,
+            today=anchor,
+            days=window,
+            priority=cfg.priority,
+            high_only=cfg.high_only,
+            dedupe=cfg.dedupe,
+            pinned=cfg.pinned,
+        )
     pending = _scan_pending(todo)
     lines = [
         "---",
@@ -1175,17 +1420,18 @@ def write_todo_overview(
     return wiki_dir / "TODO.md"
 
 
-def complete_open_todo(
+def _set_todo_checkbox(
     todo: Path,
     day: str,
     text: str,
     *,
+    checked: bool,
     now: datetime | None = None,
 ) -> Path:
-    """把指定日期待办里的第一条匹配未完成行改为 ``- [x]``（写前备份，原子替换）。
+    """把指定日期待办里的第一条匹配行改成 ``- [x]`` / ``- [ ]``（写前备份）。
 
-    只在 ``## 待办`` 小节内匹配行首 ``- [ ]`` 且首段文本完全相同的行；
-    备份写到数据根 ``.backups/todo/<时间戳>/<相对路径>``。返回被修改的原文件路径。
+    只在 ``## 待办`` 小节内匹配 ``- [ ]``（勾选）或 ``- [x]``（取消勾选）且首段
+    文本完全相同的行；备份写到数据根 ``.backups/todo/<时间戳>/<相对路径>``。
     """
     todo_root = Path(todo)
     if not TODO_DAY_FILE.match(f"{day}.md"):
@@ -1205,6 +1451,8 @@ def complete_open_todo(
     inside = False
     fence: str | None = None
     changed = False
+    source_marker = "- [ ]" if checked else "- [x]"
+    target_marker = "- [x]" if checked else "- [ ]"
     for index, raw in enumerate(lines):
         line = raw.rstrip("\r\n")
         stripped = line.strip()
@@ -1222,20 +1470,21 @@ def complete_open_todo(
         if heading is not None:
             inside = heading == "待办"
             continue
-        if not inside or not line.startswith("- [ ]"):
+        if not inside or not line.startswith(source_marker):
             continue
-        after = line[len("- [ ]") :]
+        after = line[len(source_marker) :]
         if not after[:1].isspace():
             continue
-        body = line[len("- [ ] ") :] if line.startswith("- [ ] ") else after.lstrip()
+        body = after.lstrip()
         if body.split("｜")[0].strip() != text.strip():
             continue
         ending = raw[len(line) :]
-        lines[index] = "- [x]" + line[len("- [ ]") :] + ending
+        lines[index] = target_marker + line[len(source_marker) :] + ending
         changed = True
         break
     if not changed:
-        raise ValueError(f"未找到未完成待办：{day}｜{text}")
+        label = "未完成待办" if checked else "已完成待办"
+        raise ValueError(f"未找到{label}：{day}｜{text}")
     root = todo_config_root(todo_root)
     stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
     backup_root = root / ".backups" / "todo"
@@ -1244,11 +1493,41 @@ def complete_open_todo(
     while folder.exists():
         folder = backup_root / f"{stamp}-{suffix}"
         suffix += 1
-    backup = folder / "raw" / "todo" / path.name if todo_root.parent.name == "raw" else folder / path.parent.name / path.name
+    backup = (
+        folder / "raw" / "todo" / path.name
+        if todo_root.parent.name == "raw"
+        else folder / path.parent.name / path.name
+    )
     backup.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(path, backup)
     write_text_atomic(path, "".join(lines))
     return path
+
+
+def complete_open_todo(
+    todo: Path,
+    day: str,
+    text: str,
+    *,
+    now: datetime | None = None,
+) -> Path:
+    """把指定日期待办里的第一条匹配未完成行改为 ``- [x]``（写前备份，原子替换）。
+
+    只在 ``## 待办`` 小节内匹配行首 ``- [ ]`` 且首段文本完全相同的行；
+    备份写到数据根 ``.backups/todo/<时间戳>/<相对路径>``。返回被修改的原文件路径。
+    """
+    return _set_todo_checkbox(todo, day, text, checked=True, now=now)
+
+
+def reopen_todo_line(
+    todo: Path,
+    day: str,
+    text: str,
+    *,
+    now: datetime | None = None,
+) -> Path:
+    """把指定日期待办里第一条匹配的 ``- [x]`` 改回 ``- [ ]``（写前备份）。"""
+    return _set_todo_checkbox(todo, day, text, checked=False, now=now)
 
 
 def render_overview(wiki: Path) -> str:
