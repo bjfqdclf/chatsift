@@ -620,13 +620,18 @@ struct ScheduleView: View {
                 }
             }
 
+            let trigger = record.history?.last?.trigger
             HStack(spacing: DS.Space.md) {
                 Text("原定 \(formatRecordTime(record.slot_at))")
-                Text("实际补偿 \(formatRecordTime(record.started_at, seconds: true))")
-                if let delay = record.delay_seconds, delay > 0 {
-                    Text("延迟 \(formatDelay(delay))")
+                Text("\(ScheduleRecordUI.startedLabel(trigger: trigger)) \(formatRecordTime(record.started_at, seconds: true))")
+                if let delayText = ScheduleRecordUI.delayText(seconds: record.delay_seconds, trigger: trigger) {
+                    Text(delayText)
+                        .help(ScheduleRecordUI.delayHelp(seconds: record.delay_seconds, trigger: trigger))
                 }
-                Text("尝试 \(record.attempts ?? 0) 次（自动 \(record.auto_attempts ?? 0) 次）")
+                Text(ScheduleRecordUI.attemptsText(
+                    attempts: record.attempts,
+                    autoAttempts: record.auto_attempts
+                ))
                 Spacer(minLength: 0)
             }
             .font(DS.Typo.caption)
@@ -708,21 +713,6 @@ struct ScheduleView: View {
         guard let raw, !raw.isEmpty else { return "—" }
         let cleaned = raw.replacingOccurrences(of: "T", with: " ")
         return String(cleaned.prefix(seconds ? 19 : 16))
-    }
-
-    private func formatDelay(_ seconds: Int) -> String {
-        if seconds >= 86400 {
-            let days = seconds / 86400
-            let hours = (seconds % 86400) / 3600
-            return "\(days) 天 \(hours) 小时"
-        }
-        if seconds >= 3600 {
-            return "\(seconds / 3600) 小时 \((seconds % 3600) / 60) 分钟"
-        }
-        if seconds >= 60 {
-            return "\(seconds / 60) 分钟"
-        }
-        return "\(seconds) 秒"
     }
 
     private func attemptTriggerLabel(_ trigger: String?) -> String {

@@ -254,6 +254,60 @@ struct ScheduleRecord: Codable, Equatable, Identifiable {
     var id: String { target }
 }
 
+/// 执行记录卡片的展示规则：区分「到点启动」与「补偿 / 重试」，避免把冷启动耗时当成重试延迟。
+enum ScheduleRecordUI {
+    /// 到点触发后不足 1 分钟的偏差视为 CLI 冷启动耗时，不叫「延迟」。
+    static let startupGraceSeconds = 60
+
+    /// 补跑 / 自动重试 / 手动重跑属于对原定时间的补偿；到点执行与立即运行不是。
+    static func isCompensation(trigger: String?) -> Bool {
+        switch trigger {
+        case "catchup", "retry", "manual": return true
+        default: return false
+        }
+    }
+
+    static func startedLabel(trigger: String?) -> String {
+        isCompensation(trigger: trigger) ? "实际补偿" : "实际开始"
+    }
+
+    /// nil 表示不显示；准点触发的分钟级启动耗时显示为「启动耗时」，真正的延后才显示「延迟」。
+    static func delayText(seconds: Int?, trigger: String?) -> String? {
+        guard let seconds, seconds > 0 else { return nil }
+        let duration = formatDuration(seconds)
+        if !isCompensation(trigger: trigger), seconds < startupGraceSeconds {
+            return "启动耗时 \(duration)"
+        }
+        return "延迟 \(duration)"
+    }
+
+    static func delayHelp(seconds: Int?, trigger: String?) -> String {
+        if let seconds, seconds > 0, !isCompensation(trigger: trigger), seconds < startupGraceSeconds {
+            return "到点触发后 CLI 启动耗时（Python 解释器与配置加载），不是重试"
+        }
+        return "实际开始时间晚于原定时间"
+    }
+
+    static func attemptsText(attempts: Int?, autoAttempts: Int?) -> String {
+        "执行 \(attempts ?? 0) 次（自动触发 \(autoAttempts ?? 0) 次）"
+    }
+
+    static func formatDuration(_ seconds: Int) -> String {
+        if seconds >= 86400 {
+            let days = seconds / 86400
+            let hours = (seconds % 86400) / 3600
+            return "\(days) 天 \(hours) 小时"
+        }
+        if seconds >= 3600 {
+            return "\(seconds / 3600) 小时 \((seconds % 3600) / 60) 分钟"
+        }
+        if seconds >= 60 {
+            return "\(seconds / 60) 分钟"
+        }
+        return "\(seconds) 秒"
+    }
+}
+
 /// 立即运行（`schedule run --now`）的独立记录，不参与自动补跑 / 重试计划。
 struct ScheduleManualRecord: Codable, Equatable, Identifiable {
     var id: String

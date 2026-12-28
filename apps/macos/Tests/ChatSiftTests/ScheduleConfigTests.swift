@@ -122,6 +122,30 @@ struct ScheduleConfigTests {
         #expect(fallback.exit_code == 0)
     }
 
+    @Test func recordUILabelsDistinguishStartupFromCompensation() {
+        #expect(ScheduleRecordUI.startedLabel(trigger: "scheduled") == "实际开始")
+        #expect(ScheduleRecordUI.startedLabel(trigger: "now") == "实际开始")
+        #expect(ScheduleRecordUI.startedLabel(trigger: nil) == "实际开始")
+        #expect(ScheduleRecordUI.startedLabel(trigger: "catchup") == "实际补偿")
+        #expect(ScheduleRecordUI.startedLabel(trigger: "retry") == "实际补偿")
+        #expect(ScheduleRecordUI.startedLabel(trigger: "manual") == "实际补偿")
+
+        #expect(ScheduleRecordUI.delayText(seconds: nil, trigger: "scheduled") == nil)
+        #expect(ScheduleRecordUI.delayText(seconds: 0, trigger: "retry") == nil)
+        #expect(ScheduleRecordUI.delayText(seconds: 5, trigger: "scheduled") == "启动耗时 5 秒")
+        #expect(ScheduleRecordUI.delayText(seconds: 59, trigger: nil) == "启动耗时 59 秒")
+        #expect(ScheduleRecordUI.delayText(seconds: 60, trigger: "scheduled") == "延迟 1 分钟")
+        #expect(ScheduleRecordUI.delayText(seconds: 330, trigger: "scheduled") == "延迟 5 分钟")
+        #expect(ScheduleRecordUI.delayText(seconds: 5, trigger: "catchup") == "延迟 5 秒")
+        #expect(ScheduleRecordUI.delayText(seconds: 31500, trigger: "retry") == "延迟 8 小时 45 分钟")
+        #expect(ScheduleRecordUI.delayText(seconds: 93600, trigger: "manual") == "延迟 1 天 2 小时")
+
+        #expect(ScheduleRecordUI.attemptsText(attempts: 1, autoAttempts: 1) == "执行 1 次（自动触发 1 次）")
+        #expect(ScheduleRecordUI.attemptsText(attempts: 2, autoAttempts: 2) == "执行 2 次（自动触发 2 次）")
+        #expect(ScheduleRecordUI.delayHelp(seconds: 5, trigger: "scheduled").contains("启动耗时"))
+        #expect(!ScheduleRecordUI.delayHelp(seconds: 5, trigger: "scheduled").contains("重试延迟"))
+    }
+
     @Test func parseStatusReadsExecutionRecords() throws {
         let json = """
         {
