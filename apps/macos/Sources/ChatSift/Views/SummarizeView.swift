@@ -5,22 +5,23 @@ struct SummarizeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingCalendar = false
     @State private var calendarSession = UUID()
+    @State private var showingStatusInfo = false
     @State private var hoveringDate = false
     @State private var confirmingMissingRun = false
     @State private var pendingMissingRunSources: [AgentSource] = []
+    @State private var ingestExpanded = false
+    @State private var commandsExpanded = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
-                setupCard
+                workspaceCard
                 pipelineCard
                 ingestCard
-                plannedCommands
+                footerUtilities
             }
             .padding(DS.Space.xl)
             // 和总览 / CLI / 集成页一致：限宽但居中，再撑满让 ScrollView 铺满窗口。
-            // 只写 `maxWidth: 820, alignment: .leading` 会让 ScrollView 自己也缩到 820，
-            // 窗口宽时右边留一条空白、滚动条还悬在中间。
             .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
@@ -49,6 +50,13 @@ struct SummarizeView: View {
         .onChange(of: model.snapshot.today) { _, _ in
             model.refreshSummaryCoverage()
         }
+        .onChange(of: model.ingestResult != nil) { _, hasResult in
+            if hasResult {
+                withAnimation(DS.Motion.state(reduceMotion)) {
+                    ingestExpanded = true
+                }
+            }
+        }
         .onDisappear {
             model.cancelIngestPreview()
         }
@@ -64,59 +72,64 @@ struct SummarizeView: View {
         } message: {
             Text(ingestConfirmationMessage)
         }
+        .alert("只选缺失并运行？", isPresented: $confirmingMissingRun) {
+            Button("取消", role: .cancel) { confirmingMissingRun = false }
+            Button("只选缺失并运行") {
+                confirmingMissingRun = false
+                _ = model.applyMissingSummarySourcesAndRun()
+            }
+        } message: {
+            Text(SummaryCoverageRules.missingRunConfirmationMessage(missing: pendingMissingRunSources))
+        }
         .onChange(of: model.showsGuide) { _, shown in
-            // 指引浮层打开时收掉月历，别让它浮在指引上面。
-            if shown { showingCalendar = false }
+            // 指引浮层打开时收掉浮层，别让它浮在指引上面。
+            if shown {
+                showingCalendar = false
+                showingStatusInfo = false
+            }
         }
     }
 
-    // MARK: - 日期与来源
+    // MARK: - 主工作区：日期与来源
 
-    private var setupCard: some View {
+    private var workspaceCard: some View {
         VStack(alignment: .leading, spacing: DS.Space.lg) {
-            dateSection
-            Divider().opacity(0.55)
+            dateToolbar
+            Divider().opacity(0.45)
             sourceSection
         }
         .cardSurface()
     }
 
-    private var dateSection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("总结日期", symbol: "calendar", trailing: AnyView(
-                Button {
-                    model.reloadSummaryCoverage()
-                } label: {
-                    Label(SummaryCoverageRules.refreshButtonTitle, systemImage: "arrow.clockwise")
-                        .fixedSize()
-                }
-                .buttonStyle(.pressable)
-                .help(SummaryCoverageRules.refreshButtonHelp)
-                .accessibilityHint(SummaryCoverageRules.refreshButtonHelp)
-            ))
-            HStack(spacing: DS.Space.sm) {
+    private var dateToolbar: some View {
+        HStack(spacing: DS.Space.sm) {
+            // 日期切换组
+            HStack(spacing: DS.Space.xs) {
                 dayArrow(-1)
                 Button {
                     calendarSession = UUID()
                     showingCalendar = true
                 } label: {
-                    HStack(spacing: DS.Space.md) {
+                    HStack(spacing: DS.Space.sm) {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.tint)
                         Text(selectedDay.replacingOccurrences(of: "-", with: "/"))
-                            .font(DS.Typo.display(24))
+                            .font(DS.Typo.display(18))
                             .monospacedDigit()
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.tint)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, DS.Space.md)
-                    .frame(height: 40)
+                    .frame(height: 34)
                     .background(
-                        Color.accentColor.opacity(hoveringDate ? 0.16 : 0.10),
+                        Color.accentColor.opacity(hoveringDate ? 0.14 : 0.08),
                         in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
                     )
                     .overlay {
                         RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(hoveringDate ? 0.38 : 0.18))
+                            .strokeBorder(Color.accentColor.opacity(hoveringDate ? 0.35 : 0.16))
                     }
                     .animation(.easeOut(duration: 0.12), value: hoveringDate)
                 }
@@ -131,7 +144,9 @@ struct SummarizeView: View {
                     .id(calendarSession)
                 }
                 dayArrow(1)
-                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: DS.Space.xs) {
                 Button("昨天") { model.summarizeDate = SiftDate.offset(-1) }
                     .buttonStyle(.pressable)
                     .disabled(selectedDay == SiftDate.day(for: SiftDate.offset(-1)))
@@ -140,13 +155,90 @@ struct SummarizeView: View {
                     .disabled(selectedDay == SiftDate.today)
             }
 
-            Label(dayStatus, systemImage: "info.circle")
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-            Text(SummaryCoverageRules.autoRefreshCaption)
-                .font(DS.Typo.caption)
-                .foregroundStyle(.tertiary)
+            Spacer(minLength: DS.Space.sm)
+
+            // 覆盖状态摘要胶囊 + 详情提示 + 刷新按钮
+            HStack(spacing: DS.Space.xs) {
+                coverageSummaryPill
+
+                Button {
+                    showingStatusInfo.toggle()
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(dayStatus)
+                .accessibilityLabel("查看当日覆盖与写入说明")
+                .popover(isPresented: $showingStatusInfo, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: DS.Space.sm) {
+                        Text("当日覆盖与写入说明")
+                            .font(DS.Typo.rowTitle)
+                        Text(dayStatus)
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(SummaryCoverageRules.autoRefreshCaption)
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(DS.Space.md)
+                    .frame(width: 300, alignment: .leading)
+                }
+
+                Button {
+                    model.reloadSummaryCoverage()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 14, height: 14)
+                }
+                .buttonStyle(.pressable)
+                .help(SummaryCoverageRules.refreshButtonHelp)
+                .accessibilityLabel(SummaryCoverageRules.refreshButtonTitle)
+                .accessibilityHint(SummaryCoverageRules.refreshButtonHelp)
+            }
         }
+    }
+
+    private var coverageSummaryPill: some View {
+        let total = AgentSource.allCases.count
+        return HStack(spacing: 6) {
+            if model.summaryCoverageDayIsRunning {
+                ProgressView().controlSize(.mini)
+                Text("运行中")
+                    .foregroundStyle(.secondary)
+            } else {
+                switch model.summaryCoverage {
+                case .loading:
+                    ProgressView().controlSize(.mini)
+                    Text("检查中")
+                        .foregroundStyle(.secondary)
+                case .unavailable:
+                    StatusDot(color: DS.StatusColor.warn, size: 6)
+                    Text("无法检查")
+                        .foregroundStyle(.secondary)
+                case let .loaded(coverage):
+                    let covered = coverage.coveredCount
+                    let isComplete = covered == total
+                    StatusDot(
+                        color: isComplete ? DS.StatusColor.ok : (covered > 0 ? Color.accentColor : DS.StatusColor.idle),
+                        size: 6
+                    )
+                    Text(isComplete ? "已齐全 \(covered)/\(total)" : "已有 \(covered)/\(total)")
+                        .monospacedDigit()
+                        .foregroundStyle(covered > 0 ? .primary : .secondary)
+                }
+            }
+        }
+        .font(DS.Typo.caption)
+        .padding(.horizontal, 9)
+        .frame(height: 26)
+        .background(Color.primary.opacity(0.05), in: Capsule())
+        .help(dayStatus)
     }
 
     private func dayArrow(_ offset: Int) -> some View {
@@ -156,7 +248,7 @@ struct SummarizeView: View {
         } label: {
             Label(title, systemImage: offset < 0 ? "chevron.left" : "chevron.right")
                 .labelStyle(.iconOnly)
-                .frame(width: 14, height: 24)
+                .frame(width: 14, height: 22)
         }
         .buttonStyle(.pressable)
         .help(title)
@@ -174,71 +266,24 @@ struct SummarizeView: View {
         )
     }
 
+    // MARK: - 对话来源
+
     private var sourceSection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("对话来源", symbol: "bubble.left.and.bubble.right", trailing: AnyView(
-                HStack(spacing: DS.Space.sm) {
-                    if model.summarizeSelection != model.defaultSources {
-                        Button("恢复默认") { model.summarizeSelection = model.defaultSources }
-                    }
-                    Button(allSelected ? "清空" : "全选") {
-                        model.setAllSources(selected: !allSelected)
-                    }
-                }
-                .buttonStyle(.pressable)
-            ))
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: DS.Space.sm)], spacing: DS.Space.sm) {
-                ForEach(AgentSource.allCases) { source in
-                    SourceChip(
-                        source: source,
-                        selected: model.summarizeSelection.contains(source),
-                        coverage: model.summaryCoverage,
-                        day: selectedDay,
-                        onToggle: { model.toggleSummarySource(source) },
-                        onOpen: { note in model.openNote(note) }
-                    )
-                }
-            }
-
-            missingSourcesRow
-
-            if case let .loaded(coverage) = model.summaryCoverage, !coverage.customNotes.isEmpty {
-                customSourcesRow(coverage)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func customSourcesRow(_ coverage: SummaryDayCoverage) -> some View {
-        VStack(alignment: .leading, spacing: DS.Space.xs) {
-            Text("自定义来源（\(coverage.customNotes.count)）")
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: DS.Space.sm)], spacing: DS.Space.sm) {
-                ForEach(coverage.sortedCustomNotes) { item in
-                    CustomSourceChip(name: item.name, note: item.note, day: selectedDay) { note in
-                        model.openNote(note)
-                    }
-                }
-            }
-        }
-    }
-
-    private var missingSourcesRow: some View {
         let load = model.summaryCoverage
         let running = model.summaryCoverageDayIsRunning
         let candidates = model.missingSourceCandidates
         let onlyDefaults = model.missingSourcesOnlyDefaults
         let missing = model.missingSummarySources(for: load)
-        let title = SummaryCoverageRules.missingButtonTitle(missingCount: missing.count)
-        let reason = SummaryCoverageRules.missingButtonDisabledReason(
+        let missingTitle = missing.count > 0
+            ? (onlyDefaults ? "选缺失（\(missing.count)·默认）" : "选缺失（\(missing.count)）")
+            : "选缺失"
+        let missingReason = SummaryCoverageRules.missingButtonDisabledReason(
             load: load,
             selectedDayRunning: running,
             candidates: candidates,
             onlyDefaults: onlyDefaults
         )
-        let help = SummaryCoverageRules.missingButtonHelp(
+        let missingHelp = SummaryCoverageRules.missingButtonHelp(
             load: load,
             selectedDayRunning: running,
             candidates: candidates,
@@ -252,72 +297,126 @@ struct SummarizeView: View {
             candidates: candidates,
             onlyDefaults: onlyDefaults
         )
-        let runHelp = SummaryCoverageRules.missingRunButtonHelp(
-            load: load,
-            selectedDayRunning: running,
-            anyRunning: model.isRunning,
-            hasBinary: model.binaryURL != nil,
-            candidates: candidates,
-            onlyDefaults: onlyDefaults
-        )
-        let caption = running
-            ? SummaryCoverageRules.runningNotice
-            : (reason ?? "只替换当前勾选，不会自动运行；核对后按「运行全部」或单步「运行」。")
         let scopeCaption = SummaryCoverageRules.missingScopeCaption(
             defaultSources: model.orderedDefaults,
             onlyDefaults: onlyDefaults
         )
-        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+
+        return VStack(alignment: .leading, spacing: DS.Space.md) {
             HStack(spacing: DS.Space.sm) {
-                Button(title) {
-                    _ = model.applyMissingSummarySources()
+                HStack(spacing: DS.Space.sm) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.tint)
+                    Text("对话来源")
+                        .font(DS.Typo.sectionTitle)
+                        .tracking(-0.1)
+                    Text("已选 \(model.summarizeSelection.count)/\(AgentSource.allCases.count)")
+                        .font(DS.Typo.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.055), in: Capsule())
                 }
-                .buttonStyle(.pressable)
-                .disabled(reason != nil)
-                .help(help)
-                .accessibilityLabel(title)
-                .accessibilityHint(help)
 
-                Button(SummaryCoverageRules.missingRunButtonTitle) {
-                    pendingMissingRunSources = missing
-                    confirmingMissingRun = true
+                Spacer(minLength: DS.Space.sm)
+
+                HStack(spacing: DS.Space.xs) {
+                    Button(missingTitle) {
+                        _ = model.applyMissingSummarySources()
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(missingReason != nil)
+                    .help(missingHelp)
+                    .accessibilityLabel(SummaryCoverageRules.missingButtonTitle(missingCount: missing.count))
+                    .accessibilityHint(missingHelp)
+
+                    if model.summarizeSelection != model.defaultSources {
+                        Button("恢复默认") {
+                            model.summarizeSelection = model.defaultSources
+                        }
+                        .buttonStyle(.pressable)
+                    }
+
+                    Button(allSelected ? "清空" : "全选") {
+                        model.setAllSources(selected: !allSelected)
+                    }
+                    .buttonStyle(.pressable)
+
+                    Menu {
+                        Button {
+                            pendingMissingRunSources = missing
+                            confirmingMissingRun = true
+                        } label: {
+                            Label(SummaryCoverageRules.missingRunButtonTitle, systemImage: "play")
+                        }
+                        .disabled(runReason != nil)
+
+                        Divider()
+
+                        Toggle(SummaryCoverageRules.defaultOnlyToggleTitle, isOn: $model.missingSourcesOnlyDefaults)
+
+                        Text(scopeCaption)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 24, height: 24)
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.06))
+                            }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("更多来源操作（补跑缺失、缺失范围设置）")
+                    .accessibilityLabel("更多来源操作")
                 }
-                .buttonStyle(.pressable)
-                .disabled(runReason != nil)
-                .help(runHelp)
-                .accessibilityLabel(SummaryCoverageRules.missingRunButtonTitle)
-                .accessibilityHint(runHelp)
-
-                Toggle(SummaryCoverageRules.defaultOnlyToggleTitle, isOn: $model.missingSourcesOnlyDefaults)
-                    .toggleStyle(.checkbox)
-                    .font(DS.Typo.caption)
-                    .help("开启后「只选缺失来源」只以默认来源为候选；关闭时使用全部五个内置来源")
             }
 
-            Text(caption)
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .help(running ? SummaryCoverageRules.runningNotice : help)
-                .accessibilityLabel(caption)
-
-            Text(scopeCaption)
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(scopeCaption)
-        }
-        .alert("只选缺失并运行？", isPresented: $confirmingMissingRun) {
-            Button("取消", role: .cancel) { confirmingMissingRun = false }
-            Button("只选缺失并运行") {
-                confirmingMissingRun = false
-                _ = model.applyMissingSummarySourcesAndRun()
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 220, maximum: .infinity), spacing: DS.Space.sm)],
+                spacing: DS.Space.sm
+            ) {
+                ForEach(AgentSource.allCases) { source in
+                    SourceChip(
+                        source: source,
+                        selected: model.summarizeSelection.contains(source),
+                        coverage: model.summaryCoverage,
+                        day: selectedDay,
+                        onToggle: { model.toggleSummarySource(source) },
+                        onSelectOnly: { model.summarizeSelection = [source] },
+                        onOpen: { note in model.openNote(note) }
+                    )
+                }
             }
-        } message: {
-            Text(SummaryCoverageRules.missingRunConfirmationMessage(missing: pendingMissingRunSources))
+
+            if case let .loaded(coverage) = model.summaryCoverage, !coverage.customNotes.isEmpty {
+                customSourcesRow(coverage)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func customSourcesRow(_ coverage: SummaryDayCoverage) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            Text("自定义来源（\(coverage.customNotes.count)）")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 220, maximum: .infinity), spacing: DS.Space.sm)],
+                spacing: DS.Space.sm
+            ) {
+                ForEach(coverage.sortedCustomNotes) { item in
+                    CustomSourceChip(name: item.name, note: item.note, day: selectedDay) { note in
+                        model.openNote(note)
+                    }
+                }
+            }
+        }
+        .padding(.top, DS.Space.xs)
     }
 
     private var allSelected: Bool {
@@ -327,125 +426,146 @@ struct SummarizeView: View {
     // MARK: - 流水线
 
     private var pipelineCard: some View {
-        VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("运行步骤", symbol: "arrow.triangle.branch")
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            CardHeader(
+                "运行步骤",
+                symbol: "arrow.triangle.branch",
+                trailing: model.includeIngestInPipeline ? AnyView(
+                    Label("运行全部含原文摄入", systemImage: "tray.and.arrow.down")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.10), in: Capsule())
+                ) : nil
+            )
 
-            VStack(spacing: 0) {
+            HStack(spacing: DS.Space.xs) {
                 ForEach(Array(PipelineStep.allCases.enumerated()), id: \.element.id) { offset, step in
-                    StepRow(step: step)
+                    PipelineStepTile(step: step)
                     if offset < PipelineStep.allCases.count - 1 {
-                        Divider().padding(.leading, 50).opacity(0.4)
-                    }
-                }
-            }
-            .cardSurface(padding: DS.Space.xs)
-        }
-    }
-
-    private var actionBar: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: DS.Space.md) {
-                actionStatus
-                Spacer(minLength: 0)
-
-                if model.isRunning {
-                    Button {
-                        model.cancel()
-                    } label: {
-                        Label(model.isCancelling ? "中断中…" : "中断", systemImage: "stop.fill")
-                    }
-                    .buttonStyle(.pressable)
-                    .disabled(model.isCancelling)
-                }
-
-                Button {
-                    model.runPipeline(PipelineStep.allCases)
-                } label: {
-                    Label("运行全部", systemImage: "play.fill")
-                        .fixedSize()
-                }
-                .buttonStyle(.pressableProminent)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(model.isRunning || model.binaryURL == nil || model.summarizeSelection.isEmpty)
-                .help("依次运行总结、汇总和 Wiki 编译（⌘↩）")
-            }
-            .padding(.horizontal, DS.Space.xl)
-            .padding(.vertical, DS.Space.md)
-            // 和上面的卡片列同宽同位置，否则底栏内容会跑得比卡片更靠右。
-            .frame(maxWidth: DS.Layout.contentMaxWidth)
-            .frame(maxWidth: .infinity)
-        }
-        .background(.regularMaterial)
-    }
-
-    private var actionStatus: some View {
-        VStack(alignment: .leading, spacing: DS.Space.xs) {
-            if model.isRunning {
-                HStack(spacing: DS.Space.sm) {
-                    ProgressView().controlSize(.mini)
-                    Text(model.runningTask ?? "正在运行")
-                        .font(DS.Typo.rowTitle)
-                        .lineLimit(1)
-                    if let queue = model.queueStatus {
-                        Text("命令 \(queue.done)/\(queue.total)")
-                            .monospacedDigit()
-                            .fixedSize()
-                    }
-                }
-            } else if model.binaryURL == nil {
-                Button {
-                    model.section = .cli
-                } label: {
-                    Label("未安装 sift · 前往安装", systemImage: "arrow.down.circle")
-                }
-                .buttonStyle(.pressable)
-            } else if model.summarizeSelection.isEmpty {
-                Label("选一个或多个来源后运行全部", systemImage: "info.circle")
-            } else {
-                HStack(spacing: DS.Space.sm) {
-                    Label("\(selectedDay) · \(model.summarizeSelection.count) 个来源", systemImage: "calendar")
-                    if let exit = model.lastExit {
-                        StatusDot(color: exit == 0 ? DS.StatusColor.ok : DS.StatusColor.fail, size: 6)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
                             .accessibilityHidden(true)
-                        Text(exit == 0 ? "上次任务成功" : "上次退出码 \(exit)")
                     }
                 }
-                .monospacedDigit()
             }
         }
-        .font(DS.Typo.caption)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .animation(DS.Motion.state(reduceMotion), value: model.lastExit)
+        .cardSurface()
     }
 
-    // MARK: - 摄入原文
+    // MARK: - 摄入原文（可折叠次级工具）
 
     private var ingestCard: some View {
-        VStack(alignment: .leading, spacing: DS.Space.md) {
-            CardHeader("摄入原文", symbol: "tray.and.arrow.down", trailing: AnyView(
-                Button("刷新预览") {
-                    model.refreshIngestPreview()
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: DS.Space.sm) {
+                Button {
+                    withAnimation(DS.Motion.state(reduceMotion)) {
+                        ingestExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: DS.Space.sm) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(ingestExpanded ? 90 : 0))
+                            .frame(width: 14)
+
+                        Image(systemName: "tray.and.arrow.down")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.tint)
+
+                        Text("摄入原文")
+                            .font(DS.Typo.sectionTitle)
+                            .tracking(-0.1)
+
+                        ingestHeaderBadge
+
+                        if model.includeIngestInPipeline {
+                            Text("已加入运行全部")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+
+                        Spacer(minLength: DS.Space.sm)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.pressable)
-                .disabled(model.binaryURL == nil || model.ingestPreviewState == .loading)
-            ))
+                .buttonStyle(.plain)
+                .accessibilityLabel("摄入原文，点击展开或收起")
 
-            ingestContent
-
-            if model.binaryURL != nil, model.ingestPreview != nil {
-                ingestActionRow
+                if ingestExpanded {
+                    Button("刷新预览") {
+                        model.refreshIngestPreview()
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(model.binaryURL == nil || model.ingestPreviewState == .loading)
+                }
             }
 
-            ingestToggle
+            if ingestExpanded {
+                VStack(alignment: .leading, spacing: DS.Space.md) {
+                    Divider().opacity(0.45).padding(.top, DS.Space.md)
 
-            if let result = model.ingestResult {
-                ingestResultSection(result)
+                    ingestContent
+
+                    if model.binaryURL != nil, model.ingestPreview != nil {
+                        ingestActionRow
+                    }
+
+                    ingestToggle
+
+                    if let result = model.ingestResult {
+                        ingestResultSection(result)
+                    }
+                }
+                .transition(.opacity)
             }
         }
         .cardSurface()
         .animation(DS.Motion.state(reduceMotion), value: model.ingestPreviewState)
+        .animation(DS.Motion.state(reduceMotion), value: ingestExpanded)
+    }
+
+    @ViewBuilder
+    private var ingestHeaderBadge: some View {
+        if model.binaryURL == nil {
+            Text("未安装 sift")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.tertiary)
+        } else {
+            switch model.ingestPreviewState {
+            case .idle:
+                Text("raw/")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.tertiary)
+            case .loading:
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text("扫描中…")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .empty:
+                Text("无待摄入")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            case .failed:
+                ingestBadge(label: "扫描失败", color: DS.StatusColor.warn)
+            case .loaded:
+                if model.ingestPendingCount > 0 {
+                    ingestBadge(label: "\(model.ingestPendingCount) 篇待摄入", color: Color.accentColor)
+                } else {
+                    Text("全部已同步")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -661,7 +781,7 @@ struct SummarizeView: View {
         VStack(alignment: .leading, spacing: DS.Space.xxs) {
             Toggle("运行全部时包含原文摄入", isOn: $model.includeIngestInPipeline)
                 .font(DS.Typo.rowTitle)
-            Text("默认关闭。开启后「运行全部」在总结 → 汇总 → 编译之后追加 sift ingest --json；上游全部为空或失败时仍按现有规则跳过后续（含摄入），可在本卡片单独运行摄入。")
+            Text("默认关闭。开启后「运行全部」在总结 → 汇总 → 编译之后追加 sift ingest --json；上游全部为空或失败时跳过后续。")
                 .font(DS.Typo.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -773,36 +893,176 @@ struct SummarizeView: View {
         .hoverRow()
     }
 
-    // MARK: - 等价命令
+    // MARK: - 底部工具栏与等价命令
 
-    private var plannedCommands: some View {
-        HStack(alignment: .top, spacing: DS.Space.sm) {
-            DisclosureGroup {
-                Text(plannedText)
-                    .font(DS.Typo.mono)
+    private var footerUtilities: some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            HStack(spacing: DS.Space.sm) {
+                Button {
+                    withAnimation(DS.Motion.state(reduceMotion)) {
+                        commandsExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .rotationEffect(.degrees(commandsExpanded ? 90 : 0))
+                        Image(systemName: "terminal")
+                            .font(.system(size: 11.5))
+                        Text("待执行命令")
+                            .font(DS.Typo.caption)
+                    }
                     .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, DS.Space.sm)
-            } label: {
-                Text("查看待执行命令")
-                    .font(DS.Typo.rowTitle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
 
-            Button {
-                model.section = .activity
-            } label: {
-                Label("打开活动页", systemImage: "bolt.horizontal")
-                    .fixedSize()
+                Spacer(minLength: 0)
+
+                Button {
+                    model.section = .activity
+                } label: {
+                    Label("活动记录", systemImage: "bolt.horizontal")
+                        .fixedSize()
+                }
+                .buttonStyle(.pressable)
             }
-            .buttonStyle(.pressable)
+
+            if commandsExpanded {
+                HStack(alignment: .top, spacing: DS.Space.sm) {
+                    Text(plannedText)
+                        .font(DS.Typo.mono)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    CopyButton(help: "复制待执行命令") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(plannedText, forType: .string)
+                    }
+                }
+                .padding(DS.Space.md)
+                .background(
+                    Color.primary.opacity(0.035),
+                    in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06))
+                }
+                .transition(.opacity)
+            }
         }
     }
 
     private var plannedText: String {
         model.plannedText(for: model.summarizeDate)
+    }
+
+    // MARK: - 底部常驻执行栏
+
+    private var actionBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: DS.Space.md) {
+                actionStatus
+                Spacer(minLength: 0)
+
+                if model.isRunning {
+                    Button {
+                        model.cancel()
+                    } label: {
+                        Label(model.isCancelling ? "中断中…" : "中断", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(model.isCancelling)
+                }
+
+                Button {
+                    model.runPipeline(PipelineStep.allCases)
+                } label: {
+                    Label("运行全部", systemImage: "play.fill")
+                        .fixedSize()
+                }
+                .buttonStyle(.pressableProminent)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(model.isRunning || model.binaryURL == nil || model.summarizeSelection.isEmpty)
+                .help("依次运行总结、汇总和 Wiki 编译（⌘↩）")
+            }
+            .padding(.horizontal, DS.Space.xl)
+            .padding(.vertical, DS.Space.md)
+            // 和上面的卡片列同宽同位置，否则底栏内容会跑得比卡片更靠右。
+            .frame(maxWidth: DS.Layout.contentMaxWidth)
+            .frame(maxWidth: .infinity)
+        }
+        .background(.regularMaterial)
+    }
+
+    private var actionStatus: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            if model.isRunning {
+                HStack(spacing: DS.Space.sm) {
+                    ProgressView().controlSize(.mini)
+                    Text(model.runningTask ?? "正在运行")
+                        .font(DS.Typo.rowTitle)
+                        .lineLimit(1)
+                    if let queue = model.queueStatus {
+                        Text("命令 \(queue.done)/\(queue.total)")
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
+                }
+            } else if model.binaryURL == nil {
+                Button {
+                    model.section = .cli
+                } label: {
+                    Label("未安装 sift · 前往安装", systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.pressable)
+            } else if model.summarizeSelection.isEmpty {
+                Label("请先选择至少一个来源", systemImage: "info.circle")
+            } else {
+                HStack(spacing: DS.Space.sm) {
+                    Label(
+                        "\(selectedDay.replacingOccurrences(of: "-", with: "/")) · \(model.summarizeSelection.count) 个来源",
+                        systemImage: "calendar"
+                    )
+                    if model.includeIngestInPipeline {
+                        Text("+ 原文摄入")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    if let exit = model.lastExit {
+                        StatusDot(color: exit == 0 ? DS.StatusColor.ok : DS.StatusColor.fail, size: 6)
+                            .accessibilityHidden(true)
+                        Text(exit == 0 ? "上次成功" : "退出码 \(exit)")
+                    }
+                }
+                .monospacedDigit()
+            }
+        }
+        .font(DS.Typo.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .animation(DS.Motion.state(reduceMotion), value: model.lastExit)
+    }
+}
+
+// MARK: - 紧凑元数据格式
+
+private enum SourceCardMetaFormatter {
+    static let compactDate: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = SiftDate.shanghai
+        formatter.dateFormat = "MM/dd HH:mm"
+        return formatter
+    }()
+
+    static func compactText(for note: NoteInfo, characterCount: Int?) -> String {
+        let time = compactDate.string(from: note.modified)
+        let size = characterCount.map { "\($0) 字" } ?? "\(note.bytes) B"
+        return "\(time) · \(size)"
     }
 }
 
@@ -939,15 +1199,21 @@ private struct SummaryCalendar: View {
     }
 }
 
+/// 固定尺寸的来源卡片（带覆盖状态时固定 78pt 高，彻底消除有/无笔记切换造成的卡片高度跳动）；
+/// 在设置页等无 `coverage` 的调用点保持紧凑单行样式。
 struct SourceChip: View {
+    static let cardHeight: CGFloat = 78
+
     let source: AgentSource
     let selected: Bool
     let coverage: SummaryCoverageLoad?
     let day: String
     let onToggle: () -> Void
+    let onSelectOnly: (() -> Void)?
     let onOpen: (NoteInfo) -> Void
 
     @State private var hovering = false
+    @State private var hoveringOpen = false
     @State private var characterCount: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -959,6 +1225,7 @@ struct SourceChip: View {
             coverage: nil,
             day: "",
             onToggle: action,
+            onSelectOnly: nil,
             onOpen: { _ in }
         )
     }
@@ -969,6 +1236,7 @@ struct SourceChip: View {
         coverage: SummaryCoverageLoad?,
         day: String,
         onToggle: @escaping () -> Void,
+        onSelectOnly: (() -> Void)? = nil,
         onOpen: @escaping (NoteInfo) -> Void
     ) {
         self.source = source
@@ -976,6 +1244,7 @@ struct SourceChip: View {
         self.coverage = coverage
         self.day = day
         self.onToggle = onToggle
+        self.onSelectOnly = onSelectOnly
         self.onOpen = onOpen
     }
 
@@ -983,127 +1252,36 @@ struct SourceChip: View {
     private var statusText: String? {
         coverage.map { SummaryCoverageRules.statusText(for: $0, source: source) }
     }
-    private var metaText: String? {
+    private var fullMetaText: String? {
         note.map { SummaryCoverageRules.noteMetaText(for: $0, characterCount: characterCount) }
+    }
+    private var compactMetaText: String? {
+        note.map { SourceCardMetaFormatter.compactText(for: $0, characterCount: characterCount) }
     }
     private var metaTaskKey: String {
         "\(note?.url.path ?? "")|\(note?.modified.timeIntervalSince1970 ?? 0)|\(note?.bytes ?? 0)"
     }
 
-    private var statusSymbol: String {
-        guard let coverage else { return "" }
-        switch coverage {
-        case .loading:
-            return "clock"
-        case .unavailable:
-            return "exclamationmark.triangle"
-        case .loaded:
-            return note != nil ? "doc.text.fill" : "doc"
-        }
-    }
-
-    private var statusColor: Color {
-        guard let coverage else { return .secondary }
-        switch coverage {
-        case .loading, .unavailable:
-            return .secondary
-        case .loaded:
-            return note != nil ? Color.accentColor : .secondary
-        }
-    }
-
     private var selectionAccessibilityLabel: String {
-        let parts = [source.title, statusText, metaText].compactMap { $0 }
+        let parts = [source.title, statusText, fullMetaText].compactMap { $0 }
         return parts.joined(separator: "，")
     }
 
     private var selectionHelp: String {
         var text = source.title
         if let statusText { text += "：\(statusText)" }
-        if let metaText { text += "；\(metaText)" }
+        if let fullMetaText { text += "；\(fullMetaText)" }
         return text + "；点击切换勾选，不会运行"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.xs) {
-            HStack(spacing: DS.Space.xs) {
-                // 选择按钮与打开按钮是并列的独立可点击目标，避免按钮嵌套。
-                Button(action: onToggle) {
-                    HStack(spacing: DS.Space.sm) {
-                        Image(systemName: source.symbol)
-                            .foregroundStyle(selected ? Color.accentColor : .secondary)
-                            .frame(width: 15)
-                        Text(source.title)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 0)
-                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(selected ? Color.accentColor : .secondary)
-                            .accessibilityHidden(true)
-                    }
-                    .font(DS.Typo.rowTitle)
-                    .frame(minHeight: 24)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(selectionHelp)
-                .accessibilityLabel(selectionAccessibilityLabel)
-                .accessibilityValue(selected ? "已选" : "未选")
-                .accessibilityAddTraits(selected ? .isSelected : [])
-
-                if let note {
-                    Button { onOpen(note) } label: {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.accentColor)
-                    .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)" + (metaText.map { "\n\($0)" } ?? ""))
-                    .accessibilityLabel(SummaryCoverageRules.openAccessibilityLabel(source: source, day: day))
-                    .accessibilityHint(note.url.path)
-                }
-            }
-
-            if let statusText {
-                HStack(spacing: DS.Space.xs) {
-                    Image(systemName: statusSymbol)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(statusColor)
-                    Text(statusText)
-                        .font(DS.Typo.caption)
-                        .foregroundStyle(statusColor)
-                        .lineLimit(1)
-                }
-                .accessibilityHidden(true)
-            }
-
-            if let metaText {
-                Text(metaText)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(metaText)
-                    .accessibilityHidden(true)
+        Group {
+            if coverage != nil {
+                fixedSummaryCard
+            } else {
+                compactToggleChip
             }
         }
-        .padding(.horizontal, DS.Space.sm)
-        .padding(.vertical, DS.Space.xs)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: DS.Radius.control)
-                .fill(selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(hovering ? 0.08 : 0.04))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: DS.Radius.control)
-                .strokeBorder(selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08))
-                .allowsHitTesting(false)
-        }
-        .onHover { hovering = $0 }
-        .animation(DS.Motion.state(reduceMotion), value: selected)
-        .animation(DS.Motion.state(reduceMotion), value: statusText)
         .task(id: metaTaskKey) {
             guard let note else {
                 characterCount = nil
@@ -1118,9 +1296,187 @@ struct SourceChip: View {
             characterCount = count
         }
     }
+
+    /// 设置页等紧凑单行勾选样式
+    private var compactToggleChip: some View {
+        Button(action: onToggle) {
+            HStack(spacing: DS.Space.sm) {
+                Image(systemName: source.symbol)
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    .frame(width: 15)
+                Text(source.title)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    .accessibilityHidden(true)
+            }
+            .font(DS.Typo.rowTitle)
+            .padding(.horizontal, DS.Space.sm)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(hovering ? 0.08 : 0.04))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.08))
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(selectionHelp)
+        .accessibilityLabel(selectionAccessibilityLabel)
+        .accessibilityValue(selected ? "已选" : "未选")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .animation(DS.Motion.state(reduceMotion), value: selected)
+    }
+
+    /// 总结页固定尺寸卡片：无论有无笔记，高度、对齐、勾选位置完全一致。
+    private var fixedSummaryCard: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Button(action: onToggle) {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 顶部：来源图标 + 名称 + 固定右侧勾选圆点
+                    HStack(spacing: DS.Space.sm) {
+                        Image(systemName: source.symbol)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                (selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                        Text(source.title)
+                            .font(DS.Typo.rowTitle)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: DS.Space.xs)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 15))
+                            .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.65))
+                            .accessibilityHidden(true)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    // 底部：固定高度状态行（右侧为打开按钮预留空间，避免文字重叠）
+                    HStack(spacing: 6) {
+                        footerStatusContent
+                        Spacer(minLength: 0)
+                    }
+                    .frame(height: 22)
+                    .padding(.trailing, note != nil ? 58 : 0)
+                    .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: Self.cardHeight, maxHeight: Self.cardHeight, alignment: .leading)
+                .background {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .fill(selected ? Color.accentColor.opacity(0.10) : Color.primary.opacity(hovering ? 0.065 : 0.032))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                        .strokeBorder(
+                            selected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(hovering ? 0.14 : 0.08),
+                            lineWidth: selected ? 1.2 : 1
+                        )
+                        .allowsHitTesting(false)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(selectionHelp)
+            .accessibilityLabel(selectionAccessibilityLabel)
+            .accessibilityValue(selected ? "已选" : "未选")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .contextMenu {
+                Button(selected ? "取消勾选" : "勾选来源") { onToggle() }
+                if let onSelectOnly {
+                    Button("仅选此来源") { onSelectOnly() }
+                }
+                if let note {
+                    Divider()
+                    Button("打开笔记") { onOpen(note) }
+                }
+            }
+
+            // 独立的「打开」胶囊按钮，不嵌套在勾选按钮内，不挤压顶部对齐
+            if let note {
+                Button { onOpen(note) } label: {
+                    HStack(spacing: 3) {
+                        Text(SummaryCoverageRules.openButtonTitle)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(
+                        Color.accentColor.opacity(hoveringOpen ? 0.18 : 0.10),
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hoveringOpen = $0 }
+                .padding(.trailing, 10)
+                .padding(.bottom, 10)
+                .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)" + (fullMetaText.map { "\n\($0)" } ?? ""))
+                .accessibilityLabel(SummaryCoverageRules.openAccessibilityLabel(source: source, day: day))
+                .accessibilityHint(note.url.path)
+            }
+        }
+        .frame(height: Self.cardHeight)
+        .onHover { hovering = $0 }
+        .animation(DS.Motion.state(reduceMotion), value: selected)
+        .animation(DS.Motion.state(reduceMotion), value: statusText)
+    }
+
+    @ViewBuilder
+    private var footerStatusContent: some View {
+        switch coverage {
+        case .loading:
+            ProgressView().controlSize(.mini)
+            Text(SummaryCoverageRules.statusChecking)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .unavailable:
+            StatusDot(color: DS.StatusColor.warn, size: 6)
+            Text(SummaryCoverageRules.statusUnavailable)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .loaded:
+            if let compactMetaText {
+                StatusDot(color: DS.StatusColor.ok, size: 6)
+                Text(compactMetaText)
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                StatusDot(color: DS.StatusColor.idle, size: 6)
+                Text(SummaryCoverageRules.statusNoNote)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        case nil:
+            EmptyView()
+        }
+    }
 }
 
-/// 自定义来源芯片：非可总结来源，仅展示已有笔记并提供独立打开入口。
+/// 自定义来源芯片：与内置来源卡片保持完全一致的固定尺寸。
 struct CustomSourceChip: View {
     let name: String
     let note: NoteInfo
@@ -1128,10 +1484,15 @@ struct CustomSourceChip: View {
     let onOpen: (NoteInfo) -> Void
 
     @State private var hovering = false
+    @State private var hoveringOpen = false
     @State private var characterCount: Int?
 
-    private var metaText: String {
+    private var fullMetaText: String {
         SummaryCoverageRules.noteMetaText(for: note, characterCount: characterCount)
+    }
+
+    private var compactMetaText: String {
+        SourceCardMetaFormatter.compactText(for: note, characterCount: characterCount)
     }
 
     private var metaTaskKey: String {
@@ -1139,61 +1500,84 @@ struct CustomSourceChip: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.xs) {
-            HStack(spacing: DS.Space.xs) {
-                Image(systemName: "doc.text")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 15)
-                Text(name)
-                    .font(DS.Typo.rowTitle)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(name)
-                Spacer(minLength: 0)
-                Button { onOpen(note) } label: {
-                    Image(systemName: "arrow.up.right.square")
-                        .font(.system(size: 12, weight: .semibold))
+        ZStack(alignment: .bottomTrailing) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: DS.Space.sm) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
                         .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .background(
+                            Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                    Text(name)
+                        .font(DS.Typo.rowTitle)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(name)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)\n\(metaText)")
-                .accessibilityLabel(SummaryCoverageRules.customOpenAccessibilityLabel(name: name, day: day))
-                .accessibilityHint(note.url.path)
-            }
 
-            HStack(spacing: DS.Space.xs) {
-                Image(systemName: "doc.text.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text(SummaryCoverageRules.statusHasNote)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(Color.accentColor)
-                    .lineLimit(1)
-            }
-            .accessibilityHidden(true)
+                Spacer(minLength: 0)
 
-            Text(metaText)
-                .font(DS.Typo.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(metaText)
+                HStack(spacing: 6) {
+                    StatusDot(color: DS.StatusColor.ok, size: 6)
+                    Text(compactMetaText)
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 22)
+                .padding(.trailing, 58)
                 .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(
+                maxWidth: .infinity,
+                minHeight: SourceChip.cardHeight,
+                maxHeight: SourceChip.cardHeight,
+                alignment: .leading
+            )
+            .background {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .fill(Color.primary.opacity(hovering ? 0.065 : 0.032))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(hovering ? 0.14 : 0.08))
+                    .allowsHitTesting(false)
+            }
+
+            Button { onOpen(note) } label: {
+                HStack(spacing: 3) {
+                    Text(SummaryCoverageRules.openButtonTitle)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(
+                    Color.accentColor.opacity(hoveringOpen ? 0.18 : 0.10),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringOpen = $0 }
+            .padding(.trailing, 10)
+            .padding(.bottom, 10)
+            .help("\(SummaryCoverageRules.openButtonTitle)：\(note.url.path)\n\(fullMetaText)")
+            .accessibilityLabel(SummaryCoverageRules.customOpenAccessibilityLabel(name: name, day: day))
+            .accessibilityHint(note.url.path)
         }
-        .padding(.horizontal, DS.Space.sm)
-        .padding(.vertical, DS.Space.xs)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: DS.Radius.control)
-                .fill(Color.primary.opacity(hovering ? 0.08 : 0.04))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: DS.Radius.control)
-                .strokeBorder(Color.primary.opacity(0.08))
-                .allowsHitTesting(false)
-        }
+        .frame(height: SourceChip.cardHeight)
         .onHover { hovering = $0 }
         .help("\(name)：\(SummaryCoverageRules.statusHasNote)；\(note.url.path)")
         .accessibilityLabel(SummaryCoverageRules.customSourceAccessibilityLabel(name: name, day: day))
@@ -1209,55 +1593,77 @@ struct CustomSourceChip: View {
     }
 }
 
-/// 单步：说清这一步做什么、写到哪里，右侧单独「运行」。
-private struct StepRow: View {
+/// 水平流水线步骤卡片：步骤清晰，悬浮或点击右侧按钮即可单步运行。
+private struct PipelineStepTile: View {
     @EnvironmentObject private var model: AppModel
+    @State private var hovering = false
     let step: PipelineStep
 
     var body: some View {
-        HStack(spacing: DS.Space.md) {
-            Image(systemName: step.symbol)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 30, height: 30)
-                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.control))
-                .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: 6) {
+                Text("\(step.index)")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 18, height: 18)
+                    .background(Color.accentColor.opacity(0.12), in: Circle())
+                    .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                Text("\(step.index). \(step.title)")
+                Text(step.title)
                     .font(DS.Typo.rowTitle)
-                Text(detail)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    model.runPipeline([step])
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressable)
+                .disabled(model.isRunning || model.binaryURL == nil || !enabledNow)
+                .accessibilityLabel("运行\(step.title)")
+                .help("仅运行\(step.title)（写入 \(step.writesTo)）")
             }
 
-            Spacer(minLength: DS.Space.sm)
-
-            Button("运行") {
-                model.runPipeline([step])
-            }
-            .buttonStyle(.pressable)
-            .disabled(model.isRunning || model.binaryURL == nil || !enabledNow)
-            .accessibilityLabel("运行\(step.title)")
-            .help("只运行\(step.title)")
+            Text(shortDetail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
-        .hoverRow()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, minHeight: 68, maxHeight: 68, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .fill(Color.primary.opacity(hovering ? 0.055 : 0.03))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(Color.primary.opacity(hovering ? 0.12 : 0.065))
+        }
+        .onHover { hovering = $0 }
+        .help("\(step.index). \(step.title)\n\(step.command) → \(step.writesTo)")
     }
 
     private var enabledNow: Bool {
         step == .summarize ? !model.summarizeSelection.isEmpty : true
     }
 
-    private var detail: String {
+    private var shortDetail: String {
         switch step {
         case .summarize:
             let count = model.summarizeSelection.count
-            return count == 0
-                ? "还没选来源"
-                : "\(count) 个来源，依次跑 → \(step.writesTo)"
-        default:
-            return "\(step.command) → \(step.writesTo)"
+            return count == 0 ? "尚未选择来源" : "已选 \(count) 个来源"
+        case .digest:
+            return "DailySiftWiki & TODO"
+        case .compile:
+            return "更新 wiki/ 页面与索引"
         }
     }
 }
