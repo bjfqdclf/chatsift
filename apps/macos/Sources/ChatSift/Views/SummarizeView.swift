@@ -1301,7 +1301,7 @@ struct SourceChip: View {
     private var compactToggleChip: some View {
         Button(action: onToggle) {
             HStack(spacing: DS.Space.sm) {
-                Image(systemName: source.symbol)
+                AgentSourceIcon(source: source, size: 14)
                     .foregroundStyle(selected ? Color.accentColor : .secondary)
                     .frame(width: 15)
                 Text(source.title)
@@ -1343,8 +1343,7 @@ struct SourceChip: View {
                 VStack(alignment: .leading, spacing: 0) {
                     // 顶部：来源图标 + 名称 + 固定右侧勾选圆点
                     HStack(spacing: DS.Space.sm) {
-                        Image(systemName: source.symbol)
-                            .font(.system(size: 13, weight: .medium))
+                        AgentSourceIcon(source: source, size: 13.5)
                             .foregroundStyle(selected ? Color.accentColor : .secondary)
                             .frame(width: 24, height: 24)
                             .background(

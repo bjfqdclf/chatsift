@@ -193,8 +193,7 @@ struct IntegrationView: View {
         let source = item.source
         return VStack(alignment: .leading, spacing: DS.Space.md) {
             HStack(spacing: DS.Space.sm) {
-                Image(systemName: source.symbol)
-                    .font(.system(size: 15, weight: .semibold))
+                AgentSourceIcon(source: source, size: 15)
                     .foregroundStyle(tint(source))
                     .frame(width: 30, height: 30)
                     .background(tint(source).opacity(0.12), in: RoundedRectangle(cornerRadius: 8))

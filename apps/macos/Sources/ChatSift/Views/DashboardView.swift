@@ -792,8 +792,7 @@ private struct SourceRow: View {
         let today = model.snapshot.todayNote(source)
         let note = today ?? model.snapshot.latestNote(source)
         HStack(spacing: DS.Space.md) {
-            Image(systemName: source.symbol)
-                .font(.system(size: 15, weight: .semibold))
+            AgentSourceIcon(source: source, size: 16)
                 .foregroundStyle(tint)
                 .frame(width: 34, height: 34)
                 .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
