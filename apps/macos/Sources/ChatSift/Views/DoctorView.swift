@@ -4,6 +4,8 @@ struct DoctorView: View {
     @EnvironmentObject private var model: AppModel
     @State private var filter: DoctorCheck.Level?
     @State private var showLogs = false
+    @State private var lintFilter: LintLevel?
+    @State private var lintLimit = WikiLintCLI.pageSize
 
     private let levels: [DoctorCheck.Level] = [.fail, .warn, .ok]
 
@@ -32,6 +34,7 @@ struct DoctorView: View {
                 } else {
                     results
                 }
+                wikiLintSection
             }
             .padding(DS.Space.xl)
             .frame(maxWidth: DS.Layout.contentMaxWidth)
@@ -39,6 +42,21 @@ struct DoctorView: View {
         }
         .onChange(of: checking) { _, active in
             if active { filter = nil }
+        }
+        .onChange(of: model.wikiLintState) { _, state in
+            switch state {
+            case .loading:
+                lintLimit = WikiLintCLI.pageSize
+            case let .loaded(response):
+                let counts = WikiLintCLI.displayCounts(for: response)
+                if let level = lintFilter, counts.count(for: level) == 0 {
+                    lintFilter = nil
+                }
+                lintLimit = WikiLintCLI.pageSize
+            case .idle, .fallback, .failed:
+                lintFilter = nil
+                lintLimit = WikiLintCLI.pageSize
+            }
         }
     }
 
@@ -197,6 +215,289 @@ struct DoctorView: View {
         case .fail: "xmark.octagon"
         case .warn: "exclamationmark.triangle"
         case .ok: "checkmark.circle"
+        }
+    }
+
+    // MARK: - Wiki 检查（只读结构化）
+
+    private var lintPrimaryTitle: String {
+        if case .idle = model.wikiLintState { return "检查 Wiki" }
+        return "重新检查"
+    }
+
+    private var wikiLintSection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            HStack(spacing: DS.Space.sm) {
+                Image(systemName: "checklist")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.tint)
+                Text("Wiki 检查")
+                    .font(DS.Typo.sectionTitle)
+                    .tracking(-0.1)
+                Text("只读检查页面结构与链接，不写文件、不调用模型")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: DS.Space.sm)
+                if model.knowledgeRoot != nil {
+                    Button("打开 lint 报告") { model.openWikiLintReport() }
+                        .buttonStyle(.pressable)
+                        .help("打开 outputs/lint.md；结构化检查使用 --dry-run，不更新此报告")
+                }
+                lintHeaderActions
+            }
+            if let notice = model.wikiLintOpenNotice {
+                Label(notice, systemImage: "info.circle")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            lintStateContent
+        }
+        .cardSurface()
+    }
+
+    @ViewBuilder
+    private var lintHeaderActions: some View {
+        if model.wikiLintState.isLoading {
+            ProgressView()
+                .controlSize(.small)
+            Text("检查中…")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            Button("取消") { model.cancelWikiLint() }
+                .buttonStyle(.pressable)
+        } else {
+            Button {
+                model.checkWiki()
+            } label: {
+                Label(lintPrimaryTitle, systemImage: "play.fill")
+            }
+            .buttonStyle(.pressableProminent)
+            .disabled(model.binaryURL == nil)
+            .help(model.binaryURL == nil
+                ? "先在设置中指定 sift 路径"
+                : "运行只读 Wiki 检查（--json --dry-run）")
+        }
+    }
+
+    @ViewBuilder
+    private var lintStateContent: some View {
+        switch model.wikiLintState {
+        case .idle:
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                Text("点击「检查 Wiki」只读扫描页面结构、frontmatter、双链与 TODO，不会修改知识库或调用模型。")
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+                if model.binaryURL == nil {
+                    Text("先在「设置」里指定 sift 路径后即可检查。")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        model.checkWiki()
+                    } label: {
+                        Label("检查 Wiki", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.pressableProminent)
+                }
+            }
+        case .loading:
+            HStack(spacing: DS.Space.sm) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在只读检查 Wiki…")
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case let .loaded(response):
+            loadedWikiLint(response)
+        case let .fallback(message):
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                Text(message.isEmpty ? WikiLintCLI.fallbackMessage : message)
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+                Button("使用日志方式检查") { runWikiLogFallback() }
+                    .buttonStyle(.pressable)
+            }
+        case let .failed(message):
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(DS.Typo.body)
+                    .foregroundStyle(DS.StatusColor.warn)
+                    .textSelection(.enabled)
+                HStack(spacing: DS.Space.sm) {
+                    Button("重试") { model.checkWiki() }
+                        .buttonStyle(.pressableProminent)
+                        .disabled(model.binaryURL == nil)
+                    Button("使用日志方式检查") { runWikiLogFallback() }
+                        .buttonStyle(.pressable)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func loadedWikiLint(_ response: LintResponse) -> some View {
+        let counts = WikiLintCLI.displayCounts(for: response)
+        let ordered = WikiLintCLI.orderedIssues(response.issues, level: lintFilter)
+        let visible = WikiLintCLI.visibleIssues(response.issues, level: lintFilter, limit: lintLimit)
+        let groups = WikiLintCLI.visibleGroups(response.issues, level: lintFilter, limit: lintLimit)
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            Text(WikiLintCLI.summaryText(pages: response.pages, counts: counts))
+                .font(DS.Typo.body)
+                .foregroundStyle(.secondary)
+            HStack(spacing: DS.Space.md) {
+                ForEach(LintLevel.allCases) { level in
+                    DoctorFilterTile(
+                        symbol: lintSymbol(level),
+                        label: level.label,
+                        color: lintColor(level),
+                        count: counts.count(for: level),
+                        selected: lintFilter == level
+                    ) {
+                        selectLintFilter(level)
+                    }
+                }
+            }
+            if let empty = WikiLintCLI.emptyMessage(for: response) {
+                Text(empty)
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, DS.Space.sm)
+            } else {
+                VStack(alignment: .leading, spacing: DS.Space.md) {
+                    ForEach(groups) { group in
+                        lintGroup(group)
+                    }
+                }
+                HStack(spacing: DS.Space.sm) {
+                    Text("已显示 \(visible.count) / 共 \(ordered.count) 条")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: DS.Space.sm)
+                    if visible.count < ordered.count {
+                        Button("显示更多（剩余 \(WikiLintCLI.remainingCount(total: ordered.count, shown: visible.count)) 条）") {
+                            lintLimit = WikiLintCLI.nextLimit(lintLimit)
+                        }
+                        .buttonStyle(.pressable)
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectLintFilter(_ level: LintLevel) {
+        lintFilter = lintFilter == level ? nil : level
+        lintLimit = WikiLintCLI.pageSize
+    }
+
+    private func lintGroup(_ group: LintIssueGroup) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            Label(group.level.label, systemImage: lintSymbol(group.level))
+                .font(DS.Typo.sectionTitle)
+                .foregroundStyle(lintColor(group.level))
+            ForEach(group.issues) { issue in
+                lintRow(issue)
+                if issue.id != group.issues.last?.id {
+                    Divider().opacity(0.5)
+                }
+            }
+        }
+        .padding(DS.Space.md)
+        .background(
+            Color.primary.opacity(0.025),
+            in: RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06))
+        }
+    }
+
+    private func lintRow(_ issue: LintIssue) -> some View {
+        HStack(alignment: .top, spacing: DS.Space.sm) {
+            Image(systemName: lintSymbol(issue.level))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(lintColor(issue.level))
+                .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                Text(issue.page)
+                    .font(DS.Typo.mono)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(issue.message)
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(issue.level.label)，\(issue.page)，\(issue.message)，代码 \(issue.code)")
+            Spacer(minLength: DS.Space.sm)
+            HStack(spacing: DS.Space.xs) {
+                Button {
+                    model.revealWikiLintIssue(issue)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 20)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("在 Finder 中显示")
+                .accessibilityLabel("在 Finder 中显示 \(issue.page)")
+                Button {
+                    model.copyWikiLintPage(issue)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 20)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("复制页面路径")
+                .accessibilityLabel("复制页面路径 \(issue.page)")
+            }
+        }
+        .padding(.vertical, DS.Space.xs)
+        .contentShape(Rectangle())
+        .onTapGesture { model.openWikiLintIssue(issue) }
+        .focusable()
+        .onKeyPress(.return) {
+            model.openWikiLintIssue(issue)
+            return .handled
+        }
+        .contextMenu {
+            Button("打开") { model.openWikiLintIssue(issue) }
+            Button("在 Finder 中显示") { model.revealWikiLintIssue(issue) }
+            Button("复制页面路径") { model.copyWikiLintPage(issue) }
+        }
+        .help("\(issue.code) · 按回车打开")
+    }
+
+    private func runWikiLogFallback() {
+        showLogs = true
+        model.wikiLint()
+    }
+
+    private func lintSymbol(_ level: LintLevel) -> String {
+        switch level {
+        case .error: "xmark.octagon"
+        case .warn: "exclamationmark.triangle"
+        case .info: "info.circle"
+        }
+    }
+
+    private func lintColor(_ level: LintLevel) -> Color {
+        switch level {
+        case .error: DS.StatusColor.fail
+        case .warn: DS.StatusColor.warn
+        case .info: DS.StatusColor.ok
         }
     }
 }

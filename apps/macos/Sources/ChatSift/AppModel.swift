@@ -373,6 +373,24 @@ final class AppModel: ObservableObject {
     var ingestOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
     var ingestRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 
+    // Wiki 检查（独立只读子进程，不占用 isRunning / 公共操作锁，不写日志 / 历史 / UserDefaults）
+    @Published private(set) var wikiLintState: WikiLintState = .idle
+    /// 点击越界 / 已删除页面或缺少 lint 报告时的内联弱提示。
+    @Published private(set) var wikiLintOpenNotice: String?
+    private var wikiLintGeneration = 0
+    private var wikiLintTimeoutTask: Task<Void, Never>?
+    private var wikiLintStdout = ""
+    private var wikiLintStderr = ""
+    private var wikiLintStdoutBytes = 0
+    /// 检查超时；测试可调小。
+    var wikiLintTimeout: TimeInterval = 30
+    /// 检查子进程执行器；测试可替换为 fake runner。
+    var wikiLintRunner: WikiLintProcessRunning = WikiLintRunner()
+    /// 打开页面 / 在 Finder 显示 / 打开 lint 报告的可注入闭包。
+    var wikiLintOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var wikiLintRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    var wikiLintReportOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
     // 总结表单
     @Published var summarizeDate: Date = Date() {
         didSet {
@@ -685,6 +703,8 @@ final class AppModel: ObservableObject {
     // MARK: - 刷新
 
     func reload(scanVault: Bool = true) {
+        // 根 / 二进制 / Wiki 根刷新路径：取消在途 Wiki 检查并清空结果与提示。
+        cancelWikiLint()
         let discovered = binaryResolver(binaryPathSetting)
         let changed = discovered != binaryURL
         binaryURL = discovered
@@ -3520,6 +3540,198 @@ final class AppModel: ObservableObject {
         run("Wiki 体检", arguments: ["wiki", "lint"])
     }
 
+    // MARK: - Wiki 检查（只读结构化）
+
+    private var currentWikiKnowledgeRoot: URL? {
+        VaultScanner.knowledgeRoot(env: envForChild) ?? knowledgeRoot
+    }
+
+    private var currentWikiRoot: URL? {
+        guard let root = currentWikiKnowledgeRoot else { return nil }
+        return VaultScanner.wikiRoot(knowledgeRoot: root, env: envForChild)
+    }
+
+    /// 启动独立只读 `sift wiki lint --json --dry-run`；仅非 loading 可启动，不检查 isRunning。
+    func checkWiki() {
+        guard wikiLintState != .loading else { return }
+        wikiLintTimeoutTask?.cancel()
+        wikiLintTimeoutTask = nil
+        wikiLintGeneration += 1
+        let generation = wikiLintGeneration
+        wikiLintOpenNotice = nil
+        wikiLintStdout = ""
+        wikiLintStderr = ""
+        wikiLintStdoutBytes = 0
+        wikiLintRunner.terminateAll()
+
+        guard let binary = binaryURL else {
+            wikiLintState = .failed(WikiLintCLI.missingCLIMessage)
+            return
+        }
+        let env = envForChild
+        guard let knowledge = VaultScanner.knowledgeRoot(env: env) ?? knowledgeRoot else {
+            wikiLintState = .failed(WikiLintCLI.missingKnowledgeRootMessage)
+            return
+        }
+        var knowledgeIsDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: knowledge.path, isDirectory: &knowledgeIsDir),
+              knowledgeIsDir.boolValue else {
+            wikiLintState = .failed(WikiLintCLI.missingKnowledgeRootMessage)
+            return
+        }
+        guard let wikiRoot = VaultScanner.wikiRoot(knowledgeRoot: knowledge, env: env) else {
+            wikiLintState = .failed(WikiLintCLI.missingWikiRootMessage)
+            return
+        }
+        var wikiIsDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: wikiRoot.path, isDirectory: &wikiIsDir),
+              wikiIsDir.boolValue else {
+            wikiLintState = .failed(WikiLintCLI.missingWikiRootMessage)
+            return
+        }
+
+        wikiLintState = .loading
+        do {
+            try wikiLintRunner.start(
+                binary: binary,
+                arguments: WikiLintCLI.arguments,
+                environment: env,
+                onStdout: { [weak self] chunk in
+                    self?.appendWikiLintStdout(chunk, generation: generation)
+                },
+                onStderr: { [weak self] chunk in
+                    guard let self, self.wikiLintGeneration == generation else { return }
+                    self.wikiLintStderr += chunk
+                },
+                onExit: { [weak self] code in
+                    self?.finishWikiLint(generation: generation, exitCode: code)
+                }
+            )
+        } catch {
+            wikiLintState = .failed(WikiLintCLI.launchFailureMessage(for: error))
+            return
+        }
+        let timeout = max(0.01, wikiLintTimeout)
+        wikiLintTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.timeoutWikiLint(generation: generation)
+        }
+    }
+
+    private func appendWikiLintStdout(_ chunk: String, generation: Int) {
+        guard wikiLintGeneration == generation, wikiLintState == .loading else { return }
+        wikiLintStdout += chunk
+        wikiLintStdoutBytes += chunk.utf8.count
+        if wikiLintStdoutBytes > WikiLintCLI.maxOutputBytes {
+            wikiLintGeneration += 1
+            wikiLintTimeoutTask?.cancel()
+            wikiLintTimeoutTask = nil
+            wikiLintRunner.terminateAll()
+            wikiLintStdout = ""
+            wikiLintStderr = ""
+            wikiLintStdoutBytes = 0
+            wikiLintState = .failed(WikiLintCLI.oversizedMessage)
+        }
+    }
+
+    private func timeoutWikiLint(generation: Int) {
+        guard generation == wikiLintGeneration, wikiLintState == .loading else { return }
+        wikiLintGeneration += 1
+        wikiLintTimeoutTask = nil
+        wikiLintRunner.terminateAll()
+        wikiLintStdout = ""
+        wikiLintStderr = ""
+        wikiLintStdoutBytes = 0
+        wikiLintState = .failed(WikiLintCLI.timeoutMessage)
+    }
+
+    private func finishWikiLint(generation: Int, exitCode: Int32) {
+        guard generation == wikiLintGeneration else { return }
+        wikiLintTimeoutTask?.cancel()
+        wikiLintTimeoutTask = nil
+        let stdout = wikiLintStdout
+        let stderr = wikiLintStderr
+        wikiLintStdout = ""
+        wikiLintStderr = ""
+        wikiLintStdoutBytes = 0
+        switch exitCode {
+        case 0, 1:
+            if let response = WikiLintCLI.parse(stdout) {
+                wikiLintState = .loaded(response)
+            } else {
+                wikiLintState = .fallback(WikiLintCLI.fallbackMessage)
+            }
+        case 2:
+            wikiLintState = .fallback(WikiLintCLI.fallbackMessage)
+        default:
+            if let response = WikiLintCLI.parse(stdout) {
+                wikiLintState = .loaded(response)
+            } else {
+                wikiLintState = .failed(
+                    WikiLintCLI.failureMessage(stderr: stderr, stdout: stdout, exitCode: exitCode)
+                )
+            }
+        }
+    }
+
+    /// 主动取消 / 刷新路径：终止进程、丢弃旧代次回调并恢复 idle。
+    func cancelWikiLint() {
+        wikiLintTimeoutTask?.cancel()
+        wikiLintTimeoutTask = nil
+        wikiLintGeneration += 1
+        wikiLintRunner.terminateAll()
+        wikiLintStdout = ""
+        wikiLintStderr = ""
+        wikiLintStdoutBytes = 0
+        wikiLintOpenNotice = nil
+        wikiLintState = .idle
+    }
+
+    /// 点击问题行：每次重新计算当前 wikiRoot 并做路径边界校验后打开。
+    func openWikiLintIssue(_ issue: LintIssue) {
+        guard let root = currentWikiRoot,
+              let url = WikiLintCLI.resolvePage(issue.page, wikiRoot: root) else {
+            wikiLintOpenNotice = WikiLintCLI.rejectedPathHint
+            return
+        }
+        wikiLintOpenNotice = nil
+        wikiLintOpener(url)
+    }
+
+    /// 在 Finder 中显示问题页面：同样重新校验路径。
+    func revealWikiLintIssue(_ issue: LintIssue) {
+        guard let root = currentWikiRoot,
+              let url = WikiLintCLI.resolvePage(issue.page, wikiRoot: root) else {
+            wikiLintOpenNotice = WikiLintCLI.rejectedPathHint
+            return
+        }
+        wikiLintOpenNotice = nil
+        wikiLintRevealer(url)
+    }
+
+    /// 打开 `<知识库>/outputs/lint.md`（不信任 JSON path、不读正文、不改 wikiLintState）。
+    func openWikiLintReport() {
+        guard let root = currentWikiKnowledgeRoot else { return }
+        let url = root
+            .appendingPathComponent("outputs")
+            .appendingPathComponent("lint.md")
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+        guard values?.isRegularFile == true else {
+            wikiLintOpenNotice = WikiLintCLI.missingReportHint
+            return
+        }
+        wikiLintOpenNotice = nil
+        wikiLintReportOpener(url)
+    }
+
+    /// 复制相对页面路径；空路径 / 绝对路径不写入剪贴板。
+    func copyWikiLintPage(_ issue: LintIssue) {
+        guard let text = WikiLintCLI.copyablePagePath(issue.page) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
     func openKnowledgeRoot() {
         guard let root = snapshot.knowledgeRoot else {
             append("还没找到知识库目录，请先在「设置」里指定项目地址。", kind: .notice)
@@ -4145,6 +4357,7 @@ final class AppModel: ObservableObject {
     func quit() {
         cancelSearchWork()
         cancelIngestPreview()
+        cancelWikiLint()
         runner.terminateAll()
         wikiRunner.terminateAll()
         cliRunner.terminateAll()
