@@ -784,6 +784,7 @@ private struct SourceRow: View {
         case .codex: .blue
         case .opencode: .teal
         case .gemini: .purple
+        case .antigravity: .green
         }
     }
 

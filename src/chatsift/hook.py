@@ -50,11 +50,11 @@ def today() -> date:
 def extract_summary(payload: dict) -> str | None:
     """从 hook 输入 JSON 里取总结文本。
 
-    兼容三家：
+    兼容各家：
 
     * Claude Code / Codex：``last_assistant_message``
     * Gemini CLI ``AfterAgent``：``prompt_response``
-    * 兜底：读 ``transcript_path``
+    * 兜底：读 ``transcript_path`` / Antigravity 的 ``transcriptPath``
     """
     for key in ("last_assistant_message", "prompt_response"):
         text = payload.get(key)
@@ -62,7 +62,9 @@ def extract_summary(payload: dict) -> str | None:
             return text.strip()
 
     transcript = payload.get("transcript_path")
-    if isinstance(transcript, str):
+    if not isinstance(transcript, str) or not transcript:
+        transcript = payload.get("transcriptPath")
+    if isinstance(transcript, str) and transcript:
         return last_assistant_from_transcript(transcript)
     return None
 
@@ -88,14 +90,20 @@ def is_internal_run(payload: dict) -> bool:
     """这轮是不是 sift 自己跑的 summarize。
 
     命中时 hook 直接跳过：避免 summarize 生成的总结被 hook 抢先写盘
-    （Gemini 的 AfterAgent 会带原始 prompt；Claude Code 看 cwd / transcript 路径）。
+    （Gemini 的 AfterAgent 会带原始 prompt；Antigravity 带 ``lastUserInput``；
+    Claude Code / Antigravity 还可看 cwd / workspacePaths / transcript 路径）。
     """
-    prompt = payload.get("prompt")
-    if isinstance(prompt, str) and GEMINI_INTERNAL_MARKER in prompt:
+    for key in ("prompt", "lastUserInput"):
+        text = payload.get(key)
+        if isinstance(text, str) and GEMINI_INTERNAL_MARKER in text:
+            return True
+    for key in ("cwd", "transcript_path", "transcriptPath"):
+        if _is_sift_run_path(payload.get(key)):
+            return True
+    workspaces = payload.get("workspacePaths")
+    if isinstance(workspaces, list) and any(_is_sift_run_path(item) for item in workspaces):
         return True
-    return _is_sift_run_path(payload.get("cwd")) or _is_sift_run_path(
-        payload.get("transcript_path")
-    )
+    return False
 
 
 def last_assistant_from_transcript(path: str) -> str | None:
@@ -124,7 +132,7 @@ def last_assistant_from_transcript(path: str) -> str | None:
 
 
 def assistant_text(item: dict) -> str | None:
-    """从 transcript 的一行里提取 assistant 文本，兼容 Codex / Claude Code 两种格式。"""
+    """从 transcript 的一行里提取 assistant 文本，兼容 Claude Code / Codex / Antigravity。"""
     # Claude Code：{"type":"assistant","message":{"role":"assistant","content":[...]}}
     msg = item.get("message")
     if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -138,6 +146,11 @@ def assistant_text(item: dict) -> str | None:
         and payload.get("role") == "assistant"
     ):
         return _extract_text(payload.get("content")) or None
+
+    # Antigravity：{"source":"MODEL","type":"PLANNER_RESPONSE","content":"..."}
+    # 工具调用步骤的 content 为空，_extract_text("") 返回空串会被上层忽略
+    if item.get("source") == "MODEL" and item.get("type") == "PLANNER_RESPONSE":
+        return _extract_text(item.get("content")) or None
     return None
 
 

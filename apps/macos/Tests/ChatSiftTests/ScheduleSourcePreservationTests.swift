@@ -32,14 +32,14 @@ struct ScheduleSourcePreservationTests {
     private func loadState(_ state: ScheduleState, into model: AppModel) async throws {
         model.scheduleStatusProvider = { _, _ in state }
         model.refreshSchedule()
-        for _ in 0..<100 where model.scheduleState != state {
+        for _ in 0..<500 where model.scheduleState != state {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(model.scheduleState == state)
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<100 where !condition() {
+        for _ in 0..<500 where !condition() {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
     }

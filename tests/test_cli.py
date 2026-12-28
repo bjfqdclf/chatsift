@@ -86,6 +86,7 @@ def test_mcp_print_outputs_all_agents(capsys):
     assert "[mcp_servers.chatsift-wiki]" in out
     assert '"chatsift-wiki"' in out
     assert ".claude.json" in out and ".gemini" in out
+    assert "Antigravity" in out and "mcp_config.json" in out
 
 
 def test_mcp_print_single_agent_http(capsys):
@@ -2235,3 +2236,12 @@ def test_search_cli_multi_filters_exclude_facets_and_text_summary(
     assert "筛选：" not in plain
     assert "分面：" in plain
     search_mod.clear_cache()
+
+
+def test_setup_hooks_accepts_antigravity_flag():
+    from chatsift.cli import _selected_agents, build_parser
+
+    args = build_parser().parse_args(["setup-hooks", "--antigravity"])
+    assert _selected_agents(args) == {"antigravity"}
+    args = build_parser().parse_args(["setup-hooks"])
+    assert _selected_agents(args) == {"claude", "codex", "opencode", "gemini", "antigravity"}

@@ -257,6 +257,7 @@ def test_with_source_appends_once():
     from chatsift.hook_setup import _with_source
 
     assert _with_source("/x/sift hook", "gemini") == "/x/sift hook --source gemini"
+    assert _with_source("/x/sift hook", "antigravity") == "/x/sift hook --source antigravity"
     assert _with_source("/x/sift hook --source claude", "gemini") == "/x/sift hook --source claude"
 
 
@@ -299,3 +300,109 @@ def test_configure_file_creates_missing_parent_dir(tmp_path):
     assert changed
     assert target.is_file()
     assert _read(target)["hooks"]["Stop"]
+
+
+# ---------------------------------------------------------------- Antigravity
+
+
+def test_antigravity_entry_is_native_stop_handler():
+    from chatsift.hook_setup import _antigravity_entry
+
+    entry = _antigravity_entry(CMD)
+    assert entry == {"type": "command", "command": CMD, "timeout": 60}
+
+
+def test_configure_antigravity_merges_and_is_idempotent(tmp_path, monkeypatch):
+    from chatsift import hook_setup
+
+    hooks = tmp_path / "hooks.json"
+    hooks.write_text(
+        json.dumps(
+            {
+                "my-linter": {
+                    "PostToolUse": [
+                        {"matcher": "run_command", "hooks": [{"command": "node lint.js"}]}
+                    ]
+                },
+                "safety-gate": {
+                    "Stop": [{"type": "command", "command": "other-tool"}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hook_setup, "ANTIGRAVITY_HOOKS", hooks)
+
+    changed, msg = hook_setup._configure_antigravity(
+        f"{CMD} --source antigravity", remove=False, dry_run=False
+    )
+    assert changed and "已追加" in msg
+
+    data = _read(hooks)
+    assert data["my-linter"]["PostToolUse"][0]["matcher"] == "run_command"
+    assert data["safety-gate"]["Stop"][0]["command"] == "other-tool"
+    assert data["sift"]["Stop"] == [
+        {"type": "command", "command": f"{CMD} --source antigravity", "timeout": 60}
+    ]
+    assert hook_setup.antigravity_hook_configured(data)
+
+    changed, msg = hook_setup._configure_antigravity(
+        f"{CMD} --source antigravity", remove=False, dry_run=False
+    )
+    assert not changed and "无变更" in msg
+
+    changed, msg = hook_setup._configure_antigravity(
+        f"{OLD_CMD} --source antigravity", remove=False, dry_run=False
+    )
+    assert changed and "已更新" in msg
+    data = _read(hooks)
+    assert data["sift"]["Stop"][0]["command"] == f"{OLD_CMD} --source antigravity"
+
+    changed, msg = hook_setup._configure_antigravity(
+        f"{CMD} --source antigravity", remove=True, dry_run=False
+    )
+    assert changed and "已移除" in msg
+    data = _read(hooks)
+    assert "sift" not in data
+    assert data["safety-gate"]["Stop"][0]["command"] == "other-tool"
+    assert data["my-linter"]["PostToolUse"]
+
+    changed, msg = hook_setup._configure_antigravity(
+        f"{CMD} --source antigravity", remove=True, dry_run=False
+    )
+    assert not changed and "无需移除" in msg
+
+
+def test_configure_antigravity_dry_run_and_backup(tmp_path, monkeypatch):
+    from chatsift import hook_setup
+
+    hooks = tmp_path / "hooks.json"
+    hooks.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(hook_setup, "ANTIGRAVITY_HOOKS", hooks)
+
+    changed, msg = hook_setup._configure_antigravity(CMD, remove=False, dry_run=True)
+    assert changed and "dry-run" in msg
+    assert hooks.read_text(encoding="utf-8") == "{}"
+
+    changed, msg = hook_setup._configure_antigravity(CMD, remove=False, dry_run=False)
+    assert changed and "已追加" in msg
+    backups = list((tmp_path / BACKUP_DIR_NAME).glob("hooks.json.*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{}"
+
+
+def test_configure_routes_antigravity_with_source_flag(tmp_path, monkeypatch):
+    from chatsift import hook_setup
+
+    target = tmp_path / "hooks.json"
+    monkeypatch.setattr(hook_setup, "ANTIGRAVITY_HOOKS", target)
+    for name in ("CLAUDE_SETTINGS", "CODEX_HOOKS", "GEMINI_SETTINGS", "OPENCODE_PLUGIN"):
+        monkeypatch.setattr(hook_setup, name, tmp_path / name.lower())
+
+    lines = hook_setup.configure({"antigravity"}, CMD, remove=False, dry_run=False)
+
+    data = _read(target)
+    command = data["sift"]["Stop"][0]["command"]
+    assert command == f"{CMD} --source antigravity"
+    assert any("已追加" in line for line in lines)
+    assert not (tmp_path / "claude_settings").exists()

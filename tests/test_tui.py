@@ -118,9 +118,9 @@ def test_parse_date_accepts_iso_and_rejects_junk():
     assert tui.parse_date("今天") is None
 
 
-def test_detect_sources_falls_back_to_common_four(monkeypatch):
+def test_detect_sources_falls_back_to_common_five(monkeypatch):
     monkeypatch.setattr(tui, "SOURCE_MARKERS", (("claude", tui.Path("/nope")),))
-    assert tui.detect_sources() == ["claude", "codex", "opencode", "gemini"]
+    assert tui.detect_sources() == ["claude", "codex", "opencode", "gemini", "antigravity"]
 
 
 def test_detect_sources_prefers_existing_markers(monkeypatch, tmp_path):
@@ -128,6 +128,19 @@ def test_detect_sources_prefers_existing_markers(monkeypatch, tmp_path):
     marker.mkdir()
     monkeypatch.setattr(tui, "SOURCE_MARKERS", (("codex", marker), ("claude", tmp_path / "missing")))
     assert tui.detect_sources() == ["codex"]
+
+
+def test_detect_sources_dedupes_multiple_antigravity_markers(monkeypatch, tmp_path):
+    app = tmp_path / "app"
+    cli = tmp_path / "cli"
+    app.mkdir()
+    cli.mkdir()
+    monkeypatch.setattr(
+        tui,
+        "SOURCE_MARKERS",
+        (("antigravity", app), ("antigravity", cli)),
+    )
+    assert tui.detect_sources() == ["antigravity"]
 
 
 def test_clipboard_command_returns_none_when_unavailable(monkeypatch):
@@ -999,8 +1012,8 @@ def test_uninstall_removes_hook_and_skill_for_both_agents(monkeypatch, capsys):
     tui_module.action_uninstall()
 
     assert seen == [
-        ("hook", {"claude", "codex", "opencode", "gemini"}, True, False),
-        ("skill", {"claude", "codex", "opencode", "gemini"}, True, False),
+        ("hook", {"claude", "codex", "opencode", "gemini", "antigravity"}, True, False),
+        ("skill", {"claude", "codex", "opencode", "gemini", "antigravity"}, True, False),
     ]
     out = capsys.readouterr().out
     assert "hook 已移除" in out and "skill 已移除" in out
@@ -1293,8 +1306,8 @@ def test_run_compile_handles_interrupt(monkeypatch, capsys):
 
 
 def test_pick_agent_multiselect(monkeypatch):
-    monkeypatch.setattr(tui, "choose_many", lambda options, title, **k: [0, 1, 2, 3])
-    assert tui.pick_agent() == {"claude", "codex", "opencode", "gemini"}
+    monkeypatch.setattr(tui, "choose_many", lambda options, title, **k: [0, 1, 2, 3, 4])
+    assert tui.pick_agent() == {"claude", "codex", "opencode", "gemini", "antigravity"}
 
     monkeypatch.setattr(tui, "choose_many", lambda options, title, **k: [2])
     assert tui.pick_agent() == {"opencode"}

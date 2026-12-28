@@ -122,6 +122,19 @@ def test_assistant_text_ignores_non_assistant():
     assert assistant_text({"type": "session_meta", "payload": {}}) is None
 
 
+def test_assistant_text_antigravity_format():
+    item = {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "回答"}
+    assert assistant_text(item) == "回答"
+    tool_step = {
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "content": "",
+        "tool_calls": [{"name": "run_command"}],
+    }
+    assert assistant_text(tool_step) is None
+    assert assistant_text({"source": "MODEL", "type": "GENERIC", "content": "工具结果"}) is None
+
+
 def test_parse_frontmatter():
     d, s = parse_frontmatter(SUMMARY)
     assert d == date(2026, 11, 30)
@@ -166,12 +179,69 @@ def test_extract_summary_supports_gemini_prompt_response():
     assert extract_summary({"prompt_response": "总结正文"}) == "总结正文"
 
 
+def test_extract_summary_reads_antigravity_transcript_path(tmp_path):
+    lines = [
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\n总结今天\n</USER_REQUEST>",
+            }
+        ),
+        json.dumps(
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "",
+                "tool_calls": [{"name": "run_command"}],
+            }
+        ),
+        json.dumps(
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": SUMMARY,
+            }
+        ),
+    ]
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("\n".join(lines), encoding="utf-8")
+
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "transcriptPath": str(transcript),
+        "workspacePaths": [str(tmp_path)],
+    }
+    assert extract_summary(payload) == SUMMARY.strip()
+
+
 def test_is_internal_run_detects_gemini_marker():
     from chatsift.collect import GEMINI_INTERNAL_MARKER
 
     assert is_internal_run({"prompt": f"素材\n\n{GEMINI_INTERNAL_MARKER}"})
     assert not is_internal_run({"prompt": "普通提问"})
     assert not is_internal_run({})
+
+
+def test_is_internal_run_detects_antigravity_internal_fields():
+    from chatsift.collect import ANTIGRAVITY_INTERNAL_MARKER
+
+    assert is_internal_run({"lastUserInput": f"素材\n\n{ANTIGRAVITY_INTERNAL_MARKER}"})
+    assert is_internal_run({"workspacePaths": ["/tmp/sift-run-abc123/project"]})
+    assert is_internal_run(
+        {"transcriptPath": "/tmp/sift-run-abc123/brain/conv/transcript.jsonl"}
+    )
+    assert not is_internal_run(
+        {
+            "lastUserInput": "普通提问",
+            "workspacePaths": ["/Users/me/proj"],
+            "transcriptPath": "/Users/me/.gemini/antigravity/brain/conv/transcript.jsonl",
+        }
+    )
 
 
 def test_is_internal_run_detects_sift_run_cwd_and_transcript():
@@ -302,3 +372,59 @@ def test_cmd_hook_write_failure_reports_stderr_and_keeps_original(
         for path in tmp_path.rglob("*")
         if path.is_file() and path.name.endswith(".tmp")
     ]
+
+
+def test_cmd_hook_antigravity_prints_json_object_and_writes_note(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "cwd": "/Users/me/project",
+        "workspacePaths": ["/Users/me/project"],
+        "transcriptPath": "/Users/me/.gemini/antigravity/brain/conv-1/transcript.jsonl",
+        "lastUserInput": "总结今天",
+        "last_assistant_message": SUMMARY,
+    }
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook", "--source", "antigravity"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "{}"
+    assert "已写入" in captured.err
+    target = tmp_path / "Daily" / "2026-11-30" / "antigravity.md"
+    assert target.is_file()
+    assert "date: 2026-11-30" in target.read_text(encoding="utf-8")
+
+
+def test_cmd_hook_antigravity_skips_internal_run_but_prints_json(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+
+    from chatsift import cli
+    from chatsift.collect import ANTIGRAVITY_INTERNAL_MARKER
+
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "cwd": "/Users/me/project",
+        "workspacePaths": ["/Users/me/project"],
+        "transcriptPath": "/Users/me/.gemini/antigravity/brain/conv-1/transcript.jsonl",
+        "lastUserInput": f"素材\n\n{ANTIGRAVITY_INTERNAL_MARKER}",
+        "last_assistant_message": SUMMARY,
+    }
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook", "--source", "antigravity"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "{}"
+    assert not (tmp_path / "Daily").exists()

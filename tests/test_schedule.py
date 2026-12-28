@@ -62,6 +62,7 @@ def test_normalize_sources_dedupes_and_fixes_order():
         "codex",
         "gemini",
     )
+    assert schedule.normalize_sources("antigravity,gemini") == ("gemini", "antigravity")
     assert schedule.normalize_sources(["claude"]) == ("claude",)
 
 

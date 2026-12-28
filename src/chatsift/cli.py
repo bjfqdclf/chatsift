@@ -1364,44 +1364,50 @@ def cmd_hook(args: argparse.Namespace) -> None:
             # stdin 不是 JSON（直接管道传了总结文本），当作总结处理
             payload = {"last_assistant_message": raw}
 
-    if is_internal_process() or is_internal_run(payload):
-        # sift 自己跑的 summarize（Claude Code Stop hook / Gemini AfterAgent 等），跳过不写盘
-        return
-
-    text = extract_summary(payload)
-    if not text:
-        return
-
-    if not is_summary(text):
-        # 普通回复，不是总结，跳过
-        return
-
-    meta_date, meta_source = parse_frontmatter(text)
-    target = meta_date or today()
-    source = (args.source or meta_source or "unknown").strip().lower()
-
-    path = ""
+    source = (args.source or "").strip().lower()
+    # Antigravity 的 Stop hook 要求 stdout 是 JSON 对象（空输出会被当作执行失败记日志）
+    antigravity = source == "antigravity" or (
+        payload.get("hookEventName") == "Stop" and bool(payload.get("conversationId"))
+    )
     try:
-        path = write_daily_summary(target, source, normalize_summary(text))
-    except OSError as exc:
-        print(style.error(str(exc), stream=sys.stderr), file=sys.stderr)
-        raise SystemExit(1) from exc
-    print(style.ok(f"已写入 {path}", stream=sys.stderr), file=sys.stderr)
-    _hook_reconcile_todos(target)
+        if is_internal_process() or is_internal_run(payload):
+            # sift 自己跑的 summarize（Claude Code Stop hook / Gemini AfterAgent / Antigravity 等），跳过不写盘
+            return
+
+        text = extract_summary(payload)
+        if not text:
+            return
+
+        if not is_summary(text):
+            # 普通回复，不是总结，跳过
+            return
+
+        meta_date, meta_source = parse_frontmatter(text)
+        target = meta_date or today()
+        source = (source or meta_source or "unknown").strip().lower()
+
+        path = ""
+        try:
+            path = write_daily_summary(target, source, normalize_summary(text))
+        except OSError as exc:
+            print(style.error(str(exc), stream=sys.stderr), file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(style.ok(f"已写入 {path}", stream=sys.stderr), file=sys.stderr)
+        _hook_reconcile_todos(target)
+    finally:
+        if antigravity:
+            print("{}")
 
 
 def _selected_agents(args: argparse.Namespace) -> set[str]:
-    """--claude/--codex/--opencode/--gemini 都没给时，默认四个都做。"""
-    picked = {
-        key
-        for key in ("claude", "codex", "opencode", "gemini")
-        if getattr(args, key, False)
-    }
-    return picked or {"claude", "codex", "opencode", "gemini"}
+    """--claude/--codex/--opencode/--gemini/--antigravity 都没给时，默认全做。"""
+    keys = ("claude", "codex", "opencode", "gemini", "antigravity")
+    picked = {key for key in keys if getattr(args, key, False)}
+    return picked or set(keys)
 
 
 def cmd_setup_hooks(args: argparse.Namespace) -> None:
-    """把 sift hook 一键配置到 Claude Code / Codex / OpenCode / Gemini CLI。"""
+    """把 sift hook 一键配置到 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity。"""
     agents = _selected_agents(args)
 
     for line in configure(agents, args.hook_command, args.remove, args.dry_run):
@@ -1557,7 +1563,7 @@ def cmd_skills_show(args: argparse.Namespace) -> None:
 
 
 def cmd_setup_skills(args: argparse.Namespace) -> None:
-    """把内置 skill 安装到 Claude Code / Codex / OpenCode / Gemini CLI。"""
+    """把内置 skill 安装到 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity。"""
     agents = _selected_agents(args)
 
     for line in install(agents, remove=args.remove, dry_run=args.dry_run):
@@ -3107,7 +3113,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=False)
 
     p_prompt = subparsers.add_parser("prompt", help="渲染某一天的总结提示词（供粘贴给 agent）")
-    p_prompt.add_argument("--source", required=True, help="来源名，如 codex / claude / opencode / gemini")
+    p_prompt.add_argument("--source", required=True, help="来源名，如 codex / claude / opencode / gemini / antigravity")
     p_prompt.add_argument(
         "--date",
         type=valid_date,
@@ -3499,7 +3505,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument(
         "--source",
         default="claude",
-        help="用哪个 agent 总结（claude / codex / opencode / gemini），默认 claude",
+        help="用哪个 agent 总结（claude / codex / opencode / gemini / antigravity），默认 claude",
     )
     p_sum.add_argument(
         "--date",
@@ -3660,12 +3666,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook.set_defaults(func=cmd_hook)
 
     p_setup = subparsers.add_parser(
-        "setup-hooks", help="把 sift hook 一键配置到 Claude Code / Codex / OpenCode / Gemini CLI"
+        "setup-hooks", help="把 sift hook 一键配置到 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity"
     )
     p_setup.add_argument("--claude", action="store_true", help="只配置 Claude Code")
     p_setup.add_argument("--codex", action="store_true", help="只配置 Codex")
     p_setup.add_argument("--opencode", action="store_true", help="只配置 OpenCode")
     p_setup.add_argument("--gemini", action="store_true", help="只配置 Gemini CLI")
+    p_setup.add_argument("--antigravity", action="store_true", help="只配置 Antigravity")
     # dest 必须不同于 "command"：那是子命令名，会被这里的默认值 None 覆盖
     p_setup.add_argument(
         "--command",
@@ -3678,12 +3685,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_setup_skills = subparsers.add_parser(
         "setup-skills",
-        help="把 sift-daily-summary 等 skill 安装到 Claude Code / Codex / OpenCode / Gemini CLI",
+        help="把 sift-daily-summary 等 skill 安装到 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity",
     )
     p_setup_skills.add_argument("--claude", action="store_true", help="只安装到 Claude Code")
     p_setup_skills.add_argument("--codex", action="store_true", help="只安装到 Codex")
     p_setup_skills.add_argument("--opencode", action="store_true", help="只安装到 OpenCode")
     p_setup_skills.add_argument("--gemini", action="store_true", help="只安装到 Gemini CLI")
+    p_setup_skills.add_argument("--antigravity", action="store_true", help="只安装到 Antigravity")
     p_setup_skills.add_argument("--dry-run", action="store_true", help="只打印将做的事，不写盘")
     p_setup_skills.add_argument("--remove", action="store_true", help="卸载已安装的 skill")
     p_setup_skills.set_defaults(func=cmd_setup_skills)
@@ -3728,12 +3736,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="建库时顺手把旧布局的 Daily / SiftWiki 搬进来",
     )
     p_quick.add_argument(
-        "--agents", help="只配置这些 agent，逗号分隔：claude,codex,opencode,gemini"
+        "--agents", help="只配置这些 agent，逗号分隔：claude,codex,opencode,gemini,antigravity"
     )
     p_quick.add_argument("--claude", action="store_true", help="只配置 Claude Code")
     p_quick.add_argument("--codex", action="store_true", help="只配置 Codex")
     p_quick.add_argument("--opencode", action="store_true", help="只配置 OpenCode")
     p_quick.add_argument("--gemini", action="store_true", help="只配置 Gemini CLI")
+    p_quick.add_argument("--antigravity", action="store_true", help="只配置 Antigravity")
     p_quick.add_argument("--no-hooks", action="store_true", help="只装 skill，不写 hook")
     p_quick.add_argument("--no-skills", action="store_true", help="只写 hook，不装 skill")
     p_quick.add_argument(
@@ -3773,7 +3782,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sched_set.add_argument(
         "--sources",
-        help="总结来源，逗号分隔：claude,codex,opencode,gemini；缺省用本机检测到的 agent",
+        help="总结来源，逗号分隔：claude,codex,opencode,gemini,antigravity；缺省用本机检测到的 agent",
     )
     p_sched_set.add_argument("--model", help="覆盖总结模型；缺省用 agent 默认")
     p_sched_set.add_argument(
@@ -3950,7 +3959,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent",
         dest="agents",
         action="append",
-        choices=["claude", "codex", "opencode", "gemini"],
+        choices=["claude", "codex", "opencode", "gemini", "antigravity"],
         help="只打印某个 agent 的片段，可重复；缺省全部",
     )
     p_mcp_print.set_defaults(func=cmd_mcp_print)
@@ -3962,7 +3971,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent",
         dest="agents",
         action="append",
-        choices=["claude", "codex", "opencode", "gemini"],
+        choices=["claude", "codex", "opencode", "gemini", "antigravity"],
         help="只配置某个 agent，可重复；缺省全部",
     )
     p_mcp_install.add_argument(
@@ -3986,7 +3995,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent",
         dest="agents",
         action="append",
-        choices=["claude", "codex", "opencode", "gemini"],
+        choices=["claude", "codex", "opencode", "gemini", "antigravity"],
         help="只检查某个 agent，可重复；缺省全部",
     )
     p_mcp_status.set_defaults(func=cmd_mcp_status)

@@ -17,6 +17,7 @@ from chatsift.collect import OPENCODE_INTERNAL_TITLE
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
 CODEX_HOOKS = Path.home() / ".codex" / "hooks.json"
 GEMINI_SETTINGS = Path.home() / ".gemini" / "settings.json"
+ANTIGRAVITY_HOOKS = Path.home() / ".gemini" / "config" / "hooks.json"
 OPENCODE_PLUGIN = Path.home() / ".config" / "opencode" / "plugins" / "chatsift-hook.js"
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -154,6 +155,112 @@ def _gemini_entry(command: str) -> dict:
             {"name": "sift", "type": "command", "command": command, "timeout": 60_000}
         ],
     }
+
+
+def _antigravity_entry(command: str) -> dict:
+    """Antigravity 的 Stop handler；超时单位是秒，Stop 直接列 handler 不包 matcher。"""
+    return {"type": "command", "command": command, "timeout": 60}
+
+
+ANTIGRAVITY_HOOK_NAME = "sift"
+
+
+def _antigravity_handler_has_sift(handler) -> bool:
+    """Antigravity 原生 hooks.json 里的一条 Stop handler 是否是 sift hook。"""
+    if not isinstance(handler, dict):
+        return False
+    command = handler.get("command")
+    return isinstance(command, str) and "sift" in command and "hook" in command
+
+
+def antigravity_hook_configured(data: dict) -> bool:
+    """Antigravity hooks.json 里是否已有 sift hook。"""
+    if not isinstance(data, dict):
+        return False
+    for definition in data.values():
+        if not isinstance(definition, dict):
+            continue
+        stop = definition.get("Stop")
+        if isinstance(stop, list) and any(
+            _antigravity_handler_has_sift(handler) for handler in stop
+        ):
+            return True
+    return False
+
+
+def _configure_antigravity(command: str, remove: bool, dry_run: bool) -> tuple[bool, str]:
+    """配置 Antigravity 原生 hooks.json（顶层是「hook 名 → 事件」映射）。"""
+    data = _load_json(ANTIGRAVITY_HOOKS)
+
+    if remove:
+        removed = False
+        for name, definition in list(data.items()):
+            if not isinstance(definition, dict):
+                continue
+            stop = definition.get("Stop")
+            if not isinstance(stop, list):
+                continue
+            kept = [h for h in stop if not _antigravity_handler_has_sift(h)]
+            if len(kept) == len(stop):
+                continue
+            removed = True
+            if kept:
+                definition["Stop"] = kept
+            else:
+                definition.pop("Stop", None)
+                if set(definition) <= {"enabled"}:
+                    data.pop(name, None)
+        if not removed:
+            return False, f"{ANTIGRAVITY_HOOKS}：sift hook 未配置，无需移除"
+        if not dry_run:
+            _write_json(ANTIGRAVITY_HOOKS, data)
+        verb = "将移除" if dry_run else "已移除"
+        note = "（dry-run，未写盘）" if dry_run else ""
+        return True, f"{ANTIGRAVITY_HOOKS}：{verb} sift hook{note}"
+
+    existing = False
+    changed = False
+    for definition in data.values():
+        if not isinstance(definition, dict):
+            continue
+        stop = definition.get("Stop")
+        if not isinstance(stop, list):
+            continue
+        for handler in stop:
+            if not _antigravity_handler_has_sift(handler):
+                continue
+            existing = True
+            if handler.get("command") != command:
+                handler["command"] = command
+                changed = True
+
+    if not existing:
+        definition = data.get(ANTIGRAVITY_HOOK_NAME)
+        if not isinstance(definition, dict):
+            definition = {}
+            data[ANTIGRAVITY_HOOK_NAME] = definition
+        stop = definition.get("Stop")
+        if not isinstance(stop, list):
+            stop = []
+            definition["Stop"] = stop
+        stop.append(_antigravity_entry(command))
+        changed = True
+        existing = False
+
+    if not changed:
+        return False, f"{ANTIGRAVITY_HOOKS}：sift hook 已配置，无变更"
+
+    if not dry_run:
+        _write_json(ANTIGRAVITY_HOOKS, data)
+
+    if existing:
+        verb = "将更新" if dry_run else "已更新"
+        verb += " sift hook 命令"
+    else:
+        verb = "将追加" if dry_run else "已追加"
+        verb += " sift hook"
+    note = "（dry-run，未写盘）" if dry_run else ""
+    return True, f"{ANTIGRAVITY_HOOKS}：{verb}{note}"
 
 
 def _configure_file(
@@ -312,6 +419,9 @@ def configure(agents: set[str], command: str | None, remove: bool, dry_run: bool
         results.append(msg)
     if "opencode" in agents:
         _, msg = _configure_opencode(_with_source(cmd, "opencode"), remove, dry_run)
+        results.append(msg)
+    if "antigravity" in agents:
+        _, msg = _configure_antigravity(_with_source(cmd, "antigravity"), remove, dry_run)
         results.append(msg)
 
     results.append(f"hook 命令：{cmd}")

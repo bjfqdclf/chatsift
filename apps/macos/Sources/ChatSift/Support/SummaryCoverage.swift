@@ -4,7 +4,7 @@ import Foundation
 struct SummaryDayCoverage: Equatable {
     let day: String
     let notes: [AgentSource: NoteInfo]
-    /// 非内置来源（文件名不是四个内置来源）但非空的 `.md`，按自定义来源展示与打开。
+    /// 非内置来源（文件名不是内置来源）但非空的 `.md`，按自定义来源展示与打开。
     let customNotes: [String: NoteInfo]
 
     init(
@@ -72,7 +72,7 @@ enum SummaryCoverageLoad: Equatable {
     }
 }
 
-/// 月历标记：区分「有缺失（部分）」与「四个内置来源齐全」。
+/// 月历标记：区分「有缺失（部分）」与「全部内置来源齐全」。
 enum SummaryCalendarMarker: Equatable {
     case none
     case partial
@@ -175,7 +175,7 @@ enum SummaryCoverageRules {
         calendarCoveredDays(from: loads)
     }
 
-    /// 月历标记：0 个内置来源笔记不标，1～3 个标 partial，4 个标 complete。
+    /// 月历标记：0 个内置来源笔记不标，少于内置来源数标 partial，全部齐全标 complete。
     static func calendarMarker(for load: SummaryCoverageLoad) -> SummaryCalendarMarker {
         guard let coverage = load.coverage else { return .none }
         if coverage.coveredCount <= 0 { return .none }
@@ -350,7 +350,7 @@ enum SummaryCoverageRules {
             "\(day) · 已有笔记 \(coverage.coveredCount)/\(AgentSource.allCases.count)：\(covered.joined(separator: "、"))",
         ]
         if missing.isEmpty {
-            lines.append("四个内置来源齐全")
+            lines.append("五个内置来源齐全")
         } else {
             lines.append("缺失来源：\(missing.joined(separator: "、"))")
         }

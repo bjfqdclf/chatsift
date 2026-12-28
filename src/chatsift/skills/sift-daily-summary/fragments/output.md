@@ -14,7 +14,7 @@ projects:
 
 frontmatter 的开头和结尾都必须是单独一行的 `---`，共两行，缺一不可：结尾那个 `---` 之后空一行，紧接着才是第一个二级标题。
 
-`date` 必须是具体日期（`YYYY-MM-DD`），不能写「今天」。`source` 必须是实际来源名，不能写「本来源名」，常见取值是 `claude`、`codex`、`opencode`。
+`date` 必须是具体日期（`YYYY-MM-DD`），不能写「今天」。`source` 必须是实际来源名，不能写「本来源名」，常见取值是 `claude`、`codex`、`opencode`、`gemini`、`antigravity`。
 
 接着依次输出下面八个二级标题及其内容。标题文字、顺序必须完全一致，不得增删；每个标题在输出中只允许出现一次。
 

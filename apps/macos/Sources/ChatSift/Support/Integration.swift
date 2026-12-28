@@ -2,29 +2,39 @@ import Foundation
 
 // MARK: - 各 agent 的配置落点
 
-/// Hook 的形态：JSON 配置里的 Stop / AfterAgent 条目，或 OpenCode 的自动加载 plugin。
+/// Hook 的形态：JSON 配置里的 Stop / AfterAgent 条目、OpenCode 的自动加载 plugin，
+/// 或 Antigravity 的原生 `{hook名: {Stop: [...]}}` 映射。
 enum HookStyle {
     case json
     case plugin
+    case antigravity
 }
 
 extension AgentSource {
     private static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
 
-    /// Hook 写在哪：Claude / Gemini 是 settings.json，Codex 是 hooks.json，OpenCode 是 plugin。
+    /// Hook 写在哪：Claude / Gemini 是 settings.json，Codex 是 hooks.json，
+    /// Antigravity 是原生 hooks.json，OpenCode 是 plugin。
     var hookConfigPath: URL {
         switch self {
         case .claude: Self.home.appendingPathComponent(".claude/settings.json")
         case .codex: Self.home.appendingPathComponent(".codex/hooks.json")
         case .opencode: Self.home.appendingPathComponent(".config/opencode/plugins/chatsift-hook.js")
         case .gemini: Self.home.appendingPathComponent(".gemini/settings.json")
+        case .antigravity: Self.home.appendingPathComponent(".gemini/config/hooks.json")
         }
     }
 
-    /// Claude / Codex 用 Stop，Gemini 用 AfterAgent；OpenCode 不看事件。
+    /// Claude / Codex / Antigravity 用 Stop，Gemini 用 AfterAgent；OpenCode 不看事件。
     var hookEvent: String { self == .gemini ? "AfterAgent" : "Stop" }
 
-    var hookStyle: HookStyle { self == .opencode ? .plugin : .json }
+    var hookStyle: HookStyle {
+        switch self {
+        case .opencode: .plugin
+        case .antigravity: .antigravity
+        default: .json
+        }
+    }
 
     var skillsRoot: URL {
         switch self {
@@ -32,6 +42,7 @@ extension AgentSource {
         case .codex: Self.home.appendingPathComponent(".codex/skills")
         case .opencode: Self.home.appendingPathComponent(".config/opencode/skills")
         case .gemini: Self.home.appendingPathComponent(".gemini/skills")
+        case .antigravity: Self.home.appendingPathComponent(".gemini/config/skills")
         }
     }
 
@@ -42,6 +53,7 @@ extension AgentSource {
         case .codex: Self.home.appendingPathComponent(".codex/config.toml")
         case .opencode: Self.home.appendingPathComponent(".config/opencode/opencode.json")
         case .gemini: Self.home.appendingPathComponent(".gemini/settings.json")
+        case .antigravity: Self.home.appendingPathComponent(".gemini/config/mcp_config.json")
         }
     }
 
@@ -194,6 +206,14 @@ enum IntegrationScanner {
         case .plugin:
             let ok = text.contains("sift")
             return IntegrationItem(state: ok ? .installed : .missing, detail: path.path)
+        case .antigravity:
+            guard jsonObject(text) != nil else {
+                return IntegrationItem(state: .broken, detail: "\(path.path) 不是合法 JSON")
+            }
+            guard antigravityHookConfigured(inJSON: text) else {
+                return IntegrationItem(state: .missing, detail: path.path)
+            }
+            return IntegrationItem(state: .installed, detail: path.path)
         case .json:
             guard jsonObject(text) != nil else {
                 return IntegrationItem(state: .broken, detail: "\(path.path) 不是合法 JSON")
@@ -237,6 +257,21 @@ enum IntegrationScanner {
                 return command.contains("sift") && command.contains("hook")
             }
         }
+    }
+
+    /// Antigravity 原生 hooks.json：顶层「hook 名 → 事件」映射，Stop 直接列 handler。
+    static func antigravityHookConfigured(inJSON text: String) -> Bool {
+        guard let object = jsonObject(text) else { return false }
+        for case let definition as [String: Any] in object.values {
+            guard let handlers = definition["Stop"] as? [[String: Any]] else { continue }
+            if handlers.contains(where: { handler in
+                let command = handler["command"] as? String ?? ""
+                return command.contains("sift") && command.contains("hook")
+            }) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Codex 的 hook 要人工在 /hooks 信任。`config.toml` 的

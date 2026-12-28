@@ -241,7 +241,7 @@ struct SummaryCoverageTests {
         )
         let partial = SummaryDayCoverage(day: "2026-12-25", notes: [.claude: note])
         let full = SummaryDayCoverage(day: "2026-12-25", notes: [
-            .claude: note, .codex: note, .opencode: note, .gemini: note,
+            .claude: note, .codex: note, .opencode: note, .gemini: note, .antigravity: note,
         ])
         var texts: [String] = []
         for load in [SummaryCoverageLoad.loading, .unavailable, .loaded(partial), .loaded(full)] {
@@ -353,16 +353,16 @@ struct SummaryCoverageTests {
         #expect(coverage1.hasNote(.claude))
         #expect(samePath(coverage1.note(for: .claude)?.url, claudeURL))
         #expect(coverage1.note(for: .codex) == nil)
-        #expect(coverage1.missingSources() == [.codex, .opencode, .gemini])
+        #expect(coverage1.missingSources() == [.codex, .opencode, .gemini, .antigravity])
         #expect(coverage1.coveredDays() == [day1])
 
         let coverage2 = try #require(VaultScanner.summaryCoverage(day: day2, env: vault.env).coverage)
-        #expect(coverage2.coveredCount == 4)
+        #expect(coverage2.coveredCount == 5)
         #expect(coverage2.missingSources() == [])
 
         let coverage3 = try #require(VaultScanner.summaryCoverage(day: day3, env: vault.env).coverage)
         #expect(coverage3.coveredCount == 0)
-        #expect(coverage3.missingSources() == [.claude, .codex, .opencode, .gemini])
+        #expect(coverage3.missingSources() == [.claude, .codex, .opencode, .gemini, .antigravity])
         #expect(coverage3.note(for: .claude) == nil)
 
         let missingLoad = VaultScanner.summaryCoverage(day: missingDay, env: vault.env)
@@ -397,13 +397,13 @@ struct SummaryCoverageTests {
         try await waitUntil { model.summaryCoverage.coverage?.day == day1 }
         let modelCoverage1 = try #require(model.summaryCoverage.coverage)
         #expect(modelCoverage1.coveredCount == 1)
-        #expect(modelCoverage1.missingSources() == [.codex, .opencode, .gemini])
+        #expect(modelCoverage1.missingSources() == [.codex, .opencode, .gemini, .antigravity])
         #expect(model.summarizeSelection == initialSelection)
         #expect(harness.box.calls.isEmpty)
 
         model.summarizeDate = try date(forDay: day2)
         try await waitUntil { model.summaryCoverage.coverage?.day == day2 }
-        #expect(model.summaryCoverage.coverage?.coveredCount == 4)
+        #expect(model.summaryCoverage.coverage?.coveredCount == 5)
         #expect(model.summarizeSelection == initialSelection)
 
         model.summarizeDate = try date(forDay: day3)
@@ -465,7 +465,7 @@ struct SummaryCoverageTests {
         let ignoredCoverage = try #require(VaultScanner.summaryCoverage(day: ignoredDay, env: ignoredVault.env).coverage)
         #expect(ignoredCoverage.coveredCount == 1)
         #expect(ignoredCoverage.hasNote(.gemini))
-        #expect(ignoredCoverage.missingSources() == [.claude, .codex, .opencode])
+        #expect(ignoredCoverage.missingSources() == [.claude, .codex, .opencode, .antigravity])
 
         // 不可读目录 → .unavailable（非 root 环境）
         if geteuid() != 0 {
@@ -503,7 +503,7 @@ struct SummaryCoverageTests {
         #expect(SummaryCoverageRules.missingButtonTitle(missingCount: 3) == "只选缺失来源（3）")
         #expect(SummaryCoverageRules.missingButtonTitle(missingCount: 0) == "只选缺失来源")
         let help = SummaryCoverageRules.missingButtonHelp(load: .loaded(partial), selectedDayRunning: false)
-        #expect(help.contains("只勾选缺失的 3 个来源并替换当前勾选"))
+        #expect(help.contains("只勾选缺失的 4 个来源并替换当前勾选"))
         #expect(help.contains("不会自动运行"))
         #expect(help.contains("Codex"))
         #expect(SummaryCoverageRules.missingButtonDisabledReason(load: .loading, selectedDayRunning: false) != nil)
@@ -511,7 +511,7 @@ struct SummaryCoverageTests {
         #expect(SummaryCoverageRules.missingButtonDisabledReason(load: .loaded(partial), selectedDayRunning: false) == nil)
         #expect(SummaryCoverageRules.missingButtonDisabledReason(load: .loaded(partial), selectedDayRunning: true) != nil)
         let full = SummaryDayCoverage(day: "2026-12-25", notes: [
-            .claude: note, .codex: note, .opencode: note, .gemini: note,
+            .claude: note, .codex: note, .opencode: note, .gemini: note, .antigravity: note,
         ])
         #expect(SummaryCoverageRules.missingButtonDisabledReason(load: .loaded(full), selectedDayRunning: false) != nil)
         #expect(SummaryCoverageRules.openAccessibilityLabel(source: .claude, day: "2026-12-25") == "打开 Claude Code 的 2026-12-25 笔记")
@@ -555,7 +555,7 @@ struct SummaryCoverageTests {
             selection: [.claude],
             selectedDayRunning: false
         )
-        #expect(historyStatus.contains("所选日期已有 1/4"))
+        #expect(historyStatus.contains("所选日期已有 1/5"))
         #expect(historyStatus.contains("缺失来源"))
         #expect(historyStatus.contains("Codex"))
         #expect(historyStatus.contains("覆盖前自动备份"))
@@ -568,7 +568,7 @@ struct SummaryCoverageTests {
             selection: [.claude],
             selectedDayRunning: true
         )
-        #expect(todayStatus.contains("今天已生成 1/4"))
+        #expect(todayStatus.contains("今天已生成 1/5"))
         #expect(todayStatus.contains("重新总结会覆盖所选来源的同名笔记"))
         #expect(todayStatus.contains("运行中，完成后自动刷新"))
 
@@ -640,21 +640,21 @@ struct SummaryCoverageTests {
 
         model.summarizeSelection = [.claude]
         #expect(model.applyMissingSummarySources() == true)
-        #expect(model.summarizeSelection == [.codex, .opencode, .gemini])
+        #expect(model.summarizeSelection == [.codex, .opencode, .gemini, .antigravity])
         #expect(!model.summarizeSelection.contains(.claude))
         #expect(model.defaultSources == [.claude])
-        #expect(model.orderedSelection == [.codex, .opencode, .gemini])
+        #expect(model.orderedSelection == [.codex, .opencode, .gemini, .antigravity])
         #expect(model.plannedText(for: try date(forDay: day1)).contains("--source codex"))
         #expect(model.plannedText(for: try date(forDay: day1)).contains("--source opencode"))
         #expect(model.plannedText(for: try date(forDay: day1)).contains("--source gemini"))
         #expect(harness.box.calls.isEmpty)
         #expect(model.applyMissingSummarySources() == false)
-        #expect(model.summarizeSelection == [.codex, .opencode, .gemini])
+        #expect(model.summarizeSelection == [.codex, .opencode, .gemini, .antigravity])
 
         // 替换语义：已有勾选不是缺失集合时也直接替换
         model.summarizeSelection = [.claude, .codex]
         #expect(model.applyMissingSummarySources() == true)
-        #expect(model.summarizeSelection == [.codex, .opencode, .gemini])
+        #expect(model.summarizeSelection == [.codex, .opencode, .gemini, .antigravity])
 
         // 全有 → 禁用、点击无变化
         model.summarizeDate = try date(forDay: day2)
@@ -718,7 +718,7 @@ struct SummaryCoverageTests {
         try await waitUntil { model.summaryCoverage.coverage?.day == day1 }
         #expect(harness.box.calls.count == 1)
         #expect(model.applyMissingSummarySources() == true)
-        #expect(model.summarizeSelection == [.codex, .opencode, .gemini])
+        #expect(model.summarizeSelection == [.codex, .opencode, .gemini, .antigravity])
         #expect(harness.box.calls.count == 1)
     }
 
@@ -921,7 +921,7 @@ struct SummaryCoverageTests {
         try await waitUntil { model.summaryCoverage.coverage?.day == day1 }
         model.summarizeSelection = [.claude]
         #expect(model.applyMissingSummarySources() == true)
-        #expect(model.summarizeSelection == [.codex, .opencode, .gemini])
+        #expect(model.summarizeSelection == [.codex, .opencode, .gemini, .antigravity])
         #expect(model.defaultSources == defaultsSources)
         #expect(model.summarizeSelection != selectionBefore)
 
@@ -954,7 +954,7 @@ struct SummaryCoverageTests {
         let load = VaultScanner.summaryCoverage(day: today, env: vault.env)
         let coverage = try #require(load.coverage)
         #expect(coverage.coveredCount == 1)
-        #expect(coverage.missingSources() == [.codex, .opencode, .gemini])
+        #expect(coverage.missingSources() == [.codex, .opencode, .gemini, .antigravity])
         #expect(coverage.customNotes.keys.sorted() == ["custom"])
         #expect(coverage.sortedCustomNotes.map(\.name) == ["custom"])
         #expect(samePath(coverage.customNotes["custom"]?.url, customURL))
@@ -1021,18 +1021,18 @@ struct SummaryCoverageTests {
         #expect(SummaryCoverageRules.calendarMarker(for: .unavailable) == .none)
 
         let partialHelp = try #require(SummaryCoverageRules.calendarHelp(day: dayPartial, load: partialLoad))
-        #expect(partialHelp.contains("已有笔记 1/4"))
+        #expect(partialHelp.contains("已有笔记 1/5"))
         #expect(partialHelp.contains("Claude Code"))
         #expect(partialHelp.contains("缺失来源"))
         #expect(partialHelp.contains("Codex"))
         #expect(partialHelp.contains("自定义来源：custom"))
         let completeHelp = try #require(SummaryCoverageRules.calendarHelp(day: dayComplete, load: completeLoad))
-        #expect(completeHelp.contains("四个内置来源齐全"))
+        #expect(completeHelp.contains("五个内置来源齐全"))
         #expect(SummaryCoverageRules.calendarHelp(day: dayCustom, load: customLoad) == nil)
         #expect(SummaryCoverageRules.calendarHelp(day: dayZero, load: zeroLoad) == nil)
 
         let partialA11y = SummaryCoverageRules.calendarAccessibilityLabel(day: dayPartial, load: partialLoad)
-        #expect(partialA11y.contains("已有笔记 1/4"))
+        #expect(partialA11y.contains("已有笔记 1/5"))
         #expect(partialA11y.contains("Claude Code"))
         #expect(SummaryCoverageRules.calendarAccessibilityLabel(day: dayPartial, load: .unavailable) == dayPartial)
 
@@ -1074,10 +1074,10 @@ struct SummaryCoverageTests {
         try await waitUntil { model.summaryCoverage.coverage?.day == day }
         let load = model.summaryCoverage
         #expect(model.missingSourceCandidates == AgentSource.allCases)
-        #expect(model.missingSummarySources(for: load) == [.opencode, .gemini])
+        #expect(model.missingSummarySources(for: load) == [.opencode, .gemini, .antigravity])
         model.summarizeSelection = [.claude, .gemini]
         #expect(model.applyMissingSummarySources() == true)
-        #expect(model.summarizeSelection == [.opencode, .gemini])
+        #expect(model.summarizeSelection == [.opencode, .gemini, .antigravity])
         #expect(model.defaultSources == [.claude, .gemini])
 
         // 开启仅默认来源：候选收敛到默认来源，界面文案与持久化同步。
@@ -1129,7 +1129,7 @@ struct SummaryCoverageTests {
         #expect(FileManager.default.isExecutableFile(atPath: binaryReady.path))
         harness.box.hold = true
         #expect(model.applyMissingSummarySourcesAndRun() == true)
-        #expect(model.summarizeSelection == [.opencode, .gemini])
+        #expect(model.summarizeSelection == [.opencode, .gemini, .antigravity])
         #expect(model.section == .activity)
         #expect(harness.box.calls.count == 1)
         let firstArgs = try #require(harness.box.calls.first)
@@ -1147,12 +1147,17 @@ struct SummaryCoverageTests {
         try await waitUntil { harness.box.calls.count == 2 }
         let secondArgs = try #require(harness.box.calls.last)
         #expect(secondArgs.contains("summarize"))
-        #expect(secondArgs.contains("opencode") || secondArgs.contains("gemini"))
         #expect(!secondArgs.contains("claude"))
         #expect(!secondArgs.contains("codex"))
         harness.box.pendingExit?(0)
+        try await waitUntil { harness.box.calls.count == 3 }
+        let thirdArgs = try #require(harness.box.calls.last)
+        #expect(thirdArgs.contains("summarize"))
+        #expect(!thirdArgs.contains("claude"))
+        #expect(!thirdArgs.contains("codex"))
+        harness.box.pendingExit?(0)
         try await waitUntil { !model.isRunning }
-        #expect(harness.box.calls.count == 2)
+        #expect(harness.box.calls.count == 3)
         #expect(harness.box.calls.allSatisfy { $0.contains("summarize") })
         #expect(!harness.box.calls.contains { $0.contains("digest") || $0.contains("compile") || $0.contains("ingest") })
     }

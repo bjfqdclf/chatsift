@@ -1,4 +1,4 @@
-"""MCP 服务：把 SiftWiki 只读地暴露给 Claude Code / Codex / OpenCode / Gemini CLI。
+"""MCP 服务：把 SiftWiki 只读地暴露给 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity。
 
 设计原则：
 

@@ -51,6 +51,7 @@ from chatsift.locking import BUSY_MESSAGE, OperationLockError, operation_lock
 from chatsift.parse import parse_summary
 from chatsift.progress import Spinner, spin
 from chatsift.skills import (
+    ANTIGRAVITY_SKILLS,
     CLAUDE_SKILLS,
     CODEX_SKILLS,
     GEMINI_SKILLS,
@@ -67,7 +68,10 @@ SOURCE_MARKERS: tuple[tuple[str, Path], ...] = (
     ("claude", Path.home() / ".claude"),
     ("codex", Path.home() / ".codex"),
     ("opencode", Path.home() / ".local" / "share" / "opencode"),
-    ("gemini", Path.home() / ".gemini"),
+    ("gemini", Path.home() / ".gemini" / "settings.json"),
+    ("antigravity", Path.home() / ".gemini" / "antigravity"),
+    ("antigravity", Path.home() / ".gemini" / "antigravity-ide"),
+    ("antigravity", Path.home() / ".gemini" / "antigravity-cli"),
 )
 
 AGENT_TARGETS = {
@@ -75,14 +79,16 @@ AGENT_TARGETS = {
     "codex": CODEX_SKILLS,
     "opencode": OPENCODE_SKILLS,
     "gemini": GEMINI_SKILLS,
+    "antigravity": ANTIGRAVITY_SKILLS,
 }
 
-AGENT_KEYS = ("claude", "codex", "opencode", "gemini")
+AGENT_KEYS = ("claude", "codex", "opencode", "gemini", "antigravity")
 AGENT_LABELS = {
     "claude": "Claude Code",
     "codex": "Codex",
     "opencode": "OpenCode",
     "gemini": "Gemini CLI",
+    "antigravity": "Antigravity",
 }
 
 
@@ -656,7 +662,10 @@ def page(text: str) -> None:
 
 
 def detect_sources() -> list[str]:
-    found = [name for name, path in SOURCE_MARKERS if path.exists()]
+    found: list[str] = []
+    for name, path in SOURCE_MARKERS:
+        if path.exists() and name not in found:
+            found.append(name)
     return found or list(AGENT_KEYS)
 
 
@@ -1219,8 +1228,8 @@ def action_uninstall() -> None:
     """卸载 sift 写进 agent 的那部分：hook + skill。笔记与配置一律不动。"""
     print()
     print(style.warn("  即将移除："))
-    print(style.info("    · Claude Code、Codex、OpenCode 与 Gemini CLI 的 sift hook"))
-    print(style.info("    · 四个 agent 的 sift-daily-summary skill"))
+    print(style.info("    · Claude Code、Codex、OpenCode、Gemini CLI 与 Antigravity 的 sift hook"))
+    print(style.info("    · 五个 agent 的 sift-daily-summary skill"))
     print()
     print(style.info("  会保留：Obsidian 笔记、~/.config/chatsift/.env、sift 命令本身"))
     print()
@@ -1575,7 +1584,7 @@ def action_quickstart() -> None:
     auto = "、".join(AGENT_LABELS.get(key, key) for key in detected) or "没检测到"
     options = [
         f"自动检测：{auto}",
-        "全部四个：Claude Code、Codex、OpenCode、Gemini CLI",
+        "全部五个：Claude Code、Codex、OpenCode、Gemini CLI、Antigravity",
         "手动选择",
     ]
     index = choose_from(options, "配置哪些 agent")

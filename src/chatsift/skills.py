@@ -34,6 +34,7 @@ CLAUDE_SKILLS = Path.home() / ".claude" / "skills"
 CODEX_SKILLS = Path.home() / ".codex" / "skills"
 OPENCODE_SKILLS = Path.home() / ".config" / "opencode" / "skills"
 GEMINI_SKILLS = Path.home() / ".gemini" / "skills"
+ANTIGRAVITY_SKILLS = Path.home() / ".gemini" / "config" / "skills"
 
 BACKUP_DIR_NAME = ".codex-backups"
 MAX_BACKUPS = 20
@@ -324,6 +325,7 @@ def install(
         "codex": CODEX_SKILLS,
         "opencode": OPENCODE_SKILLS,
         "gemini": GEMINI_SKILLS,
+        "antigravity": ANTIGRAVITY_SKILLS,
     }
     results: list[str] = []
     skills = [get_skill(name, source_root) for name in names] if names else list_skills(source_root)

@@ -67,7 +67,7 @@ struct IntegrationView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: DS.Space.xs) {
                 Text("Agent 集成").font(DS.Typo.display(22))
-                Text("把 sift 的 Hook、Skill 与 MCP 装进 Claude Code / Codex / OpenCode / Gemini CLI。")
+                Text("把 sift 的 Hook、Skill 与 MCP 装进 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity。")
                     .font(DS.Typo.body)
                     .foregroundStyle(.secondary)
             }
@@ -497,6 +497,7 @@ struct IntegrationView: View {
         case .codex: .blue
         case .opencode: .teal
         case .gemini: .purple
+        case .antigravity: .green
         }
     }
 
@@ -544,7 +545,7 @@ private enum RemovalTarget: Identifiable {
         case let .mcp(source):
             "会从 \(source.mcpConfigPath.path) 里删掉 chatsift-wiki 这一项，其他 MCP 服务保留；写前会备份原文件。"
         case .all:
-            "会删掉 Claude Code / Codex / OpenCode / Gemini 里 sift 的 hook、内置 skill 和 MCP 注册项；其他 hook、skill 和 MCP 服务不受影响，写前仍会备份。"
+            "会删掉 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity 里 sift 的 hook、内置 skill 和 MCP 注册项；其他 hook、skill 和 MCP 服务不受影响，写前仍会备份。"
         }
     }
 }

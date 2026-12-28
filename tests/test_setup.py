@@ -19,6 +19,7 @@ def isolated(tmp_path, monkeypatch):
 def test_parse_agents_orders_and_dedupes():
     assert setup.parse_agents("codex,claude,codex") == ["claude", "codex"]
     assert setup.parse_agents(["gemini", "opencode"]) == ["opencode", "gemini"]
+    assert setup.parse_agents(["antigravity", "claude"]) == ["claude", "antigravity"]
     assert setup.parse_agents(None) == []
     assert setup.parse_agents("") == []
 

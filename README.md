@@ -15,7 +15,7 @@
 
 </div>
 
-ChatSift 由**一个终端工具**和一个 **macOS 原生客户端**组成，两者共用同一套 `sift` 命令，支持 **Claude Code、Codex、OpenCode 和 Gemini CLI**。比如你上午用 Codex 排查了部署故障，下午用 Claude Code 验证了修复方案，晚上就可以把两边的结论和待办整理到一起。下次再遇到同类问题，可以直接从 Wiki 里的主题页回看处理步骤。
+ChatSift 由**一个终端工具**和一个 **macOS 原生客户端**组成，两者共用同一套 `sift` 命令，支持 **Claude Code、Codex、OpenCode、Gemini CLI 和 Antigravity**。比如你上午用 Codex 排查了部署故障，下午用 Claude Code 验证了修复方案，晚上就可以把两边的结论和待办整理到一起。下次再遇到同类问题，可以直接从 Wiki 里的主题页回看处理步骤。
 
 ## macOS 客户端（推荐）
 

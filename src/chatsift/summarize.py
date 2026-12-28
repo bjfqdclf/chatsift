@@ -86,6 +86,14 @@ AGENTS: dict[str, Agent] = {
         model_env="SIFT_GEMINI_MODEL",
         stdin_prompt=False,  # 提示词作为 -p 的参数
     ),
+    "antigravity": Agent(
+        key="antigravity",
+        label="Antigravity",
+        executable="agy",
+        default_model=None,  # 交给 Antigravity 自己的配置
+        model_env="SIFT_ANTIGRAVITY_MODEL",
+        stdin_prompt=False,  # 提示词作为 -p 的参数
+    ),
 }
 
 
@@ -230,8 +238,9 @@ def build_command(
 ) -> list[str]:
     """拼出子进程命令。
 
-    ``claude`` / ``codex`` 从 stdin 读提示词；``opencode`` / ``gemini`` 只接受
-    位置参数，所以 ``prompt`` 会直接进命令行（素材上限 100k 字符，远低于 ARG_MAX）。
+    ``claude`` / ``codex`` 从 stdin 读提示词；``opencode`` / ``gemini`` /
+    ``antigravity`` 只接受位置参数，所以 ``prompt`` 会直接进命令行（素材上限
+    100k 字符，远低于 ARG_MAX）。
     """
     agent = AGENTS.get(source)
     if not agent:
@@ -282,20 +291,34 @@ def build_command(
         cmd.append(prompt or "")
         return cmd
 
-    # gemini
+    if source == "gemini":
+        cmd = [
+            exe,
+            "-p",
+            # 末尾加标记，下次采集时据此跳过 sift 自己的总结会话（Gemini headless 会落盘）
+            f"{prompt or ''}\n\n{collect.GEMINI_INTERNAL_MARKER}",
+            "--output-format",
+            "json",
+            "--approval-mode",
+            "plan",  # 只读
+            "--skip-trust",  # 不弹工作区信任确认
+        ]
+        if chosen:
+            cmd += ["-m", chosen]
+        return cmd
+
+    # antigravity（agy）：print 模式会落盘会话，同样用末尾标记识别 sift 自己的总结会话
     cmd = [
         exe,
         "-p",
-        # 末尾加标记，下次采集时据此跳过 sift 自己的总结会话（Gemini headless 会落盘）
-        f"{prompt or ''}\n\n{collect.GEMINI_INTERNAL_MARKER}",
+        f"{prompt or ''}\n\n{collect.ANTIGRAVITY_INTERNAL_MARKER}",
         "--output-format",
         "json",
-        "--approval-mode",
+        "--mode",
         "plan",  # 只读
-        "--skip-trust",  # 不弹工作区信任确认
     ]
     if chosen:
-        cmd += ["-m", chosen]
+        cmd += ["--model", chosen]
     return cmd
 
 
@@ -323,7 +346,7 @@ def final_text(source: str, text: str) -> str:
     """从 agent 的原始 stdout 里取最终回复。
 
     * ``opencode --format json``：逐行事件，拼 ``type=text`` 的 part。
-    * ``gemini --output-format json``：单个对象，取 ``response``。
+    * ``gemini --output-format json`` / ``agy --output-format json``：单个对象，取 ``response``。
     * 其余（claude / codex）：stdout 本身就是回复，或走 last-message 文件。
     """
     raw = text.strip()
@@ -347,7 +370,8 @@ def final_text(source: str, text: str) -> str:
                 parts.append(part["text"])
         return "".join(parts).strip() or raw
 
-    if source == "gemini":
+    if source in ("gemini", "antigravity"):
+        label = "Gemini" if source == "gemini" else "Antigravity"
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
@@ -358,7 +382,15 @@ def final_text(source: str, text: str) -> str:
                 return response.strip()
             error = payload.get("error")
             if isinstance(error, dict) and isinstance(error.get("message"), str):
-                raise SummarizeError(f"Gemini 返回错误：{error['message']}")
+                raise SummarizeError(f"{label} 返回错误：{error['message']}")
+            if isinstance(error, str) and error.strip():
+                raise SummarizeError(f"{label} 返回错误：{error.strip()}")
+            if source == "antigravity":
+                status = payload.get("status")
+                if isinstance(status, str) and status and status.upper() != "SUCCESS":
+                    raise SummarizeError(f"Antigravity 返回状态：{status}")
+                if isinstance(response, str):
+                    return response.strip()
         return raw
 
     return raw

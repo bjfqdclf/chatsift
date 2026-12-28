@@ -532,7 +532,7 @@ enum SavedSearchStore {
 
 /// 搜索结果页的筛选选项、facet 计数与摘要纯逻辑。
 enum SearchFilterOptions {
-    static let commonSources = ["claude", "codex", "opencode", "gemini"]
+    static let commonSources = ["claude", "codex", "opencode", "gemini", "antigravity"]
     static let wikiKinds = ["concept", "entity", "skill", "synthesis"]
     static let dailyKinds = ["session", "todo", "daily-source"]
     static let allKinds = wikiKinds + dailyKinds

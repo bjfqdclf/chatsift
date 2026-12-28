@@ -291,7 +291,7 @@ struct SummarizeView: View {
                 Toggle(SummaryCoverageRules.defaultOnlyToggleTitle, isOn: $model.missingSourcesOnlyDefaults)
                     .toggleStyle(.checkbox)
                     .font(DS.Typo.caption)
-                    .help("开启后「只选缺失来源」只以默认来源为候选；关闭时使用全部四个内置来源")
+                    .help("开启后「只选缺失来源」只以默认来源为候选；关闭时使用全部五个内置来源")
             }
 
             Text(caption)

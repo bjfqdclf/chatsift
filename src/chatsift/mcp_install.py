@@ -1,4 +1,4 @@
-"""把 ``sift mcp`` 注册进 Claude Code / Codex / OpenCode / Gemini CLI。
+"""把 ``sift mcp`` 注册进 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity。
 
 这里只负责「生成配置片段」；真正合并写入、备份与卸载在后续函数里，
 与 ``hook_setup.py`` 保持同一套规则：保留第三方条目、写前备份到同目录
@@ -19,12 +19,13 @@ import tomlkit
 from tomlkit.items import Table
 
 SERVER_NAME = "chatsift-wiki"
-AGENTS = ("claude", "codex", "opencode", "gemini")
+AGENTS = ("claude", "codex", "opencode", "gemini", "antigravity")
 AGENT_LABELS = {
     "claude": "Claude Code",
     "codex": "Codex",
     "opencode": "OpenCode",
     "gemini": "Gemini CLI",
+    "antigravity": "Antigravity",
 }
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +49,8 @@ def config_path(agent: str) -> Path:
         return home / ".config" / "opencode" / "opencode.json"
     if agent == "gemini":
         return home / ".gemini" / "settings.json"
+    if agent == "antigravity":
+        return home / ".gemini" / "config" / "mcp_config.json"
     raise ValueError(f"未知 agent：{agent}")
 
 
@@ -129,6 +132,14 @@ def json_entry(agent: str, *, transport: str = "stdio", url: str | None = None) 
         if mode == "http":
             return {"httpUrl": url or DEFAULT_HTTP_URL, "timeout": 60000}
         entry = {"command": argv[0], "args": argv[1:], "timeout": 60000}
+        if env:
+            entry["env"] = env
+        return entry
+
+    if agent == "antigravity":
+        if mode == "http":
+            return {"serverUrl": url or DEFAULT_HTTP_URL}
+        entry = {"command": argv[0], "args": argv[1:]}
         if env:
             entry["env"] = env
         return entry

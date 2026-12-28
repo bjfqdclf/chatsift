@@ -53,7 +53,7 @@ SKIP_PREFIXES = (
     "API error:",
 )
 
-SUPPORTED_SOURCES = ("claude", "codex", "opencode", "gemini")
+SUPPORTED_SOURCES = ("claude", "codex", "opencode", "gemini", "antigravity")
 
 _MEDIA_LINE = re.compile(r"^\s*</?image[^>]*>\s*$", re.IGNORECASE)
 # 图片/附件占位行：``## 照片 1.jpg: /tmp/...``
@@ -122,6 +122,8 @@ def source_root(source: str) -> Path:
         return Path.home() / ".local" / "share" / "opencode"
     if source == "gemini":
         return Path.home() / ".gemini"
+    if source == "antigravity":
+        return Path.home() / ".gemini" / "antigravity"
     raise ValueError(f"暂不支持从 {source} 提取会话记录")
 
 
@@ -260,8 +262,100 @@ def _gemini_rows(path: Path, day: date) -> list[Row]:
 # sift summarize 自己跑 opencode 时会给会话起这个标题；下次提取时跳过，避免污染素材
 OPENCODE_INTERNAL_TITLE = "sift-summarize"
 
-# Gemini CLI 的 headless 会话会落盘，用提示词末尾的标记识别 sift 自己的总结会话
+# Gemini CLI / Antigravity 的 headless 会话会落盘，用提示词末尾的标记识别 sift 自己的总结会话
 GEMINI_INTERNAL_MARKER = "<!-- chatsift-summarize -->"
+ANTIGRAVITY_INTERNAL_MARKER = GEMINI_INTERNAL_MARKER
+
+# Antigravity 的三种形态各自有数据目录（App / IDE / CLI），采集时都扫
+_ANTIGRAVITY_DIRS = ("antigravity", "antigravity-ide", "antigravity-cli")
+
+# Antigravity 的 USER_INPUT 内容被包在 <USER_REQUEST> 里，后面跟一堆元信息块
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def _antigravity_roots() -> list[Path]:
+    """Antigravity App / IDE / CLI 实际存在的数据目录。"""
+    base = Path.home() / ".gemini"
+    return [base / name for name in _ANTIGRAVITY_DIRS if (base / name).is_dir()]
+
+
+def _antigravity_conversation_id(path: Path) -> str:
+    """从 ``brain/<id>/.system_generated/logs/transcript.jsonl`` 路径里取会话 id。"""
+    parts = path.parts
+    if "brain" in parts:
+        index = len(parts) - 1 - parts[::-1].index("brain")
+        if index + 1 < len(parts):
+            return parts[index + 1]
+    return str(path)
+
+
+def _antigravity_user_text(raw: str) -> str:
+    """取出用户真正输入的内容，丢掉 <ADDITIONAL_METADATA> 等注入块。"""
+    match = _USER_REQUEST_RE.search(raw)
+    if match:
+        return match.group(1)
+    for marker in ("<ADDITIONAL_METADATA>", "<USER_SETTINGS_CHANGE>"):
+        raw = raw.split(marker, 1)[0]
+    return raw
+
+
+def _antigravity_rows(path: Path, day: date) -> list[Row]:
+    """读一个 Antigravity transcript.jsonl，取出属于 ``day`` 的用户/助手消息。
+
+    每行一个 step：用户输入是 ``source=USER_EXPLICIT, type=USER_INPUT``，
+    助手最终文本是 ``source=MODEL, type=PLANNER_RESPONSE`` 且 ``content`` 非空
+    （``GENERIC`` 是工具结果，不要）。同一会话可能同时出现在 App 与 IDE 目录里，
+    用「会话 id + step_index」作 uid，交给上层按 (uid, 正文) 去重。
+    """
+    conversation_id = _antigravity_conversation_id(path)
+    rows: list[Row] = []
+    try:
+        handle = path.open(encoding="utf-8")
+    except OSError:
+        return rows
+
+    with handle:
+        for index, line in enumerate(handle):
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+
+            source = item.get("source")
+            kind = item.get("type")
+            if kind == "USER_INPUT":
+                raw = item.get("content")
+                if not isinstance(raw, str):
+                    continue
+                # sift 自己跑 agy summarize 产生的会话：整段跳过
+                if ANTIGRAVITY_INTERNAL_MARKER in raw:
+                    return []
+                role = "用户"
+                limit = MAX_USER_CHARS
+                text = _antigravity_user_text(raw)
+            elif source == "MODEL" and kind == "PLANNER_RESPONSE":
+                raw = item.get("content")
+                if not isinstance(raw, str):
+                    continue
+                role = "助手"
+                limit = MAX_ASSISTANT_CHARS
+                text = raw
+            else:
+                continue
+
+            ts = _parse_ts(item.get("created_at"))
+            if not ts or ts.date() != day:
+                continue
+            cleaned = _clean(text)
+            if not cleaned:
+                continue
+            step = item.get("step_index", index)
+            rows.append(
+                Row(ts, role, _clip(cleaned, limit), f"antigravity:{conversation_id}:{step}#{role}")
+            )
+    return rows
 
 _OPENCODE_SQL = """
     SELECT m.id, m.session_id, m.type, m.time_created, m.data,
@@ -353,9 +447,15 @@ def _session_files(root: Path, day: date, source: str) -> list[Path]:
     if not root.is_dir():
         return []
     next_day = day + timedelta(days=1)
-    pattern = "*.jsonl" if source in ("claude", "codex") else "session-*.json"
+    if source == "antigravity":
+        candidates: list[Path] = sorted(
+            root.glob("brain/*/.system_generated/logs/transcript.jsonl")
+        )
+    else:
+        pattern = "*.jsonl" if source in ("claude", "codex") else "session-*.json"
+        candidates = sorted(root.rglob(pattern))
     picked: list[Path] = []
-    for path in sorted(root.rglob(pattern)):
+    for path in candidates:
         try:
             mtime = datetime.fromtimestamp(path.stat().st_mtime, TZ).date()
         except OSError:
@@ -384,6 +484,14 @@ def extract(
     files = 0
     if source == "opencode":
         rows, files = _opencode_rows(base, day)
+    elif source == "antigravity":
+        roots = [base] if root is not None else _antigravity_roots()
+        for folder in roots:
+            for path in _session_files(folder, day, source):
+                found = _antigravity_rows(path, day)
+                if found:
+                    files += 1
+                    rows.extend(found)
     else:
         for path in _session_files(base, day, source):
             found = _gemini_rows(path, day) if source == "gemini" else _rows(path, day, source)

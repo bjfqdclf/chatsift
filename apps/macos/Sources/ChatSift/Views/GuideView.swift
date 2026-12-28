@@ -223,7 +223,7 @@ struct GuideView: View {
         case .model:
             "Key 只通过子进程环境变量传给 sift，不写在命令行里；保存后写入 .env（0600），想换模型随时回来改。"
         case .agents:
-            "四个 agent 可以分开装；Codex 的 hook 要重启 codex 后在 /hooks 里信任，否则不会执行。"
+            "五个 agent 可以分开装；Codex 的 hook 要重启 codex 后在 /hooks 里信任，否则不会执行。"
         case .vault:
             "只影响本 App，不改 sift 自己的配置；之后在设置页还能再换。"
         case .firstRun:
@@ -234,7 +234,7 @@ struct GuideView: View {
     private var blurb: String {
         switch step {
         case .welcome:
-            "ChatSift 把 Claude Code、Codex、OpenCode、Gemini CLI 里的对话整理成 Obsidian 笔记。"
+            "ChatSift 把 Claude Code、Codex、OpenCode、Gemini CLI、Antigravity 里的对话整理成 Obsidian 笔记。"
         case .cli:
             "客户端只是外壳，总结、体检、图谱都交给 sift 子进程跑。装好之后总览里的来源状态才会动起来。"
         case .model:

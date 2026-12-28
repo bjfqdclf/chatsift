@@ -63,6 +63,14 @@ private func makeStaleClaudeCheck(_ home: String) -> McpPathCheck {
         agentStatus("codex", label: "Codex", state: "ok", old: nil, expected: home, path: "/Users/me/.codex/config.toml"),
         agentStatus("opencode", label: "OpenCode", state: "not_registered", old: nil, expected: home),
         agentStatus("gemini", label: "Gemini CLI", state: "ok", old: nil, expected: home),
+        agentStatus(
+            "antigravity",
+            label: "Antigravity",
+            state: "ok",
+            old: nil,
+            expected: home,
+            path: "/Users/me/.gemini/config/mcp_config.json"
+        ),
     ])
 }
 

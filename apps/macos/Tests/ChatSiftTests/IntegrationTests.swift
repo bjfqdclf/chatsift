@@ -51,6 +51,29 @@ struct IntegrationTests {
         #expect(!IntegrationScanner.hookConfigured(inJSON: "not json", event: "Stop"))
     }
 
+    @Test func detectsAntigravityHooksInNativeFormat() {
+        let native = """
+        {"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"command":"node lint.js"}]}]},"sift":{"Stop":[{"type":"command","command":"/Users/me/.local/bin/sift hook --source antigravity","timeout":60}]}}
+        """
+        #expect(IntegrationScanner.antigravityHookConfigured(inJSON: native))
+        #expect(!IntegrationScanner.hookConfigured(inJSON: native, event: "Stop"))
+        let other = """
+        {"sift":{"Stop":[{"type":"command","command":"echo done","timeout":60}]}}
+        """
+        #expect(!IntegrationScanner.antigravityHookConfigured(inJSON: other))
+        #expect(!IntegrationScanner.antigravityHookConfigured(inJSON: "not json"))
+    }
+
+    @Test func antigravityPathsMatchCLI() {
+        #expect(AgentSource.antigravity.title == "Antigravity")
+        #expect(AgentSource.antigravity.hookConfigPath.path.hasSuffix("/.gemini/config/hooks.json"))
+        #expect(AgentSource.antigravity.skillsRoot.path.hasSuffix("/.gemini/config/skills"))
+        #expect(AgentSource.antigravity.mcpConfigPath.path.hasSuffix("/.gemini/config/mcp_config.json"))
+        #expect(AgentSource.antigravity.hookEvent == "Stop")
+        #expect(AgentSource.allCases.count == 5)
+        #expect(AgentSource.allCases.last == .antigravity)
+    }
+
     @Test func detectsCodexTrust() {
         let hooksPath = "/Users/me/.codex/hooks.json"
         let hooks = """

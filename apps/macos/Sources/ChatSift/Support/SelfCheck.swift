@@ -394,7 +394,7 @@ enum SelfCheck {
         return found
     }
 
-    /// Agent 集成自检：只读地检查 4 个 agent 的 hook / skill / mcp 状态。
+    /// Agent 集成自检：只读地检查 5 个 agent 的 hook / skill / mcp 状态。
     /// 用法：`CHATSIFT_INTEGRATIONS=1 ChatSift.app/Contents/MacOS/ChatSift`
     static func runIntegrationsIfRequested() -> Bool {
         guard ProcessInfo.processInfo.environment["CHATSIFT_INTEGRATIONS"] == "1" else { return false }

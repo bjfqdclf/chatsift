@@ -14,11 +14,13 @@ from pathlib import Path
 
 from chatsift.config import home_path, user_config_path, vault_path
 from chatsift.hook_setup import (
+    ANTIGRAVITY_HOOKS,
     CLAUDE_SETTINGS,
     CODEX_HOOKS,
     GEMINI_SETTINGS,
     OPENCODE_PLUGIN,
     _entry_has_sift,
+    antigravity_hook_configured,
 )
 from chatsift.mcp_install import (
     AGENT_LABELS as MCP_LABELS,
@@ -29,6 +31,7 @@ from chatsift.mcp_install import (
     path_status,
 )
 from chatsift.skills import (
+    ANTIGRAVITY_SKILLS,
     CLAUDE_SKILLS,
     CODEX_SKILLS,
     GEMINI_SKILLS,
@@ -73,6 +76,7 @@ _AGENT_LABELS = {
     "codex": "Codex",
     "opencode": "OpenCode",
     "gemini": "Gemini CLI",
+    "antigravity": "Antigravity",
 }
 
 
@@ -151,6 +155,20 @@ def check_hook(agent: str, path: Path, event: str = "Stop") -> Check:
     if not path.is_file():
         return Check(WARN, f"{label} hook 未配置", f"{path} 不存在，运行 sift setup-hooks")
     return Check(WARN, f"{label} hook 未配置", "运行 sift setup-hooks 写入")
+
+
+def check_antigravity_hook(path: Path | None = None) -> Check:
+    """Antigravity 原生 hooks.json：顶层「hook 名 → 事件」映射，Stop 直接列 handler。"""
+    target = path or ANTIGRAVITY_HOOKS
+    if not target.is_file():
+        return Check(WARN, "Antigravity hook 未配置", f"{target} 不存在，运行 sift setup-hooks")
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return Check(WARN, "Antigravity hook 未配置", f"{target} 不是合法 JSON")
+    if antigravity_hook_configured(data):
+        return Check(OK, "Antigravity hook 已配置", str(target))
+    return Check(WARN, "Antigravity hook 未配置", "运行 sift setup-hooks 写入")
 
 
 def check_opencode_hook(path: Path | None = None) -> Check:
@@ -360,7 +378,7 @@ def check_agents() -> Check:
         return Check(
             FAIL,
             "没有可用的 agent 命令行",
-            "装好 claude / codex / opencode / gemini 才能直接跑总结；否则只能用「生成提示词」手动粘贴",
+            "装好 claude / codex / opencode / gemini / agy 才能直接跑总结；否则只能用「生成提示词」手动粘贴",
         )
 
     detail = "可直接跑「总结今天」"
@@ -513,7 +531,7 @@ def check_mcp(paths: dict[str, Path] | None = None) -> Check:
         return Check(
             WARN,
             "MCP 未注册",
-            "运行 sift mcp install，把 SiftWiki 接入 Claude Code / Codex / OpenCode / Gemini",
+            "运行 sift mcp install，把 SiftWiki 接入 Claude Code / Codex / OpenCode / Gemini / Antigravity",
         )
     if missing:
         return Check(
@@ -779,10 +797,12 @@ def collect(root: Path | None = None) -> list[Check]:
         check_codex_trust(),
         check_opencode_hook(),
         check_hook("gemini", GEMINI_SETTINGS, event="AfterAgent"),
+        check_antigravity_hook(),
         check_skill("claude", CLAUDE_SKILLS),
         check_skill("codex", CODEX_SKILLS),
         check_skill("opencode", OPENCODE_SKILLS),
         check_skill("gemini", GEMINI_SKILLS),
+        check_skill("antigravity", ANTIGRAVITY_SKILLS),
         check_mcp(),
         check_mcp_paths(),
         check_wiki_map(root),

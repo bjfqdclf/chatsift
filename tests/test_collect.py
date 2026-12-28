@@ -312,8 +312,8 @@ def test_extract_gemini_reads_session_json(tmp_path):
     assert materials.files == 1
 
 
-def test_source_root_supports_four_agents():
-    for source in ("claude", "codex", "opencode", "gemini"):
+def test_source_root_supports_five_agents():
+    for source in ("claude", "codex", "opencode", "gemini", "antigravity"):
         assert collect.source_root(source)
 
 
@@ -360,3 +360,156 @@ def test_extract_gemini_skips_sift_own_summary_session(tmp_path):
 
     assert materials.text == ""
     assert materials.files == 0
+
+
+# ---------------------------------------------------------------- Antigravity
+
+
+def _antigravity_transcript(root, conversation_id, lines, *, mtime_day=DAY):
+    import json as _json
+    import os
+    from datetime import datetime as _datetime
+
+    from chatsift.collect import TZ
+
+    path = (
+        root
+        / "brain"
+        / conversation_id
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(_json.dumps(item, ensure_ascii=False) for item in lines) + "\n",
+        encoding="utf-8",
+    )
+    stamp = _datetime(
+        mtime_day.year, mtime_day.month, mtime_day.day, 12, tzinfo=TZ
+    ).timestamp()
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _antigravity_day() -> list[dict]:
+    return [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-11-30T02:00:00Z",
+            "content": (
+                "<USER_REQUEST>\nAntigravity 的问题\n</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>\nThe current local time is: ...\n</ADDITIONAL_METADATA>"
+            ),
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-11-30T02:00:01Z",
+            "content": "",
+            "tool_calls": [{"name": "run_command"}],
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "created_at": "2026-11-30T02:00:02Z",
+            "content": "工具结果不要采集",
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-11-30T02:00:03Z",
+            "content": "Antigravity 的回答",
+        },
+        {
+            "step_index": 4,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-11-29T02:00:00Z",
+            "content": "<USER_REQUEST>\n昨天的话\n</USER_REQUEST>",
+        },
+    ]
+
+
+def test_extract_antigravity_reads_transcript(tmp_path):
+    _antigravity_transcript(tmp_path, "conv-1", _antigravity_day())
+
+    materials = collect.extract("antigravity", DAY, root=tmp_path)
+
+    assert "Antigravity 的问题" in materials.text
+    assert "Antigravity 的回答" in materials.text
+    assert "昨天的话" not in materials.text
+    assert "ADDITIONAL_METADATA" not in materials.text
+    assert "current local time" not in materials.text
+    assert "工具结果不要采集" not in materials.text
+    assert materials.files == 1
+    assert materials.user_messages == 1
+    assert materials.assistant_messages == 1
+
+
+def test_extract_antigravity_skips_sift_own_summary_session(tmp_path):
+    from chatsift.collect import ANTIGRAVITY_INTERNAL_MARKER
+
+    _antigravity_transcript(
+        tmp_path,
+        "conv-internal",
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-11-30T02:00:00Z",
+                "content": f"<USER_REQUEST>\n素材\n\n{ANTIGRAVITY_INTERNAL_MARKER}\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-30T02:00:03Z",
+                "content": "这是 sift 自己生成的总结",
+            },
+        ],
+    )
+
+    materials = collect.extract("antigravity", DAY, root=tmp_path)
+
+    assert materials.empty
+
+
+def test_extract_antigravity_reads_all_surface_roots_and_dedupes(tmp_path, monkeypatch):
+    """App / IDE / CLI 三个数据目录都扫；同会话镜像按 (uid, 正文) 去重。"""
+    import shutil
+
+    app_root = tmp_path / "antigravity"
+    ide_root = tmp_path / "antigravity-ide"
+    _antigravity_transcript(app_root, "conv-1", _antigravity_day())
+    shutil.copytree(app_root / "brain", ide_root / "brain")
+    _antigravity_transcript(
+        ide_root,
+        "conv-2",
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-11-30T03:00:00Z",
+                "content": "<USER_REQUEST>\nIDE 里的另一次提问\n</USER_REQUEST>",
+            }
+        ],
+    )
+    monkeypatch.setattr(collect, "_antigravity_roots", lambda: [app_root, ide_root])
+
+    materials = collect.extract("antigravity", DAY)
+
+    assert materials.text.count("Antigravity 的问题") == 1
+    assert "IDE 里的另一次提问" in materials.text
+    assert materials.user_messages == 2
+
+
+def test_antigravity_user_text_accepts_unwrapped_content():
+    assert collect._antigravity_user_text("直接提问\n<ADDITIONAL_METADATA>\n时间") == "直接提问\n"

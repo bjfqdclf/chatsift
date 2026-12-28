@@ -3,6 +3,7 @@
 子进程部分用一个假的可执行脚本，不真的调 claude / codex。
 """
 
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -320,6 +321,39 @@ def test_final_text_parses_gemini_json():
 def test_final_text_raises_on_gemini_error():
     with pytest.raises(summarize.SummarizeError, match="额度不足"):
         summarize.final_text("gemini", '{"error":{"message":"额度不足"}}')
+
+
+def test_build_command_antigravity_uses_print_json_plan(monkeypatch):
+    monkeypatch.setattr(summarize, "resolve_executable", lambda _name: None)
+    cmd = summarize.build_command("antigravity", prompt="提示词", model="gemini-3-pro")
+    assert cmd[0] == "agy"
+    assert cmd[1] == "-p"
+    assert cmd[2].startswith("提示词")
+    assert collect.ANTIGRAVITY_INTERNAL_MARKER in cmd[2]
+    assert cmd[3:] == ["--output-format", "json", "--mode", "plan", "--model", "gemini-3-pro"]
+
+
+def test_build_command_antigravity_without_model(monkeypatch):
+    monkeypatch.setattr(summarize, "resolve_executable", lambda _name: None)
+    cmd = summarize.build_command("antigravity", prompt="提示词")
+    assert "--model" not in cmd
+    assert cmd[3:] == ["--output-format", "json", "--mode", "plan"]
+
+
+def test_final_text_parses_antigravity_json():
+    raw = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "收到"})
+    assert summarize.final_text("antigravity", raw) == "收到"
+
+
+def test_final_text_raises_on_antigravity_error():
+    with pytest.raises(summarize.SummarizeError, match="额度不足"):
+        summarize.final_text("antigravity", '{"status":"ERROR","error":"额度不足"}')
+    with pytest.raises(summarize.SummarizeError, match="Antigravity 返回状态"):
+        summarize.final_text("antigravity", '{"status":"FAILED","response":""}')
+
+
+def test_final_text_antigravity_non_json_falls_back_to_raw():
+    assert summarize.final_text("antigravity", "纯文本回复") == "纯文本回复"
 
 
 # ---------------------------------------------------------------- 覆盖保护、冲突与备份

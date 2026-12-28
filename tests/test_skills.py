@@ -255,3 +255,22 @@ def test_install_failure_keeps_existing_on_dry_run_with_existing(tmp_path):
 
     install({"claude"}, dry_run=True, roots={"claude": base}, names=[NAME])
     assert _read(target) == "old"
+
+
+def test_install_default_targets_include_antigravity(tmp_path, monkeypatch):
+    from chatsift import skills
+
+    targets = {
+        "claude": tmp_path / "claude",
+        "codex": tmp_path / "codex",
+        "opencode": tmp_path / "opencode",
+        "gemini": tmp_path / "gemini",
+        "antigravity": tmp_path / "antigravity",
+    }
+    for key, path in targets.items():
+        monkeypatch.setattr(skills, f"{key.upper()}_SKILLS", path, raising=False)
+
+    lines = install({"antigravity"}, names=[NAME])
+
+    assert len(lines) == 1
+    assert (tmp_path / "antigravity" / NAME / "SKILL.md").is_file()

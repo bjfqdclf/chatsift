@@ -6,6 +6,7 @@ enum AgentSource: String, CaseIterable, Identifiable {
     case codex
     case opencode
     case gemini
+    case antigravity
 
     var id: String { rawValue }
 
@@ -15,6 +16,7 @@ enum AgentSource: String, CaseIterable, Identifiable {
         case .codex: "Codex"
         case .opencode: "OpenCode"
         case .gemini: "Gemini CLI"
+        case .antigravity: "Antigravity"
         }
     }
 
@@ -24,6 +26,7 @@ enum AgentSource: String, CaseIterable, Identifiable {
         case .codex: "chevron.left.forwardslash.chevron.right"
         case .opencode: "terminal"
         case .gemini: "sparkles"
+        case .antigravity: "paperplane"
         }
     }
 }

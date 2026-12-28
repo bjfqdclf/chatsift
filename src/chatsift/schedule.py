@@ -78,7 +78,7 @@ TARGET_LABELS = {
 TARGET_SHORT = {TARGET_TODAY: "今天", TARGET_YESTERDAY: "昨天"}
 
 DEFAULT_TIME = "23:30"
-DEFAULT_SOURCE_ORDER = ("claude", "codex", "opencode", "gemini")
+DEFAULT_SOURCE_ORDER = ("claude", "codex", "opencode", "gemini", "antigravity")
 
 # 漏跑补跑策略：只补最近 3 天；每个目标日期最多自动尝试 2 次（首次 + 1 次重试）；
 # 执行记录保留 30 天；心跳每 15 分钟检查一次（launchd StartInterval / cron */15）。

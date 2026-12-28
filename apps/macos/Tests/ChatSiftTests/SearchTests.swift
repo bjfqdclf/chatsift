@@ -923,8 +923,8 @@ struct SearchTests {
                 score: 1, snippet: ""
             ),
         ]
-        #expect(SearchFilterOptions.sources(from: hits) == ["claude", "codex", "opencode", "gemini", "custom"])
-        #expect(SearchFilterOptions.sources(from: []) == ["claude", "codex", "opencode", "gemini"])
+        #expect(SearchFilterOptions.sources(from: hits) == ["claude", "codex", "opencode", "gemini", "antigravity", "custom"])
+        #expect(SearchFilterOptions.sources(from: []) == ["claude", "codex", "opencode", "gemini", "antigravity"])
 
         let empty = SearchFilters()
         #expect(!empty.hasFacetFilters)

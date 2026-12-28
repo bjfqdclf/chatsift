@@ -79,6 +79,38 @@ def test_check_hook_tolerates_broken_json(tmp_path):
     assert status.check_hook("claude", path).level == status.WARN
 
 
+def test_check_antigravity_hook_detects_native_format(tmp_path):
+    path = tmp_path / "hooks.json"
+    path.write_text(
+        json.dumps(
+            {
+                "sift": {
+                    "Stop": [
+                        {"type": "command", "command": "/usr/bin/sift hook --source antigravity", "timeout": 60}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert status.check_antigravity_hook(path).level == status.OK
+
+
+def test_check_antigravity_hook_warns_missing_or_other(tmp_path):
+    assert status.check_antigravity_hook(tmp_path / "missing.json").level == status.WARN
+    path = tmp_path / "hooks.json"
+    path.write_text(
+        json.dumps({"other": {"Stop": [{"type": "command", "command": "lint"}]}}),
+        encoding="utf-8",
+    )
+    check = status.check_antigravity_hook(path)
+    assert check.level == status.WARN
+    assert "setup-hooks" in check.detail
+    bad = tmp_path / "bad.json"
+    bad.write_text("{bad", encoding="utf-8")
+    assert status.check_antigravity_hook(bad).level == status.WARN
+
+
 def _write_codex_hooks(path, commands):
     stop = [
         {"hooks": [{"type": "command", "command": command}]} for command in commands
@@ -375,7 +407,7 @@ def test_recent_notes_orders_newest_first(tmp_path):
 
 def test_collect_returns_all_checks():
     checks = status.collect()
-    assert len(checks) == 19
+    assert len(checks) == 21
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -588,9 +620,17 @@ def test_check_mcp_all_agents(tmp_path):
     opencode.write_text(json.dumps({"mcp": {"chatsift-wiki": {}}}), encoding="utf-8")
     gemini = tmp_path / "settings.json"
     gemini.write_text(json.dumps({"mcpServers": {"chatsift-wiki": {}}}), encoding="utf-8")
+    antigravity = tmp_path / "mcp_config.json"
+    antigravity.write_text(json.dumps({"mcpServers": {"chatsift-wiki": {}}}), encoding="utf-8")
 
     check = status.check_mcp(
-        paths={"claude": claude, "codex": codex, "opencode": opencode, "gemini": gemini}
+        paths={
+            "claude": claude,
+            "codex": codex,
+            "opencode": opencode,
+            "gemini": gemini,
+            "antigravity": antigravity,
+        }
     )
 
     assert check.level == status.OK

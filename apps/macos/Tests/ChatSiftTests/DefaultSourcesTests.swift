@@ -22,6 +22,18 @@ struct DefaultSourcesTests {
         #expect(restored.plannedCommands(for: .summarize, date: Date()).map { $0.arguments[2] } == ["claude", "codex", "gemini"])
     }
 
+    @Test func antigravityDefaultSourcePersists() throws {
+        let suite = "ChatSiftTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: defaults)
+        model.toggleDefaultSource(.antigravity)
+        #expect(model.orderedDefaults == [.claude, .antigravity])
+        let restored = AppModel(defaults: defaults)
+        #expect(restored.defaultSources == [.claude, .antigravity])
+        #expect(restored.plannedCommands(for: .summarize, date: Date()).map { $0.arguments[2] } == ["claude", "antigravity"])
+    }
+
     @Test func temporarySelectionAndInvalidValues() throws {
         let suite = "ChatSiftTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

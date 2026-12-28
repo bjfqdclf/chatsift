@@ -58,6 +58,25 @@ def test_gemini_local_and_remote(monkeypatch):
     assert remote == {"httpUrl": "http://h:1/mcp", "timeout": 60000}
 
 
+def test_antigravity_local_and_remote(monkeypatch):
+    _isolate(monkeypatch)
+    monkeypatch.setenv("SIFT_HOME", "/Users/me/home")
+    local = mcp_install.json_entry("antigravity")
+    assert local == {
+        "command": "/x/sift",
+        "args": ["mcp", "serve"],
+        "env": {"SIFT_HOME": "/Users/me/home"},
+    }
+
+    remote = mcp_install.json_entry("antigravity", transport="http", url="http://h:1/mcp")
+    assert remote == {"serverUrl": "http://h:1/mcp"}
+    assert mcp_install.config_path("antigravity").parts[-3:] == (
+        ".gemini",
+        "config",
+        "mcp_config.json",
+    )
+
+
 def test_codex_toml_stdio_and_env(monkeypatch):
     _isolate(monkeypatch)
     monkeypatch.setenv("SIFT_WIKI_DIR", "/Users/me/wiki")
@@ -85,7 +104,8 @@ def test_render_embeds_target_paths(monkeypatch):
     assert "Codex → " in text and "config.toml" in text
     assert "OpenCode → " in text and "opencode.json" in text
     assert "Gemini CLI → " in text and "settings.json" in text
-    assert text.count("chatsift-wiki") >= 4
+    assert "Antigravity → " in text and "mcp_config.json" in text
+    assert text.count("chatsift-wiki") >= 5
 
 
 def test_json_entry_rejects_unknown_transport(monkeypatch):
@@ -215,9 +235,11 @@ def test_opencode_and_gemini_use_their_containers(monkeypatch, tmp_path):
     (home / ".config" / "opencode").mkdir(parents=True)
     (home / ".gemini").mkdir()
     (home / ".config" / "opencode" / "opencode.json").write_text('{"mcp": {"x": {}}}', encoding="utf-8")
+    (home / ".gemini" / "config").mkdir(parents=True)
     (home / ".gemini" / "settings.json").write_text('{"mcpServers": {}}', encoding="utf-8")
+    (home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers": {}}', encoding="utf-8")
 
-    mcp_install.install(("opencode", "gemini"))
+    mcp_install.install(("opencode", "gemini", "antigravity"))
 
     opencode = json.loads((home / ".config" / "opencode" / "opencode.json").read_text())
     assert set(opencode["mcp"]) == {"x", "chatsift-wiki"}
@@ -225,6 +247,9 @@ def test_opencode_and_gemini_use_their_containers(monkeypatch, tmp_path):
 
     gemini = json.loads((home / ".gemini" / "settings.json").read_text())
     assert gemini["mcpServers"]["chatsift-wiki"]["command"] == "/x/sift"
+
+    antigravity = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text())
+    assert antigravity["mcpServers"]["chatsift-wiki"]["command"] == "/x/sift"
 
 
 def test_http_registration(monkeypatch, tmp_path):
@@ -264,7 +289,12 @@ def test_invalid_json_aborts_before_writing(monkeypatch, tmp_path):
 
 def test_render_is_valid_json_for_json_agents(monkeypatch):
     _isolate(monkeypatch)
-    for agent, key in (("claude", "mcpServers"), ("opencode", "mcp"), ("gemini", "mcpServers")):
+    for agent, key in (
+        ("claude", "mcpServers"),
+        ("opencode", "mcp"),
+        ("gemini", "mcpServers"),
+        ("antigravity", "mcpServers"),
+    ):
         body = mcp_install.render(agent)
         payload = json.loads(body.split("\n", 1)[1])
         assert "chatsift-wiki" in payload[key]
@@ -353,7 +383,7 @@ def test_path_status_detects_stale_across_all_writing_formats(monkeypatch, tmp_p
     monkeypatch.setenv("SIFT_HOME", "/new/home")
     result = mcp_install.path_status()
 
-    assert result["stale"] == ["claude", "codex", "opencode", "gemini"]
+    assert result["stale"] == ["claude", "codex", "opencode", "gemini", "antigravity"]
     by_agent = {item["agent"]: item for item in result["agents"]}
     for agent in mcp_install.AGENTS:
         assert by_agent[agent]["state"] == "stale"
@@ -428,6 +458,7 @@ def test_path_status_is_read_only(monkeypatch, tmp_path):
         home / ".codex" / "config.toml",
         home / ".config" / "opencode" / "opencode.json",
         home / ".gemini" / "settings.json",
+        home / ".gemini" / "config" / "mcp_config.json",
     ]
     for agent, path in zip(mcp_install.AGENTS, paths, strict=True):
         path.parent.mkdir(parents=True, exist_ok=True)
