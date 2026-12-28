@@ -4057,7 +4057,15 @@ def _log_failure(
     """
     # 搜索是只读隐私入口：失败也不把查询词 / 片段写进 runlog。
     # gaps 是实验性本地试点命令：失败时也不得写知识库（未配置 / 旧布局 / 非候选）。
+    # wiki lint --dry-run 承诺不写盘（客户端结构化检查也依赖它），失败摘要只走 stderr，
+    # 否则存在 error 时退出码 1 会顺带落一份 outputs/logs 日志，破坏只读语义。
     if args.command in ("search", "gaps"):
+        return
+    if (
+        args.command == "wiki"
+        and getattr(args, "action", None) == "lint"
+        and getattr(args, "dry_run", False)
+    ):
         return
     code: int | None = 1
     message = ""

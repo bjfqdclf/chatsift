@@ -53,7 +53,7 @@
 
 ## Wiki 检查（体检页）
 
-体检页环境体检结果下方新增独立「Wiki 检查」卡片，只读扫描页面结构、frontmatter、双链与 `TODO.md`，不写报告、不改页面、不调用模型；原「更多体检操作 → Wiki 体检」仍走主任务队列执行 `sift wiki lint` 写日志与 `outputs/lint.md`，两者互不影响。
+体检页环境体检结果下方新增独立「Wiki 检查」卡片，只读扫描页面结构、frontmatter、双链与 `TODO.md`，不写盘（不写报告、不改页面、不追加失败日志）、不调用模型；原「更多体检操作 → Wiki 体检」仍走主任务队列执行 `sift wiki lint` 写日志与 `outputs/lint.md`，两者互不影响。
 
 - 点击「检查 Wiki」启动独立只读子进程 `sift wiki lint --json --dry-run`（使用当前 `sift` 与 `envForChild`，参数固定不带 `--near-duplicates` / `--strict` / `--output`），不占主任务队列、不改 `isRunning` / `progress` / `doctorChecks` / 历史 / 日志 / 通知 / `UserDefaults`；进入页面不自动检查。
 - 结果仅存内存：超时 30 秒置「检查超时」，stdout 超过 8 MiB 终止并置「检查结果过大，已中断」；「取消」、重新检查、根 / `SIFT_WIKI_DIR` / `sift` 路径变化（`reload`、切换知识库）会终止旧进程并回到 idle，迟到回调按 generation 丢弃；仅切换页面保留上次结果。

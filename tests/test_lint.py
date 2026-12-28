@@ -140,6 +140,24 @@ def test_cli_wiki_lint_json_exits_nonzero_on_error(tmp_path, monkeypatch, capsys
     assert payload["counts"]["error"] >= 1
 
 
+def test_cli_wiki_lint_dry_run_failure_does_not_write_anything(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _page(tmp_path / "wiki" / "concepts" / "bad.md", title=None)
+    monkeypatch.setattr(cli.sys, "argv", ["sift", "wiki", "lint", "--json", "--dry-run"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["counts"]["error"] >= 1
+    assert "报错原文已写入" not in captured.err
+    assert not (tmp_path / "outputs").exists()
+
+
 def test_cli_wiki_lint_ok_on_healthy_kb(tmp_path, monkeypatch, capsys):
     from chatsift import cli
 
