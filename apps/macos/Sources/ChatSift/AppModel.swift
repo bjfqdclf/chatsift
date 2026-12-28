@@ -375,6 +375,8 @@ final class AppModel: ObservableObject {
 
     // Wiki 检查（独立只读子进程，不占用 isRunning / 公共操作锁，不写日志 / 历史 / UserDefaults）
     @Published private(set) var wikiLintState: WikiLintState = .idle
+    /// 近义重复候选状态；仅用户显式打开开关后才带 `--near-duplicates` 重新请求。
+    @Published private(set) var wikiLintNearDuplicatesState: WikiLintNearDuplicatesState = .idle
     /// 点击越界 / 已删除页面或缺少 lint 报告时的内联弱提示。
     @Published private(set) var wikiLintOpenNotice: String?
     private var wikiLintGeneration = 0
@@ -382,6 +384,8 @@ final class AppModel: ObservableObject {
     private var wikiLintStdout = ""
     private var wikiLintStderr = ""
     private var wikiLintStdoutBytes = 0
+    /// 一键生成完整报告后，待命令成功结束时自动打开 outputs/lint.md。
+    private var wikiLintOpenReportAfterGenerate = false
     /// 检查超时；测试可调小。
     var wikiLintTimeout: TimeInterval = 30
     /// 检查子进程执行器；测试可替换为 fake runner。
@@ -390,6 +394,11 @@ final class AppModel: ObservableObject {
     var wikiLintOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
     var wikiLintRevealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     var wikiLintReportOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// 写入剪贴板的可注入闭包；测试不触碰系统剪贴板。
+    var wikiLintPasteboard: (String) -> Void = { text in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
 
     // 总结表单
     @Published var summarizeDate: Date = Date() {
@@ -1236,6 +1245,16 @@ final class AppModel: ObservableObject {
         let wasCancelled = cancelledRun
         cancelledRun = false
 
+        // 一键生成完整报告：仅成功结束时自动打开 outputs/lint.md，失败 / 中断不打开。
+        if wikiLintOpenReportAfterGenerate,
+           runCommand == "wiki",
+           runArguments == WikiLintCLI.reportArguments {
+            wikiLintOpenReportAfterGenerate = false
+            if code == 0, !wasCancelled {
+                openWikiLintReport()
+            }
+        }
+
         if wasCancelled {
             abortQueue(reason: "已中断", outcome: .cancelled)
             reload()
@@ -1338,7 +1357,11 @@ final class AppModel: ObservableObject {
 
         let affectsVault = !(runCommand == "schedule"
             && ["set", "enable", "disable", "remove"].contains(runArguments.dropFirst().first ?? ""))
+        // 编译成功后：若 Wiki 检查区块当前已有结构化结果，自动重新执行一次只读检查刷新结果；
+        // 未加载结果时保持 idle，不主动发起进程。
+        let refreshWikiAfterCompile = runCommand == "compile" && code == 0 && wikiLintState.isLoaded
         reload(scanVault: affectsVault)
+        if refreshWikiAfterCompile { checkWiki() }
         startNextInQueue()
         if wasIngestJSON { refreshIngestPreview(preserveResult: true) }
     }
@@ -3542,6 +3565,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - Wiki 检查（只读结构化）
 
+    private enum WikiLintRequestKind {
+        case issues
+        case nearDuplicates
+    }
+
     private var currentWikiKnowledgeRoot: URL? {
         VaultScanner.knowledgeRoot(env: envForChild) ?? knowledgeRoot
     }
@@ -3552,8 +3580,43 @@ final class AppModel: ObservableObject {
     }
 
     /// 启动独立只读 `sift wiki lint --json --dry-run`；仅非 loading 可启动，不检查 isRunning。
+    /// 重新检查会取消在途的近义重复请求并清空其旧结果。
     func checkWiki() {
         guard wikiLintState != .loading else { return }
+        wikiLintNearDuplicatesState = .idle
+        startWikiLint(kind: .issues)
+    }
+
+    /// 显式开关开启：额外带 `--near-duplicates` 再请求一次，保留当前问题列表；
+    /// 仅在已有主检查结果且当前没有在途请求时允许。
+    func checkWikiNearDuplicates() {
+        guard wikiLintState.isLoaded, !wikiLintNearDuplicatesState.isLoading else { return }
+        startWikiLint(kind: .nearDuplicates)
+    }
+
+    /// 取消在途近义重复请求与旧结果，保留已加载的问题列表。
+    func cancelWikiLintNearDuplicates() {
+        guard wikiLintNearDuplicatesState == .loading else { return }
+        wikiLintTimeoutTask?.cancel()
+        wikiLintTimeoutTask = nil
+        wikiLintGeneration += 1
+        wikiLintRunner.terminateAll()
+        wikiLintStdout = ""
+        wikiLintStderr = ""
+        wikiLintStdoutBytes = 0
+        wikiLintNearDuplicatesState = .idle
+    }
+
+    /// 关闭近义重复开关：取消在途请求（如有）并回到 idle，不影响主检查结果。
+    func clearWikiLintNearDuplicates() {
+        if wikiLintNearDuplicatesState == .loading {
+            cancelWikiLintNearDuplicates()
+        } else {
+            wikiLintNearDuplicatesState = .idle
+        }
+    }
+
+    private func startWikiLint(kind: WikiLintRequestKind) {
         wikiLintTimeoutTask?.cancel()
         wikiLintTimeoutTask = nil
         wikiLintGeneration += 1
@@ -3564,63 +3627,86 @@ final class AppModel: ObservableObject {
         wikiLintStdoutBytes = 0
         wikiLintRunner.terminateAll()
 
+        func fail(_ message: String) {
+            switch kind {
+            case .issues:
+                wikiLintState = .failed(message)
+            case .nearDuplicates:
+                wikiLintNearDuplicatesState = .failed(message)
+            }
+        }
+
         guard let binary = binaryURL else {
-            wikiLintState = .failed(WikiLintCLI.missingCLIMessage)
+            fail(WikiLintCLI.missingCLIMessage)
             return
         }
         let env = envForChild
         guard let knowledge = VaultScanner.knowledgeRoot(env: env) ?? knowledgeRoot else {
-            wikiLintState = .failed(WikiLintCLI.missingKnowledgeRootMessage)
+            fail(WikiLintCLI.missingKnowledgeRootMessage)
             return
         }
         var knowledgeIsDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: knowledge.path, isDirectory: &knowledgeIsDir),
               knowledgeIsDir.boolValue else {
-            wikiLintState = .failed(WikiLintCLI.missingKnowledgeRootMessage)
+            fail(WikiLintCLI.missingKnowledgeRootMessage)
             return
         }
         guard let wikiRoot = VaultScanner.wikiRoot(knowledgeRoot: knowledge, env: env) else {
-            wikiLintState = .failed(WikiLintCLI.missingWikiRootMessage)
+            fail(WikiLintCLI.missingWikiRootMessage)
             return
         }
         var wikiIsDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: wikiRoot.path, isDirectory: &wikiIsDir),
               wikiIsDir.boolValue else {
-            wikiLintState = .failed(WikiLintCLI.missingWikiRootMessage)
+            fail(WikiLintCLI.missingWikiRootMessage)
             return
         }
 
-        wikiLintState = .loading
+        switch kind {
+        case .issues:
+            wikiLintState = .loading
+        case .nearDuplicates:
+            wikiLintNearDuplicatesState = .loading
+        }
+        let arguments = kind == .issues
+            ? WikiLintCLI.arguments
+            : WikiLintCLI.nearDuplicatesArguments
         do {
             try wikiLintRunner.start(
                 binary: binary,
-                arguments: WikiLintCLI.arguments,
+                arguments: arguments,
                 environment: env,
                 onStdout: { [weak self] chunk in
-                    self?.appendWikiLintStdout(chunk, generation: generation)
+                    self?.appendWikiLintStdout(chunk, generation: generation, kind: kind)
                 },
                 onStderr: { [weak self] chunk in
                     guard let self, self.wikiLintGeneration == generation else { return }
                     self.wikiLintStderr += chunk
                 },
                 onExit: { [weak self] code in
-                    self?.finishWikiLint(generation: generation, exitCode: code)
+                    self?.finishWikiLint(generation: generation, exitCode: code, kind: kind)
                 }
             )
         } catch {
-            wikiLintState = .failed(WikiLintCLI.launchFailureMessage(for: error))
+            fail(WikiLintCLI.launchFailureMessage(for: error))
             return
         }
         let timeout = max(0.01, wikiLintTimeout)
         wikiLintTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self?.timeoutWikiLint(generation: generation)
+            self?.timeoutWikiLint(generation: generation, kind: kind)
         }
     }
 
-    private func appendWikiLintStdout(_ chunk: String, generation: Int) {
-        guard wikiLintGeneration == generation, wikiLintState == .loading else { return }
+    private func appendWikiLintStdout(_ chunk: String, generation: Int, kind: WikiLintRequestKind) {
+        guard wikiLintGeneration == generation else { return }
+        switch kind {
+        case .issues:
+            guard wikiLintState == .loading else { return }
+        case .nearDuplicates:
+            guard wikiLintNearDuplicatesState == .loading else { return }
+        }
         wikiLintStdout += chunk
         wikiLintStdoutBytes += chunk.utf8.count
         if wikiLintStdoutBytes > WikiLintCLI.maxOutputBytes {
@@ -3631,22 +3717,38 @@ final class AppModel: ObservableObject {
             wikiLintStdout = ""
             wikiLintStderr = ""
             wikiLintStdoutBytes = 0
-            wikiLintState = .failed(WikiLintCLI.oversizedMessage)
+            switch kind {
+            case .issues:
+                wikiLintState = .failed(WikiLintCLI.oversizedMessage)
+            case .nearDuplicates:
+                wikiLintNearDuplicatesState = .failed(WikiLintCLI.oversizedMessage)
+            }
         }
     }
 
-    private func timeoutWikiLint(generation: Int) {
-        guard generation == wikiLintGeneration, wikiLintState == .loading else { return }
+    private func timeoutWikiLint(generation: Int, kind: WikiLintRequestKind) {
+        guard generation == wikiLintGeneration else { return }
+        switch kind {
+        case .issues:
+            guard wikiLintState == .loading else { return }
+        case .nearDuplicates:
+            guard wikiLintNearDuplicatesState == .loading else { return }
+        }
         wikiLintGeneration += 1
         wikiLintTimeoutTask = nil
         wikiLintRunner.terminateAll()
         wikiLintStdout = ""
         wikiLintStderr = ""
         wikiLintStdoutBytes = 0
-        wikiLintState = .failed(WikiLintCLI.timeoutMessage)
+        switch kind {
+        case .issues:
+            wikiLintState = .failed(WikiLintCLI.timeoutMessage)
+        case .nearDuplicates:
+            wikiLintNearDuplicatesState = .failed(WikiLintCLI.timeoutMessage)
+        }
     }
 
-    private func finishWikiLint(generation: Int, exitCode: Int32) {
+    private func finishWikiLint(generation: Int, exitCode: Int32, kind: WikiLintRequestKind) {
         guard generation == wikiLintGeneration else { return }
         wikiLintTimeoutTask?.cancel()
         wikiLintTimeoutTask = nil
@@ -3655,22 +3757,44 @@ final class AppModel: ObservableObject {
         wikiLintStdout = ""
         wikiLintStderr = ""
         wikiLintStdoutBytes = 0
-        switch exitCode {
-        case 0, 1:
-            if let response = WikiLintCLI.parse(stdout) {
-                wikiLintState = .loaded(response)
-            } else {
+        switch kind {
+        case .issues:
+            switch exitCode {
+            case 0, 1:
+                if let response = WikiLintCLI.parse(stdout) {
+                    wikiLintState = .loaded(response)
+                } else {
+                    wikiLintState = .fallback(WikiLintCLI.fallbackMessage)
+                }
+            case 2:
                 wikiLintState = .fallback(WikiLintCLI.fallbackMessage)
+            default:
+                if let response = WikiLintCLI.parse(stdout) {
+                    wikiLintState = .loaded(response)
+                } else {
+                    wikiLintState = .failed(
+                        WikiLintCLI.failureMessage(stderr: stderr, stdout: stdout, exitCode: exitCode)
+                    )
+                }
             }
-        case 2:
-            wikiLintState = .fallback(WikiLintCLI.fallbackMessage)
-        default:
-            if let response = WikiLintCLI.parse(stdout) {
-                wikiLintState = .loaded(response)
-            } else {
-                wikiLintState = .failed(
-                    WikiLintCLI.failureMessage(stderr: stderr, stdout: stdout, exitCode: exitCode)
-                )
+        case .nearDuplicates:
+            switch exitCode {
+            case 0, 1:
+                if let response = WikiLintCLI.parse(stdout), let items = response.nearDuplicates {
+                    wikiLintNearDuplicatesState = .loaded(items)
+                } else {
+                    wikiLintNearDuplicatesState = .failed(WikiLintCLI.nearDuplicatesFallbackMessage)
+                }
+            case 2:
+                wikiLintNearDuplicatesState = .failed(WikiLintCLI.nearDuplicatesFallbackMessage)
+            default:
+                if let response = WikiLintCLI.parse(stdout), let items = response.nearDuplicates {
+                    wikiLintNearDuplicatesState = .loaded(items)
+                } else {
+                    wikiLintNearDuplicatesState = .failed(
+                        WikiLintCLI.failureMessage(stderr: stderr, stdout: stdout, exitCode: exitCode)
+                    )
+                }
             }
         }
     }
@@ -3686,27 +3810,38 @@ final class AppModel: ObservableObject {
         wikiLintStdoutBytes = 0
         wikiLintOpenNotice = nil
         wikiLintState = .idle
+        wikiLintNearDuplicatesState = .idle
+    }
+
+    private func resolveWikiLintPage(_ page: String) -> URL? {
+        guard let root = currentWikiRoot,
+              let url = WikiLintCLI.resolvePage(page, wikiRoot: root) else {
+            wikiLintOpenNotice = WikiLintCLI.rejectedPathHint
+            return nil
+        }
+        wikiLintOpenNotice = nil
+        return url
     }
 
     /// 点击问题行：每次重新计算当前 wikiRoot 并做路径边界校验后打开。
     func openWikiLintIssue(_ issue: LintIssue) {
-        guard let root = currentWikiRoot,
-              let url = WikiLintCLI.resolvePage(issue.page, wikiRoot: root) else {
-            wikiLintOpenNotice = WikiLintCLI.rejectedPathHint
-            return
-        }
-        wikiLintOpenNotice = nil
+        openWikiLintPage(issue.page)
+    }
+
+    /// 打开任意相对 Wiki 页面路径（问题行与近义重复候选共用路径边界校验）。
+    func openWikiLintPage(_ page: String) {
+        guard let url = resolveWikiLintPage(page) else { return }
         wikiLintOpener(url)
     }
 
     /// 在 Finder 中显示问题页面：同样重新校验路径。
     func revealWikiLintIssue(_ issue: LintIssue) {
-        guard let root = currentWikiRoot,
-              let url = WikiLintCLI.resolvePage(issue.page, wikiRoot: root) else {
-            wikiLintOpenNotice = WikiLintCLI.rejectedPathHint
-            return
-        }
-        wikiLintOpenNotice = nil
+        revealWikiLintPage(issue.page)
+    }
+
+    /// 在 Finder 中显示任意相对 Wiki 页面路径。
+    func revealWikiLintPage(_ page: String) {
+        guard let url = resolveWikiLintPage(page) else { return }
         wikiLintRevealer(url)
     }
 
@@ -3725,11 +3860,52 @@ final class AppModel: ObservableObject {
         wikiLintReportOpener(url)
     }
 
+    /// 一键生成并打开最新完整报告：必须由调用方先取得用户明确写盘确认；
+    /// 复用原 `sift wiki lint` 主任务队列写入 outputs/lint.md，成功结束后自动打开。
+    func generateWikiLintReport() {
+        guard !isRunning else {
+            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            return
+        }
+        guard binaryURL != nil else {
+            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            return
+        }
+        guard currentWikiKnowledgeRoot != nil else {
+            wikiLintOpenNotice = WikiLintCLI.missingKnowledgeRootMessage
+            return
+        }
+        wikiLintOpenReportAfterGenerate = true
+        run("Wiki 体检", arguments: WikiLintCLI.reportArguments)
+        if !isRunning {
+            wikiLintOpenReportAfterGenerate = false
+        }
+    }
+
     /// 复制相对页面路径；空路径 / 绝对路径不写入剪贴板。
     func copyWikiLintPage(_ issue: LintIssue) {
-        guard let text = WikiLintCLI.copyablePagePath(issue.page) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        copyWikiLintPath(issue.page)
+    }
+
+    func copyWikiLintPath(_ page: String) {
+        guard let text = WikiLintCLI.copyablePagePath(page) else { return }
+        wikiLintPasteboard(text)
+    }
+
+    /// 把当前筛选下的全部问题（不受分页上限影响）复制为 Markdown。
+    func copyWikiLintMarkdown(level: LintLevel?, query: String) {
+        guard let response = wikiLintState.response else { return }
+        let filtered = WikiLintCLI.orderedIssues(response.issues, level: level, query: query)
+        guard !filtered.isEmpty else { return }
+        let markdown = WikiLintCLI.markdownIssueList(
+            pages: response.pages,
+            counts: WikiLintCLI.displayCounts(for: response),
+            issues: filtered,
+            level: level,
+            query: query
+        )
+        guard !markdown.isEmpty else { return }
+        wikiLintPasteboard(markdown)
     }
 
     func openKnowledgeRoot() {

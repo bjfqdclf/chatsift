@@ -46,6 +46,11 @@ private final class URLRecorder {
     func record(_ url: URL) { urls.append(url) }
 }
 
+private final class TextRecorder {
+    var texts: [String] = []
+    func record(_ text: String) { texts.append(text) }
+}
+
 @Suite("Wiki 检查")
 @MainActor
 struct WikiLintTests {
@@ -161,6 +166,35 @@ struct WikiLintTests {
         let extra = extraTop.isEmpty ? "" : ",\(extraTop)"
         return """
         {"root":"/Users/me/knowledge/wiki","pages":\(pages),"counts":{"error":\(counts.error),"warn":\(counts.warn),"info":\(counts.info)},"issues":[\(items)],"path":"/Users/me/knowledge/outputs/lint.md"\(extra)}
+        """
+    }
+
+    private func lintJSONWithNear(
+        pages: Int = 6,
+        counts: (error: Int, warn: Int, info: Int) = (1, 2, 2),
+        issues: [String] = [],
+        nearRaw: String
+    ) -> String {
+        lintJSON(
+            pages: pages,
+            counts: counts,
+            issues: issues,
+            extraTop: "\"near_duplicates\":\(nearRaw)"
+        )
+    }
+
+    private func nearEntryJSON(
+        left: String = "concepts/a.md",
+        right: String = "concepts/b.md",
+        leftTitle: String = "Alpha",
+        rightTitle: String = "Beta",
+        score: Double = 0.8123,
+        signalsJSON: String = """
+        {"shared_tags":["tag-a","tag-b"],"shared_sources":["s1"],"title_overlap":["alpha"],"body_overlap":0.5,"shared_links":["x"]}
+        """
+    ) -> String {
+        """
+        {"left":"\(left)","right":"\(right)","left_title":"\(leftTitle)","right_title":"\(rightTitle)","score":\(score),"signals":\(signalsJSON)}
         """
     }
 
@@ -876,6 +910,519 @@ struct WikiLintTests {
 
         harness.box.pendingExit?(0)
         try await waitUntil { !model.isRunning }
+    }
+
+    @Test func parseNearDuplicatesStrictlyAndFormatsSignals() throws {
+        let withNear = lintJSONWithNear(
+            counts: (1, 2, 2),
+            issues: [
+                issueJSON(level: "warn", code: "link.dangling", page: "concepts/a.md", message: "悬空链接"),
+            ],
+            nearRaw: "[\(nearEntryJSON()),\(nearEntryJSON(left: "concepts/c.md", right: "concepts/d.md", leftTitle: "Gamma", rightTitle: "Delta", score: 0.5, signalsJSON: "{\"shared_tags\":[],\"shared_sources\":[],\"title_overlap\":[],\"body_overlap\":0.0,\"shared_links\":[]}"))]"
+        )
+        let response = try #require(WikiLintCLI.parse(withNear))
+        let items = try #require(response.nearDuplicates)
+        #expect(items.count == 2)
+        #expect(response.pages == 6)
+        #expect(response.issues.count == 1)
+        #expect(response.issues[0].code == "link.dangling")
+        let first = items[0]
+        #expect(first.left == "concepts/a.md")
+        #expect(first.right == "concepts/b.md")
+        #expect(first.leftTitle == "Alpha")
+        #expect(first.rightTitle == "Beta")
+        #expect(first.leftDisplayTitle == "Alpha")
+        #expect(first.rightDisplayTitle == "Beta")
+        #expect(first.score == 0.8123)
+        #expect(first.scoreText == "0.81")
+        #expect(first.signals.summary == "共享标签 tag-a、tag-b；共同来源 s1；标题词重合 alpha；正文重合度 0.50；共同双链 x")
+        #expect(first.id != items[1].id)
+        #expect(items[1].signals.summary == "无明显依据")
+        #expect(items[1].scoreText == "0.50")
+
+        // 未带 near_duplicates、为空数组、或显式 null 的区分。
+        let plain = try #require(WikiLintCLI.parse(lintJSON(pages: 3, counts: (0, 0, 0), issues: [])))
+        #expect(plain.nearDuplicates == nil)
+        let empty = try #require(WikiLintCLI.parse(lintJSONWithNear(pages: 3, counts: (0, 0, 0), nearRaw: "[]")))
+        #expect(empty.nearDuplicates == [])
+        let nullNear = try #require(WikiLintCLI.parse(lintJSONWithNear(pages: 3, counts: (0, 0, 0), nearRaw: "null")))
+        #expect(nullNear.nearDuplicates == nil)
+
+        // 非法 near_duplicates 整份返回 nil（不展示半截结果）。
+        let malformed: [String] = [
+            "{}",
+            "not-array",
+            "[\(nearEntryJSON(left: ""))]",
+            "[\(nearEntryJSON(right: "  "))]",
+            "[\(nearEntryJSON(score: -1))]",
+            "[{\"left\":\"a.md\",\"right\":\"b.md\",\"left_title\":\"A\",\"right_title\":\"B\",\"score\":0.5}]",
+            "[{\"left\":\"a.md\",\"right\":\"b.md\",\"left_title\":\"A\",\"right_title\":\"B\",\"score\":\"high\",\"signals\":{\"shared_tags\":[],\"shared_sources\":[],\"title_overlap\":[],\"body_overlap\":0,\"shared_links\":[]}}]",
+            "[{\"left\":\"a.md\",\"right\":\"b.md\",\"left_title\":\"A\",\"right_title\":\"B\",\"score\":0.5,\"signals\":{\"shared_tags\":\"x\",\"shared_sources\":[],\"title_overlap\":[],\"body_overlap\":0,\"shared_links\":[]}}]",
+            "[\(nearEntryJSON(signalsJSON: "{\"shared_tags\":[],\"shared_sources\":[],\"title_overlap\":[],\"body_overlap\":-0.1,\"shared_links\":[]}"))]",
+            "[\(nearEntryJSON(signalsJSON: "{\"shared_tags\":[],\"shared_sources\":[],\"title_overlap\":[],\"body_overlap\":0,\"shared_links\":[1]}"))]",
+        ]
+        for raw in malformed {
+            let json = lintJSONWithNear(counts: (0, 0, 0), nearRaw: raw)
+            #expect(WikiLintCLI.parse(json) == nil, "应当拒绝 near_duplicates=\(raw)")
+        }
+    }
+
+    @Test func codeAndKeywordFilteringAndMarkdownExport() throws {
+        let issues = [
+            LintIssue(level: .error, code: "frontmatter.title", page: "concepts/bad.md", message: "frontmatter 缺少 title", occurrence: 0),
+            LintIssue(level: .warn, code: "link.dangling", page: "concepts/a.md", message: "悬空链接 [[missing]]", occurrence: 1),
+            LintIssue(level: .warn, code: "heading.duplicate", page: "concepts/a.md", message: "重复标题「概述」", occurrence: 2),
+            LintIssue(level: .info, code: "page.orphan", page: "concepts/orphan.md", message: "孤岛页：没有入链", occurrence: 3),
+            LintIssue(level: .info, code: "todo.expired", page: "TODO.md", message: "过期待办：2026-01-01", occurrence: 4),
+        ]
+        let counts = LintCounts(issues: issues)
+
+        // code 与关键词（含大小写、多 token、页面路径与说明）均可命中。
+        #expect(WikiLintCLI.orderedIssues(issues, query: "LINK").map(\.code) == ["link.dangling"])
+        #expect(WikiLintCLI.orderedIssues(issues, query: "concepts/a.md").map(\.code) == ["link.dangling", "heading.duplicate"])
+        #expect(WikiLintCLI.orderedIssues(issues, query: "link missing").map(\.code) == ["link.dangling"])
+        #expect(WikiLintCLI.orderedIssues(issues, query: "frontmatter TITLE").map(\.code) == ["frontmatter.title"])
+        #expect(WikiLintCLI.orderedIssues(issues, query: "   ").count == 5)
+        #expect(WikiLintCLI.orderedIssues(issues, query: "no-such-token").isEmpty)
+        #expect(WikiLintCLI.orderedIssues(issues, level: .warn, query: "重复").map(\.code) == ["heading.duplicate"])
+        #expect(WikiLintCLI.orderedIssues(issues, level: .error, query: "link").isEmpty)
+        #expect(WikiLintCLI.issueMatches(issues[3], query: "孤岛") == true)
+        #expect(WikiLintCLI.issueMatches(issues[3], query: "page.orphan") == true)
+
+        // 过滤后仍按 level 顺序分组并共享分页上限；计数仍可用全量统计。
+        #expect(WikiLintCLI.visibleGroups(issues, query: "concepts/a").map(\.level) == [.warn])
+        #expect(WikiLintCLI.visibleGroups(issues, query: "concepts/a").first?.issues.count == 2)
+        #expect(WikiLintCLI.visibleIssues(issues, limit: 1, query: "concepts/a").count == 1)
+        #expect(WikiLintCLI.visibleIssues(issues, limit: 1, query: "concepts/a").first?.code == "link.dangling")
+        #expect(counts == LintCounts(error: 1, warn: 2, info: 2))
+
+        // Markdown 导出：标题、全量摘要、筛选说明、分组、相对路径与 code，不含绝对路径。
+        let allMarkdown = WikiLintCLI.markdownIssueList(pages: 6, counts: counts, issues: WikiLintCLI.orderedIssues(issues))
+        #expect(allMarkdown.hasPrefix("# Wiki 检查问题清单\n"))
+        #expect(allMarkdown.contains("检查 6 页 · 1 错误 · 2 警告 · 2 提示"))
+        #expect(allMarkdown.contains("共 5 条"))
+        #expect(allMarkdown.contains("## 错误（1）"))
+        #expect(allMarkdown.contains("## 警告（2）"))
+        #expect(allMarkdown.contains("## 提示（2）"))
+        #expect(allMarkdown.contains("- `concepts/bad.md` — frontmatter 缺少 title（`frontmatter.title`）"))
+        #expect(!allMarkdown.contains("/Users/"))
+
+        let filtered = WikiLintCLI.orderedIssues(issues, level: .warn, query: "link")
+        let filteredMarkdown = WikiLintCLI.markdownIssueList(
+            pages: 6,
+            counts: counts,
+            issues: filtered,
+            level: .warn,
+            query: "link"
+        )
+        #expect(filteredMarkdown.contains("筛选：级别：警告；关键词：link"))
+        #expect(filteredMarkdown.contains("共 1 条"))
+        #expect(filteredMarkdown.contains("## 警告（1）"))
+        #expect(filteredMarkdown.contains("`concepts/a.md`"))
+        #expect(!filteredMarkdown.contains("frontmatter.title"))
+        #expect(!filteredMarkdown.contains("heading.duplicate"))
+
+        let emptyMarkdown = WikiLintCLI.markdownIssueList(pages: 6, counts: counts, issues: [], query: "no-match")
+        #expect(emptyMarkdown.contains("共 0 条"))
+        #expect(emptyMarkdown.contains("没有匹配的问题"))
+
+        // 行内换行与反引号转义，保持列表结构稳定。
+        let tricky = LintIssue(level: .warn, code: "c`d", page: "a`b.md", message: "第一行\n第二行", occurrence: 0)
+        let escaped = WikiLintCLI.markdownIssueList(pages: 1, counts: LintCounts(warn: 1), issues: [tricky])
+        #expect(escaped.contains("`a\\`b.md` — 第一行 第二行（`c\\`d`）"))
+
+        // 近义重复候选分页与摘要。
+        var manyNear: [LintNearDuplicate] = []
+        for index in 0..<121 {
+            manyNear.append(LintNearDuplicate(
+                left: "pages/l-\(index).md",
+                right: "pages/r-\(index).md",
+                leftTitle: "L\(index)",
+                rightTitle: "R\(index)",
+                score: 0.5,
+                signals: LintSignals(sharedTags: [], sharedSources: [], titleOverlap: [], bodyOverlap: 0, sharedLinks: []),
+                occurrence: index
+            ))
+        }
+        #expect(WikiLintCLI.visibleNearDuplicates(manyNear).count == 100)
+        #expect(WikiLintCLI.visibleNearDuplicates(manyNear, limit: WikiLintCLI.nextLimit(100)).count == 121)
+        #expect(WikiLintCLI.remainingCount(total: manyNear.count, shown: 100) == 21)
+        #expect(WikiLintCLI.nearDuplicatesSummary([]) == "未发现近义重复候选")
+        #expect(WikiLintCLI.nearDuplicatesSummary(manyNear) == "发现 121 对近义重复候选")
+        #expect(Set(manyNear.map(\.id)).count == 121)
+        #expect(WikiLintCLI.nearDuplicatesArguments == ["wiki", "lint", "--json", "--dry-run", "--near-duplicates"])
+    }
+
+    @Test func nearDuplicatesRequestUsesExplicitFlagAndKeepsMainResult() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+
+        // 主结果未加载时不能请求近义重复。
+        model.checkWikiNearDuplicates()
+        #expect(harness.runner.starts.isEmpty)
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+
+        model.checkWiki()
+        let mainStart = try #require(harness.runner.starts.last)
+        let mainJSON = lintJSON(
+            pages: 6,
+            counts: (1, 2, 2),
+            issues: [
+                issueJSON(level: "error", code: "frontmatter.title", page: "concepts/bad.md", message: "frontmatter 缺少 title"),
+                issueJSON(level: "warn", code: "link.dangling", page: "concepts/a.md", message: "悬空链接 [[missing]]"),
+                issueJSON(level: "warn", code: "heading.duplicate", page: "concepts/a.md", message: "重复标题「概述」"),
+                issueJSON(level: "info", code: "page.orphan", page: "concepts/orphan.md", message: "孤岛页：没有入链"),
+                issueJSON(level: "info", code: "todo.expired", page: "TODO.md", message: "过期待办：2026-01-01"),
+            ]
+        )
+        mainStart.onStdout(mainJSON)
+        mainStart.onExit(1)
+        guard case let .loaded(mainResponse) = model.wikiLintState else {
+            Issue.record("主检查应 loaded")
+            return
+        }
+        let logsBefore = model.logs.count
+        let historyBefore = model.history.count
+        let defaultsBefore = harness.defaults.persistentDomain(forName: harness.suite) ?? [:]
+
+        // 显式开启：带 --near-duplicates 的第二次只读请求，保留主结果，不写日志 / 历史 / UserDefaults。
+        model.checkWikiNearDuplicates()
+        #expect(model.wikiLintNearDuplicatesState == .loading)
+        #expect(model.wikiLintState == .loaded(mainResponse))
+        #expect(model.wikiLintState.response?.nearDuplicates == nil)
+        let nearStart = try #require(harness.runner.starts.last)
+        #expect(nearStart.arguments == ["wiki", "lint", "--json", "--dry-run", "--near-duplicates"])
+        #expect(nearStart.binary.path == "/usr/bin/true")
+        #expect(nearStart.environment["SIFT_HOME"] == harness.home.path)
+        #expect(nearStart.environment["NO_COLOR"] == "1")
+        #expect(harness.box.calls.isEmpty)
+        #expect(model.logs.count == logsBefore)
+        #expect(model.history.count == historyBefore)
+        let startsWhileLoading = harness.runner.starts.count
+        model.checkWikiNearDuplicates()
+        #expect(harness.runner.starts.count == startsWhileLoading)
+        #expect(model.wikiLintNearDuplicatesState == .loading)
+
+        let nearJSON = lintJSONWithNear(
+            counts: (1, 2, 2),
+            issues: [
+                issueJSON(level: "error", code: "frontmatter.title", page: "concepts/bad.md", message: "frontmatter 缺少 title"),
+            ],
+            nearRaw: "[\(nearEntryJSON())]"
+        )
+        nearStart.onStdout(nearJSON)
+        nearStart.onExit(1)
+        guard case let .loaded(items) = model.wikiLintNearDuplicatesState else {
+            Issue.record("近义重复应 loaded")
+            return
+        }
+        #expect(items.count == 1)
+        #expect(items[0].left == "concepts/a.md")
+        #expect(items[0].right == "concepts/b.md")
+        #expect(items[0].signals.summary.contains("共享标签"))
+        #expect(model.wikiLintState == .loaded(mainResponse))
+        #expect(model.logs.count == logsBefore)
+        #expect(model.history.count == historyBefore)
+        #expect((harness.defaults.persistentDomain(forName: harness.suite) ?? [:]) as NSDictionary == defaultsBefore as NSDictionary)
+        #expect(harness.sender.messages.isEmpty)
+
+        // 退出码 2 / 缺少 near_duplicates / 非 JSON → failed，主结果仍保留。
+        model.checkWikiNearDuplicates()
+        var start = try #require(harness.runner.starts.last)
+        start.onStderr("usage: sift wiki lint ...\n")
+        start.onExit(2)
+        #expect(model.wikiLintNearDuplicatesState == .failed(WikiLintCLI.nearDuplicatesFallbackMessage))
+        #expect(model.wikiLintState == .loaded(mainResponse))
+
+        model.checkWikiNearDuplicates()
+        start = try #require(harness.runner.starts.last)
+        start.onStdout(mainJSON)
+        start.onExit(0)
+        #expect(model.wikiLintNearDuplicatesState == .failed(WikiLintCLI.nearDuplicatesFallbackMessage))
+        #expect(model.wikiLintState == .loaded(mainResponse))
+
+        // 超时 → 仅近义重复状态失败，主结果保留。
+        model.wikiLintTimeout = 0.05
+        model.checkWikiNearDuplicates()
+        let timedOut = try #require(harness.runner.starts.last)
+        let beforeTimeoutTerminate = harness.runner.terminateCount
+        try await waitUntil {
+            if case let .failed(message) = model.wikiLintNearDuplicatesState {
+                return message == WikiLintCLI.timeoutMessage
+            }
+            return false
+        }
+        #expect(harness.runner.terminateCount > beforeTimeoutTerminate)
+        #expect(model.wikiLintState == .loaded(mainResponse))
+        timedOut.onStdout(lintJSONWithNear(nearRaw: "[\(nearEntryJSON())]"))
+        timedOut.onExit(0)
+        #expect(model.wikiLintNearDuplicatesState == .failed(WikiLintCLI.timeoutMessage))
+        #expect(model.wikiLintState == .loaded(mainResponse))
+
+        // 超大输出 → 仅近义重复状态失败，主结果保留。
+        model.wikiLintTimeout = 5
+        model.checkWikiNearDuplicates()
+        let oversized = try #require(harness.runner.starts.last)
+        let half = WikiLintCLI.maxOutputBytes / 2
+        oversized.onStdout(String(repeating: "a", count: half))
+        #expect(model.wikiLintNearDuplicatesState == .loading)
+        oversized.onStdout(String(repeating: "b", count: half + 1))
+        #expect(model.wikiLintNearDuplicatesState == .failed(WikiLintCLI.oversizedMessage))
+        #expect(model.wikiLintState == .loaded(mainResponse))
+        oversized.onExit(0)
+        #expect(model.wikiLintNearDuplicatesState == .failed(WikiLintCLI.oversizedMessage))
+
+        // 取消近义重复请求保留主结果；迟到回调被丢弃；清空开关回到 idle。
+        model.checkWikiNearDuplicates()
+        let cancelledStart = try #require(harness.runner.starts.last)
+        let beforeCancel = harness.runner.terminateCount
+        model.cancelWikiLintNearDuplicates()
+        #expect(harness.runner.terminateCount > beforeCancel)
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+        #expect(model.wikiLintState == .loaded(mainResponse))
+        cancelledStart.onStdout(nearJSON)
+        cancelledStart.onExit(0)
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+        #expect(model.wikiLintState == .loaded(mainResponse))
+
+        model.checkWikiNearDuplicates()
+        let clearStart = try #require(harness.runner.starts.last)
+        model.clearWikiLintNearDuplicates()
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+        #expect(model.wikiLintState == .loaded(mainResponse))
+        clearStart.onStdout(nearJSON)
+        clearStart.onExit(0)
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+
+        // 重新检查主结果会取消在途近义重复并清空近义重复结果。
+        model.wikiLintTimeout = 2
+        model.checkWikiNearDuplicates()
+        let inFlight = try #require(harness.runner.starts.last)
+        let beforeMainRecheck = harness.runner.terminateCount
+        let startsBeforeRecheck = harness.runner.starts.count
+        model.checkWiki()
+        #expect(harness.runner.terminateCount > beforeMainRecheck)
+        #expect(harness.runner.starts.count == startsBeforeRecheck + 1)
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+        #expect(model.wikiLintState == .loading)
+        #expect(harness.runner.starts.last?.arguments == WikiLintCLI.arguments)
+        inFlight.onStdout(nearJSON)
+        inFlight.onExit(0)
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+        #expect(model.wikiLintState == .loading)
+
+        // reload 同时清空主结果与近义重复状态。
+        let refreshed = try #require(harness.runner.starts.last)
+        refreshed.onStdout(mainJSON)
+        refreshed.onExit(0)
+        model.checkWikiNearDuplicates()
+        let nearForReload = try #require(harness.runner.starts.last)
+        nearForReload.onStdout(nearJSON)
+        nearForReload.onExit(0)
+        guard case .loaded = model.wikiLintNearDuplicatesState else {
+            Issue.record("reload 前应 loaded")
+            return
+        }
+        model.reload(scanVault: false)
+        #expect(model.wikiLintState == .idle)
+        #expect(model.wikiLintNearDuplicatesState == .idle)
+    }
+
+    @Test func sharedPageSafetyCopyMarkdownAndNearDuplicateOpening() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let concepts = harness.wikiRoot.appendingPathComponent("concepts", isDirectory: true)
+        try FileManager.default.createDirectory(at: concepts, withIntermediateDirectories: true)
+        let pageA = concepts.appendingPathComponent("a.md")
+        try "A".write(to: pageA, atomically: true, encoding: .utf8)
+        let pageB = concepts.appendingPathComponent("b.md")
+        try "B".write(to: pageB, atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(at: harness.wikiRoot.appendingPathComponent("dir"), withIntermediateDirectories: true)
+        let outside = harness.home.appendingPathComponent("outside.md")
+        try "OUT".write(to: outside, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(
+            at: harness.wikiRoot.appendingPathComponent("escape.md"),
+            withDestinationURL: outside
+        )
+        let resolvedWiki = harness.wikiRoot.resolvingSymlinksInPath().standardizedFileURL
+        let pasteboard = TextRecorder()
+        model.wikiLintPasteboard = { pasteboard.record($0) }
+
+        // 近义重复候选复用同一路径边界校验。
+        model.openWikiLintPage("concepts/a.md")
+        #expect(harness.opener.urls.count == 1)
+        #expect(harness.opener.urls.last?.path == resolvedWiki.appendingPathComponent("concepts/a.md").path)
+        #expect(model.wikiLintOpenNotice == nil)
+        model.revealWikiLintPage("concepts/b.md")
+        #expect(harness.revealer.urls.count == 1)
+        #expect(harness.revealer.urls.last?.path == resolvedWiki.appendingPathComponent("concepts/b.md").path)
+        model.copyWikiLintPath("concepts/b.md")
+        #expect(pasteboard.texts == ["concepts/b.md"])
+        for bad in ["../outside.md", "/etc/hosts", "escape.md", "dir", "missing.md", ""] {
+            model.openWikiLintPage(bad)
+            #expect(harness.opener.urls.count == 1)
+            #expect(model.wikiLintOpenNotice == WikiLintCLI.rejectedPathHint)
+            model.revealWikiLintPage(bad)
+            #expect(harness.revealer.urls.count == 1)
+            #expect(model.wikiLintOpenNotice == WikiLintCLI.rejectedPathHint)
+        }
+        pasteboard.texts.removeAll()
+        model.copyWikiLintPath("")
+        model.copyWikiLintPath("/etc/hosts")
+        #expect(pasteboard.texts.isEmpty)
+
+        // 复制当前筛选为 Markdown：仅命中筛选的条目，不写回主状态。
+        let json = lintJSON(
+            pages: 6,
+            counts: (1, 2, 2),
+            issues: [
+                issueJSON(level: "error", code: "frontmatter.title", page: "concepts/bad.md", message: "frontmatter 缺少 title"),
+                issueJSON(level: "warn", code: "link.dangling", page: "concepts/a.md", message: "悬空链接 [[missing]]"),
+                issueJSON(level: "warn", code: "heading.duplicate", page: "concepts/a.md", message: "重复标题「概述」"),
+                issueJSON(level: "info", code: "page.orphan", page: "concepts/orphan.md", message: "孤岛页：没有入链"),
+                issueJSON(level: "info", code: "todo.expired", page: "TODO.md", message: "过期待办：2026-01-01"),
+            ]
+        )
+        model.checkWiki()
+        let start = try #require(harness.runner.starts.last)
+        start.onStdout(json)
+        start.onExit(1)
+        guard case let .loaded(responseBefore) = model.wikiLintState else {
+            Issue.record("应 loaded")
+            return
+        }
+        pasteboard.texts.removeAll()
+        model.copyWikiLintMarkdown(level: .warn, query: "link")
+        #expect(pasteboard.texts.count == 1)
+        let markdown = try #require(pasteboard.texts.first)
+        #expect(markdown.contains("筛选：级别：警告；关键词：link"))
+        #expect(markdown.contains("共 1 条"))
+        #expect(markdown.contains("- `concepts/a.md` — 悬空链接 [[missing]]（`link.dangling`）"))
+        #expect(!markdown.contains("concepts/bad.md"))
+        #expect(!markdown.contains("/Users/"))
+
+        pasteboard.texts.removeAll()
+        model.copyWikiLintMarkdown(level: .error, query: "不存在")
+        #expect(pasteboard.texts.isEmpty)
+        model.copyWikiLintMarkdown(level: nil, query: "concepts/a")
+        #expect(pasteboard.texts.count == 1)
+        #expect(try #require(pasteboard.texts.first).contains("共 2 条"))
+        #expect(model.wikiLintState == .loaded(responseBefore))
+    }
+
+    @Test func compileCompletionAutoRefreshesLoadedCheckOnly() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        harness.box.handler = { _ in (0, nil, false) }
+
+        // 未加载结构化结果时编译成功不自动发起检查。
+        model.compileWiki()
+        try await waitUntil { !model.isRunning && harness.box.calls == [["compile"]] }
+        #expect(harness.runner.starts.isEmpty)
+        #expect(model.wikiLintState == .idle)
+
+        // 已加载后编译成功自动重新检查（参数保持标准只读参数，不带 --near-duplicates）。
+        model.checkWiki()
+        let initial = try #require(harness.runner.starts.last)
+        initial.onStdout(lintJSON(pages: 6, counts: (0, 1, 0), issues: [
+            issueJSON(level: "warn", code: "link.dangling", page: "a.md", message: "悬空链接"),
+        ]))
+        initial.onExit(0)
+        #expect(model.wikiLintState.isLoaded)
+        let startsBefore = harness.runner.starts.count
+        model.compileWiki()
+        #expect(harness.box.calls.last == ["compile"])
+        try await waitUntil { harness.runner.starts.count == startsBefore + 1 }
+        let refreshed = try #require(harness.runner.starts.last)
+        #expect(refreshed.arguments == WikiLintCLI.arguments)
+        #expect(model.wikiLintState == .loading)
+        let refreshedJSON = lintJSON(pages: 7, counts: (0, 0, 0), issues: [])
+        refreshed.onStdout(refreshedJSON)
+        refreshed.onExit(0)
+        guard case let .loaded(response) = model.wikiLintState else {
+            Issue.record("刷新后应 loaded")
+            return
+        }
+        #expect(response.pages == 7)
+        try await waitUntil { !model.isRunning }
+
+        // 编译失败不自动刷新，且保留/清空行为不误触发。
+        model.checkWiki()
+        let loaded = try #require(harness.runner.starts.last)
+        loaded.onStdout(lintJSON(pages: 3, counts: (0, 0, 0), issues: []))
+        loaded.onExit(0)
+        #expect(model.wikiLintState.isLoaded)
+        harness.box.handler = { _ in (1, "compile failed", false) }
+        let startsBeforeFailure = harness.runner.starts.count
+        model.compileWiki()
+        try await waitUntil { !model.isRunning }
+        #expect(harness.runner.starts.count == startsBeforeFailure)
+        #expect(model.wikiLintState == .idle)
+    }
+
+    @Test func generateReportRequiresExplicitCallOpensOnlyOnSuccessAndClearsFlag() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        let report = harness.knowledgeRoot.appendingPathComponent("outputs").appendingPathComponent("lint.md")
+        let outputs = report.deletingLastPathComponent()
+
+        // 主任务忙时不排队、不设置待打开标记。
+        harness.box.handler = { _ in (0, nil, true) }
+        model.run("其他长任务", arguments: ["doctor"])
+        let busyLogs = model.logs.count
+        model.generateWikiLintReport()
+        #expect(harness.box.calls == [["doctor"]])
+        #expect(model.logs.count > busyLogs)
+        #expect(model.logs.contains { $0.text.contains("还有一条命令在跑") })
+        harness.box.pendingExit?(0)
+        try await waitUntil { !model.isRunning }
+        #expect(harness.reportOpener.urls.isEmpty)
+
+        // 成功：生成写入 outputs/lint.md 后自动打开。
+        harness.box.calls.removeAll()
+        harness.box.handler = { arguments in
+            if arguments == ["wiki", "lint"] {
+                try? FileManager.default.createDirectory(at: outputs, withIntermediateDirectories: true)
+                try? "report".write(to: report, atomically: true, encoding: .utf8)
+                return (0, "done", true)
+            }
+            return (0, nil, false)
+        }
+        model.generateWikiLintReport()
+        #expect(harness.box.calls == [["wiki", "lint"]])
+        #expect(harness.reportOpener.urls.isEmpty)
+        harness.box.pendingExit?(0)
+        try await waitUntil { harness.reportOpener.urls.count == 1 }
+        #expect(harness.reportOpener.urls.last?.path == report.path)
+        try await waitUntil { !model.isRunning }
+
+        // 标记已清除：后续原「Wiki 体检」成功不会自动再次打开。
+        harness.box.handler = { _ in (0, nil, false) }
+        model.wikiLint()
+        try await waitUntil { !model.isRunning }
+        #expect(harness.reportOpener.urls.count == 1)
+
+        // 失败：不打开报告，并清除标记；之后原「Wiki 体检」成功也不会自动打开。
+        try FileManager.default.removeItem(at: report)
+        harness.box.handler = { _ in (1, "lint failed", true) }
+        model.generateWikiLintReport()
+        #expect(model.isRunning)
+        harness.box.pendingExit?(1)
+        try await waitUntil { !model.isRunning }
+        #expect(harness.reportOpener.urls.count == 1)
+
+        try FileManager.default.createDirectory(at: outputs, withIntermediateDirectories: true)
+        try "report".write(to: report, atomically: true, encoding: .utf8)
+        harness.box.handler = { _ in (0, nil, false) }
+        model.wikiLint()
+        try await waitUntil { !model.isRunning }
+        #expect(harness.reportOpener.urls.count == 1)
+        #expect(model.logs.contains { $0.text.contains("sift wiki lint") })
     }
 
     @Test func doctorParserAndDoctorChecksRegression() async throws {

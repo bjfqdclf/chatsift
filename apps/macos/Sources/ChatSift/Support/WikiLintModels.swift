@@ -75,11 +75,84 @@ struct LintCounts: Equatable {
     var total: Int { error + warn + info }
 }
 
-/// `sift wiki lint --json --dry-run` 的结构化结果；忽略 `root` / `path` / `near_duplicates` 等字段。
+/// 一对近义重复候选页的逐项相似依据，字段与 CLI 的 `signals` 一致。
+struct LintSignals: Equatable, Hashable {
+    let sharedTags: [String]
+    let sharedSources: [String]
+    let titleOverlap: [String]
+    let bodyOverlap: Double
+    let sharedLinks: [String]
+
+    /// 与 CLI `Signals.describe()` 一致的一句话依据。
+    var summary: String {
+        var parts: [String] = []
+        if !sharedTags.isEmpty {
+            parts.append("共享标签 " + sharedTags.joined(separator: "、"))
+        }
+        if !sharedSources.isEmpty {
+            parts.append("共同来源 " + sharedSources.joined(separator: "、"))
+        }
+        if !titleOverlap.isEmpty {
+            parts.append("标题词重合 " + titleOverlap.joined(separator: "、"))
+        }
+        if bodyOverlap > 0 {
+            parts.append("正文重合度 " + LintNearDuplicate.format2(bodyOverlap))
+        }
+        if !sharedLinks.isEmpty {
+            parts.append("共同双链 " + sharedLinks.joined(separator: "、"))
+        }
+        return parts.isEmpty ? "无明显依据" : parts.joined(separator: "；")
+    }
+}
+
+/// 一对异名近义重复候选页；仅显式带 `--near-duplicates` 请求时出现。
+struct LintNearDuplicate: Identifiable, Equatable, Hashable {
+    let left: String
+    let right: String
+    let leftTitle: String
+    let rightTitle: String
+    let score: Double
+    let signals: LintSignals
+    let occurrence: Int
+
+    init(
+        left: String,
+        right: String,
+        leftTitle: String,
+        rightTitle: String,
+        score: Double,
+        signals: LintSignals,
+        occurrence: Int = 0
+    ) {
+        self.left = left
+        self.right = right
+        self.leftTitle = leftTitle
+        self.rightTitle = rightTitle
+        self.score = score
+        self.signals = signals
+        self.occurrence = occurrence
+    }
+
+    var id: String {
+        "\(left)|\(right)|\(occurrence)"
+    }
+
+    var leftDisplayTitle: String { leftTitle.isEmpty ? left : leftTitle }
+    var rightDisplayTitle: String { rightTitle.isEmpty ? right : rightTitle }
+    var scoreText: String { Self.format2(score) }
+
+    static func format2(_ value: Double) -> String {
+        String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+}
+
+/// `sift wiki lint --json --dry-run` 的结构化结果；忽略 `root` / `path` 等绝对路径字段。
 struct LintResponse: Equatable {
     var pages: Int
     var counts: LintCounts
     var issues: [LintIssue]
+    /// 仅带 `--near-duplicates` 时出现：nil 表示未请求，`[]` 表示已请求但无候选。
+    var nearDuplicates: [LintNearDuplicate]? = nil
 }
 
 /// 视图展示时的一个级别分组（组内保持 CLI 返回顺序）。
@@ -115,15 +188,39 @@ enum WikiLintState: Equatable {
     }
 }
 
-/// Wiki 检查的纯逻辑：参数、JSON 解析、路径安全、筛选 / 分组 / 分页与文案常量。
+/// 近义重复候选的独立状态：默认 idle（未请求，开关关闭），显式开启后才带 `--near-duplicates` 请求。
+enum WikiLintNearDuplicatesState: Equatable {
+    case idle
+    case loading
+    case loaded([LintNearDuplicate])
+    case failed(String)
+
+    var isLoading: Bool { self == .loading }
+
+    var isActive: Bool { self != .idle }
+
+    var items: [LintNearDuplicate]? {
+        if case let .loaded(items) = self { return items }
+        return nil
+    }
+
+    var errorMessage: String? {
+        if case let .failed(message) = self { return message }
+        return nil
+    }
+}
+
+/// Wiki 检查的纯逻辑：参数、JSON 解析、路径安全、筛选 / 分组 / 分页、Markdown 导出与文案常量。
 enum WikiLintCLI {
     static let arguments = ["wiki", "lint", "--json", "--dry-run"]
+    static let nearDuplicatesArguments = ["wiki", "lint", "--json", "--dry-run", "--near-duplicates"]
     static let reportArguments = ["wiki", "lint"]
     static let pageSize = 100
     static let maxMessageLength = 160
     static let maxOutputBytes = 8 * 1024 * 1024
 
     static let fallbackMessage = "当前 sift CLI 不支持结构化 Wiki 检查，可改用日志方式"
+    static let nearDuplicatesFallbackMessage = "当前 sift CLI 不支持近义重复候选，请更新 CLI 后重试"
     static let rejectedPathHint = "该页面不在 Wiki 目录下或已不存在，已忽略"
     static let missingReportHint = "还没有 outputs/lint.md，可先用「Wiki 体检」生成完整报告"
     static let oversizedMessage = "检查结果过大，已中断"
@@ -157,14 +254,57 @@ enum WikiLintCLI {
         let message: String
     }
 
+    private struct RawSignals: Decodable {
+        let sharedTags: [String]
+        let sharedSources: [String]
+        let titleOverlap: [String]
+        let bodyOverlap: Double
+        let sharedLinks: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case sharedTags = "shared_tags"
+            case sharedSources = "shared_sources"
+            case titleOverlap = "title_overlap"
+            case bodyOverlap = "body_overlap"
+            case sharedLinks = "shared_links"
+        }
+    }
+
+    private struct RawNearDuplicate: Decodable {
+        let left: String
+        let right: String
+        let leftTitle: String
+        let rightTitle: String
+        let score: Double
+        let signals: RawSignals
+
+        enum CodingKeys: String, CodingKey {
+            case left
+            case right
+            case leftTitle = "left_title"
+            case rightTitle = "right_title"
+            case score
+            case signals
+        }
+    }
+
     private struct RawResponse: Decodable {
         let pages: Int
         let counts: RawCounts
         let issues: [RawIssue]
+        let nearDuplicates: [RawNearDuplicate]?
+
+        enum CodingKeys: String, CodingKey {
+            case pages
+            case counts
+            case issues
+            case nearDuplicates = "near_duplicates"
+        }
     }
 
     /// 严格解析：未知字段忽略；任一必填字段缺失 / 类型错误 / 非法 level / 空文案 / 负数计数都使整份返回 nil。
     /// `counts` 与 issues 实际统计不一致时，以 issues 实际统计作为返回的 `counts`。
+    /// `near_duplicates` 缺失时为 nil；出现时逐项校验，非法项整份返回 nil。
     static func parse(_ stdout: String) -> LintResponse? {
         let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         // 顶层数组（如 `[{...}]`）不是约定对象，即使里面含对象也不接受；
@@ -203,10 +343,42 @@ enum WikiLintCLI {
                 occurrence: index
             ))
         }
+        var nearDuplicates: [LintNearDuplicate]?
+        if let rawNear = raw.nearDuplicates {
+            var parsed: [LintNearDuplicate] = []
+            parsed.reserveCapacity(rawNear.count)
+            for (index, item) in rawNear.enumerated() {
+                guard isValidText(item.left),
+                      isValidText(item.right),
+                      item.score.isFinite,
+                      item.score >= 0,
+                      item.signals.bodyOverlap.isFinite,
+                      item.signals.bodyOverlap >= 0 else {
+                    return nil
+                }
+                parsed.append(LintNearDuplicate(
+                    left: item.left,
+                    right: item.right,
+                    leftTitle: item.leftTitle,
+                    rightTitle: item.rightTitle,
+                    score: item.score,
+                    signals: LintSignals(
+                        sharedTags: item.signals.sharedTags,
+                        sharedSources: item.signals.sharedSources,
+                        titleOverlap: item.signals.titleOverlap,
+                        bodyOverlap: item.signals.bodyOverlap,
+                        sharedLinks: item.signals.sharedLinks
+                    ),
+                    occurrence: index
+                ))
+            }
+            nearDuplicates = parsed
+        }
         return LintResponse(
             pages: raw.pages,
             counts: LintCounts(issues: issues),
-            issues: issues
+            issues: issues,
+            nearDuplicates: nearDuplicates
         )
     }
 
@@ -267,30 +439,47 @@ enum WikiLintCLI {
         "检查 \(pages) 页 · \(counts.error) 错误 · \(counts.warn) 警告 · \(counts.info) 提示"
     }
 
-    /// 按固定顺序 error → warn → info 展开（组内保持原始顺序）；指定 level 时仅返回该级别。
-    static func orderedIssues(_ issues: [LintIssue], level: LintLevel? = nil) -> [LintIssue] {
+    /// 关键词 / code 匹配：按空白分词，全部 token 以不区分大小写子串命中 code、页面路径或说明。
+    static func issueMatches(_ issue: LintIssue, query: String) -> Bool {
+        let tokens = query
+            .split(whereSeparator: \.isWhitespace)
+            .map { String($0).lowercased() }
+        guard !tokens.isEmpty else { return true }
+        let haystack = "\(issue.code)\n\(issue.page)\n\(issue.message)".lowercased()
+        return tokens.allSatisfy { haystack.contains($0) }
+    }
+
+    /// 按固定顺序 error → warn → info 展开（组内保持原始顺序）；
+    /// 指定 level 时仅返回该级别，指定 query 时再按 code / 关键词过滤。
+    static func orderedIssues(
+        _ issues: [LintIssue],
+        level: LintLevel? = nil,
+        query: String = ""
+    ) -> [LintIssue] {
         let levels = level.map { [$0] } ?? LintLevel.allCases
         return levels.flatMap { target in
-            issues.filter { $0.level == target }
+            issues.filter { $0.level == target && issueMatches($0, query: query) }
         }
     }
 
-    /// 当前筛选视图下的条目：先按级别顺序拼接，再截取前 `limit` 条。
+    /// 当前筛选视图下的条目：先按级别顺序拼接并过滤关键词，再截取前 `limit` 条。
     static func visibleIssues(
         _ issues: [LintIssue],
         level: LintLevel? = nil,
-        limit: Int = WikiLintCLI.pageSize
+        limit: Int = WikiLintCLI.pageSize,
+        query: String = ""
     ) -> [LintIssue] {
-        Array(orderedIssues(issues, level: level).prefix(max(0, limit)))
+        Array(orderedIssues(issues, level: level, query: query).prefix(max(0, limit)))
     }
 
     /// 将当前可见条目按级别分组（空组不展示），供视图带组标题地渲染。
     static func visibleGroups(
         _ issues: [LintIssue],
         level: LintLevel? = nil,
-        limit: Int = WikiLintCLI.pageSize
+        limit: Int = WikiLintCLI.pageSize,
+        query: String = ""
     ) -> [LintIssueGroup] {
-        let visible = visibleIssues(issues, level: level, limit: limit)
+        let visible = visibleIssues(issues, level: level, limit: limit, query: query)
         let levels = level.map { [$0] } ?? LintLevel.allCases
         return levels.compactMap { target in
             let matching = visible.filter { $0.level == target }
@@ -310,6 +499,72 @@ enum WikiLintCLI {
     static func emptyMessage(for response: LintResponse) -> String? {
         guard response.issues.isEmpty else { return nil }
         return response.pages == 0 ? emptyPagesMessage : noIssuesMessage
+    }
+
+    // MARK: - Markdown 导出
+
+    /// 当前筛选结果的问题清单 Markdown（不包含绝对路径，使用当前筛选下的全部条目，不受分页上限影响）。
+    static func markdownIssueList(
+        pages: Int,
+        counts: LintCounts,
+        issues: [LintIssue],
+        level: LintLevel? = nil,
+        query: String = ""
+    ) -> String {
+        var lines: [String] = [
+            "# Wiki 检查问题清单",
+            "",
+            summaryText(pages: pages, counts: counts),
+        ]
+        var filterParts: [String] = []
+        if let level { filterParts.append("级别：\(level.label)") }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty { filterParts.append("关键词：\(trimmedQuery)") }
+        if !filterParts.isEmpty {
+            lines.append("筛选：" + filterParts.joined(separator: "；"))
+        }
+        lines.append("共 \(issues.count) 条")
+        if issues.isEmpty {
+            lines.append("")
+            lines.append("没有匹配的问题")
+            return lines.joined(separator: "\n") + "\n"
+        }
+        for target in LintLevel.allCases {
+            let group = issues.filter { $0.level == target }
+            guard !group.isEmpty else { continue }
+            lines.append("")
+            lines.append("## \(target.label)（\(group.count)）")
+            lines.append("")
+            for issue in group {
+                lines.append("- `\(escapeMarkdown(issue.page))` — \(singleLine(issue.message))（`\(escapeMarkdown(issue.code))`）")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func escapeMarkdown(_ text: String) -> String {
+        text.replacingOccurrences(of: "`", with: "\\`")
+    }
+
+    private static func singleLine(_ text: String) -> String {
+        text
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    // MARK: - 近义重复候选
+
+    static func visibleNearDuplicates(
+        _ items: [LintNearDuplicate],
+        limit: Int = WikiLintCLI.pageSize
+    ) -> [LintNearDuplicate] {
+        Array(items.prefix(max(0, limit)))
+    }
+
+    static func nearDuplicatesSummary(_ items: [LintNearDuplicate]) -> String {
+        items.isEmpty ? "未发现近义重复候选" : "发现 \(items.count) 对近义重复候选"
     }
 
     // MARK: - 错误摘要

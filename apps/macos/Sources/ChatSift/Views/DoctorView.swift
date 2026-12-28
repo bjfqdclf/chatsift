@@ -5,7 +5,10 @@ struct DoctorView: View {
     @State private var filter: DoctorCheck.Level?
     @State private var showLogs = false
     @State private var lintFilter: LintLevel?
+    @State private var lintQuery = ""
     @State private var lintLimit = WikiLintCLI.pageSize
+    @State private var nearDuplicateLimit = WikiLintCLI.pageSize
+    @State private var confirmGenerateReport = false
 
     private let levels: [DoctorCheck.Level] = [.fail, .warn, .ok]
 
@@ -43,10 +46,18 @@ struct DoctorView: View {
         .onChange(of: checking) { _, active in
             if active { filter = nil }
         }
+        .onChange(of: lintQuery) { _, _ in
+            lintLimit = WikiLintCLI.pageSize
+        }
+        .onChange(of: model.wikiLintNearDuplicatesState) { _, _ in
+            nearDuplicateLimit = WikiLintCLI.pageSize
+        }
         .onChange(of: model.wikiLintState) { _, state in
             switch state {
             case .loading:
                 lintLimit = WikiLintCLI.pageSize
+                lintQuery = ""
+                nearDuplicateLimit = WikiLintCLI.pageSize
             case let .loaded(response):
                 let counts = WikiLintCLI.displayCounts(for: response)
                 if let level = lintFilter, counts.count(for: level) == 0 {
@@ -55,8 +66,16 @@ struct DoctorView: View {
                 lintLimit = WikiLintCLI.pageSize
             case .idle, .fallback, .failed:
                 lintFilter = nil
+                lintQuery = ""
                 lintLimit = WikiLintCLI.pageSize
+                nearDuplicateLimit = WikiLintCLI.pageSize
             }
+        }
+        .alert("生成完整报告并写入知识库？", isPresented: $confirmGenerateReport) {
+            Button("取消", role: .cancel) {}
+            Button("生成并打开") { model.generateWikiLintReport() }
+        } message: {
+            Text("将运行 sift wiki lint，把完整检查报告写入 outputs/lint.md；如存在错误会按 CLI 行为记录失败日志。成功完成后自动打开报告，全程不调用模型。")
         }
     }
 
@@ -242,6 +261,15 @@ struct DoctorView: View {
                     Button("打开 lint 报告") { model.openWikiLintReport() }
                         .buttonStyle(.pressable)
                         .help("打开 outputs/lint.md；结构化检查使用 --dry-run，不更新此报告")
+                    Button("生成并打开…") { confirmGenerateReport = true }
+                        .buttonStyle(.pressable)
+                        .disabled(model.isRunning || model.binaryURL == nil)
+                        .help(model.binaryURL == nil
+                            ? "先在设置中指定 sift 路径"
+                            : model.isRunning
+                                ? "等待当前主任务结束"
+                                : "确认后运行 sift wiki lint 写入 outputs/lint.md，并自动打开")
+                        .accessibilityLabel("生成完整报告并打开")
                 }
                 lintHeaderActions
             }
@@ -340,9 +368,19 @@ struct DoctorView: View {
     @ViewBuilder
     private func loadedWikiLint(_ response: LintResponse) -> some View {
         let counts = WikiLintCLI.displayCounts(for: response)
-        let ordered = WikiLintCLI.orderedIssues(response.issues, level: lintFilter)
-        let visible = WikiLintCLI.visibleIssues(response.issues, level: lintFilter, limit: lintLimit)
-        let groups = WikiLintCLI.visibleGroups(response.issues, level: lintFilter, limit: lintLimit)
+        let filtered = WikiLintCLI.orderedIssues(response.issues, level: lintFilter, query: lintQuery)
+        let visible = WikiLintCLI.visibleIssues(
+            response.issues,
+            level: lintFilter,
+            limit: lintLimit,
+            query: lintQuery
+        )
+        let groups = WikiLintCLI.visibleGroups(
+            response.issues,
+            level: lintFilter,
+            limit: lintLimit,
+            query: lintQuery
+        )
         VStack(alignment: .leading, spacing: DS.Space.md) {
             Text(WikiLintCLI.summaryText(pages: response.pages, counts: counts))
                 .font(DS.Typo.body)
@@ -360,12 +398,25 @@ struct DoctorView: View {
                     }
                 }
             }
+            if !response.issues.isEmpty {
+                lintFilterBar(filteredCount: filtered.count)
+            }
             if let empty = WikiLintCLI.emptyMessage(for: response) {
                 Text(empty)
                     .font(DS.Typo.body)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, DS.Space.sm)
+            } else if filtered.isEmpty {
+                HStack(spacing: DS.Space.sm) {
+                    Text("没有匹配的问题")
+                        .font(DS.Typo.body)
+                        .foregroundStyle(.secondary)
+                    Button("清除筛选") { clearLintFilters() }
+                        .buttonStyle(.pressable)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, DS.Space.sm)
             } else {
                 VStack(alignment: .leading, spacing: DS.Space.md) {
                     ForEach(groups) { group in
@@ -373,13 +424,172 @@ struct DoctorView: View {
                     }
                 }
                 HStack(spacing: DS.Space.sm) {
-                    Text("已显示 \(visible.count) / 共 \(ordered.count) 条")
+                    Text("已显示 \(visible.count) / 共 \(filtered.count) 条")
                         .font(DS.Typo.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: DS.Space.sm)
-                    if visible.count < ordered.count {
-                        Button("显示更多（剩余 \(WikiLintCLI.remainingCount(total: ordered.count, shown: visible.count)) 条）") {
+                    if visible.count < filtered.count {
+                        Button("显示更多（剩余 \(WikiLintCLI.remainingCount(total: filtered.count, shown: visible.count)) 条）") {
                             lintLimit = WikiLintCLI.nextLimit(lintLimit)
+                        }
+                        .buttonStyle(.pressable)
+                    }
+                }
+            }
+            Divider().opacity(0.5)
+            nearDuplicatesSection
+        }
+    }
+
+    private func selectLintFilter(_ level: LintLevel) {
+        lintFilter = lintFilter == level ? nil : level
+        lintLimit = WikiLintCLI.pageSize
+    }
+
+    private func clearLintFilters() {
+        lintFilter = nil
+        lintQuery = ""
+        lintLimit = WikiLintCLI.pageSize
+    }
+
+    private func lintFilterBar(filteredCount: Int) -> some View {
+        HStack(spacing: DS.Space.sm) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("按 code 或关键词筛选问题…", text: $lintQuery)
+                    .textFieldStyle(.plain)
+                    .font(DS.Typo.body)
+                    .accessibilityLabel("按 code 或关键词筛选问题")
+                if !lintQuery.isEmpty {
+                    Button {
+                        lintQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清除关键词")
+                    .accessibilityLabel("清除关键词")
+                }
+            }
+            .padding(.horizontal, DS.Space.sm)
+            .padding(.vertical, 5)
+            .background(
+                Color.primary.opacity(0.04),
+                in: RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08))
+            }
+            Button {
+                model.copyWikiLintMarkdown(level: lintFilter, query: lintQuery)
+            } label: {
+                Label("复制为 Markdown", systemImage: "doc.on.clipboard")
+            }
+            .buttonStyle(.pressable)
+            .disabled(filteredCount == 0)
+            .help("复制当前筛选下（含全部页）的问题清单为 Markdown")
+            .accessibilityLabel("复制当前筛选下的问题清单为 Markdown")
+        }
+    }
+
+    // MARK: - 近义重复候选（显式开启，第二次只读请求）
+
+    @ViewBuilder
+    private var nearDuplicatesSection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.sm) {
+            HStack(spacing: DS.Space.sm) {
+                Label("近义重复候选", systemImage: "doc.on.doc")
+                    .font(DS.Typo.sectionTitle)
+                Spacer(minLength: DS.Space.sm)
+                Toggle("查找近义重复", isOn: Binding(
+                    get: { model.wikiLintNearDuplicatesState.isActive },
+                    set: { enabled in
+                        if enabled {
+                            model.checkWikiNearDuplicates()
+                        } else {
+                            model.clearWikiLintNearDuplicates()
+                        }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(model.wikiLintNearDuplicatesState.isLoading)
+                .help("实验性：显式开启后会带 --near-duplicates 再运行一次只读检查，可能较慢")
+                .accessibilityLabel("查找近义重复候选")
+            }
+            Text("标题不同但内容相近的页面候选；默认关闭，开启后会再运行一次只读检查。")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+            switch model.wikiLintNearDuplicatesState {
+            case .idle:
+                EmptyView()
+            case .loading:
+                HStack(spacing: DS.Space.sm) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在查找近义重复…")
+                        .font(DS.Typo.body)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("取消") { model.cancelWikiLintNearDuplicates() }
+                        .buttonStyle(.pressable)
+                }
+            case let .loaded(items):
+                nearDuplicatesList(items)
+            case let .failed(message):
+                VStack(alignment: .leading, spacing: DS.Space.sm) {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .font(DS.Typo.body)
+                        .foregroundStyle(DS.StatusColor.warn)
+                        .textSelection(.enabled)
+                    Button("重试") { model.checkWikiNearDuplicates() }
+                        .buttonStyle(.pressable)
+                }
+            }
+        }
+        .padding(DS.Space.md)
+        .background(
+            Color.primary.opacity(0.025),
+            in: RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06))
+        }
+    }
+
+    @ViewBuilder
+    private func nearDuplicatesList(_ items: [LintNearDuplicate]) -> some View {
+        let visible = WikiLintCLI.visibleNearDuplicates(items, limit: nearDuplicateLimit)
+        if items.isEmpty {
+            Text(WikiLintCLI.nearDuplicatesSummary(items))
+                .font(DS.Typo.body)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: DS.Space.sm) {
+                Text(WikiLintCLI.nearDuplicatesSummary(items))
+                    .font(DS.Typo.body)
+                    .foregroundStyle(.secondary)
+                ForEach(visible) { item in
+                    nearDuplicateRow(item)
+                    if item.id != visible.last?.id {
+                        Divider().opacity(0.5)
+                    }
+                }
+                HStack(spacing: DS.Space.sm) {
+                    Text("已显示 \(visible.count) / 共 \(items.count) 对")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: DS.Space.sm)
+                    if visible.count < items.count {
+                        Button("显示更多（剩余 \(WikiLintCLI.remainingCount(total: items.count, shown: visible.count)) 对）") {
+                            nearDuplicateLimit = WikiLintCLI.nextLimit(nearDuplicateLimit)
                         }
                         .buttonStyle(.pressable)
                     }
@@ -388,9 +598,61 @@ struct DoctorView: View {
         }
     }
 
-    private func selectLintFilter(_ level: LintLevel) {
-        lintFilter = lintFilter == level ? nil : level
-        lintLimit = WikiLintCLI.pageSize
+    private func nearDuplicateRow(_ item: LintNearDuplicate) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(alignment: .top, spacing: DS.Space.sm) {
+                nearDuplicatePageButton(page: item.left, title: item.leftTitle)
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 20)
+                    .accessibilityHidden(true)
+                nearDuplicatePageButton(page: item.right, title: item.rightTitle)
+                Text("相似度 \(item.scoreText)")
+                    .font(DS.Typo.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.05), in: Capsule())
+            }
+            Text("依据：\(item.signals.summary)")
+                .font(DS.Typo.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, DS.Space.xs)
+    }
+
+    private func nearDuplicatePageButton(page: String, title: String) -> some View {
+        let label = title.isEmpty ? page : title
+        return Button {
+            model.openWikiLintPage(page)
+        } label: {
+            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                Text(label)
+                    .font(DS.Typo.rowTitle)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(page)
+                    .font(DS.Typo.mono)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("点击打开页面；右键可在 Finder 中显示或复制路径")
+        .contextMenu {
+            Button("打开") { model.openWikiLintPage(page) }
+            Button("在 Finder 中显示") { model.revealWikiLintPage(page) }
+            Button("复制页面路径") { model.copyWikiLintPath(page) }
+        }
+        .accessibilityLabel("\(label)，\(page)")
+        .accessibilityHint("点击打开页面")
     }
 
     private func lintGroup(_ group: LintIssueGroup) -> some View {
