@@ -18,10 +18,10 @@ enum AppUpdater {
 
         var errorDescription: String? {
             switch self {
-            case .missingAsset: String(localized: "这条 Release 没有挂 DMG 安装包，只能打开下载页手动安装。")
-            case let .invalidVersion(version): String(localized: "版本号不正常（\(version)），不敢拿它拼路径。")
-            case let .download(reason): String(localized: "下载安装包失败：\(reason)")
-            case let .install(reason): String(localized: "启动更新脚本失败：\(reason)")
+            case .missingAsset: String(localized: "这条 Release 没有挂 DMG 安装包，只能打开下载页手动安装。", bundle: AppLanguage.currentBundle)
+            case let .invalidVersion(version): String(localized: "版本号不正常（\(version)），不敢拿它拼路径。", bundle: AppLanguage.currentBundle)
+            case let .download(reason): String(localized: "下载安装包失败：\(reason)", bundle: AppLanguage.currentBundle)
+            case let .install(reason): String(localized: "启动更新脚本失败：\(reason)", bundle: AppLanguage.currentBundle)
             }
         }
     }
@@ -73,7 +73,7 @@ enum AppUpdater {
     /// 下载安装包到缓存目录；已有同名文件先删掉，避免拿到上一次的半截结果。
     static func download(_ url: URL, session: URLSession = .shared) async throws -> URL {
         guard url.isFileURL == false, url.scheme == "https" else {
-            throw Failure.download(String(localized: "只接受 https 的安装包地址"))
+            throw Failure.download(String(localized: "只接受 https 的安装包地址", bundle: AppLanguage.currentBundle))
         }
         let directory = updatesDirectory()
         do {
@@ -85,7 +85,7 @@ enum AppUpdater {
         do {
             let (temp, response) = try await session.download(from: url)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                throw Failure.download(String(localized: "服务器返回 \(http.statusCode)"))
+                throw Failure.download(String(localized: "服务器返回 \(http.statusCode)", bundle: AppLanguage.currentBundle))
             }
             if FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.removeItem(at: destination)

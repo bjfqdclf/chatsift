@@ -124,10 +124,10 @@ enum ModelUsageStatus: String {
 
     var title: String {
         switch self {
-        case .ok: String(localized: "成功")
-        case .error: String(localized: "失败")
-        case .unavailable: String(localized: "用量未知")
-        case .unknown: String(localized: "未知")
+        case .ok: String(localized: "成功", bundle: AppLanguage.currentBundle)
+        case .error: String(localized: "失败", bundle: AppLanguage.currentBundle)
+        case .unavailable: String(localized: "用量未知", bundle: AppLanguage.currentBundle)
+        case .unknown: String(localized: "未知", bundle: AppLanguage.currentBundle)
         }
     }
 }
@@ -140,11 +140,11 @@ enum ModelUsageCLI {
     static let defaultLimit = 100
     static let dayOptions: [Int] = [7, 30, 90, 0]
 
-    static let missingCLIMessage = String(localized: "未找到 sift，请先在「设置」里指定路径")
-    static let unsupportedMessage = String(localized: "当前 sift CLI 不支持用量查询，请更新 CLI 后重试")
-    static let parseFailureMessage = String(localized: "用量数据解析失败，请更新 sift CLI 后重试")
-    static let timeoutMessage = String(localized: "加载模型用量超时")
-    static let oversizedMessage = String(localized: "用量结果过大，已中断")
+    static let missingCLIMessage = String(localized: "未找到 sift，请先在「设置」里指定路径", bundle: AppLanguage.currentBundle)
+    static let unsupportedMessage = String(localized: "当前 sift CLI 不支持用量查询，请更新 CLI 后重试", bundle: AppLanguage.currentBundle)
+    static let parseFailureMessage = String(localized: "用量数据解析失败，请更新 sift CLI 后重试", bundle: AppLanguage.currentBundle)
+    static let timeoutMessage = String(localized: "加载模型用量超时", bundle: AppLanguage.currentBundle)
+    static let oversizedMessage = String(localized: "用量结果过大，已中断", bundle: AppLanguage.currentBundle)
 
     static func arguments(
         days: Int = defaultDays,
@@ -163,11 +163,11 @@ enum ModelUsageCLI {
     }
 
     static func windowTitle(days: Int) -> String {
-        days <= 0 ? String(localized: "全部时间") : String(localized: "最近 \(days) 天")
+        days <= 0 ? String(localized: "全部时间", bundle: AppLanguage.currentBundle) : String(localized: "最近 \(days) 天", bundle: AppLanguage.currentBundle)
     }
 
     static func dayLabel(_ days: Int) -> String {
-        days <= 0 ? String(localized: "全部") : String(localized: "\(days) 天")
+        days <= 0 ? String(localized: "全部", bundle: AppLanguage.currentBundle) : String(localized: "\(days) 天", bundle: AppLanguage.currentBundle)
     }
 
     private struct RawResponse: Decodable {
@@ -210,8 +210,8 @@ enum ModelUsageCLI {
             operation: raw.operation?.isEmpty == true ? nil : raw.operation,
             model: raw.model?.isEmpty == true ? nil : raw.model,
             totals: raw.totals,
-            byOperation: rows(from: raw.byOperation, title: { $0.isEmpty ? String(localized: "（未记录）") : $0 }),
-            byModel: rows(from: raw.byModel, title: { $0.isEmpty ? String(localized: "（未记录）") : $0 }),
+            byOperation: rows(from: raw.byOperation, title: { $0.isEmpty ? String(localized: "（未记录）", bundle: AppLanguage.currentBundle) : $0 }),
+            byModel: rows(from: raw.byModel, title: { $0.isEmpty ? String(localized: "（未记录）", bundle: AppLanguage.currentBundle) : $0 }),
             byDate: raw.byDate
                 .map { ModelUsageBreakdownRow(key: $0.key, title: $0.key, bucket: $0.value) }
                 .sorted { $0.key < $1.key },
@@ -240,7 +240,7 @@ enum ModelUsageCLI {
     // MARK: - 格式化
 
     static func tokenText(_ value: Int?) -> String {
-        guard let value else { return String(localized: "用量未知") }
+        guard let value else { return String(localized: "用量未知", bundle: AppLanguage.currentBundle) }
         return group(max(0, value))
     }
 
@@ -259,7 +259,7 @@ enum ModelUsageCLI {
     }
 
     static func tokensText(_ value: Int?) -> String {
-        guard let value else { return String(localized: "用量未知") }
+        guard let value else { return String(localized: "用量未知", bundle: AppLanguage.currentBundle) }
         return "\(tokenText(value)) tokens"
     }
 
@@ -271,14 +271,14 @@ enum ModelUsageCLI {
     }
 
     static func callSummary(_ bucket: ModelUsageBucket) -> String {
-        var parts = [String(localized: "\(bucket.calls) 次")]
-        if bucket.error > 0 { parts.append(String(localized: "失败 \(bucket.error)")) }
-        if bucket.unavailable > 0 { parts.append(String(localized: "用量未知 \(bucket.unavailable)")) }
+        var parts = [String(localized: "\(bucket.calls) 次", bundle: AppLanguage.currentBundle)]
+        if bucket.error > 0 { parts.append(String(localized: "失败 \(bucket.error)", bundle: AppLanguage.currentBundle)) }
+        if bucket.unavailable > 0 { parts.append(String(localized: "用量未知 \(bucket.unavailable)", bundle: AppLanguage.currentBundle)) }
         return parts.joined(separator: " · ")
     }
 
     static func tokenBreakdown(_ bucket: ModelUsageBucket) -> String {
-        String(localized: "输入 \(tokenText(bucket.promptTokens)) / 输出 \(tokenText(bucket.completionTokens))")
+        String(localized: "输入 \(tokenText(bucket.promptTokens)) / 输出 \(tokenText(bucket.completionTokens))", bundle: AppLanguage.currentBundle)
     }
 
     static func timestampDisplay(_ raw: String) -> String {
@@ -304,7 +304,7 @@ enum ModelUsageCLI {
                     .first(where: { !$0.isEmpty })
             }
             .first
-        let fallback = String(localized: "加载模型用量失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）")
+        let fallback = String(localized: "加载模型用量失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）", bundle: AppLanguage.currentBundle)
         return clip(redactPaths(raw ?? fallback))
     }
 
@@ -312,7 +312,7 @@ enum ModelUsageCLI {
         let pattern = "(?<![A-Za-z0-9_])/[^\\s\"'()\\[\\]{}<>，。；：,;:]+"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: String(localized: "<路径>"))
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: String(localized: "<路径>", bundle: AppLanguage.currentBundle))
     }
 
     static func clip(_ text: String, limit: Int = maxMessageLength) -> String {
@@ -431,7 +431,7 @@ final class ModelUsageStore: ObservableObject {
                 }
             )
         } catch {
-            state = .failed(ModelUsageCLI.clip(String(localized: "无法启动用量查询：\(error.localizedDescription)")))
+            state = .failed(ModelUsageCLI.clip(String(localized: "无法启动用量查询：\(error.localizedDescription)", bundle: AppLanguage.currentBundle)))
             return
         }
         let timeout = max(0.01, timeout)

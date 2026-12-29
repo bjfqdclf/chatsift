@@ -9,8 +9,8 @@ enum DoctorTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .checks: String(localized: "环境体检")
-        case .wiki: String(localized: "Wiki 体检")
+        case .checks: String(localized: "环境体检", bundle: AppLanguage.currentBundle)
+        case .wiki: String(localized: "Wiki 体检", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -43,7 +43,7 @@ struct DoctorView: View {
                 CapsuleTabPicker(
                     selection: $tab,
                     options: DoctorTab.allCases,
-                    accessibilityLabel: String(localized: "体检内容"),
+                    accessibilityLabel: String(localized: "体检内容", bundle: AppLanguage.currentBundle),
                     title: \.title,
                     symbol: \.symbol,
                     dotColor: { item in
@@ -195,10 +195,10 @@ struct DoctorView: View {
     private var emptyResults: some View {
         let latest = model.history.first { $0.command == "doctor" }
         return EmptyState(
-            title: checking ? String(localized: "正在检查…") : String(localized: "暂无体检结果"),
-            detail: model.binaryURL == nil ? String(localized: "在设置中指定 sift 路径后即可开始体检。")
-                : latest == nil || checking ? String(localized: "体检结果会在这里按失败、提醒和通过显示。")
-                : String(localized: "最近一次体检没有返回检查项，可展开运行日志查看详情。")
+            title: checking ? String(localized: "正在检查…", bundle: AppLanguage.currentBundle) : String(localized: "暂无体检结果", bundle: AppLanguage.currentBundle),
+            detail: model.binaryURL == nil ? String(localized: "在设置中指定 sift 路径后即可开始体检。", bundle: AppLanguage.currentBundle)
+                : latest == nil || checking ? String(localized: "体检结果会在这里按失败、提醒和通过显示。", bundle: AppLanguage.currentBundle)
+                : String(localized: "最近一次体检没有返回检查项，可展开运行日志查看详情。", bundle: AppLanguage.currentBundle)
         )
         .cardSurface()
     }
@@ -211,7 +211,7 @@ struct DoctorView: View {
                 }
             }
             HStack {
-                CardHeader(String(localized: "检查结果"), symbol: "list.bullet.clipboard")
+                CardHeader(String(localized: "检查结果", bundle: AppLanguage.currentBundle), symbol: "list.bullet.clipboard")
                 if checking {
                     Text("检查中…").font(DS.Typo.caption).foregroundStyle(.secondary)
                 } else if let latest = model.history.first(where: { $0.command == "doctor" }), latest.cancelled {
@@ -270,9 +270,9 @@ struct DoctorView: View {
 
     private func label(_ level: DoctorCheck.Level) -> String {
         switch level {
-        case .fail: String(localized: "失败")
-        case .warn: String(localized: "提醒")
-        case .ok: String(localized: "通过")
+        case .fail: String(localized: "失败", bundle: AppLanguage.currentBundle)
+        case .warn: String(localized: "提醒", bundle: AppLanguage.currentBundle)
+        case .ok: String(localized: "通过", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -295,8 +295,8 @@ struct DoctorView: View {
     // MARK: - Wiki 检查（只读结构化）
 
     private var lintPrimaryTitle: String {
-        if case .idle = model.wikiLintState { return String(localized: "检查 Wiki") }
-        return String(localized: "重新检查")
+        if case .idle = model.wikiLintState { return String(localized: "检查 Wiki", bundle: AppLanguage.currentBundle) }
+        return String(localized: "重新检查", bundle: AppLanguage.currentBundle)
     }
 
     private var wikiLintSection: some View {

@@ -63,7 +63,7 @@ struct DashboardView: View {
             Spacer(minLength: DS.Space.sm)
             if model.isCLIRunning {
                 ProgressView().controlSize(.small)
-                Text(model.cliAction.map { String(localized: "正在\($0.title)…") } ?? "")
+                Text(model.cliAction.map { String(localized: "正在\($0.title)…", bundle: AppLanguage.currentBundle) } ?? "")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
             } else if model.uvURL != nil {
@@ -104,7 +104,7 @@ struct DashboardView: View {
         let visible = filteredTodaySources
         let doneCount = AgentSource.allCases.filter { model.snapshot.todayNote($0) != nil }.count
         return VStack(spacing: DS.Space.sm) {
-            CardHeader(String(localized: "今日来源"), symbol: "square.stack.3d.up", trailing: AnyView(
+            CardHeader(String(localized: "今日来源", bundle: AppLanguage.currentBundle), symbol: "square.stack.3d.up", trailing: AnyView(
                 HStack(spacing: DS.Space.sm) {
                     Text("已总结 \(doneCount)/\(AgentSource.allCases.count)")
                         .font(DS.Typo.caption)
@@ -133,8 +133,8 @@ struct DashboardView: View {
                 .padding(.horizontal, DS.Space.xs)
                 if visible.isEmpty {
                     EmptyState(
-                        title: String(localized: "当前筛选下没有来源"),
-                        detail: String(localized: "试试切换到「全部」，或为今天补充对应来源的总结。")
+                        title: String(localized: "当前筛选下没有来源", bundle: AppLanguage.currentBundle),
+                        detail: String(localized: "试试切换到「全部」，或为今天补充对应来源的总结。", bundle: AppLanguage.currentBundle)
                     )
                     .padding(.horizontal, DS.Space.sm)
                 } else {
@@ -256,7 +256,7 @@ struct DashboardView: View {
         let shown = todoExpanded ? todo.items : todo.recentItems(limit: todoDefaultLimit)
         let filtered = !todo.config.priority.isEmpty || todo.config.highOnly
         return VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader(String(localized: "未完成待办"), symbol: "checklist", trailing: AnyView(
+            CardHeader(String(localized: "未完成待办", bundle: AppLanguage.currentBundle), symbol: "checklist", trailing: AnyView(
                 HStack(spacing: DS.Space.sm) {
                     if todo.unfilteredCount > todo.openCount {
                         Text("已筛选 · 共 \(todo.unfilteredCount) 条")
@@ -294,7 +294,7 @@ struct DashboardView: View {
             if !todo.needsConfirmItems.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: DS.Space.sm) {
-                        StatusPill(text: String(localized: "待确认"), tone: .warn, symbol: "questionmark.circle.fill")
+                        StatusPill(text: String(localized: "待确认", bundle: AppLanguage.currentBundle), tone: .warn, symbol: "questionmark.circle.fill")
                         Text("疑似已完成 \(todo.needsConfirmItems.count) 条")
                             .font(DS.Typo.caption)
                             .foregroundStyle(.secondary)
@@ -617,7 +617,7 @@ struct DashboardView: View {
 
     private var knowledge: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader(String(localized: "知识库"), symbol: "externaldrive")
+            CardHeader(String(localized: "知识库", bundle: AppLanguage.currentBundle), symbol: "externaldrive")
             HStack(spacing: DS.Space.md) {
                 if let root = model.snapshot.knowledgeRoot {
                     Image(systemName: "folder.fill").font(.title2).foregroundStyle(.tint)
@@ -631,7 +631,7 @@ struct DashboardView: View {
                     Button("配置文件") { model.openConfigFile() }.buttonStyle(.pressable)
                     Button("打开目录") { model.openKnowledgeRoot() }.buttonStyle(.pressable)
                 } else {
-                    EmptyState(title: String(localized: "还未连接知识库"), detail: String(localized: "在设置中填写 SIFT_HOME，指定 Obsidian 库的位置。"))
+                    EmptyState(title: String(localized: "还未连接知识库", bundle: AppLanguage.currentBundle), detail: String(localized: "在设置中填写 SIFT_HOME，指定 Obsidian 库的位置。", bundle: AppLanguage.currentBundle))
                     Button("去设置") { model.section = .settings }.buttonStyle(.pressable)
                 }
             }
@@ -707,7 +707,7 @@ private struct SourceRow: View {
             Text(source.title).font(DS.Typo.rowTitle).frame(width: 106, alignment: .leading)
             HStack(spacing: DS.Space.sm) {
                 StatusPill(
-                    text: today == nil ? String(localized: "未总结") : String(localized: "已总结"),
+                    text: today == nil ? String(localized: "未总结", bundle: AppLanguage.currentBundle) : String(localized: "已总结", bundle: AppLanguage.currentBundle),
                     tone: today == nil ? .neutral : .ok,
                     symbol: today == nil ? "circle.dashed" : "checkmark.circle.fill"
                 )

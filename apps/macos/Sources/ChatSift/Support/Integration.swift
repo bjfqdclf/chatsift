@@ -121,19 +121,19 @@ struct SkillStatus: Equatable {
     }
 
     var text: String {
-        if expected.isEmpty { return String(localized: "读不到内置 Skill") }
-        if installed.isEmpty { return String(localized: "未安装") }
-        if outdated.isEmpty && missing.isEmpty { return String(localized: "\(installed.count)/\(expected.count) 已安装") }
-        var parts = [String(localized: "\(installed.count)/\(expected.count) 已安装")]
-        if !outdated.isEmpty { parts.append(String(localized: "\(outdated.count) 个待更新")) }
-        if !missing.isEmpty { parts.append(String(localized: "\(missing.count) 个未安装")) }
+        if expected.isEmpty { return String(localized: "读不到内置 Skill", bundle: AppLanguage.currentBundle) }
+        if installed.isEmpty { return String(localized: "未安装", bundle: AppLanguage.currentBundle) }
+        if outdated.isEmpty && missing.isEmpty { return String(localized: "\(installed.count)/\(expected.count) 已安装", bundle: AppLanguage.currentBundle) }
+        var parts = [String(localized: "\(installed.count)/\(expected.count) 已安装", bundle: AppLanguage.currentBundle)]
+        if !outdated.isEmpty { parts.append(String(localized: "\(outdated.count) 个待更新", bundle: AppLanguage.currentBundle)) }
+        if !missing.isEmpty { parts.append(String(localized: "\(missing.count) 个未安装", bundle: AppLanguage.currentBundle)) }
         return parts.joined(separator: " · ")
     }
 
     var note: String {
-        if !outdated.isEmpty { return String(localized: "待更新：\(outdated.joined(separator: "、"))") }
-        if !missing.isEmpty { return String(localized: "未安装：\(missing.joined(separator: "、"))") }
-        if expected.isEmpty { return String(localized: "需要 sift CLI 才能列出内置 Skill") }
+        if !outdated.isEmpty { return String(localized: "待更新：\(outdated.joined(separator: "、"))", bundle: AppLanguage.currentBundle) }
+        if !missing.isEmpty { return String(localized: "未安装：\(missing.joined(separator: "、"))", bundle: AppLanguage.currentBundle) }
+        if expected.isEmpty { return String(localized: "需要 sift CLI 才能列出内置 Skill", bundle: AppLanguage.currentBundle) }
         return expected.map { "\($0.name) v\($0.version)" }.joined(separator: " · ")
     }
 }
@@ -165,11 +165,11 @@ struct AgentIntegration: Identifiable, Equatable {
 
     var summary: String {
         switch state {
-        case .installed: String(localized: "Hook、Skill、MCP 都已就绪")
-        case .outdated: String(localized: "\(readyCount)/3 项已就绪")
-        case .needsTrust: String(localized: "Hook 已写入，等待 Codex 信任")
-        case .missing: String(localized: "还没有配置")
-        case .broken: String(localized: "有配置文件读不出来")
+        case .installed: String(localized: "Hook、Skill、MCP 都已就绪", bundle: AppLanguage.currentBundle)
+        case .outdated: String(localized: "\(readyCount)/3 项已就绪", bundle: AppLanguage.currentBundle)
+        case .needsTrust: String(localized: "Hook 已写入，等待 Codex 信任", bundle: AppLanguage.currentBundle)
+        case .missing: String(localized: "还没有配置", bundle: AppLanguage.currentBundle)
+        case .broken: String(localized: "有配置文件读不出来", bundle: AppLanguage.currentBundle)
         }
     }
 }
@@ -208,7 +208,7 @@ enum IntegrationScanner {
             return IntegrationItem(state: ok ? .installed : .missing, detail: path.path)
         case .antigravity:
             guard jsonObject(text) != nil else {
-                return IntegrationItem(state: .broken, detail: String(localized: "\(path.path) 不是合法 JSON"))
+                return IntegrationItem(state: .broken, detail: String(localized: "\(path.path) 不是合法 JSON", bundle: AppLanguage.currentBundle))
             }
             guard antigravityHookConfigured(inJSON: text) else {
                 return IntegrationItem(state: .missing, detail: path.path)
@@ -216,7 +216,7 @@ enum IntegrationScanner {
             return IntegrationItem(state: .installed, detail: path.path)
         case .json:
             guard jsonObject(text) != nil else {
-                return IntegrationItem(state: .broken, detail: String(localized: "\(path.path) 不是合法 JSON"))
+                return IntegrationItem(state: .broken, detail: String(localized: "\(path.path) 不是合法 JSON", bundle: AppLanguage.currentBundle))
             }
             guard hookConfigured(inJSON: text, event: source.hookEvent) else {
                 return IntegrationItem(state: .missing, detail: path.path)
@@ -224,7 +224,7 @@ enum IntegrationScanner {
             if source == .codex {
                 let config = source.mcpConfigPath
                 guard let trust = readText(config) else {
-                    return IntegrationItem(state: .needsTrust, detail: String(localized: "未找到 \(config.path)，重启 codex 后在 /hooks 里信任"))
+                    return IntegrationItem(state: .needsTrust, detail: String(localized: "未找到 \(config.path)，重启 codex 后在 /hooks 里信任", bundle: AppLanguage.currentBundle))
                 }
                 switch codexTrust(inTOML: trust, hooksJSON: text, hooksPath: path.path) {
                 case .trusted:
@@ -232,12 +232,12 @@ enum IntegrationScanner {
                 case .untrusted:
                     return IntegrationItem(
                         state: .needsTrust,
-                        detail: String(localized: "已写入，尚未信任：重启 codex 后在 /hooks 里信任 sift hook")
+                        detail: String(localized: "已写入，尚未信任：重启 codex 后在 /hooks 里信任 sift hook", bundle: AppLanguage.currentBundle)
                     )
                 case let .uncertain(reason):
                     return IntegrationItem(
                         state: .needsTrust,
-                        detail: String(localized: "无法确认 sift hook 是否已信任（\(reason)），请在 codex 中运行 /hooks 确认")
+                        detail: String(localized: "无法确认 sift hook 是否已信任（\(reason)），请在 codex 中运行 /hooks 确认", bundle: AppLanguage.currentBundle)
                     )
                 }
             }
@@ -279,14 +279,14 @@ enum IntegrationScanner {
     /// Stop 条目位置对应；只认 sift 条目自己的记录，字段异常或冲突时保守判待确认。
     static func codexTrust(inTOML text: String, hooksJSON: String, hooksPath: String) -> CodexHookTrust {
         guard let slots = codexSiftSlots(inHooksJSON: hooksJSON) else {
-            return .uncertain(String(localized: "hooks.json 无法解析"))
+            return .uncertain(String(localized: "hooks.json 无法解析", bundle: AppLanguage.currentBundle))
         }
         guard !slots.isEmpty else {
-            return .uncertain(String(localized: "hooks.json 里没有 sift Stop hook"))
+            return .uncertain(String(localized: "hooks.json 里没有 sift Stop hook", bundle: AppLanguage.currentBundle))
         }
         let state = parseCodexHookState(inTOML: text)
         if state.globalMalformed {
-            return .uncertain(String(localized: "hooks.state 解析失败"))
+            return .uncertain(String(localized: "hooks.state 解析失败", bundle: AppLanguage.currentBundle))
         }
         var paths: [String] = []
         let expanded = (hooksPath as NSString).expandingTildeInPath
@@ -309,14 +309,14 @@ enum IntegrationScanner {
             }
             if values.isEmpty {
                 if !state.tables.isEmpty && !recognizedKey {
-                    return .uncertain(String(localized: "未识别到 sift hook 的信任记录"))
+                    return .uncertain(String(localized: "未识别到 sift hook 的信任记录", bundle: AppLanguage.currentBundle))
                 }
                 sawUntrusted = true
                 continue
             }
             let all = Array(values.values)
             if all.contains(.uncertain) || (all.contains(.trusted) && all.contains(.untrusted)) {
-                return .uncertain(String(localized: "hooks.state 中 sift hook 的信任记录异常或冲突"))
+                return .uncertain(String(localized: "hooks.state 中 sift hook 的信任记录异常或冲突", bundle: AppLanguage.currentBundle))
             }
             if all.contains(.untrusted) {
                 sawUntrusted = true
@@ -602,7 +602,7 @@ enum IntegrationScanner {
             )
         }
         guard jsonObject(text) != nil else {
-            return IntegrationItem(state: .broken, detail: String(localized: "\(path.path) 不是合法 JSON"))
+            return IntegrationItem(state: .broken, detail: String(localized: "\(path.path) 不是合法 JSON", bundle: AppLanguage.currentBundle))
         }
         return IntegrationItem(
             state: mcpConfigured(inJSON: text, container: source.mcpContainer) ? .installed : .missing,

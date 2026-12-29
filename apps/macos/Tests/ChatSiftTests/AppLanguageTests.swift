@@ -70,4 +70,51 @@ final class AppLanguageTests: XCTestCase {
                 .localizedCaseInsensitiveContains("unable to verify") == true
         )
     }
+
+    func testLiveBundleSwitchingWithoutRestart() throws {
+        let fm = FileManager.default
+        let tempApp = fm.temporaryDirectory.appendingPathComponent("AppLanguageLiveTest-\(UUID().uuidString).app")
+        defer {
+            AppLanguage.apply(.system, baseBundle: .main)
+            try? fm.removeItem(at: tempApp)
+        }
+
+        let res = tempApp.appendingPathComponent("Contents/Resources")
+        try fm.createDirectory(at: res.appendingPathComponent("en.lproj"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: res.appendingPathComponent("zh-Hans.lproj"), withIntermediateDirectories: true)
+        try """
+        "总览" = "Overview";
+        "跟随系统" = "Follow System";
+        "已选 %lld/%lld" = "%lld/%lld selected";
+        """.write(to: res.appendingPathComponent("en.lproj/Localizable.strings"), atomically: true, encoding: .utf8)
+        try "/* zh-Hans */\n".write(
+            to: res.appendingPathComponent("zh-Hans.lproj/Localizable.strings"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>ai.flkj.chatsift.l10ntest</string>
+        <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+        <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
+        </dict></plist>
+        """
+        try plist.write(to: tempApp.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+
+        let baseBundle = try XCTUnwrap(Bundle(url: tempApp))
+
+        AppLanguage.apply(.english, baseBundle: baseBundle)
+        XCTAssertEqual(AppLanguage.current, .english)
+        XCTAssertEqual(String(localized: "总览", bundle: AppLanguage.currentBundle), "Overview")
+        XCTAssertEqual(String(localized: "已选 \(2)/\(5)", bundle: AppLanguage.currentBundle), "2/5 selected")
+        XCTAssertEqual(AppLanguage.system.displayName, "Follow System")
+
+        AppLanguage.apply(.simplifiedChinese, baseBundle: baseBundle)
+        XCTAssertEqual(AppLanguage.current, .simplifiedChinese)
+        XCTAssertEqual(String(localized: "总览", bundle: AppLanguage.currentBundle), "总览")
+        XCTAssertEqual(String(localized: "已选 \(2)/\(5)", bundle: AppLanguage.currentBundle), "已选 2/5")
+        XCTAssertEqual(AppLanguage.system.displayName, "跟随系统")
+    }
 }

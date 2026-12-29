@@ -10,9 +10,9 @@ enum SearchScope: String, CaseIterable, Identifiable, Equatable {
 
     var title: String {
         switch self {
-        case .all: String(localized: "全部")
+        case .all: String(localized: "全部", bundle: AppLanguage.currentBundle)
         case .wiki: "Wiki"
-        case .daily: String(localized: "每日笔记")
+        case .daily: String(localized: "每日笔记", bundle: AppLanguage.currentBundle)
         }
     }
 }
@@ -174,14 +174,14 @@ enum SearchState: Equatable {
 enum SearchKind {
     static func label(for kind: String) -> String {
         switch kind {
-        case "concept": String(localized: "概念")
-        case "entity": String(localized: "实体")
-        case "skill": String(localized: "技能")
-        case "synthesis": String(localized: "合成")
-        case "session": String(localized: "每日笔记")
-        case "todo": String(localized: "待办")
-        case "daily-source": String(localized: "日汇总")
-        default: String(localized: "其他")
+        case "concept": String(localized: "概念", bundle: AppLanguage.currentBundle)
+        case "entity": String(localized: "实体", bundle: AppLanguage.currentBundle)
+        case "skill": String(localized: "技能", bundle: AppLanguage.currentBundle)
+        case "synthesis": String(localized: "合成", bundle: AppLanguage.currentBundle)
+        case "session": String(localized: "每日笔记", bundle: AppLanguage.currentBundle)
+        case "todo": String(localized: "待办", bundle: AppLanguage.currentBundle)
+        case "daily-source": String(localized: "日汇总", bundle: AppLanguage.currentBundle)
+        default: String(localized: "其他", bundle: AppLanguage.currentBundle)
         }
     }
 }
@@ -197,10 +197,10 @@ enum SearchDateRange: String, CaseIterable, Identifiable, Equatable, Codable {
 
     var title: String {
         switch self {
-        case .all: String(localized: "全部时间")
-        case .last7Days: String(localized: "最近 7 天")
-        case .last30Days: String(localized: "最近 30 天")
-        case .custom: String(localized: "自定义日期")
+        case .all: String(localized: "全部时间", bundle: AppLanguage.currentBundle)
+        case .last7Days: String(localized: "最近 7 天", bundle: AppLanguage.currentBundle)
+        case .last30Days: String(localized: "最近 30 天", bundle: AppLanguage.currentBundle)
+        case .custom: String(localized: "自定义日期", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -293,9 +293,9 @@ enum SearchDateInput {
 
         var title: String {
             switch self {
-            case .today: String(localized: "今天")
-            case .thisWeek: String(localized: "本周")
-            case .thisMonth: String(localized: "本月")
+            case .today: String(localized: "今天", bundle: AppLanguage.currentBundle)
+            case .thisWeek: String(localized: "本周", bundle: AppLanguage.currentBundle)
+            case .thisMonth: String(localized: "本月", bundle: AppLanguage.currentBundle)
             }
         }
     }
@@ -420,16 +420,16 @@ struct SearchFilters: Equatable, Codable {
         let from = normalizedCustomFrom
         let to = normalizedCustomTo
         if from == nil && to == nil {
-            return String(localized: "自定义日期需填写起始或结束日期（YYYY-MM-DD）")
+            return String(localized: "自定义日期需填写起始或结束日期（YYYY-MM-DD）", bundle: AppLanguage.currentBundle)
         }
         if let from, !SearchDateInput.isValid(from, calendar: calendar) {
-            return String(localized: "起始日期格式应为 YYYY-MM-DD 且为有效日期")
+            return String(localized: "起始日期格式应为 YYYY-MM-DD 且为有效日期", bundle: AppLanguage.currentBundle)
         }
         if let to, !SearchDateInput.isValid(to, calendar: calendar) {
-            return String(localized: "结束日期格式应为 YYYY-MM-DD 且为有效日期")
+            return String(localized: "结束日期格式应为 YYYY-MM-DD 且为有效日期", bundle: AppLanguage.currentBundle)
         }
         if let from, let to, from > to {
-            return String(localized: "起始日期不能晚于结束日期")
+            return String(localized: "起始日期不能晚于结束日期", bundle: AppLanguage.currentBundle)
         }
         return nil
     }
@@ -622,13 +622,13 @@ enum SearchFilterOptions {
             let summary = kindFacets
                 .map { "\(SearchKind.label(for: $0.key)) \($0.count)" }
                 .joined(separator: " / ")
-            parts.append(String(localized: "类型 \(summary)"))
+            parts.append(String(localized: "类型 \(summary)", bundle: AppLanguage.currentBundle))
         }
         if !sourceFacets.isEmpty {
             let summary = sourceFacets
                 .map { "\($0.key) \($0.count)" }
                 .joined(separator: " / ")
-            parts.append(String(localized: "来源 \(summary)"))
+            parts.append(String(localized: "来源 \(summary)", bundle: AppLanguage.currentBundle))
         }
         return parts.joined(separator: " · ")
     }
@@ -652,9 +652,9 @@ enum SearchFilterOptions {
                 break
             case .last7Days, .last30Days:
                 if let bounds = filters.dateRange.bounds(today: today, calendar: calendar) {
-                    parts.append(String(localized: "时间：\(filters.dateRange.title)（\(bounds.from) ~ \(bounds.to)）"))
+                    parts.append(String(localized: "时间：\(filters.dateRange.title)（\(bounds.from) ~ \(bounds.to)）", bundle: AppLanguage.currentBundle))
                 } else {
-                    parts.append(String(localized: "时间：\(filters.dateRange.title)"))
+                    parts.append(String(localized: "时间：\(filters.dateRange.title)", bundle: AppLanguage.currentBundle))
                 }
             case .custom:
                 let from = filters.normalizedCustomFrom
@@ -667,27 +667,27 @@ enum SearchFilterOptions {
                 } else if let to {
                     rangeText = "≤ \(to)"
                 } else {
-                    rangeText = String(localized: "未填写日期")
+                    rangeText = String(localized: "未填写日期", bundle: AppLanguage.currentBundle)
                 }
-                parts.append(String(localized: "时间：自定义（\(rangeText)）"))
+                parts.append(String(localized: "时间：自定义（\(rangeText)）", bundle: AppLanguage.currentBundle))
             }
         }
         let sources = filters.normalizedSources
         if !sources.isEmpty {
-            parts.append(String(localized: "来源：\(sources.joined(separator: "、"))（仅每日会话）"))
+            parts.append(String(localized: "来源：\(sources.joined(separator: "、"))（仅每日会话）", bundle: AppLanguage.currentBundle))
         }
         let excludedSources = filters.normalizedExcludeSources
         if !excludedSources.isEmpty {
-            parts.append(String(localized: "排除来源：\(excludedSources.joined(separator: "、"))"))
+            parts.append(String(localized: "排除来源：\(excludedSources.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         }
         let kinds = filters.normalizedKinds
         if !kinds.isEmpty {
-            parts.append(String(localized: "类型：\(kinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))"))
+            parts.append(String(localized: "类型：\(kinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         }
         let excludedKinds = filters.normalizedExcludeKinds
         if !excludedKinds.isEmpty {
             parts.append(
-                String(localized: "排除类型：\(excludedKinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))")
+                String(localized: "排除类型：\(excludedKinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))", bundle: AppLanguage.currentBundle)
             )
         }
         return parts
@@ -819,12 +819,12 @@ enum SearchCLI {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty }) ?? ""
         guard !singleLine.isEmpty else {
-            return String(localized: "搜索失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）")
+            return String(localized: "搜索失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）", bundle: AppLanguage.currentBundle)
         }
         let clipped = singleLine.count > maxErrorLength
             ? String(singleLine.prefix(maxErrorLength)) + "…"
             : singleLine
-        return String(localized: "搜索失败：\(clipped)")
+        return String(localized: "搜索失败：\(clipped)", bundle: AppLanguage.currentBundle)
     }
 }
 

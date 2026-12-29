@@ -31,7 +31,7 @@ final class UpdatePromptWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = String(localized: "ChatSift 更新")
+        window.title = String(localized: "ChatSift 更新", bundle: AppLanguage.currentBundle)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
@@ -113,8 +113,8 @@ struct UpdatePromptView: View {
     }
 
     private var titleText: String {
-        guard let version = prompt?.release?.version else { return String(localized: "发现新版本") }
-        return String(localized: "发现新版本 \(version)")
+        guard let version = prompt?.release?.version else { return String(localized: "发现新版本", bundle: AppLanguage.currentBundle) }
+        return String(localized: "发现新版本 \(version)", bundle: AppLanguage.currentBundle)
     }
 
     // MARK: - 两行组件
@@ -123,7 +123,7 @@ struct UpdatePromptView: View {
         let incoming = prompt.appVersion
         return row(
             symbol: "macwindow",
-            title: String(localized: "ChatSift 客户端"),
+            title: String(localized: "ChatSift 客户端", bundle: AppLanguage.currentBundle),
             detail: versionLine(installed: BuildInfo.shortVersion, incoming: incoming)
         ) {
             if incoming != nil {
@@ -170,20 +170,20 @@ struct UpdatePromptView: View {
     }
 
     private func versionLine(installed: String, incoming: String?) -> String {
-        guard let incoming else { return String(localized: "已是最新（\(installed)）") }
+        guard let incoming else { return String(localized: "已是最新（\(installed)）", bundle: AppLanguage.currentBundle) }
         return "\(installed) → \(incoming)"
     }
 
     private func cliDetail(_ incoming: String?) -> String {
-        guard let cli = model.cliVersion else { return String(localized: "未安装 sift，装好后再判断要不要更新") }
+        guard let cli = model.cliVersion else { return String(localized: "未安装 sift，装好后再判断要不要更新", bundle: AppLanguage.currentBundle) }
         return versionLine(installed: cli, incoming: incoming)
     }
 
     private func updateButtonTitle(_ prompt: UpdatePrompt) -> String {
-        if model.appUpdatePhase.isBusy { return String(localized: "更新中…") }
-        if prompt.release?.dmgURL == nil { return String(localized: "打开下载页") }
-        if !AppUpdater.canReplaceInPlace() { return String(localized: "打开下载页") }
-        return String(localized: "一键更新")
+        if model.appUpdatePhase.isBusy { return String(localized: "更新中…", bundle: AppLanguage.currentBundle) }
+        if prompt.release?.dmgURL == nil { return String(localized: "打开下载页", bundle: AppLanguage.currentBundle) }
+        if !AppUpdater.canReplaceInPlace() { return String(localized: "打开下载页", bundle: AppLanguage.currentBundle) }
+        return String(localized: "一键更新", bundle: AppLanguage.currentBundle)
     }
 
     private func row<Trailing: View>(

@@ -22,40 +22,40 @@ enum ProgressPlan {
         switch command {
         case "summarize":
             return [
-                String(localized: "读素材"),
-                String(localized: "拼提示词"),
-                String(localized: "跑 agent"),
-                String(localized: "写笔记"),
+                String(localized: "读素材", bundle: AppLanguage.currentBundle),
+                String(localized: "拼提示词", bundle: AppLanguage.currentBundle),
+                String(localized: "跑 agent", bundle: AppLanguage.currentBundle),
+                String(localized: "写笔记", bundle: AppLanguage.currentBundle),
             ]
         case "digest":
             return [
-                String(localized: "读笔记"),
-                String(localized: "合并"),
-                String(localized: "写盘"),
+                String(localized: "读笔记", bundle: AppLanguage.currentBundle),
+                String(localized: "合并", bundle: AppLanguage.currentBundle),
+                String(localized: "写盘", bundle: AppLanguage.currentBundle),
             ]
         case "compile":
             return [
-                String(localized: "读条目"),
-                String(localized: "编译"),
-                String(localized: "写盘"),
+                String(localized: "读条目", bundle: AppLanguage.currentBundle),
+                String(localized: "编译", bundle: AppLanguage.currentBundle),
+                String(localized: "写盘", bundle: AppLanguage.currentBundle),
             ]
         case "ingest":
             return [
-                String(localized: "读原文"),
-                String(localized: "判断"),
-                String(localized: "写页面"),
+                String(localized: "读原文", bundle: AppLanguage.currentBundle),
+                String(localized: "判断", bundle: AppLanguage.currentBundle),
+                String(localized: "写页面", bundle: AppLanguage.currentBundle),
             ]
         case "pipeline":
             return [
-                String(localized: "汇总"),
-                String(localized: "编译"),
-                String(localized: "收尾"),
+                String(localized: "汇总", bundle: AppLanguage.currentBundle),
+                String(localized: "编译", bundle: AppLanguage.currentBundle),
+                String(localized: "收尾", bundle: AppLanguage.currentBundle),
             ]
         case "setup", "init":
             return [
-                String(localized: "检查环境"),
-                String(localized: "建库"),
-                String(localized: "接 hook / skill"),
+                String(localized: "检查环境", bundle: AppLanguage.currentBundle),
+                String(localized: "建库", bundle: AppLanguage.currentBundle),
+                String(localized: "接 hook / skill", bundle: AppLanguage.currentBundle),
             ]
         default: return []
         }

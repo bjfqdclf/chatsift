@@ -13,7 +13,7 @@ struct ModelConfig: Equatable {
 
     /// 界面上只露头尾，避免整串 Key 挂在屏幕上被截屏带走。
     var maskedKey: String {
-        guard !apiKey.isEmpty else { return String(localized: "（未设置）") }
+        guard !apiKey.isEmpty else { return String(localized: "（未设置）", bundle: AppLanguage.currentBundle) }
         if apiKey.count <= 8 { return String(repeating: "•", count: apiKey.count) }
         return apiKey.prefix(4) + "…" + apiKey.suffix(4)
     }
@@ -59,10 +59,10 @@ enum ModelConfigStore {
             return ModelStatusNote(level: .warn, text: line)
         }
         if line.contains("已写入") {
-            return ModelStatusNote(level: .ok, text: String(localized: "已保存到 \(configFilePath.path)"))
+            return ModelStatusNote(level: .ok, text: String(localized: "已保存到 \(configFilePath.path)", bundle: AppLanguage.currentBundle))
         }
         if line.contains("已清除大模型接口配置") {
-            return ModelStatusNote(level: .warn, text: String(localized: "已清除接口配置"))
+            return ModelStatusNote(level: .warn, text: String(localized: "已清除接口配置", bundle: AppLanguage.currentBundle))
         }
         return nil
     }

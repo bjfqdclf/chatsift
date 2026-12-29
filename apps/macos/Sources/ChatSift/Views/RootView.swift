@@ -270,8 +270,8 @@ struct RootView: View {
     }
 
     private var cliVersionHint: String {
-        guard let cli = model.cliVersion else { return String(localized: "客户端 \(BuildInfo.display) · 未检测到 sift 版本") }
-        return String(localized: "客户端 \(BuildInfo.display) · sift \(cli)")
+        guard let cli = model.cliVersion else { return String(localized: "客户端 \(BuildInfo.display) · 未检测到 sift 版本", bundle: AppLanguage.currentBundle) }
+        return String(localized: "客户端 \(BuildInfo.display) · sift \(cli)", bundle: AppLanguage.currentBundle)
     }
 
     private func row(for section: AppSection) -> some View {

@@ -9,8 +9,8 @@ enum ActivityTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .runs: String(localized: "运行记录")
-        case .usage: String(localized: "模型用量")
+        case .runs: String(localized: "运行记录", bundle: AppLanguage.currentBundle)
+        case .usage: String(localized: "模型用量", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -33,7 +33,7 @@ struct ActivityView: View {
                 CapsuleTabPicker(
                     selection: $model.activityTab,
                     options: ActivityTab.allCases,
-                    accessibilityLabel: String(localized: "活动页内容"),
+                    accessibilityLabel: String(localized: "活动页内容", bundle: AppLanguage.currentBundle),
                     title: \.title,
                     symbol: \.symbol,
                     dotColor: { tab in
@@ -114,7 +114,7 @@ struct ActivityView: View {
 
     private var historySection: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader(String(localized: "最近运行"), symbol: "clock.arrow.circlepath", trailing: selectedRun == nil ? nil : AnyView(
+            CardHeader(String(localized: "最近运行", bundle: AppLanguage.currentBundle), symbol: "clock.arrow.circlepath", trailing: selectedRun == nil ? nil : AnyView(
                 Button {
                     selectedRun = nil
                 } label: {
@@ -124,7 +124,7 @@ struct ActivityView: View {
             ))
 
             if model.history.isEmpty {
-                EmptyState(title: String(localized: "还没有运行记录"), detail: String(localized: "跑一次总结或体检，这里会留下耗时和结果。"))
+                EmptyState(title: String(localized: "还没有运行记录", bundle: AppLanguage.currentBundle), detail: String(localized: "跑一次总结或体检，这里会留下耗时和结果。", bundle: AppLanguage.currentBundle))
                     .cardSurface()
             } else {
                 VStack(spacing: 0) {

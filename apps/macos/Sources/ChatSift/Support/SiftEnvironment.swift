@@ -192,7 +192,7 @@ enum SiftDate {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.timeZone = shanghai
-        formatter.dateFormat = String(localized: "M月d日 HH:mm")
+        formatter.dateFormat = String(localized: "M月d日 HH:mm", bundle: AppLanguage.currentBundle)
         return formatter
     }()
 }

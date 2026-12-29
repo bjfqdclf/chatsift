@@ -2,10 +2,7 @@ import AppKit
 import SwiftUI
 
 struct SettingsView: View {
-    private static let initialLanguage = AppLanguage.stored()
-
     @EnvironmentObject private var model: AppModel
-    @State private var language: AppLanguage = AppLanguage.stored()
     @State private var revealKey = false
     @State private var confirmClear = false
     @State private var showModels = false
@@ -88,7 +85,7 @@ struct SettingsView: View {
     private var connection: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             HStack(spacing: DS.Space.sm) {
-                CardHeader(String(localized: "接入模型"), symbol: "cpu")
+                CardHeader(String(localized: "接入模型", bundle: AppLanguage.currentBundle), symbol: "cpu")
                 StatusDot(color: changed ? DS.StatusColor.warn : model.savedModel.isComplete ? DS.StatusColor.ok : DS.StatusColor.idle)
                 Text(changed ? "未保存" : model.savedModel.isComplete ? "已保存" : "未配置")
                     .font(DS.Typo.caption).foregroundStyle(.secondary).fixedSize()
@@ -241,7 +238,7 @@ struct SettingsView: View {
 
     private var preferences: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
-            CardHeader(String(localized: "常用设置"), symbol: "gearshape")
+            CardHeader(String(localized: "常用设置", bundle: AppLanguage.currentBundle), symbol: "gearshape")
             VStack(alignment: .leading, spacing: DS.Space.sm) {
                 HStack {
                     Text("默认来源").font(DS.Typo.rowTitle)
@@ -255,7 +252,7 @@ struct SettingsView: View {
                             model.toggleDefaultSource(source)
                         }
                         .disabled(model.defaultSources == [source])
-                        .help(model.defaultSources == [source] ? String(localized: "先选其他来源，再取消这一项") : source.title)
+                        .help(model.defaultSources == [source] ? String(localized: "先选其他来源，再取消这一项", bundle: AppLanguage.currentBundle) : source.title)
                     }
                 }
                 Text("总结页默认勾选这些来源，菜单栏「总结今天」会依次运行。")
@@ -289,14 +286,8 @@ struct SettingsView: View {
             }
             Divider()
             row("界面语言") {
-                if language != Self.initialLanguage {
-                    Text("重启 ChatSift 后生效")
-                        .font(DS.Typo.caption).foregroundStyle(.secondary)
-                    Button("立即重启") { AppLanguage.relaunch() }
-                        .buttonStyle(.pressable)
-                }
                 Spacer()
-                Picker("界面语言", selection: $language) {
+                Picker("界面语言", selection: languageBinding) {
                     ForEach(AppLanguage.allCases) { option in
                         Text(option.displayName).tag(option)
                     }
@@ -305,9 +296,6 @@ struct SettingsView: View {
                 .labelsHidden()
                 .fixedSize()
                 .accessibilityLabel("界面语言")
-                .onChange(of: language) { _, newValue in
-                    AppLanguage.store(newValue)
-                }
             }
             Divider()
             row("任务通知") {
@@ -330,6 +318,13 @@ struct SettingsView: View {
         .cardSurface()
     }
 
+    private var languageBinding: Binding<AppLanguage> {
+        Binding(
+            get: { model.appLanguage },
+            set: { model.setAppLanguage($0) }
+        )
+    }
+
     private var notificationsBinding: Binding<Bool> {
         Binding(
             get: { model.notificationsEnabled },
@@ -350,7 +345,7 @@ struct SettingsView: View {
             }
             row("当前") {
                 StatusDot(color: model.binaryURL == nil ? DS.StatusColor.fail : DS.StatusColor.ok)
-                path(model.binaryURL?.path ?? String(localized: "未找到 sift"))
+                path(model.binaryURL?.path ?? String(localized: "未找到 sift", bundle: AppLanguage.currentBundle))
                 Button("重新探测") { model.reload() }.buttonStyle(.pressable)
                 Button("安装 / 更新…") { model.section = .cli }.buttonStyle(.pressable)
                     .help("打开 CLI 页")
@@ -389,7 +384,7 @@ struct SettingsView: View {
 
     private var about: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
-            CardHeader(String(localized: "关于"), symbol: "info.circle")
+            CardHeader(String(localized: "关于", bundle: AppLanguage.currentBundle), symbol: "info.circle")
             VStack(alignment: .leading, spacing: DS.Space.sm) {
                 row("客户端") {
                     Text(BuildInfo.display)
@@ -454,7 +449,7 @@ struct SettingsView: View {
     /// 「更新」一行：客户端与 CLI 各自一句状态，检查失败的原因放在 tooltip 里。
     private var updateSummary: some View {
         VStack(alignment: .leading, spacing: DS.Space.xxs) {
-            updateLine(name: String(localized: "客户端"), state: model.appUpdateCheck)
+            updateLine(name: String(localized: "客户端", bundle: AppLanguage.currentBundle), state: model.appUpdateCheck)
             updateLine(name: "sift CLI", state: model.updateCheck)
         }
         .help(updateHelp)
@@ -480,22 +475,22 @@ struct SettingsView: View {
 
     private func updateText(name: String, state: VersionCheck) -> String {
         switch state {
-        case .idle: String(localized: "\(name)：还没检查")
-        case .checking: String(localized: "\(name)：检查中…")
-        case let .upToDate(version): String(localized: "\(name)：已是最新（\(version)）")
-        case let .outdated(version): String(localized: "\(name)：可更新到 \(version)")
-        case .failed: String(localized: "\(name)：检查失败")
+        case .idle: String(localized: "\(name)：还没检查", bundle: AppLanguage.currentBundle)
+        case .checking: String(localized: "\(name)：检查中…", bundle: AppLanguage.currentBundle)
+        case let .upToDate(version): String(localized: "\(name)：已是最新（\(version)）", bundle: AppLanguage.currentBundle)
+        case let .outdated(version): String(localized: "\(name)：可更新到 \(version)", bundle: AppLanguage.currentBundle)
+        case .failed: String(localized: "\(name)：检查失败", bundle: AppLanguage.currentBundle)
         }
     }
 
     /// 只有失败时给原因；平时点「检查更新」自己会说话，不堆说明。
     private var updateHelp: String {
-        if case let .failed(reason) = model.appUpdateCheck { return String(localized: "上次检查失败：\(reason)") }
-        if case let .failed(reason) = model.updateCheck { return String(localized: "上次检查失败：\(reason)") }
+        if case let .failed(reason) = model.appUpdateCheck { return String(localized: "上次检查失败：\(reason)", bundle: AppLanguage.currentBundle) }
+        if case let .failed(reason) = model.updateCheck { return String(localized: "上次检查失败：\(reason)", bundle: AppLanguage.currentBundle) }
         if let at = model.lastUpdateCheckAt {
-            return String(localized: "上次检查：\(at.formatted(date: .abbreviated, time: .shortened))")
+            return String(localized: "上次检查：\(at.formatted(date: .abbreviated, time: .shortened))", bundle: AppLanguage.currentBundle)
         }
-        return String(localized: "自动每 6 小时检查一次；有新版会弹窗提示")
+        return String(localized: "自动每 6 小时检查一次；有新版会弹窗提示", bundle: AppLanguage.currentBundle)
     }
 
     private func row<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
@@ -517,7 +512,7 @@ struct SettingsView: View {
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
-        panel.prompt = String(localized: "选择 sift")
+        panel.prompt = String(localized: "选择 sift", bundle: AppLanguage.currentBundle)
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin")
         if panel.runModal() == .OK, let url = panel.url {
             model.binaryPathSetting = url.path

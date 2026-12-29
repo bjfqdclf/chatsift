@@ -14,13 +14,13 @@ struct WikiPlanSheetContent: View {
     private var isFix: Bool { operation == .fix }
 
     private var title: String {
-        isFix ? String(localized: "AI 修复 Wiki") : String(localized: "AI 合并重复页面")
+        isFix ? String(localized: "AI 修复 Wiki", bundle: AppLanguage.currentBundle) : String(localized: "AI 合并重复页面", bundle: AppLanguage.currentBundle)
     }
 
     private var subtitle: String {
         isFix
-            ? String(localized: "先生成只读计划，确认后才会写盘；写入前会重新校验页面未被改动并自动备份。")
-            : String(localized: "先生成只读合并计划，确认后才会改写链接、删除被合并页并备份；不会改动 raw/ 原文。")
+            ? String(localized: "先生成只读计划，确认后才会写盘；写入前会重新校验页面未被改动并自动备份。", bundle: AppLanguage.currentBundle)
+            : String(localized: "先生成只读合并计划，确认后才会改写链接、删除被合并页并备份；不会改动 raw/ 原文。", bundle: AppLanguage.currentBundle)
     }
 
     var body: some View {
@@ -109,7 +109,7 @@ struct WikiPlanSheetContent: View {
         case let .applied(result):
             VStack(alignment: .leading, spacing: DS.Space.sm) {
                 HStack(spacing: DS.Space.sm) {
-                    StatusPill(text: String(localized: "已应用"), tone: .ok, symbol: "checkmark.circle.fill")
+                    StatusPill(text: String(localized: "已应用", bundle: AppLanguage.currentBundle), tone: .ok, symbol: "checkmark.circle.fill")
                     Text(WikiFixCLI.applySummary(result))
                         .font(DS.Typo.body)
                         .foregroundStyle(.secondary)
@@ -121,10 +121,10 @@ struct WikiPlanSheetContent: View {
                         .textSelection(.enabled)
                 }
                 if !result.updated.isEmpty {
-                    resultList(String(localized: "已更新"), paths: result.updated)
+                    resultList(String(localized: "已更新", bundle: AppLanguage.currentBundle), paths: result.updated)
                 }
                 if !result.deleted.isEmpty {
-                    resultList(String(localized: "已删除"), paths: result.deleted)
+                    resultList(String(localized: "已删除", bundle: AppLanguage.currentBundle), paths: result.deleted)
                 }
             }
         case let .failed(failure):
@@ -154,7 +154,7 @@ struct WikiPlanSheetContent: View {
     private func planView(_ plan: WikiFixPlan) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             HStack(spacing: DS.Space.sm) {
-                StatusPill(text: String(localized: "计划已就绪"), tone: .info, symbol: "doc.text.magnifyingglass")
+                StatusPill(text: String(localized: "计划已就绪", bundle: AppLanguage.currentBundle), tone: .info, symbol: "doc.text.magnifyingglass")
                 Text(isFix ? WikiFixCLI.fixPlanSummary(plan) : WikiFixCLI.dedupePlanSummary(plan))
                     .font(DS.Typo.body)
                     .foregroundStyle(.secondary)
@@ -166,7 +166,7 @@ struct WikiPlanSheetContent: View {
                 }
             }
             if plan.updates.isEmpty && plan.deletes.isEmpty {
-                EmptyState(title: String(localized: "没有需要处理的页面"), detail: String(localized: "当前 Wiki 没有可自动修复的问题或可合并的重复页。"))
+                EmptyState(title: String(localized: "没有需要处理的页面", bundle: AppLanguage.currentBundle), detail: String(localized: "当前 Wiki 没有可自动修复的问题或可合并的重复页。", bundle: AppLanguage.currentBundle))
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DS.Space.md) {
@@ -292,11 +292,11 @@ struct WikiPlanSheetContent: View {
 
     private func failureTitle(_ kind: WikiFlowFailureKind) -> String {
         switch kind {
-        case .conflict: String(localized: "内容已被修改")
-        case .busy: String(localized: "已有任务正在运行")
-        case .unsupported: String(localized: "CLI 需要更新")
-        case .timeout: String(localized: "超时")
-        case .generic: String(localized: "操作失败")
+        case .conflict: String(localized: "内容已被修改", bundle: AppLanguage.currentBundle)
+        case .busy: String(localized: "已有任务正在运行", bundle: AppLanguage.currentBundle)
+        case .unsupported: String(localized: "CLI 需要更新", bundle: AppLanguage.currentBundle)
+        case .timeout: String(localized: "超时", bundle: AppLanguage.currentBundle)
+        case .generic: String(localized: "操作失败", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -329,7 +329,7 @@ struct WikiPlanSheetContent: View {
             case .idle, .planning, .applying:
                 Spacer(minLength: 0)
                 Text({
-                    if case .applying = phase { String(localized: "正在应用…") } else { String(localized: "正在生成计划…") }
+                    if case .applying = phase { String(localized: "正在应用…", bundle: AppLanguage.currentBundle) } else { String(localized: "正在生成计划…", bundle: AppLanguage.currentBundle) }
                 }())
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)

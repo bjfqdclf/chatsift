@@ -214,9 +214,9 @@ struct SearchView: View {
     private var projectMenu: some View {
         let isActive = activeProject != nil
         let labelText: String = {
-            guard let project = activeProject else { return String(localized: "项目") }
+            guard let project = activeProject else { return String(localized: "项目", bundle: AppLanguage.currentBundle) }
             let display = project.count > 16 ? String(project.prefix(15)) + "…" : project
-            return String(localized: "项目：\(display)")
+            return String(localized: "项目：\(display)", bundle: AppLanguage.currentBundle)
         }()
         return FilterPillMenu(
             title: labelText,
@@ -248,35 +248,35 @@ struct SearchView: View {
                 }
             }
         }
-        .help(activeProject.map { String(localized: "当前项目筛选：\($0)") } ?? String(localized: "按项目筛选搜索结果"))
-        .accessibilityLabel(activeProject.map { String(localized: "项目筛选：\($0)") } ?? String(localized: "项目筛选：全部项目"))
+        .help(activeProject.map { String(localized: "当前项目筛选：\($0)", bundle: AppLanguage.currentBundle) } ?? String(localized: "按项目筛选搜索结果", bundle: AppLanguage.currentBundle))
+        .accessibilityLabel(activeProject.map { String(localized: "项目筛选：\($0)", bundle: AppLanguage.currentBundle) } ?? String(localized: "项目筛选：全部项目", bundle: AppLanguage.currentBundle))
     }
 
     private var dateLabel: String {
         switch model.searchDateRange {
-        case .all: String(localized: "时间")
-        case .last7Days: String(localized: "最近 7 天")
-        case .last30Days: String(localized: "最近 30 天")
-        case .custom: String(localized: "自定义日期")
+        case .all: String(localized: "时间", bundle: AppLanguage.currentBundle)
+        case .last7Days: String(localized: "最近 7 天", bundle: AppLanguage.currentBundle)
+        case .last30Days: String(localized: "最近 30 天", bundle: AppLanguage.currentBundle)
+        case .custom: String(localized: "自定义日期", bundle: AppLanguage.currentBundle)
         }
     }
 
     private var dateHelp: String {
         if let error = activeFilters.validationError() {
-            return String(localized: "自定义日期：\(error)")
+            return String(localized: "自定义日期：\(error)", bundle: AppLanguage.currentBundle)
         }
         guard let bounds = activeFilters.dateBounds(today: Date(), calendar: .current) else {
-            return String(localized: "全部时间（不按日期过滤）")
+            return String(localized: "全部时间（不按日期过滤）", bundle: AppLanguage.currentBundle)
         }
         if model.searchDateRange == .custom {
-            let fromText = bounds.from ?? String(localized: "不限")
-            let toText = bounds.to ?? String(localized: "不限")
-            return String(localized: "自定义日期：\(fromText) ~ \(toText)（含首尾；每日笔记按记录日期，Wiki 按更新日期）")
+            let fromText = bounds.from ?? String(localized: "不限", bundle: AppLanguage.currentBundle)
+            let toText = bounds.to ?? String(localized: "不限", bundle: AppLanguage.currentBundle)
+            return String(localized: "自定义日期：\(fromText) ~ \(toText)（含首尾；每日笔记按记录日期，Wiki 按更新日期）", bundle: AppLanguage.currentBundle)
         }
         guard let exact = activeFilters.dateRange.bounds(today: Date(), calendar: .current) else {
             return model.searchDateRange.title
         }
-        return String(localized: "\(model.searchDateRange.title)：\(exact.from) ~ \(exact.to)（含首尾；每日笔记按记录日期，Wiki 按更新日期）")
+        return String(localized: "\(model.searchDateRange.title)：\(exact.from) ~ \(exact.to)（含首尾；每日笔记按记录日期，Wiki 按更新日期）", bundle: AppLanguage.currentBundle)
     }
 
     private var dateMenu: some View {
@@ -312,15 +312,15 @@ struct SearchView: View {
         let excluded = activeFilters.normalizedExcludeSources
         let wikiDisabled = model.searchScope == .wiki
         let title: String = {
-            if current.isEmpty { return String(localized: "来源") }
-            if current.count == 1, let only = current.first { return String(localized: "来源：\(only)") }
-            return String(localized: "来源（\(current.count)）")
+            if current.isEmpty { return String(localized: "来源", bundle: AppLanguage.currentBundle) }
+            if current.count == 1, let only = current.first { return String(localized: "来源：\(only)", bundle: AppLanguage.currentBundle) }
+            return String(localized: "来源（\(current.count)）", bundle: AppLanguage.currentBundle)
         }()
         var helpText = wikiDisabled
-            ? String(localized: "Wiki 页面没有来源信息；切换到「全部」或「每日笔记」后可按来源筛选")
-            : String(localized: "按每日会话来源筛选（可多选 OR；仅匹配每日会话）")
+            ? String(localized: "Wiki 页面没有来源信息；切换到「全部」或「每日笔记」后可按来源筛选", bundle: AppLanguage.currentBundle)
+            : String(localized: "按每日会话来源筛选（可多选 OR；仅匹配每日会话）", bundle: AppLanguage.currentBundle)
         if !excluded.isEmpty {
-            helpText += String(localized: "；已排除：\(excluded.joined(separator: "、"))")
+            helpText += String(localized: "；已排除：\(excluded.joined(separator: "、"))", bundle: AppLanguage.currentBundle)
         }
         return FilterPillMenu(
             title: title,
@@ -377,8 +377,8 @@ struct SearchView: View {
         }
         .help(helpText)
         .accessibilityLabel(
-            String(localized: "来源筛选（仅每日会话，可多选）：\(current.isEmpty ? String(localized: "全部来源") : current.joined(separator: "、"))")
-                + (excluded.isEmpty ? "" : String(localized: "；排除：\(excluded.joined(separator: "、"))"))
+            String(localized: "来源筛选（仅每日会话，可多选）：\(current.isEmpty ? String(localized: "全部来源", bundle: AppLanguage.currentBundle) : current.joined(separator: "、"))", bundle: AppLanguage.currentBundle)
+                + (excluded.isEmpty ? "" : String(localized: "；排除：\(excluded.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         )
     }
 
@@ -389,15 +389,15 @@ struct SearchView: View {
         let current = activeFilters.normalizedKinds
         let excluded = activeFilters.normalizedExcludeKinds
         let title: String = {
-            if current.isEmpty { return String(localized: "类型") }
+            if current.isEmpty { return String(localized: "类型", bundle: AppLanguage.currentBundle) }
             if current.count == 1, let only = current.first {
-                return String(localized: "类型：\(SearchKind.label(for: only))")
+                return String(localized: "类型：\(SearchKind.label(for: only))", bundle: AppLanguage.currentBundle)
             }
-            return String(localized: "类型（\(current.count)）")
+            return String(localized: "类型（\(current.count)）", bundle: AppLanguage.currentBundle)
         }()
-        var helpText = String(localized: "按命中类型筛选（可多选 OR；选项随当前范围变化）")
+        var helpText = String(localized: "按命中类型筛选（可多选 OR；选项随当前范围变化）", bundle: AppLanguage.currentBundle)
         if !excluded.isEmpty {
-            helpText += String(localized: "；已排除：\(excluded.map { SearchKind.label(for: $0) }.joined(separator: "、"))")
+            helpText += String(localized: "；已排除：\(excluded.map { SearchKind.label(for: $0) }.joined(separator: "、"))", bundle: AppLanguage.currentBundle)
         }
         return FilterPillMenu(
             title: title,
@@ -454,14 +454,14 @@ struct SearchView: View {
         }
         .help(helpText)
         .accessibilityLabel(
-            String(localized: "类型筛选（可多选）：\(current.isEmpty ? String(localized: "全部类型") : current.map { SearchKind.label(for: $0) }.joined(separator: "、"))")
-                + (excluded.isEmpty ? "" : String(localized: "；排除：\(excluded.map { SearchKind.label(for: $0) }.joined(separator: "、"))"))
+            String(localized: "类型筛选（可多选）：\(current.isEmpty ? String(localized: "全部类型", bundle: AppLanguage.currentBundle) : current.map { SearchKind.label(for: $0) }.joined(separator: "、"))", bundle: AppLanguage.currentBundle)
+                + (excluded.isEmpty ? "" : String(localized: "；排除：\(excluded.map { SearchKind.label(for: $0) }.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         )
     }
 
     private var savedSearchMenu: some View {
         let count = model.savedSearches.count
-        let title = count > 0 ? String(localized: "保存的搜索 · \(count)") : String(localized: "保存的搜索")
+        let title = count > 0 ? String(localized: "保存的搜索 · \(count)", bundle: AppLanguage.currentBundle) : String(localized: "保存的搜索", bundle: AppLanguage.currentBundle)
         return FilterPillMenu(
             title: title,
             symbol: "bookmark",
@@ -540,25 +540,25 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: DS.Space.xs + 2) {
             HStack(spacing: DS.Space.sm) {
                 dateInputField(
-                    label: String(localized: "起"),
+                    label: String(localized: "起", bundle: AppLanguage.currentBundle),
                     placeholder: "YYYY-MM-DD",
                     text: customFromBinding,
                     focus: .customFrom,
                     pickerPresented: $showFromDatePicker,
                     pickerDate: customFromDatePickerBinding,
-                    accessibilityLabel: String(localized: "自定义起始日期，格式 YYYY-MM-DD")
+                    accessibilityLabel: String(localized: "自定义起始日期，格式 YYYY-MM-DD", bundle: AppLanguage.currentBundle)
                 )
                 Text("至")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
                 dateInputField(
-                    label: String(localized: "止"),
+                    label: String(localized: "止", bundle: AppLanguage.currentBundle),
                     placeholder: "YYYY-MM-DD",
                     text: customToBinding,
                     focus: .customTo,
                     pickerPresented: $showToDatePicker,
                     pickerDate: customToDatePickerBinding,
-                    accessibilityLabel: String(localized: "自定义结束日期，格式 YYYY-MM-DD")
+                    accessibilityLabel: String(localized: "自定义结束日期，格式 YYYY-MM-DD", bundle: AppLanguage.currentBundle)
                 )
 
                 Divider()
@@ -683,7 +683,7 @@ struct SearchView: View {
                 HStack(spacing: DS.Space.xs) {
                     if let project = activeProject {
                         ActiveFilterChip(
-                            text: String(localized: "项目：\(project)"),
+                            text: String(localized: "项目：\(project)", bundle: AppLanguage.currentBundle),
                             symbol: "folder",
                             tone: .accent
                         ) {
@@ -705,7 +705,7 @@ struct SearchView: View {
 
                     ForEach(activeFilters.normalizedSources, id: \.self) { source in
                         ActiveFilterChip(
-                            text: String(localized: "来源：\(source)"),
+                            text: String(localized: "来源：\(source)", bundle: AppLanguage.currentBundle),
                             symbol: "person.crop.circle",
                             tone: .accent
                         ) {
@@ -715,7 +715,7 @@ struct SearchView: View {
 
                     ForEach(activeFilters.normalizedExcludeSources, id: \.self) { source in
                         ActiveFilterChip(
-                            text: String(localized: "排除来源：\(source)"),
+                            text: String(localized: "排除来源：\(source)", bundle: AppLanguage.currentBundle),
                             symbol: "minus.circle",
                             tone: .danger
                         ) {
@@ -725,7 +725,7 @@ struct SearchView: View {
 
                     ForEach(activeFilters.normalizedKinds, id: \.self) { kind in
                         ActiveFilterChip(
-                            text: String(localized: "类型：\(SearchKind.label(for: kind))"),
+                            text: String(localized: "类型：\(SearchKind.label(for: kind))", bundle: AppLanguage.currentBundle),
                             symbol: "tag",
                             tone: .accent
                         ) {
@@ -735,7 +735,7 @@ struct SearchView: View {
 
                     ForEach(activeFilters.normalizedExcludeKinds, id: \.self) { kind in
                         ActiveFilterChip(
-                            text: String(localized: "排除类型：\(SearchKind.label(for: kind))"),
+                            text: String(localized: "排除类型：\(SearchKind.label(for: kind))", bundle: AppLanguage.currentBundle),
                             symbol: "minus.circle",
                             tone: .danger
                         ) {
@@ -764,7 +764,7 @@ struct SearchView: View {
     private var activeDateChipText: String {
         switch model.searchDateRange {
         case .all:
-            return String(localized: "全部时间")
+            return String(localized: "全部时间", bundle: AppLanguage.currentBundle)
         case .last7Days, .last30Days:
             return model.searchDateRange.title
         case .custom:
@@ -773,7 +773,7 @@ struct SearchView: View {
             if let from, let to { return "\(from) ~ \(to)" }
             if let from { return "≥ \(from)" }
             if let to { return "≤ \(to)" }
-            return String(localized: "自定义日期")
+            return String(localized: "自定义日期", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -801,16 +801,16 @@ struct SearchView: View {
         case .unavailable:
             placeholder(
                 symbol: "exclamationmark.triangle",
-                title: String(localized: "未安装 / 未配置 sift"),
-                detail: String(localized: "搜索需要本地 CLI。请先安装 sift，或在设置里指定可执行文件。"),
-                actionTitle: String(localized: "前往设置")
+                title: String(localized: "未安装 / 未配置 sift", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "搜索需要本地 CLI。请先安装 sift，或在设置里指定可执行文件。", bundle: AppLanguage.currentBundle),
+                actionTitle: String(localized: "前往设置", bundle: AppLanguage.currentBundle)
             ) { model.section = .settings }
         case let .failed(message):
             placeholder(
                 symbol: "exclamationmark.triangle",
-                title: String(localized: "搜索失败"),
+                title: String(localized: "搜索失败", bundle: AppLanguage.currentBundle),
                 detail: message,
-                actionTitle: String(localized: "重试")
+                actionTitle: String(localized: "重试", bundle: AppLanguage.currentBundle)
             ) { model.submitSearch() }
         case let .loaded(response):
             if response.hits.isEmpty {
@@ -908,27 +908,27 @@ struct SearchView: View {
     private var emptyResultView: some View {
         if hasAnyActiveFilter {
             let detailParts = [
-                activeProject.map { String(localized: "项目「\($0)」") },
+                activeProject.map { String(localized: "项目「\($0)」", bundle: AppLanguage.currentBundle) },
                 filterSummary.isEmpty ? nil : filterSummary,
             ].compactMap { $0 }.joined(separator: " · ")
             placeholder(
                 symbol: "line.3.horizontal.decrease.circle",
-                title: String(localized: "当前筛选条件下没有匹配内容"),
-                detail: String(localized: "已启用筛选：\(detailParts)。可清除筛选或更换关键词重试。"),
-                actionTitle: String(localized: "清除全部筛选")
+                title: String(localized: "当前筛选条件下没有匹配内容", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "已启用筛选：\(detailParts)。可清除筛选或更换关键词重试。", bundle: AppLanguage.currentBundle),
+                actionTitle: String(localized: "清除全部筛选", bundle: AppLanguage.currentBundle)
             ) { model.clearAllSearchFilters() }
         } else if model.searchScope != .all {
             placeholder(
                 symbol: "tray",
-                title: String(localized: "在「\(model.searchScope.title)」中没有找到相关内容"),
-                detail: String(localized: "可切换到「全部」范围扩大检索，或换个关键词再试。"),
-                actionTitle: String(localized: "切换到全部范围")
+                title: String(localized: "在「\(model.searchScope.title)」中没有找到相关内容", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "可切换到「全部」范围扩大检索，或换个关键词再试。", bundle: AppLanguage.currentBundle),
+                actionTitle: String(localized: "切换到全部范围", bundle: AppLanguage.currentBundle)
             ) { model.searchScope = .all }
         } else {
             placeholder(
                 symbol: "tray",
-                title: String(localized: "没有找到相关内容"),
-                detail: String(localized: "换个关键词，或缩短查询词再试。")
+                title: String(localized: "没有找到相关内容", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "换个关键词，或缩短查询词再试。", bundle: AppLanguage.currentBundle)
             )
         }
     }
@@ -1601,7 +1601,7 @@ private struct SearchResultRow: View {
                     rowActionButton(
                         symbol: copiedPath ? "checkmark" : "doc.on.doc",
                         tint: copiedPath ? DS.StatusColor.ok : .secondary,
-                        help: copiedPath ? String(localized: "已复制路径") : String(localized: "复制相对路径")
+                        help: copiedPath ? String(localized: "已复制路径", bundle: AppLanguage.currentBundle) : String(localized: "复制相对路径", bundle: AppLanguage.currentBundle)
                     ) {
                         copyPath()
                     }
@@ -1609,7 +1609,7 @@ private struct SearchResultRow: View {
                         rowActionButton(
                             symbol: "folder",
                             tint: .secondary,
-                            help: String(localized: "在 Finder 中显示")
+                            help: String(localized: "在 Finder 中显示", bundle: AppLanguage.currentBundle)
                         ) {
                             onReveal()
                         }
@@ -1618,7 +1618,7 @@ private struct SearchResultRow: View {
                         rowActionButton(
                             symbol: "arrow.up.right.square",
                             tint: .secondary,
-                            help: String(localized: "打开笔记")
+                            help: String(localized: "打开笔记", bundle: AppLanguage.currentBundle)
                         ) {
                             onOpen()
                         }

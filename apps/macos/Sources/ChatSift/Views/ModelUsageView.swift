@@ -75,7 +75,7 @@ struct ModelUsageView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "funnel")
                         .font(.system(size: 10.5, weight: .medium))
-                    Text(store.operation ?? String(localized: "全部操作"))
+                    Text(store.operation ?? String(localized: "全部操作", bundle: AppLanguage.currentBundle))
                         .lineLimit(1)
                 }
                 .font(DS.Typo.caption)
@@ -84,7 +84,7 @@ struct ModelUsageView: View {
             .fixedSize()
             .disabled(store.operationOptions.isEmpty && store.operation == nil)
             .help("按操作筛选用量")
-            .accessibilityLabel("按操作筛选，当前：\(store.operation ?? String(localized: "全部操作"))")
+            .accessibilityLabel("按操作筛选，当前：\(store.operation ?? String(localized: "全部操作", bundle: AppLanguage.currentBundle))")
 
             Menu {
                 Button("全部模型") { store.model = nil }
@@ -104,7 +104,7 @@ struct ModelUsageView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "cpu")
                         .font(.system(size: 10.5, weight: .medium))
-                    Text(store.model ?? String(localized: "全部模型"))
+                    Text(store.model ?? String(localized: "全部模型", bundle: AppLanguage.currentBundle))
                         .lineLimit(1)
                 }
                 .font(DS.Typo.caption)
@@ -113,7 +113,7 @@ struct ModelUsageView: View {
             .fixedSize()
             .disabled(store.modelOptions.isEmpty && store.model == nil)
             .help("按模型筛选用量")
-            .accessibilityLabel("按模型筛选，当前：\(store.model ?? String(localized: "全部模型"))")
+            .accessibilityLabel("按模型筛选，当前：\(store.model ?? String(localized: "全部模型", bundle: AppLanguage.currentBundle))")
 
             if store.operation != nil || store.model != nil {
                 Button("清除筛选") {
@@ -147,7 +147,7 @@ struct ModelUsageView: View {
     private var content: some View {
         switch store.state {
         case .idle:
-            EmptyState(title: String(localized: "尚未加载用量"), detail: String(localized: "点击刷新读取 outputs/usage/ 下的本地账本。"))
+            EmptyState(title: String(localized: "尚未加载用量", bundle: AppLanguage.currentBundle), detail: String(localized: "点击刷新读取 outputs/usage/ 下的本地账本。", bundle: AppLanguage.currentBundle))
                 .cardSurface()
         case .loading:
             VStack(alignment: .leading, spacing: DS.Space.sm) {
@@ -182,34 +182,34 @@ struct ModelUsageView: View {
         VStack(alignment: .leading, spacing: DS.Space.lg) {
             HStack(spacing: DS.Space.md) {
                 summaryTile(
-                    title: String(localized: "调用次数"),
+                    title: String(localized: "调用次数", bundle: AppLanguage.currentBundle),
                     value: "\(totals.calls)",
                     detail: ModelUsageCLI.callSummary(totals),
                     symbol: "bolt.horizontal.circle"
                 )
                 summaryTile(
-                    title: String(localized: "总 Token"),
+                    title: String(localized: "总 Token", bundle: AppLanguage.currentBundle),
                     value: ModelUsageCLI.tokenText(totals.totalTokens),
                     detail: ModelUsageCLI.tokenBreakdown(totals),
                     symbol: "number.circle"
                 )
                 summaryTile(
-                    title: String(localized: "失败 / 未知"),
+                    title: String(localized: "失败 / 未知", bundle: AppLanguage.currentBundle),
                     value: "\(totals.error) / \(totals.unavailable)",
-                    detail: totals.calls == 0 ? String(localized: "暂无调用") : String(localized: "窗口：\(ModelUsageCLI.windowTitle(days: response.days))"),
+                    detail: totals.calls == 0 ? String(localized: "暂无调用", bundle: AppLanguage.currentBundle) : String(localized: "窗口：\(ModelUsageCLI.windowTitle(days: response.days))", bundle: AppLanguage.currentBundle),
                     symbol: "exclamationmark.circle"
                 )
             }
 
             if response.records.isEmpty {
                 EmptyState(
-                    title: String(localized: "还没有模型调用记录"),
-                    detail: String(localized: "运行总结、合并、编译或摄入后，这里会出现用量与 token 消耗。")
+                    title: String(localized: "还没有模型调用记录", bundle: AppLanguage.currentBundle),
+                    detail: String(localized: "运行总结、合并、编译或摄入后，这里会出现用量与 token 消耗。", bundle: AppLanguage.currentBundle)
                 )
                 .cardSurface()
             } else {
-                breakdownSection(title: String(localized: "按操作"), symbol: "square.stack.3d.up", rows: response.byOperation)
-                breakdownSection(title: String(localized: "按模型"), symbol: "cpu", rows: response.byModel)
+                breakdownSection(title: String(localized: "按操作", bundle: AppLanguage.currentBundle), symbol: "square.stack.3d.up", rows: response.byOperation)
+                breakdownSection(title: String(localized: "按模型", bundle: AppLanguage.currentBundle), symbol: "cpu", rows: response.byModel)
                 dailySection(response.byDate)
                 recordsSection(response.records)
             }
@@ -242,7 +242,7 @@ struct ModelUsageView: View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
             CardHeader(title, symbol: symbol)
             if rows.isEmpty {
-                EmptyState(title: String(localized: "暂无数据"))
+                EmptyState(title: String(localized: "暂无数据", bundle: AppLanguage.currentBundle))
                     .cardSurface()
             } else {
                 VStack(spacing: 0) {
@@ -282,9 +282,9 @@ struct ModelUsageView: View {
     private func dailySection(_ rows: [ModelUsageBreakdownRow]) -> some View {
         let maxTotal = max(1, rows.map(\.bucket.totalTokens).max() ?? 1)
         return VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader(String(localized: "按日"), symbol: "calendar")
+            CardHeader(String(localized: "按日", bundle: AppLanguage.currentBundle), symbol: "calendar")
             if rows.isEmpty {
-                EmptyState(title: String(localized: "暂无按日数据"))
+                EmptyState(title: String(localized: "暂无按日数据", bundle: AppLanguage.currentBundle))
                     .cardSurface()
             } else {
                 VStack(spacing: 6) {
@@ -322,7 +322,7 @@ struct ModelUsageView: View {
 
     private func recordsSection(_ records: [ModelUsageRecord]) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader(String(localized: "最近调用"), symbol: "list.bullet.rectangle", trailing: AnyView(
+            CardHeader(String(localized: "最近调用", bundle: AppLanguage.currentBundle), symbol: "list.bullet.rectangle", trailing: AnyView(
                 Text("显示最近 \(records.count) 条")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.tertiary)
@@ -356,7 +356,7 @@ struct ModelUsageView: View {
                 HStack(spacing: DS.Space.sm) {
                     Text(record.operation)
                         .font(DS.Typo.rowTitle)
-                    Text(record.model.isEmpty ? String(localized: "（未记录）") : record.model)
+                    Text(record.model.isEmpty ? String(localized: "（未记录）", bundle: AppLanguage.currentBundle) : record.model)
                         .font(DS.Typo.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -388,7 +388,7 @@ struct ModelUsageView: View {
         .padding(.vertical, DS.Space.sm)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
-            "\(ModelUsageCLI.timestampDisplay(record.timestamp))，\(record.operation)，\(record.model.isEmpty ? String(localized: "模型未记录") : record.model)，\(status.title)，\(ModelUsageCLI.tokensText(record.totalTokens))"
+            "\(ModelUsageCLI.timestampDisplay(record.timestamp))，\(record.operation)，\(record.model.isEmpty ? String(localized: "模型未记录", bundle: AppLanguage.currentBundle) : record.model)，\(status.title)，\(ModelUsageCLI.tokensText(record.totalTokens))"
         )
     }
 }

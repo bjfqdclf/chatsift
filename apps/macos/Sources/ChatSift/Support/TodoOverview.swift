@@ -12,11 +12,11 @@ enum TodoGrouping: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .day: String(localized: "按日期")
-        case .week: String(localized: "按周")
-        case .month: String(localized: "按月")
-        case .source: String(localized: "按来源")
-        case .project: String(localized: "按项目")
+        case .day: String(localized: "按日期", bundle: AppLanguage.currentBundle)
+        case .week: String(localized: "按周", bundle: AppLanguage.currentBundle)
+        case .month: String(localized: "按月", bundle: AppLanguage.currentBundle)
+        case .source: String(localized: "按来源", bundle: AppLanguage.currentBundle)
+        case .project: String(localized: "按项目", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -332,7 +332,7 @@ struct TodoOverviewItem: Equatable, Hashable, Identifiable {
 
     var displayText: String {
         if duplicateDays.isEmpty { return text }
-        return String(localized: "\(text)（另见 \(duplicateDays.joined(separator: "、"))）")
+        return String(localized: "\(text)（另见 \(duplicateDays.joined(separator: "、"))）", bundle: AppLanguage.currentBundle)
     }
 
     var isLedgerItem: Bool { !ledgerID.isEmpty }
@@ -428,7 +428,7 @@ struct TodoOverview: Equatable {
         let pinnedItems = items.filter(\.pinned)
         let rest = items.filter { !$0.pinned }
         if !pinnedItems.isEmpty {
-            sections.append(TodoSection(title: String(localized: "置顶"), items: pinnedItems))
+            sections.append(TodoSection(title: String(localized: "置顶", bundle: AppLanguage.currentBundle), items: pinnedItems))
         }
         var order: [String] = []
         var groups: [String: [TodoOverviewItem]] = [:]
@@ -442,9 +442,9 @@ struct TodoOverview: Equatable {
             case .month:
                 label = TodoPeriod.monthLabel(day: item.day)
             case .source:
-                label = item.source.isEmpty ? String(localized: "未标注来源") : item.source
+                label = item.source.isEmpty ? String(localized: "未标注来源", bundle: AppLanguage.currentBundle) : item.source
             case .project:
-                label = item.project.isEmpty ? String(localized: "未标注项目") : item.project
+                label = item.project.isEmpty ? String(localized: "未标注项目", bundle: AppLanguage.currentBundle) : item.project
             }
             if groups[label] == nil {
                 order.append(label)
@@ -902,17 +902,17 @@ enum TodoCompletionError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .invalidDay(let day):
-            String(localized: "日期格式应为 YYYY-MM-DD：\(day)")
+            String(localized: "日期格式应为 YYYY-MM-DD：\(day)", bundle: AppLanguage.currentBundle)
         case .fileMissing(let path):
-            String(localized: "待办文件不存在：\(path)")
+            String(localized: "待办文件不存在：\(path)", bundle: AppLanguage.currentBundle)
         case .notUTF8(let path):
-            String(localized: "待办文件不是合法 UTF-8：\(path)")
+            String(localized: "待办文件不是合法 UTF-8：\(path)", bundle: AppLanguage.currentBundle)
         case .notFound(let day, let text):
-            String(localized: "未找到未完成待办：\(day)｜\(text)")
+            String(localized: "未找到未完成待办：\(day)｜\(text)", bundle: AppLanguage.currentBundle)
         case .backupFailed(let reason):
-            String(localized: "备份原待办失败：\(reason)")
+            String(localized: "备份原待办失败：\(reason)", bundle: AppLanguage.currentBundle)
         case .writeFailed(let reason):
-            String(localized: "写入待办失败：\(reason)")
+            String(localized: "写入待办失败：\(reason)", bundle: AppLanguage.currentBundle)
         }
     }
 }

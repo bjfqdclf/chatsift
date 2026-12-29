@@ -10,9 +10,9 @@ enum LintLevel: String, CaseIterable, Hashable, Identifiable {
 
     var label: String {
         switch self {
-        case .error: String(localized: "错误")
-        case .warn: String(localized: "警告")
-        case .info: String(localized: "提示")
+        case .error: String(localized: "错误", bundle: AppLanguage.currentBundle)
+        case .warn: String(localized: "警告", bundle: AppLanguage.currentBundle)
+        case .info: String(localized: "提示", bundle: AppLanguage.currentBundle)
         }
     }
 }
@@ -87,21 +87,21 @@ struct LintSignals: Equatable, Hashable {
     var summary: String {
         var parts: [String] = []
         if !sharedTags.isEmpty {
-            parts.append(String(localized: "共享标签 \(sharedTags.joined(separator: "、"))"))
+            parts.append(String(localized: "共享标签 \(sharedTags.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         }
         if !sharedSources.isEmpty {
-            parts.append(String(localized: "共同来源 \(sharedSources.joined(separator: "、"))"))
+            parts.append(String(localized: "共同来源 \(sharedSources.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         }
         if !titleOverlap.isEmpty {
-            parts.append(String(localized: "标题词重合 \(titleOverlap.joined(separator: "、"))"))
+            parts.append(String(localized: "标题词重合 \(titleOverlap.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         }
         if bodyOverlap > 0 {
-            parts.append(String(localized: "正文重合度 \(LintNearDuplicate.format2(bodyOverlap))"))
+            parts.append(String(localized: "正文重合度 \(LintNearDuplicate.format2(bodyOverlap))", bundle: AppLanguage.currentBundle))
         }
         if !sharedLinks.isEmpty {
-            parts.append(String(localized: "共同双链 \(sharedLinks.joined(separator: "、"))"))
+            parts.append(String(localized: "共同双链 \(sharedLinks.joined(separator: "、"))", bundle: AppLanguage.currentBundle))
         }
-        return parts.isEmpty ? String(localized: "无明显依据") : parts.joined(separator: "；")
+        return parts.isEmpty ? String(localized: "无明显依据", bundle: AppLanguage.currentBundle) : parts.joined(separator: "；")
     }
 }
 
@@ -219,17 +219,17 @@ enum WikiLintCLI {
     static let maxMessageLength = 160
     static let maxOutputBytes = 8 * 1024 * 1024
 
-    static let fallbackMessage = String(localized: "当前 sift CLI 不支持结构化 Wiki 检查，可改用日志方式")
-    static let nearDuplicatesFallbackMessage = String(localized: "当前 sift CLI 不支持近义重复候选，请更新 CLI 后重试")
-    static let rejectedPathHint = String(localized: "该页面不在 Wiki 目录下或已不存在，已忽略")
-    static let missingReportHint = String(localized: "还没有 outputs/lint.md，可先用「Wiki 体检」生成完整报告")
-    static let oversizedMessage = String(localized: "检查结果过大，已中断")
-    static let timeoutMessage = String(localized: "检查超时")
-    static let missingCLIMessage = String(localized: "未找到 sift，请先在「设置」里指定路径")
-    static let missingKnowledgeRootMessage = String(localized: "未找到知识库，请先在「设置」里指定项目地址")
-    static let missingWikiRootMessage = String(localized: "未找到 Wiki 目录，知识库可能尚未编译或 wiki 目录不存在")
-    static let emptyPagesMessage = String(localized: "未找到 Wiki 页面，知识库可能尚未编译或 wiki 目录不存在")
-    static let noIssuesMessage = String(localized: "没有发现结构问题")
+    static let fallbackMessage = String(localized: "当前 sift CLI 不支持结构化 Wiki 检查，可改用日志方式", bundle: AppLanguage.currentBundle)
+    static let nearDuplicatesFallbackMessage = String(localized: "当前 sift CLI 不支持近义重复候选，请更新 CLI 后重试", bundle: AppLanguage.currentBundle)
+    static let rejectedPathHint = String(localized: "该页面不在 Wiki 目录下或已不存在，已忽略", bundle: AppLanguage.currentBundle)
+    static let missingReportHint = String(localized: "还没有 outputs/lint.md，可先用「Wiki 体检」生成完整报告", bundle: AppLanguage.currentBundle)
+    static let oversizedMessage = String(localized: "检查结果过大，已中断", bundle: AppLanguage.currentBundle)
+    static let timeoutMessage = String(localized: "检查超时", bundle: AppLanguage.currentBundle)
+    static let missingCLIMessage = String(localized: "未找到 sift，请先在「设置」里指定路径", bundle: AppLanguage.currentBundle)
+    static let missingKnowledgeRootMessage = String(localized: "未找到知识库，请先在「设置」里指定项目地址", bundle: AppLanguage.currentBundle)
+    static let missingWikiRootMessage = String(localized: "未找到 Wiki 目录，知识库可能尚未编译或 wiki 目录不存在", bundle: AppLanguage.currentBundle)
+    static let emptyPagesMessage = String(localized: "未找到 Wiki 页面，知识库可能尚未编译或 wiki 目录不存在", bundle: AppLanguage.currentBundle)
+    static let noIssuesMessage = String(localized: "没有发现结构问题", bundle: AppLanguage.currentBundle)
 
     // MARK: - 解析
 
@@ -436,7 +436,7 @@ enum WikiLintCLI {
     }
 
     static func summaryText(pages: Int, counts: LintCounts) -> String {
-        String(localized: "检查 \(pages) 页 · \(counts.error) 错误 · \(counts.warn) 警告 · \(counts.info) 提示")
+        String(localized: "检查 \(pages) 页 · \(counts.error) 错误 · \(counts.warn) 警告 · \(counts.info) 提示", bundle: AppLanguage.currentBundle)
     }
 
     /// 关键词 / code 匹配：按空白分词，全部 token 以不区分大小写子串命中 code、页面路径或说明。
@@ -512,28 +512,28 @@ enum WikiLintCLI {
         query: String = ""
     ) -> String {
         var lines: [String] = [
-            String(localized: "# Wiki 检查问题清单"),
+            String(localized: "# Wiki 检查问题清单", bundle: AppLanguage.currentBundle),
             "",
             summaryText(pages: pages, counts: counts),
         ]
         var filterParts: [String] = []
-        if let level { filterParts.append(String(localized: "级别：\(level.label)")) }
+        if let level { filterParts.append(String(localized: "级别：\(level.label)", bundle: AppLanguage.currentBundle)) }
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedQuery.isEmpty { filterParts.append(String(localized: "关键词：\(trimmedQuery)")) }
+        if !trimmedQuery.isEmpty { filterParts.append(String(localized: "关键词：\(trimmedQuery)", bundle: AppLanguage.currentBundle)) }
         if !filterParts.isEmpty {
-            lines.append(String(localized: "筛选：\(filterParts.joined(separator: "；"))"))
+            lines.append(String(localized: "筛选：\(filterParts.joined(separator: "；"))", bundle: AppLanguage.currentBundle))
         }
-        lines.append(String(localized: "共 \(issues.count) 条"))
+        lines.append(String(localized: "共 \(issues.count) 条", bundle: AppLanguage.currentBundle))
         if issues.isEmpty {
             lines.append("")
-            lines.append(String(localized: "没有匹配的问题"))
+            lines.append(String(localized: "没有匹配的问题", bundle: AppLanguage.currentBundle))
             return lines.joined(separator: "\n") + "\n"
         }
         for target in LintLevel.allCases {
             let group = issues.filter { $0.level == target }
             guard !group.isEmpty else { continue }
             lines.append("")
-            lines.append(String(localized: "## \(target.label)（\(group.count)）"))
+            lines.append(String(localized: "## \(target.label)（\(group.count)）", bundle: AppLanguage.currentBundle))
             lines.append("")
             for issue in group {
                 lines.append("- `\(escapeMarkdown(issue.page))` — \(singleLine(issue.message))（`\(escapeMarkdown(issue.code))`）")
@@ -564,7 +564,7 @@ enum WikiLintCLI {
     }
 
     static func nearDuplicatesSummary(_ items: [LintNearDuplicate]) -> String {
-        items.isEmpty ? String(localized: "未发现近义重复候选") : String(localized: "发现 \(items.count) 对近义重复候选")
+        items.isEmpty ? String(localized: "未发现近义重复候选", bundle: AppLanguage.currentBundle) : String(localized: "发现 \(items.count) 对近义重复候选", bundle: AppLanguage.currentBundle)
     }
 
     // MARK: - 错误摘要
@@ -572,7 +572,7 @@ enum WikiLintCLI {
     /// 启动抛错时的失败摘要：预报固定前缀，整体单行裁剪 ≤160 并抹去绝对路径。
     static func launchFailureMessage(for error: Error) -> String {
         clipSingleLine(
-            String(localized: "无法启动检查：\(redactAbsolutePaths(error.localizedDescription))"),
+            String(localized: "无法启动检查：\(redactAbsolutePaths(error.localizedDescription))", bundle: AppLanguage.currentBundle),
             limit: maxMessageLength
         )
     }
@@ -580,7 +580,7 @@ enum WikiLintCLI {
     /// 单行裁剪摘要（≤160 字符），过滤日志落盘提示 / traceback 框架，并抹去绝对路径与 JSON 片段。
     static func failureMessage(stderr: String, stdout: String = "", exitCode: Int32) -> String {
         let line = firstMeaningfulLine(in: stderr) ?? firstMeaningfulLine(in: stdout)
-        let raw = line ?? String(localized: "检查失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）")
+        let raw = line ?? String(localized: "检查失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）", bundle: AppLanguage.currentBundle)
         return clipSingleLine(redactAbsolutePaths(raw), limit: maxMessageLength)
     }
 
@@ -607,7 +607,7 @@ enum WikiLintCLI {
         let pattern = "(?<![A-Za-z0-9_])/[^\\s\"'()\\[\\]{}<>，。；：,;:]+"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: String(localized: "<路径>"))
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: String(localized: "<路径>", bundle: AppLanguage.currentBundle))
     }
 
     /// 压成单行（取首个非空行、去除换行 / 连续空白）并裁剪到 `limit` 字符（含省略号）。

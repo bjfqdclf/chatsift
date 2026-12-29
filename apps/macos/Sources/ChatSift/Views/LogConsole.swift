@@ -10,7 +10,7 @@ enum LogConsoleSource {
 struct LogConsole: View {
     @EnvironmentObject private var model: AppModel
     var minHeight: CGFloat = 160
-    var title: String = String(localized: "运行日志")
+    var title: String = String(localized: "运行日志", bundle: AppLanguage.currentBundle)
     /// 活动页自己有一张进度卡，避免重复渲染。
     var showsProgress = true
     var source: LogConsoleSource = .run
@@ -79,7 +79,7 @@ struct LogConsole: View {
                 .disabled(model.isCancelling)
                 .help(source == .cli ? "中断正在跑的 uv 命令" : "中断当前任务（⌘.）：先 SIGINT 整棵进程树，不退出再升级")
             }
-            CopyButton(help: String(localized: "复制全部"), disabled: entries.isEmpty) {
+            CopyButton(help: String(localized: "复制全部", bundle: AppLanguage.currentBundle), disabled: entries.isEmpty) {
                 copyAll()
             }
             Button {

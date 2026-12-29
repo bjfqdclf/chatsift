@@ -13,17 +13,17 @@ enum TodoLedgerError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .ledgerMissing(let path):
-            String(localized: "还没有待办账本（\(path)），先运行 sift todo migrate")
+            String(localized: "还没有待办账本（\(path)），先运行 sift todo migrate", bundle: AppLanguage.currentBundle)
         case .itemNotFound(let id):
-            String(localized: "账本里找不到待办：\(id)")
+            String(localized: "账本里找不到待办：\(id)", bundle: AppLanguage.currentBundle)
         case .invalidDays:
-            String(localized: "延期天数必须大于 0")
+            String(localized: "延期天数必须大于 0", bundle: AppLanguage.currentBundle)
         case .backupFailed(let reason):
-            String(localized: "备份待办账本失败：\(reason)")
+            String(localized: "备份待办账本失败：\(reason)", bundle: AppLanguage.currentBundle)
         case .writeFailed(let reason):
-            String(localized: "写入待办账本失败：\(reason)")
+            String(localized: "写入待办账本失败：\(reason)", bundle: AppLanguage.currentBundle)
         case .readFailed(let reason):
-            String(localized: "读取待办账本失败：\(reason)")
+            String(localized: "读取待办账本失败：\(reason)", bundle: AppLanguage.currentBundle)
         }
     }
 }
@@ -486,7 +486,7 @@ enum TodoLedgerStore {
                let anchor = TodoScanner.parseDay(today), anchor > cutoff {
                 return TodoLedgerEffectiveStatus(
                     status: "expired",
-                    reason: String(localized: "超过截止日 \(dayString(dueDay))（宽限 \(grace) 天）")
+                    reason: String(localized: "超过截止日 \(dayString(dueDay))（宽限 \(grace) 天）", bundle: AppLanguage.currentBundle)
                 )
             }
             return TodoLedgerEffectiveStatus(status: item.status, reason: item.resolution.evidence)
@@ -506,7 +506,7 @@ enum TodoLedgerStore {
         if let expires, let anchor = TodoScanner.parseDay(today), anchor > expires {
             return TodoLedgerEffectiveStatus(
                 status: "expired",
-                reason: String(localized: "超过有效期 \(dayString(expires))")
+                reason: String(localized: "超过有效期 \(dayString(expires))", bundle: AppLanguage.currentBundle)
             )
         }
         return TodoLedgerEffectiveStatus(status: item.status, reason: item.resolution.evidence)

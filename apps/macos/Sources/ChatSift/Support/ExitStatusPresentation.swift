@@ -39,8 +39,8 @@ struct ExitStatusPresentation: Equatable {
             return ExitStatusPresentation(
                 code: code,
                 kind: .terminated,
-                title: String(localized: "已中断"),
-                detail: String(localized: "任务被手动中断，未继续执行后续步骤。"),
+                title: String(localized: "已中断", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "任务被手动中断，未继续执行后续步骤。", bundle: AppLanguage.currentBundle),
                 tone: .warn
             )
         }
@@ -49,56 +49,56 @@ struct ExitStatusPresentation: Equatable {
             return ExitStatusPresentation(
                 code: 0,
                 kind: .success,
-                title: String(localized: "成功"),
-                detail: String(localized: "操作已完成。"),
+                title: String(localized: "成功", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "操作已完成。", bundle: AppLanguage.currentBundle),
                 tone: .ok
             )
         case 1:
             return ExitStatusPresentation(
                 code: 1,
                 kind: .failure,
-                title: String(localized: "执行失败"),
-                detail: String(localized: "命令执行出错，请查看日志了解详情。"),
+                title: String(localized: "执行失败", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "命令执行出错，请查看日志了解详情。", bundle: AppLanguage.currentBundle),
                 tone: .fail
             )
         case 2:
             return ExitStatusPresentation(
                 code: 2,
                 kind: .usage,
-                title: String(localized: "参数或用法有误"),
-                detail: String(localized: "命令参数不被接受，可能需要更新 CLI 后重试。"),
+                title: String(localized: "参数或用法有误", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "命令参数不被接受，可能需要更新 CLI 后重试。", bundle: AppLanguage.currentBundle),
                 tone: .warn
             )
         case 3:
             return ExitStatusPresentation(
                 code: 3,
                 kind: .empty,
-                title: String(localized: "没有可处理内容"),
-                detail: String(localized: "没有可处理的对话记录或内容，已跳过。"),
+                title: String(localized: "没有可处理内容", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "没有可处理的对话记录或内容，已跳过。", bundle: AppLanguage.currentBundle),
                 tone: .neutral
             )
         case 4:
             return ExitStatusPresentation(
                 code: 4,
                 kind: .conflict,
-                title: String(localized: "内容已被修改"),
-                detail: String(localized: "目标文件在处理期间被修改或删除，已暂停写入。"),
+                title: String(localized: "内容已被修改", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "目标文件在处理期间被修改或删除，已暂停写入。", bundle: AppLanguage.currentBundle),
                 tone: .warn
             )
         case 5:
             return ExitStatusPresentation(
                 code: 5,
                 kind: .busy,
-                title: String(localized: "已有任务正在运行"),
-                detail: String(localized: "请等待当前任务结束后再试。"),
+                title: String(localized: "已有任务正在运行", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "请等待当前任务结束后再试。", bundle: AppLanguage.currentBundle),
                 tone: .warn
             )
         default:
             return ExitStatusPresentation(
                 code: code,
                 kind: .failure,
-                title: String(localized: "执行失败"),
-                detail: String(localized: "命令异常结束，请查看日志了解详情。"),
+                title: String(localized: "执行失败", bundle: AppLanguage.currentBundle),
+                detail: String(localized: "命令异常结束，请查看日志了解详情。", bundle: AppLanguage.currentBundle),
                 tone: .fail
             )
         }

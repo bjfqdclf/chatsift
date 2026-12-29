@@ -65,25 +65,25 @@ struct McpPathAgentStatus: Codable, Equatable, Identifiable, Sendable {
     var pathChangeDescription: String {
         if isMissingEnv {
             if expected.isEmpty || expected.keys.contains(where: { $0.isEmpty }) {
-                return String(localized: "MCP 未绑定当前库路径")
+                return String(localized: "MCP 未绑定当前库路径", bundle: AppLanguage.currentBundle)
             }
             let expectedText = expected
                 .sorted { $0.key < $1.key }
                 .map { "\($0.key)=\($0.value)" }
                 .joined(separator: "、")
-            return String(localized: "MCP 未绑定当前库路径（期望 \(expectedText)）")
+            return String(localized: "MCP 未绑定当前库路径（期望 \(expectedText)）", bundle: AppLanguage.currentBundle)
         }
         guard isStale else { return "" }
         let keys = mismatchedKeys.isEmpty ? expected.keys.sorted() : mismatchedKeys
         let parts = keys.map { key -> String in
-            let old = oldValue(for: key) ?? String(localized: "（未设置）")
-            let new = expected[key] ?? String(localized: "（未设置）")
+            let old = oldValue(for: key) ?? String(localized: "（未设置）", bundle: AppLanguage.currentBundle)
+            let new = expected[key] ?? String(localized: "（未设置）", bundle: AppLanguage.currentBundle)
             return "\(key)：\(old) → \(new)"
         }
         if parts.isEmpty {
-            return String(localized: "MCP 仍指向旧库")
+            return String(localized: "MCP 仍指向旧库", bundle: AppLanguage.currentBundle)
         }
-        return String(localized: "MCP 仍指向旧库（\(parts.joined(separator: "；"))）")
+        return String(localized: "MCP 仍指向旧库（\(parts.joined(separator: "；"))）", bundle: AppLanguage.currentBundle)
     }
 
     /// 确认框里紧凑的旧 → 新路径摘要。
@@ -93,15 +93,15 @@ struct McpPathAgentStatus: Codable, Equatable, Identifiable, Sendable {
                 .sorted { $0.key < $1.key }
                 .map { "\($0.key)=\($0.value)" }
                 .joined(separator: "、")
-            return expectedText.isEmpty ? String(localized: "未绑定当前库路径") : String(localized: "未绑定 → \(expectedText)")
+            return expectedText.isEmpty ? String(localized: "未绑定当前库路径", bundle: AppLanguage.currentBundle) : String(localized: "未绑定 → \(expectedText)", bundle: AppLanguage.currentBundle)
         }
         let keys = mismatchedKeys.isEmpty ? expected.keys.sorted() : mismatchedKeys
         let parts = keys.map { key -> String in
-            let old = oldValue(for: key) ?? String(localized: "未设置")
-            let new = expected[key] ?? String(localized: "未设置")
+            let old = oldValue(for: key) ?? String(localized: "未设置", bundle: AppLanguage.currentBundle)
+            let new = expected[key] ?? String(localized: "未设置", bundle: AppLanguage.currentBundle)
             return "\(old) → \(new)"
         }
-        return parts.isEmpty ? String(localized: "旧路径 → 当前库路径") : parts.joined(separator: "；")
+        return parts.isEmpty ? String(localized: "旧路径 → 当前库路径", bundle: AppLanguage.currentBundle) : parts.joined(separator: "；")
     }
 }
 
@@ -171,8 +171,8 @@ struct McpPathCheck: Codable, Equatable, Sendable {
                 copy.mcp.detail = "\(item.mcp.detail) · \(status.pathChangeDescription)"
             } else if status.isUnreadable {
                 copy.mcp.state = .broken
-                copy.mcp.pathWarning = status.error ?? String(localized: "配置无法读取：\(status.path)")
-                copy.mcp.detail = status.error ?? String(localized: "\(status.path) 无法读取")
+                copy.mcp.pathWarning = status.error ?? String(localized: "配置无法读取：\(status.path)", bundle: AppLanguage.currentBundle)
+                copy.mcp.detail = status.error ?? String(localized: "\(status.path) 无法读取", bundle: AppLanguage.currentBundle)
             }
             return copy
         }
@@ -189,7 +189,7 @@ struct McpPathCheckFailure: Error, Equatable, Sendable {
     }
 
     static let unsupportedStatus = McpPathCheckFailure(
-        message: String(localized: "当前 sift 不支持 MCP 路径检查，请升级 CLI 或运行 sift mcp install"),
+        message: String(localized: "当前 sift 不支持 MCP 路径检查，请升级 CLI 或运行 sift mcp install", bundle: AppLanguage.currentBundle),
         unsupported: true
     )
 }
@@ -227,14 +227,14 @@ struct McpPathSyncConfirmation: Identifiable, Equatable, Sendable {
         for target in targets {
             lines.append("· \(target.label)：\(target.path)")
             if target.state == "missing_env" {
-                lines.append(String(localized: "  \(target.change)；未绑定当前库路径（可能为 HTTP 或手工配置），同步后将改写为标准 stdio 并写入新库 env"))
+                lines.append(String(localized: "  \(target.change)；未绑定当前库路径（可能为 HTTP 或手工配置），同步后将改写为标准 stdio 并写入新库 env", bundle: AppLanguage.currentBundle))
             } else {
                 lines.append("  \(target.change)")
             }
         }
         lines.append("")
-        lines.append(String(localized: "会重新注册 chatsift-wiki，保留其他 MCP 服务，写前备份到 .codex-backups/；将使用当前 App 的新库路径，不改全局配置。"))
-        lines.append(String(localized: "同步完成后请重启对应 Agent，让新的 MCP 配置生效。"))
+        lines.append(String(localized: "会重新注册 chatsift-wiki，保留其他 MCP 服务，写前备份到 .codex-backups/；将使用当前 App 的新库路径，不改全局配置。", bundle: AppLanguage.currentBundle))
+        lines.append(String(localized: "同步完成后请重启对应 Agent，让新的 MCP 配置生效。", bundle: AppLanguage.currentBundle))
         return lines.joined(separator: "\n")
     }
 }
@@ -254,7 +254,7 @@ enum McpPathStatusLoader {
         environment: [String: String]
     ) -> Result<McpPathCheck, McpPathCheckFailure> {
         guard let binary else {
-            return .failure(.unavailable(String(localized: "找不到 sift 可执行文件，请先在 CLI 页指定或安装 sift")))
+            return .failure(.unavailable(String(localized: "找不到 sift 可执行文件，请先在 CLI 页指定或安装 sift", bundle: AppLanguage.currentBundle)))
         }
         let process = Process()
         process.executableURL = binary
@@ -270,7 +270,7 @@ enum McpPathStatusLoader {
         do {
             try process.run()
         } catch {
-            return .failure(.unavailable(String(localized: "启动 sift 失败：\(error.localizedDescription)")))
+            return .failure(.unavailable(String(localized: "启动 sift 失败：\(error.localizedDescription)", bundle: AppLanguage.currentBundle)))
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -284,7 +284,7 @@ enum McpPathStatusLoader {
             return .failure(.unavailable(reason))
         }
         guard let check = McpPathCheck.parse(text) else {
-            return .failure(.unavailable(String(localized: "sift mcp status 返回的不是合法 JSON")))
+            return .failure(.unavailable(String(localized: "sift mcp status 返回的不是合法 JSON", bundle: AppLanguage.currentBundle)))
         }
         return .success(check)
     }

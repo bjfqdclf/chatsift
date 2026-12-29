@@ -304,7 +304,7 @@ struct EmptyState: View {
 
 /// 带即时「已复制」反馈的复制按钮：点击后短暂切换为绿色对勾，避免静默复制。
 struct CopyButton: View {
-    var help: String = String(localized: "复制")
+    var help: String = String(localized: "复制", bundle: AppLanguage.currentBundle)
     var disabled: Bool = false
     let action: () -> Void
 
@@ -328,8 +328,8 @@ struct CopyButton: View {
         }
         .buttonStyle(.pressable)
         .disabled(disabled)
-        .help(copied ? String(localized: "已复制到剪贴板") : help)
-        .accessibilityLabel(copied ? String(localized: "已复制") : help)
+        .help(copied ? String(localized: "已复制到剪贴板", bundle: AppLanguage.currentBundle) : help)
+        .accessibilityLabel(copied ? String(localized: "已复制", bundle: AppLanguage.currentBundle) : help)
         .onDisappear { resetTask?.cancel() }
     }
 }

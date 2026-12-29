@@ -48,7 +48,7 @@ struct SiftConfigDirectory {
     var sourceLabel: String {
         switch source {
         case .xdgConfigHome: "XDG_CONFIG_HOME"
-        case .defaultHomeConfig: String(localized: "默认 ~/.config")
+        case .defaultHomeConfig: String(localized: "默认 ~/.config", bundle: AppLanguage.currentBundle)
         }
     }
 
@@ -60,7 +60,7 @@ struct SiftConfigDirectory {
 
     var xdgConfigHomeWarning: String? {
         guard isXDGConfigHomeNonAbsolute, let raw = environment["XDG_CONFIG_HOME"] else { return nil }
-        return String(localized: "XDG_CONFIG_HOME 不是绝对路径（\(raw)），相对路径按进程当前目录解析，建议使用绝对路径")
+        return String(localized: "XDG_CONFIG_HOME 不是绝对路径（\(raw)），相对路径按进程当前目录解析，建议使用绝对路径", bundle: AppLanguage.currentBundle)
     }
 
     var baseDirectoryURL: URL { Self.makeURL(basePath) }

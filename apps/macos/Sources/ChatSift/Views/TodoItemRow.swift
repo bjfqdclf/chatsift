@@ -41,15 +41,15 @@ struct TodoItemRow: View {
 
     private var accessibilityText: String {
         var parts = [item.day]
-        if item.pinned { parts.append(String(localized: "已置顶")) }
-        if !item.priority.isEmpty { parts.append(String(localized: "优先级 \(item.priority)")) }
-        if !item.source.isEmpty { parts.append(String(localized: "来源 \(item.source)")) }
-        if !item.project.isEmpty { parts.append(String(localized: "项目 \(item.project)")) }
-        parts.append(String(localized: "重要度 \(score.value)"))
-        if item.mentions > 1 { parts.append(String(localized: "累计出现 \(item.mentions) 天")) }
-        if item.isExpiringSoon { parts.append(item.status == "needs_confirm" ? String(localized: "待确认") : String(localized: "即将到期")) }
+        if item.pinned { parts.append(String(localized: "已置顶", bundle: AppLanguage.currentBundle)) }
+        if !item.priority.isEmpty { parts.append(String(localized: "优先级 \(item.priority)", bundle: AppLanguage.currentBundle)) }
+        if !item.source.isEmpty { parts.append(String(localized: "来源 \(item.source)", bundle: AppLanguage.currentBundle)) }
+        if !item.project.isEmpty { parts.append(String(localized: "项目 \(item.project)", bundle: AppLanguage.currentBundle)) }
+        parts.append(String(localized: "重要度 \(score.value)", bundle: AppLanguage.currentBundle))
+        if item.mentions > 1 { parts.append(String(localized: "累计出现 \(item.mentions) 天", bundle: AppLanguage.currentBundle)) }
+        if item.isExpiringSoon { parts.append(item.status == "needs_confirm" ? String(localized: "待确认", bundle: AppLanguage.currentBundle) : String(localized: "即将到期", bundle: AppLanguage.currentBundle)) }
         parts.append(item.text)
-        if !item.duplicateDays.isEmpty { parts.append(String(localized: "另见 \(item.duplicateDays.joined(separator: "、"))")) }
+        if !item.duplicateDays.isEmpty { parts.append(String(localized: "另见 \(item.duplicateDays.joined(separator: "、"))", bundle: AppLanguage.currentBundle)) }
         return parts.joined(separator: "，")
     }
 
@@ -174,25 +174,25 @@ struct TodoItemRow: View {
                 StatusPill(text: item.priority, tone: priorityTone, symbol: "flag.fill")
                     .accessibilityLabel("优先级 \(item.priority)")
             }
-            StatusPill(text: String(localized: "重要度 \(score.value)"), tone: score.tone, symbol: "gauge.with.dots.needle.67percent")
+            StatusPill(text: String(localized: "重要度 \(score.value)", bundle: AppLanguage.currentBundle), tone: score.tone, symbol: "gauge.with.dots.needle.67percent")
                 .accessibilityLabel("重要度评分 \(score.value)")
             if !item.source.isEmpty {
                 metaChip(item.source)
             }
             if !item.project.isEmpty, density == .regular {
-                metaChip(String(localized: "项目：\(item.project)"))
+                metaChip(String(localized: "项目：\(item.project)", bundle: AppLanguage.currentBundle))
             }
             if item.mentions > 1, density == .regular {
-                metaChip(String(localized: "出现 \(item.mentions) 天"))
+                metaChip(String(localized: "出现 \(item.mentions) 天", bundle: AppLanguage.currentBundle))
             }
             if item.isExpiringSoon {
                 StatusPill(
-                    text: item.status == "needs_confirm" ? String(localized: "待确认") : String(localized: "临期"),
+                    text: item.status == "needs_confirm" ? String(localized: "待确认", bundle: AppLanguage.currentBundle) : String(localized: "临期", bundle: AppLanguage.currentBundle),
                     tone: .warn,
                     symbol: "clock.badge.exclamationmark"
                 )
             } else if !item.dueAt.isEmpty {
-                StatusPill(text: String(localized: "截止 \(item.dueAt)"), tone: .neutral, symbol: "calendar")
+                StatusPill(text: String(localized: "截止 \(item.dueAt)", bundle: AppLanguage.currentBundle), tone: .neutral, symbol: "calendar")
                     .monospacedDigit()
             }
         }

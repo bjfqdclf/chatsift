@@ -25,10 +25,10 @@ struct MCPSyncBanner: View {
             }
             if model.mcpPathCheckUnsupported {
                 degradedBar(
-                    String(localized: "当前 sift 不支持 MCP 路径检查，请升级 CLI 或运行 sift mcp install")
+                    String(localized: "当前 sift 不支持 MCP 路径检查，请升级 CLI 或运行 sift mcp install", bundle: AppLanguage.currentBundle)
                 )
             } else if let error = model.mcpPathCheckError {
-                degradedBar(String(localized: "无法检查 MCP 路径：\(error)"))
+                degradedBar(String(localized: "无法检查 MCP 路径：\(error)", bundle: AppLanguage.currentBundle))
             }
             if model.mcpPathCheckLoading && model.mcpPathCheck == nil
                 && model.mcpPathCheckError == nil && !model.mcpPathCheckUnsupported {
