@@ -412,6 +412,14 @@ struct SummarizeView: View {
                         ) ?? exclusionCaption
                     )
             }
+
+            if let notice = model.secretWarningNotice, let caption = notice.caption() {
+                Text(caption)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(model.secretWarningIsRedacted ? Color.secondary : DS.StatusColor.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(notice.accessibilityLabel() ?? caption)
+            }
         }
     }
 
@@ -833,6 +841,13 @@ struct SummarizeView: View {
                     ingestBadge(label: String(localized: "\(result.failureCount) 篇失败", bundle: AppLanguage.currentBundle), color: DS.StatusColor.fail)
                 }
                 Spacer(minLength: 0)
+            }
+            if let notice = model.secretWarningNotice, let caption = notice.caption() {
+                Text(caption)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(model.secretWarningIsRedacted ? Color.secondary : DS.StatusColor.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(notice.accessibilityLabel() ?? caption)
             }
             VStack(spacing: 0) {
                 ForEach(Array(result.items.enumerated()), id: \.offset) { offset, item in

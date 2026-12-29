@@ -25,7 +25,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, wiki_link
+from chatsift import api, secrets_guard, wiki_link
 from chatsift.compile import (
     RELATED_CHARS,
     CompileError,
@@ -95,6 +95,7 @@ class IngestItem:
     log: str = ""
     error: str = ""
     prompt_chars: int = 0
+    secret_report: secrets_guard.SecretReport = secrets_guard.EMPTY_REPORT
 
 
 @dataclass
@@ -123,6 +124,10 @@ class IngestResult:
     @property
     def pages(self) -> list[Path]:
         return [path for item in self.items for path in item.pages]
+
+    @property
+    def secret_report(self) -> secrets_guard.SecretReport:
+        return secrets_guard.merge_reports(*(item.secret_report for item in self.items))
 
 
 # ---------------------------------------------------------------------------
@@ -529,8 +534,10 @@ def ingest(
     detect_encoding: bool = False,
     read_workers: int = MAX_READ_WORKERS,
     progress: ProgressFn | None = None,
+    secret_mode: str = "warn",
 ) -> IngestResult:
     """把 raw/ 里的 Markdown 摄入成 wiki 页面。"""
+    secrets_guard.validate_secret_mode(secret_mode)
     if not layout().is_knowledge:
         raise IngestError(
             "sift ingest 只支持标准知识库布局；先运行 sift init --home <目录>"
@@ -734,6 +741,17 @@ def ingest(
 
         if not compiled:
             item.log = log_line or "无值得沉淀的内容"
+            if log_line:
+                raw_log_line = log_line
+                log_line, log_report = secrets_guard.apply_secret_mode(
+                    log_line, wiki / "log.md", secret_mode
+                )
+                if log_report.findings and secret_mode == "warn":
+                    log_line, _ = secrets_guard.apply_secret_mode(
+                        raw_log_line, wiki / "log.md", "redact"
+                    )
+                item.log = log_line
+                item.secret_report = log_report
             state[key] = digest
             state_changed = True
             result.items.append(item)
@@ -748,6 +766,26 @@ def ingest(
             notify(on_stage, f"{relative}：发现手工改动，已跳过本篇")
             continue
 
+        secret_reports: list[secrets_guard.SecretReport] = []
+        for page_relative in compiled:
+            compiled[page_relative], page_report = secrets_guard.apply_secret_mode(
+                compiled[page_relative], wiki / page_relative, secret_mode
+            )
+            secret_reports.append(page_report)
+        display_log = log_line or ""
+        if log_line:
+            raw_log_line = log_line
+            log_line, log_report = secrets_guard.apply_secret_mode(
+                log_line, wiki / "log.md", secret_mode
+            )
+            display_log = log_line
+            if log_report.findings and secret_mode == "warn":
+                display_log, _ = secrets_guard.apply_secret_mode(
+                    raw_log_line, wiki / "log.md", "redact"
+                )
+            secret_reports.append(log_report)
+        item.secret_report = secrets_guard.merge_reports(*secret_reports)
+
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         _backup(wiki, list(compiled), stamp)
         try:
@@ -759,10 +797,11 @@ def ingest(
             result.items.append(item)
             notify(on_stage, f"{relative}：写入页面失败")
             continue
-        item.log = log_line or "写入 " + "、".join(sorted(compiled))
+        write_log = log_line or "写入 " + "、".join(sorted(compiled))
+        item.log = display_log or write_log
         try:
             append_compiled_log(
-                f"- {datetime.now():%Y-%m-%d %H:%M} · 摄入 {relative} · {item.log}",
+                f"- {datetime.now():%Y-%m-%d %H:%M} · 摄入 {relative} · {write_log}",
                 wiki_root=wiki,
             )
         except OSError as exc:
@@ -816,27 +855,28 @@ def ingest(
 
 def as_json(result: IngestResult) -> str:
     """给 ``--json`` 用的稳定结构。"""
-    return json.dumps(
-        {
-            "root": str(result.root),
-            "dry_run": result.dry_run,
-            "pages": [str(path) for path in result.pages],
-            "items": [
-                {
-                    "source": item.relative,
-                    "path": str(item.source.expanduser().resolve()),
-                    "title": item.title,
-                    "status": item.status,
-                    "pages": [str(path) for path in item.pages],
-                    "log": item.log,
-                    "error": item.error,
-                }
-                for item in result.items
-            ],
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
+    payload: dict[str, object] = {
+        "root": str(result.root),
+        "dry_run": result.dry_run,
+        "pages": [str(path) for path in result.pages],
+        "items": [
+            {
+                "source": item.relative,
+                "path": str(item.source.expanduser().resolve()),
+                "title": item.title,
+                "status": item.status,
+                "pages": [str(path) for path in item.pages],
+                "log": item.log,
+                "error": item.error,
+            }
+            for item in result.items
+        ],
+    }
+    report = result.secret_report
+    if report.findings:
+        payload["secret_warnings"] = report.warnings()
+        payload["secret_warnings_truncated"] = report.truncated
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 __all__ = [

@@ -1033,3 +1033,148 @@ def test_cmd_hook_disabled_does_not_create_status_file(tmp_path, monkeypatch, ca
     assert not target.exists()
     target_note = tmp_path / "vault" / "Daily" / "2026-11-30" / "claude.md"
     assert target_note.is_file()
+
+
+# ---------------------------------------------------------------- 凭据提示（IDEA-0053）
+
+HOOK_SECRET = "sk-proj-HookSentinelValue1234567890"
+
+
+def _hook_secret_summary() -> str:
+    return SUMMARY.replace("- 问题一", f"- 问题一 {HOOK_SECRET}")
+
+
+def test_cmd_hook_warn_writes_original_warns_stderr_and_records_status(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    status_path, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+    payload = {"cwd": str(tmp_path / "proj"), "last_assistant_message": _hook_secret_summary()}
+    _run_hook(monkeypatch, payload, ["hook", "--source", "claude"])
+
+    captured = capsys.readouterr()
+    target = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    assert captured.out == ""
+    assert f"⚠️ 凭据提示：{target}:7 · openai_key" in captured.err
+    assert "提示：发现 1 处疑似凭据，内容未修改；可用 --redact-secrets 打码后重跑" in captured.err
+    assert HOOK_SECRET not in captured.err
+    assert HOOK_SECRET in target.read_text(encoding="utf-8")
+    assert "已写入" in captured.err
+    records = entries()
+    assert len(records) == 1
+    assert records[0]["result"] == "written"
+    assert records[0]["source"] == "claude"
+    assert HOOK_SECRET not in status_path.read_text(encoding="utf-8")
+
+
+def test_cmd_hook_redact_writes_masked_and_backup_keeps_old_bytes(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    _status_path, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+    target = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("旧笔记原字节\n", encoding="utf-8")
+    payload = {"last_assistant_message": _hook_secret_summary()}
+    _run_hook(monkeypatch, payload, ["hook", "--source", "claude", "--redact-secrets"])
+
+    captured = capsys.readouterr()
+    written = target.read_text(encoding="utf-8")
+    assert captured.out == ""
+    assert HOOK_SECRET not in captured.err
+    assert "⚠️ 凭据提示：" in captured.err
+    assert "已打码 1 处疑似凭据（[REDACTED:openai_key]）" in captured.err
+    assert "[REDACTED:openai_key]" in written
+    assert HOOK_SECRET not in written
+    backups = list(
+        (tmp_path / ".backups" / "daily").glob("*/Daily/2026-11-30/claude.md")
+    )
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "旧笔记原字节\n"
+    assert entries()[0]["result"] == "written"
+
+
+def test_cmd_hook_allow_skips_scan_no_warning_and_writes_original(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    _status_path, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+    target = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    payload = {"last_assistant_message": _hook_secret_summary()}
+    _run_hook(monkeypatch, payload, ["hook", "--source", "claude", "--allow-secrets"])
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "凭据" not in captured.err
+    assert HOOK_SECRET in target.read_text(encoding="utf-8")
+    assert entries()[0]["result"] == "written"
+
+
+def test_cmd_hook_antigravity_keeps_json_protocol_with_secret_warning(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    _status_path, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "cwd": str(tmp_path / "proj"),
+        "last_assistant_message": _hook_secret_summary(),
+    }
+    _run_hook(monkeypatch, payload, ["hook", "--source", "antigravity"])
+
+    captured = capsys.readouterr()
+    target = tmp_path / "Daily" / "2026-11-30" / "antigravity.md"
+    assert captured.out.strip() == "{}"
+    assert f"⚠️ 凭据提示：{target}:7 · openai_key" in captured.err
+    assert "提示：发现 1 处疑似凭据" in captured.err
+    assert HOOK_SECRET not in captured.err
+    assert HOOK_SECRET in target.read_text(encoding="utf-8")
+    assert entries()[0]["result"] == "written"
+
+
+def test_cmd_hook_scan_error_does_not_block_write(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    _status_path, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli.secrets_guard, "scan", boom)
+    target = tmp_path / "Daily" / "2026-11-30" / "claude.md"
+    payload = {"last_assistant_message": _hook_secret_summary()}
+    _run_hook(monkeypatch, payload, ["hook", "--source", "claude"])
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "凭据" not in captured.err
+    assert "已写入" in captured.err
+    assert HOOK_SECRET in target.read_text(encoding="utf-8")
+    assert entries()[0]["result"] == "written"
+
+
+def test_hook_secret_flags_are_mutually_exclusive():
+    import pytest
+
+    from chatsift import cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.build_parser().parse_args(
+            ["hook", "--redact-secrets", "--allow-secrets"]
+        )
+    assert excinfo.value.code == 2

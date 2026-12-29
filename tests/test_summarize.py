@@ -784,3 +784,140 @@ def test_summarize_disabled_rules_restore_sensitive_content(tmp_path, monkeypatc
     summarize.summarize("claude", DAY, write=False)
     assert len(prompts) == 2
     assert "SECRET_SENTINEL_RESTORE" in prompts[-1]
+
+
+# ---------------------------------------------------------------- 凭据扫描与打码
+
+SECRET_SENTINEL = "sk-proj-SentinelValue1234567890"
+
+
+def _secret_summary() -> str:
+    return _valid_summary_text().replace(
+        "- 完成：做完了｜产出：测试",
+        f"- 完成：做完了｜产出：{SECRET_SENTINEL}｜验证：测试",
+    )
+
+
+def _stub_secret_summarize(monkeypatch, tmp_path):
+    note = _stub_summarize(monkeypatch, tmp_path)
+    text = _secret_summary()
+
+    def fake_run(*args, **kwargs):
+        return summarize.RunResult(text, 0, "", 1.0)
+
+    monkeypatch.setattr(summarize, "run", fake_run)
+    return note
+
+
+def test_summary_result_secret_report_defaults_empty_and_legacy_constructor():
+    from chatsift import secrets_guard
+
+    result = summarize.SummaryResult(
+        source="claude",
+        day=DAY,
+        path=Path("/tmp/x.md"),
+        materials=collect.Materials(source="claude", day=DAY, text="素材"),
+        prompt_chars=0,
+        output_chars=0,
+        elapsed=0.0,
+        counts={},
+        backup=None,
+    )
+    assert result.secret_report.findings == ()
+    assert result.secret_report == secrets_guard.EMPTY_REPORT
+
+
+def test_summarize_warn_keeps_written_bytes_and_reports_without_value(monkeypatch, tmp_path):
+    note = _stub_secret_summarize(monkeypatch, tmp_path)
+
+    result = summarize.summarize("claude", DAY, secret_mode="warn")
+
+    assert SECRET_SENTINEL in note.read_text(encoding="utf-8")
+    assert len(result.secret_report.findings) == 1
+    finding = result.secret_report.findings[0]
+    assert finding.line == 8
+    assert finding.kind == "openai_key"
+    assert finding.target == str(note)
+    assert SECRET_SENTINEL not in repr(result.secret_report)
+    assert result.secret_report.to_dict() == [{"line": 8, "kind": "openai_key"}]
+
+
+def test_summarize_redact_masks_written_text_keeps_frontmatter_and_backup(
+    monkeypatch, tmp_path
+):
+    from chatsift import secrets_guard
+
+    note = _stub_secret_summarize(monkeypatch, tmp_path)
+    note.parent.mkdir(parents=True)
+    note.write_text("旧笔记原字节\n", encoding="utf-8")
+
+    result = summarize.summarize("claude", DAY, secret_mode="redact")
+
+    written = note.read_text(encoding="utf-8")
+    assert SECRET_SENTINEL not in written
+    assert "[REDACTED:openai_key]" in written
+    assert "date: 2026-11-30" in written
+    assert "source: claude" in written
+    assert result.secret_report.redacted == 1
+    assert result.secret_report.findings[0].kind == "openai_key"
+    assert result.secret_report.findings[0].target == str(note)
+    assert result.backup is not None
+    assert result.backup.read_text(encoding="utf-8") == "旧笔记原字节\n"
+    assert secrets_guard.scan(written).findings == ()
+    assert summarize.is_summary(written)
+
+
+def test_summarize_allow_skips_scan(monkeypatch, tmp_path):
+    note = _stub_secret_summarize(monkeypatch, tmp_path)
+
+    result = summarize.summarize("claude", DAY, secret_mode="allow")
+
+    assert SECRET_SENTINEL in note.read_text(encoding="utf-8")
+    assert result.secret_report.findings == ()
+
+
+def test_summarize_no_write_does_not_scan(monkeypatch, tmp_path):
+    _stub_secret_summarize(monkeypatch, tmp_path)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("write=False 不应扫描")
+
+    monkeypatch.setattr(summarize.secrets_guard, "apply_secret_mode", boom)
+    result = summarize.summarize("claude", DAY, write=False, secret_mode="redact")
+
+    assert result.path == Path("")
+    assert result.secret_report.findings == ()
+
+
+def test_summarize_scan_error_does_not_block_write(monkeypatch, tmp_path):
+    note = _stub_secret_summarize(monkeypatch, tmp_path)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("regex boom")
+
+    monkeypatch.setattr(summarize.secrets_guard, "scan", boom)
+    result = summarize.summarize("claude", DAY, secret_mode="warn")
+
+    assert SECRET_SENTINEL in note.read_text(encoding="utf-8")
+    assert result.secret_report.findings == ()
+
+
+def test_summarize_redact_error_does_not_write_half_masked(monkeypatch, tmp_path):
+    note = _stub_secret_summarize(monkeypatch, tmp_path)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("redact boom")
+
+    monkeypatch.setattr(summarize.secrets_guard, "redact", boom)
+    result = summarize.summarize("claude", DAY, secret_mode="redact")
+
+    text = note.read_text(encoding="utf-8")
+    assert SECRET_SENTINEL in text
+    assert "[REDACTED:" not in text
+    assert result.secret_report.findings == ()
+
+
+def test_summarize_rejects_unknown_secret_mode(monkeypatch, tmp_path):
+    _stub_secret_summarize(monkeypatch, tmp_path)
+    with pytest.raises(ValueError):
+        summarize.summarize("claude", DAY, secret_mode="strict")

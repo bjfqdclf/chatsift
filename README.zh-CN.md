@@ -114,6 +114,8 @@ sift search "配置" --scope wiki --json  # 只搜编译页，JSON 输出
 - **汇总和编译**会将笔记内容发送到你配置的模型接口，可能产生额外费用。
 - **在 AI 会话中使用 `sift-daily-summary`** 时，ChatSift 的 hook 只保存符合格式的总结，不扫描历史会话。普通回复会被跳过。
 
+- **写入前凭据提示（本地、只提示不阻断）**：`sift summarize`、`sift hook`、`sift digest`、`sift compile`、`sift ingest` 与 `sift pipeline` 在把本次模型生成内容写入知识库前，会在本地内存按高置信特征扫描疑似凭据（API Key、GitHub / Slack Token、AWS / Google Key、Bearer Token、私钥块、长凭据赋值）。默认 `warn` 只把脱敏提示（路径、行号、类型，不含原值）输出到 stderr，**不修改写入内容、不阻断写入、不改变退出码**；`--json` 仅在命中时增加 `secret_warnings` / `secret_warnings_truncated` 字段。需要打码时显式传 `--redact-secrets`，本次写入会把命中片段替换为 `[REDACTED:<类型>]`；传 `--allow-secrets` 可跳过扫描与提示。检测只在本地进行，不调用模型、不联网、不输出原始凭据值；仅基于高置信特征，**不保证覆盖全部敏感内容**，也不会回溯清理已写入的旧笔记、旧备份或模型侧已见内容。`--no-write` / `--dry-run`、仅项目元数据刷新、skipped 分支与派生 / 索引文件不在扫描范围；macOS 客户端只解析并展示提示，不会自动加 `--redact-secrets`。详见[命令参考](docs/cli.md#写入前凭据扫描)。
+
 - **本地会话排除规则（可选）**：默认不生效；不创建 `exclusions.json` 时总结与 hook 行为与旧版本一致。需要按项目或路径排除敏感会话时，手工创建 `~/.config/chatsift/exclusions.json`（遵循 `XDG_CONFIG_HOME`），例如：
 
   ```json

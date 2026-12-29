@@ -22,7 +22,7 @@ from datetime import date
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, kb, todo_ledger, todo_reconcile
+from chatsift import api, kb, secrets_guard, todo_ledger, todo_reconcile
 from chatsift.parse import (
     parse_frontmatter,
     parse_summary,
@@ -91,6 +91,7 @@ class DigestResult:
     prompt: str | None = None
     projects: list[str] = field(default_factory=list)
     projects_updated: bool = False
+    secret_report: secrets_guard.SecretReport = secrets_guard.EMPTY_REPORT
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +470,7 @@ def digest(
     on_stage: StageFn | None = None,
     on_progress: api.ProgressFn | None = None,
     abort: Event | None = None,
+    secret_mode: str = "warn",
 ) -> DigestResult:
     """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。
 
@@ -476,6 +478,7 @@ def digest(
     交给交互界面打日志；``on_progress(正文, 思考)`` 把流式已收字数报给进度条；
     ``abort`` 被置位时说明用户在界面上中断了，模型返回后直接放弃，不写盘。
     """
+    secrets_guard.validate_secret_mode(secret_mode)
     notes = source_notes(target)
     if not notes:
         raise DigestError(f"{target.isoformat()} 没有可汇总的笔记：先让 agent 总结当天内容")
@@ -575,6 +578,13 @@ def digest(
     todo_markdown = _render_document(
         "daily-todo", target, sources, digest_hash, todo_body, projects=projects
     )
+    wiki_markdown, wiki_report = secrets_guard.apply_secret_mode(
+        wiki_markdown, wiki_path, secret_mode
+    )
+    todo_markdown, todo_report = secrets_guard.apply_secret_mode(
+        todo_markdown, todo_path, secret_mode
+    )
+    result.secret_report = secrets_guard.merge_reports(wiki_report, todo_report)
     try:
         backup_digest([wiki_path, todo_path])
     except OSError as exc:

@@ -27,6 +27,7 @@ from chatsift import (
     runlog,
     schedule as schedule_mod,
     search as search_mod,
+    secrets_guard,
     setup as quickstart,
     status,
     style,
@@ -83,6 +84,54 @@ EMPTY_SOURCE_EXIT_CODE = 3
 SUMMARY_CONFLICT_EXIT_CODE = 4
 # 公共操作锁被占用（已有任务在运行）：预期互斥，不记入知识库失败日志。
 OPERATION_BUSY_EXIT_CODE = 5
+
+
+def _secret_mode_from_args(args: argparse.Namespace) -> str:
+    if getattr(args, "redact_secrets", False):
+        return "redact"
+    if getattr(args, "allow_secrets", False):
+        return "allow"
+    return "warn"
+
+
+def _emit_secret_notices(report: secrets_guard.SecretReport, mode: str) -> None:
+    """把凭据警告与汇总打到 stderr；零命中或 allow 不输出任何内容。"""
+    if mode == "allow" or not report.findings:
+        return
+    for finding in report.findings:
+        line = f"⚠️ 凭据提示：{finding.target}:{finding.line} · {finding.kind}"
+        print(style.warn(line, stream=sys.stderr), file=sys.stderr)
+    summary = secrets_guard.format_summary(report, mode=mode)
+    if summary:
+        print(style.warn(summary, stream=sys.stderr), file=sys.stderr)
+
+
+def _result_secret_report(result) -> secrets_guard.SecretReport:
+    report = getattr(result, "secret_report", None)
+    return report if report is not None else secrets_guard.EMPTY_REPORT
+
+
+def _secret_json_fields(report: secrets_guard.SecretReport) -> dict[str, object]:
+    if not report.findings:
+        return {}
+    return {
+        "secret_warnings": report.warnings(),
+        "secret_warnings_truncated": report.truncated,
+    }
+
+
+def _add_secret_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--redact-secrets",
+        action="store_true",
+        help="写入前把疑似凭据替换为 [REDACTED:<类型>]",
+    )
+    group.add_argument(
+        "--allow-secrets",
+        action="store_true",
+        help="跳过写入前的凭据扫描与提示",
+    )
 
 
 def _exit_operation_busy() -> None:
@@ -1456,10 +1505,16 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 outcome = "skipped_excluded"
                 return
         source = (source or meta_source or "unknown").strip().lower()
+        secret_mode = _secret_mode_from_args(args)
+        final_text = normalize_summary(text)
+        final_text, secret_report = secrets_guard.apply_secret_mode(
+            final_text, note_path(target, source), secret_mode
+        )
+        _emit_secret_notices(secret_report, secret_mode)
 
         path = ""
         try:
-            path = write_daily_summary(target, source, normalize_summary(text))
+            path = write_daily_summary(target, source, final_text)
         except OSError as exc:
             outcome = "failed_write"
             log_day = target
@@ -1970,6 +2025,7 @@ def cmd_parse(args: argparse.Namespace) -> None:
 def cmd_summarize(args: argparse.Namespace) -> None:
     """立即总结：读当天会话 → 调 agent → 写笔记，全程打进度。"""
     spinner = Spinner()
+    secret_mode = _secret_mode_from_args(args)
     try:
         result = summarize.summarize(
             args.source,
@@ -1980,6 +2036,7 @@ def cmd_summarize(args: argparse.Namespace) -> None:
             timeout=args.timeout,
             write=not args.no_write,
             force=args.force,
+            secret_mode=secret_mode,
         )
     except summarize.EmptySourceError as exc:
         spinner.done()
@@ -1997,6 +2054,7 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     finally:
         spinner.done()
 
+    _emit_secret_notices(_result_secret_report(result), secret_mode)
     print()
     print(style.ok(f"笔记：{result.path or '（未写盘）'}"))
     if result.backup is not None:
@@ -2027,6 +2085,7 @@ def _run_staged(run, *, label: str, quiet: bool):
 def cmd_digest(args: argparse.Namespace) -> None:
     """把某天各来源的总结合并成 DailySiftWiki / DailySiftTODO 两份。"""
     target = date.fromisoformat(args.date)
+    secret_mode = _secret_mode_from_args(args)
     try:
         result = _run_staged(
             lambda stage, progress: digest.digest(
@@ -2037,6 +2096,7 @@ def cmd_digest(args: argparse.Namespace) -> None:
                 timeout=args.timeout,
                 on_stage=stage,
                 on_progress=progress,
+                secret_mode=secret_mode,
             ),
             label="合并中",
             quiet=args.json or args.dry_run,
@@ -2044,22 +2104,20 @@ def cmd_digest(args: argparse.Namespace) -> None:
     except digest.DigestError as exc:
         raise SystemExit(str(exc)) from exc
 
+    digest_secret_report = _result_secret_report(result)
+    _emit_secret_notices(digest_secret_report, secret_mode)
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "date": target.isoformat(),
-                    "sources": result.sources,
-                    "wiki": str(result.wiki_path) if result.wiki_path else None,
-                    "todo": str(result.todo_path) if result.todo_path else None,
-                    "skipped": result.skipped,
-                    "input_chars": result.input_chars,
-                    "output_chars": result.output_chars,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload = {
+            "date": target.isoformat(),
+            "sources": result.sources,
+            "wiki": str(result.wiki_path) if result.wiki_path else None,
+            "todo": str(result.todo_path) if result.todo_path else None,
+            "skipped": result.skipped,
+            "input_chars": result.input_chars,
+            "output_chars": result.output_chars,
+        }
+        payload.update(_secret_json_fields(digest_secret_report))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     if args.dry_run:
@@ -2107,6 +2165,7 @@ def _cli_auto_reconcile(anchor: date | None = None) -> None:
 def cmd_compile(args: argparse.Namespace) -> None:
     """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。"""
     target = date.fromisoformat(args.date)
+    secret_mode = _secret_mode_from_args(args)
     try:
         result = _run_staged(
             lambda stage, progress: wiki_compile.compile_wiki(
@@ -2117,6 +2176,7 @@ def cmd_compile(args: argparse.Namespace) -> None:
                 timeout=args.timeout,
                 on_stage=stage,
                 on_progress=progress,
+                secret_mode=secret_mode,
             ),
             label="编译中",
             quiet=args.json or args.dry_run,
@@ -2124,22 +2184,20 @@ def cmd_compile(args: argparse.Namespace) -> None:
     except wiki_compile.CompileError as exc:
         raise SystemExit(str(exc)) from exc
 
+    compile_secret_report = _result_secret_report(result)
+    _emit_secret_notices(compile_secret_report, secret_mode)
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "date": target.isoformat(),
-                    "pages": [str(path) for path in result.pages],
-                    "skipped": result.skipped,
-                    "log": result.log,
-                    "linked": result.linked,
-                    "input_chars": result.input_chars,
-                    "output_chars": result.output_chars,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload = {
+            "date": target.isoformat(),
+            "pages": [str(path) for path in result.pages],
+            "skipped": result.skipped,
+            "log": result.log,
+            "linked": result.linked,
+            "input_chars": result.input_chars,
+            "output_chars": result.output_chars,
+        }
+        payload.update(_secret_json_fields(compile_secret_report))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     if args.dry_run:
@@ -2205,6 +2263,7 @@ def _ingest_progress_printer():
 def cmd_ingest(args: argparse.Namespace) -> None:
     """把 raw/ 里的 Markdown 摄入成 wiki 页面。"""
     paths = [Path(item).expanduser() for item in args.paths] or None
+    secret_mode = _secret_mode_from_args(args)
     try:
         result = wiki_ingest.ingest(
             paths,
@@ -2215,6 +2274,7 @@ def cmd_ingest(args: argparse.Namespace) -> None:
             detect_encoding=getattr(args, "detect_encoding", False),
             read_workers=max(1, getattr(args, "read_workers", wiki_ingest.MAX_READ_WORKERS)),
             progress=_ingest_progress_printer() if getattr(args, "progress", False) else None,
+            secret_mode=secret_mode,
         )
     except wiki_ingest.IngestError as exc:
         raise SystemExit(str(exc)) from exc
@@ -2223,6 +2283,7 @@ def cmd_ingest(args: argparse.Namespace) -> None:
     if report_error:
         print(style.warn(report_error), file=sys.stderr)
 
+    _emit_secret_notices(_result_secret_report(result), secret_mode)
     if args.json:
         print(wiki_ingest.as_json(result))
         if result.errors:
@@ -2940,6 +3001,8 @@ def cmd_schedule_run(args: argparse.Namespace) -> None:
 def cmd_pipeline(args: argparse.Namespace) -> None:
     """一条龙：先汇总多来源，再把汇总编译成概念页。"""
     target = date.fromisoformat(args.date)
+    secret_mode = _secret_mode_from_args(args)
+    secret_reports: list[secrets_guard.SecretReport] = []
     payload: dict[str, object] = {"date": target.isoformat()}
 
     if not args.skip_digest:
@@ -2952,12 +3015,16 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                     timeout=args.timeout,
                     on_stage=stage,
                     on_progress=progress,
+                    secret_mode=secret_mode,
                 ),
                 label="合并中",
                 quiet=args.json,
             )
         except digest.DigestError as exc:
             raise SystemExit(str(exc)) from exc
+        digest_report = _result_secret_report(summary)
+        secret_reports.append(digest_report)
+        _emit_secret_notices(digest_report, secret_mode)
         payload["digest"] = {
             "wiki": str(summary.wiki_path) if summary.wiki_path else None,
             "todo": str(summary.todo_path) if summary.todo_path else None,
@@ -2981,12 +3048,16 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
                     timeout=args.timeout,
                     on_stage=stage,
                     on_progress=progress,
+                    secret_mode=secret_mode,
                 ),
                 label="编译中",
                 quiet=args.json,
             )
         except wiki_compile.CompileError as exc:
             raise SystemExit(str(exc)) from exc
+        compile_report = _result_secret_report(compiled)
+        secret_reports.append(compile_report)
+        _emit_secret_notices(compile_report, secret_mode)
         payload["compile"] = {
             "pages": [str(path) for path in compiled.pages],
             "skipped": compiled.skipped,
@@ -3007,6 +3078,8 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
 
     _cli_auto_reconcile(target)
     if args.json:
+        merged_secret_report = secrets_guard.merge_reports(*secret_reports)
+        payload.update(_secret_json_fields(merged_secret_report))
         print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -3916,6 +3989,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="跳过生成期间的笔记冲突检查，强制覆盖（覆盖前仍会备份旧笔记）",
     )
+    _add_secret_arguments(p_sum)
     p_sum.set_defaults(func=cmd_summarize)
 
     p_digest = subparsers.add_parser(
@@ -3934,6 +4008,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
     )
     p_digest.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    _add_secret_arguments(p_digest)
     p_digest.set_defaults(func=cmd_digest)
 
     p_compile = subparsers.add_parser(
@@ -3952,6 +4027,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
     )
     p_compile.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    _add_secret_arguments(p_compile)
     p_compile.set_defaults(func=cmd_compile)
 
     p_ingest = subparsers.add_parser(
@@ -3983,6 +4059,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="把读取阶段逐篇进度事件输出到 stderr",
     )
     p_ingest.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    _add_secret_arguments(p_ingest)
     p_ingest.set_defaults(func=cmd_ingest)
 
     p_pipeline = subparsers.add_parser("pipeline", help="一条龙：先汇总多来源，再编译成概念页")
@@ -4000,6 +4077,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="超时秒数（流式请求下指多久没收到新数据），默认 300"
     )
     p_pipeline.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    _add_secret_arguments(p_pipeline)
     p_pipeline.set_defaults(func=cmd_pipeline)
 
     p_wiki = subparsers.add_parser("wiki", help="维护 / 可视化 SiftWiki")
@@ -4105,6 +4183,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--source",
         help="来源名覆盖；缺省时从总结 frontmatter 的 source 取",
     )
+    _add_secret_arguments(p_hook)
     p_hook.set_defaults(func=cmd_hook)
 
     p_hook_status = subparsers.add_parser(

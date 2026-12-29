@@ -2471,3 +2471,624 @@ def test_hook_status_json_and_clear_mutually_exclusive():
     with pytest.raises(SystemExit) as excinfo:
         cli.build_parser().parse_args(["hook-status", "--json", "--clear"])
     assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------- 凭据提示（IDEA-0053）
+
+CLI_SECRET = "sk-proj-CliSentinelValue1234567890"
+_DIGEST_SOURCE_NOTE = (
+    "---\ndate: 2026-11-30\nsource: claude\nschema: 2\n---\n\n"
+    "## 今日完成\n\n- 完成：合并 feature｜产出：提交 abc\n"
+)
+_COMPILE_DIGEST = """---
+date: 2026-11-30
+source: digest
+kind: daily-wiki
+schema: 2
+sources:
+  - claude
+---
+
+## 问题与答案
+
+- 问：worktree 是什么
+  答：多工作区｜依据：对话｜标签：#git
+"""
+_INGEST_DOC = """---
+title: Git worktree
+tags: [git]
+---
+
+# Git worktree
+
+多工作区，一个仓库多个工作目录。
+"""
+_INGEST_PAGE_BASE = (
+    "---\ntitle: Git worktree\ntype: concept\ntags: [git]\n"
+    "sources:\n  - raw/articles/git.md\nupdated: 2026-11-30\n---\n\n"
+    "## 一句话\n\n多工作区。\n"
+)
+
+
+def _cli_isolate_xdg(tmp_path, monkeypatch):
+    for key in ("SIFT_HOME", "SIFT_KB_DIR", "SIFT_VAULT", "SIFT_WIKI_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+
+def _secret_digest_output() -> str:
+    return DIGEST_OUT.replace(
+        "- 问：worktree 是什么", f"- 问：worktree 是什么 {CLI_SECRET}"
+    )
+
+
+def _secret_compile_output(log_secret: bool = False) -> str:
+    log = f"新增 concepts/git-worktree.md {CLI_SECRET}" if log_secret else "新增 concepts/git-worktree.md"
+    content = (
+        "---\ntitle: Git worktree\ntype: concept\ntags: [git]\n"
+        "sources:\n  - DailySiftWiki/2026-11-30.md\nupdated: 2026-11-30\n---\n\n"
+        f"## 一句话\n\n多工作区 {CLI_SECRET}。\n"
+    )
+    return json.dumps(
+        {"pages": [{"path": "concepts/git-worktree.md", "content": content}], "log": log},
+        ensure_ascii=False,
+    )
+
+
+def _secret_ingest_output(log_secret: bool = True) -> str:
+    content = _INGEST_PAGE_BASE.replace("多工作区。", f"多工作区 {CLI_SECRET}。")
+    log = f"新增 concepts/git-worktree.md {CLI_SECRET}" if log_secret else "新增 concepts/git-worktree.md"
+    return json.dumps(
+        {"pages": [{"path": "concepts/git-worktree.md", "content": content}], "log": log},
+        ensure_ascii=False,
+    )
+
+
+def test_secret_flags_mutually_exclusive_on_six_commands():
+    import pytest
+
+    from chatsift import cli
+
+    parser = cli.build_parser()
+    for argv in (
+        ["summarize", "--redact-secrets", "--allow-secrets"],
+        ["hook", "--redact-secrets", "--allow-secrets"],
+        ["digest", "--redact-secrets", "--allow-secrets"],
+        ["compile", "--redact-secrets", "--allow-secrets"],
+        ["ingest", "--redact-secrets", "--allow-secrets"],
+        ["pipeline", "--redact-secrets", "--allow-secrets"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(argv)
+        assert excinfo.value.code == 2, argv
+
+
+def test_cmd_summarize_secret_modes_and_stderr_warning(monkeypatch, tmp_path, capsys):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from chatsift import cli, secrets_guard
+
+    _cli_isolate_xdg(tmp_path, monkeypatch)
+    seen: list[str] = []
+    report = secrets_guard.SecretReport(
+        (
+            secrets_guard.Finding(
+                line=2,
+                column=1,
+                kind="openai_key",
+                count=1,
+                target="/tmp/new.md",
+            ),
+        )
+    )
+
+    def fake_summarize(source, day, **kwargs):
+        seen.append(kwargs["secret_mode"])
+        return SimpleNamespace(
+            path=Path("/tmp/new.md"),
+            backup=None,
+            elapsed=0.1,
+            output_chars=10,
+            counts={},
+            secret_report=report if kwargs["secret_mode"] != "allow" else secrets_guard.EMPTY_REPORT,
+        )
+
+    monkeypatch.setattr(cli.summarize, "summarize", fake_summarize)
+
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    assert "⚠️ 凭据提示：/tmp/new.md:2 · openai_key" in captured.err
+    assert "提示：发现 1 处疑似凭据，内容未修改；可用 --redact-secrets 打码后重跑" in captured.err
+    assert "凭据提示" not in captured.out
+    assert seen[-1] == "warn"
+
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22", "--redact-secrets"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    assert "已打码 1 处疑似凭据（[REDACTED:openai_key]）" in captured.err
+    assert seen[-1] == "redact"
+
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22", "--allow-secrets"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert seen[-1] == "allow"
+
+
+def test_cmd_summarize_no_write_passes_mode_without_warning(monkeypatch, tmp_path, capsys):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from chatsift import cli
+
+    _cli_isolate_xdg(tmp_path, monkeypatch)
+    seen = {}
+
+    def fake_summarize(source, day, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(
+            path=Path(""),
+            backup=None,
+            elapsed=0.1,
+            output_chars=0,
+            counts={},
+            secret_report=cli.secrets_guard.EMPTY_REPORT,
+        )
+
+    monkeypatch.setattr(cli.summarize, "summarize", fake_summarize)
+    args = cli.build_parser().parse_args(
+        [
+            "summarize",
+            "--source",
+            "claude",
+            "--date",
+            "2026-12-22",
+            "--no-write",
+            "--redact-secrets",
+        ]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    assert seen["write"] is False
+    assert seen["secret_mode"] == "redact"
+    assert captured.err == ""
+    assert "凭据" not in captured.out
+
+
+def _digest_cli_vault(tmp_path, monkeypatch):
+    from chatsift import api, digest
+
+    vault = tmp_path / "vault"
+    _cli_isolate_xdg(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(vault))
+    folder = vault / "Daily" / "2026-11-30"
+    folder.mkdir(parents=True)
+    (folder / "claude.md").write_text(_DIGEST_SOURCE_NOTE, encoding="utf-8")
+    return vault, api, digest
+
+
+def test_cmd_digest_json_zero_hit_keeps_old_shape(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    vault, api, _digest = _digest_cli_vault(tmp_path, monkeypatch)
+    monkeypatch.setattr(api, "chat", lambda *a, **k: DIGEST_OUT)
+    args = cli.build_parser().parse_args(["digest", "--date", "2026-11-30", "--json"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert list(payload) == [
+        "date",
+        "sources",
+        "wiki",
+        "todo",
+        "skipped",
+        "input_chars",
+        "output_chars",
+    ]
+    assert "secret_warnings" not in payload
+    assert "secret_warnings_truncated" not in payload
+    assert "凭据" not in captured.err
+    assert CLI_SECRET not in captured.out
+
+
+def test_cmd_digest_json_warn_redact_allow(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, secrets_guard
+
+    vault, api, _digest = _digest_cli_vault(tmp_path, monkeypatch)
+    monkeypatch.setattr(api, "chat", lambda *a, **k: _secret_digest_output())
+    args = cli.build_parser().parse_args(["digest", "--date", "2026-11-30", "--json"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["secret_warnings_truncated"] is False
+    assert len(payload["secret_warnings"]) == 1
+    warning = payload["secret_warnings"][0]
+    wiki_path = vault / "DailySiftWiki" / "2026-11-30.md"
+    wiki_text = wiki_path.read_text(encoding="utf-8")
+    expected_line = next(
+        number
+        for number, line in enumerate(wiki_text.splitlines(), 1)
+        if CLI_SECRET in line
+    )
+    assert warning == {
+        "file": str(wiki_path),
+        "line": expected_line,
+        "kind": "openai_key",
+    }
+    assert f"⚠️ 凭据提示：{wiki_path}:{expected_line} · openai_key" in captured.err
+    assert "提示：发现 1 处疑似凭据" in captured.err
+    assert CLI_SECRET not in captured.out
+    assert CLI_SECRET not in captured.err
+    assert CLI_SECRET in wiki_text
+
+    # 红字模式：新写入打码，备份保留旧字节，JSON 仍带命中摘要
+    args = cli.build_parser().parse_args(
+        ["digest", "--date", "2026-11-30", "--json", "--redact-secrets", "--force"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    redacted_text = wiki_path.read_text(encoding="utf-8")
+    todo_path = vault / "DailySiftTODO" / "2026-11-30.md"
+    todo_text = todo_path.read_text(encoding="utf-8")
+    assert CLI_SECRET not in redacted_text
+    assert CLI_SECRET not in todo_text
+    assert "[REDACTED:openai_key]" in redacted_text
+    assert secrets_guard.scan(redacted_text).findings == ()
+    assert "已打码 1 处疑似凭据（[REDACTED:openai_key]）" in captured.err
+    assert "secret_warnings" in payload and payload["secret_warnings_truncated"] is False
+    assert CLI_SECRET not in captured.out and CLI_SECRET not in captured.err
+    backups = sorted((vault / ".backups" / "digest").iterdir())
+    assert len(backups) == 1
+    assert (backups[0] / "DailySiftWiki" / "2026-11-30.md").read_text(
+        encoding="utf-8"
+    ) == wiki_text
+    assert (backups[0] / "DailySiftTODO" / "2026-11-30.md").read_text(
+        encoding="utf-8"
+    ) == todo_text
+
+    # allow：不扫描、无警告、不新增字段
+    args = cli.build_parser().parse_args(
+        ["digest", "--date", "2026-11-30", "--json", "--allow-secrets", "--force"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert "secret_warnings" not in payload
+    assert "secret_warnings_truncated" not in payload
+    assert "凭据" not in captured.err
+    assert CLI_SECRET in wiki_path.read_text(encoding="utf-8")
+
+
+def _compile_cli_vault(tmp_path, monkeypatch):
+    from chatsift import api, compile as wiki_compile
+
+    vault = tmp_path / "vault"
+    _cli_isolate_xdg(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(vault))
+    folder = vault / "DailySiftWiki"
+    folder.mkdir(parents=True)
+    (folder / "2026-11-30.md").write_text(_COMPILE_DIGEST, encoding="utf-8")
+    return vault, api, wiki_compile
+
+
+def test_cmd_compile_json_warn_redact_allow_and_sanitized_log(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, secrets_guard
+
+    vault, api, _compile = _compile_cli_vault(tmp_path, monkeypatch)
+    monkeypatch.setattr(api, "chat", lambda *a, **k: _secret_compile_output(log_secret=True))
+    args = cli.build_parser().parse_args(
+        ["compile", "--date", "2026-11-30", "--json"]
+    )
+    args.func(args)
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    page = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    log_path = vault / "SiftWiki" / "log.md"
+    assert page.is_file() and log_path.is_file()
+    page_text = page.read_text(encoding="utf-8")
+    log_text = log_path.read_text(encoding="utf-8")
+    assert CLI_SECRET in page_text
+    assert CLI_SECRET in log_text
+    assert CLI_SECRET not in captured.out
+    assert CLI_SECRET not in captured.err
+    # JSON 的 log 字段不携带原值（warn 不改写盘字节，仅输出脱敏）
+    assert CLI_SECRET not in payload["log"]
+    assert "[REDACTED:openai_key]" in payload["log"]
+    assert payload["secret_warnings_truncated"] is False
+    warning_files = {entry["file"] for entry in payload["secret_warnings"]}
+    assert str(page) in warning_files
+    assert str(log_path) in warning_files
+    assert any(
+        entry["file"] == str(log_path) and entry["line"] == 1 and entry["kind"] == "openai_key"
+        for entry in payload["secret_warnings"]
+    )
+    assert f"⚠️ 凭据提示：{page}:" in captured.err
+    assert "提示：发现 2 处疑似凭据" in captured.err
+
+    # redact：页面和日志都打码、旧页面备份保留原字节
+    # warn 模式曾把原值追加进旧日志；redact 只保证本次新写入内容被打码，先清掉旧日志行再验证
+    log_path.write_text("# 编译日志\n", encoding="utf-8")
+    args = cli.build_parser().parse_args(
+        ["compile", "--date", "2026-11-30", "--json", "--redact-secrets", "--force"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    redacted_page = page.read_text(encoding="utf-8")
+    redacted_log = log_path.read_text(encoding="utf-8")
+    assert CLI_SECRET not in redacted_page
+    assert CLI_SECRET not in redacted_log
+    assert "[REDACTED:openai_key]" in redacted_page
+    assert "[REDACTED:openai_key]" in redacted_log
+    assert secrets_guard.scan(redacted_page).findings == ()
+    assert secrets_guard.scan(redacted_log).findings == ()
+    assert "已打码 2 处疑似凭据" in captured.err
+    assert "secret_warnings" in payload
+    backups = list((vault / "SiftWiki" / ".backups").rglob("git-worktree.md"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == page_text
+
+    # allow：无扫描、无警告、JSON 无新字段
+    args = cli.build_parser().parse_args(
+        ["compile", "--date", "2026-11-30", "--json", "--allow-secrets", "--force"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert "secret_warnings" not in payload
+    assert "secret_warnings_truncated" not in payload
+    assert "凭据" not in captured.err
+    assert CLI_SECRET in page.read_text(encoding="utf-8")
+
+
+def test_cmd_compile_json_zero_hit_keeps_old_shape(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    _vault, api, _compile = _compile_cli_vault(tmp_path, monkeypatch)
+    normal = json.dumps(
+        {
+            "pages": [
+                {
+                    "path": "concepts/git-worktree.md",
+                    "content": (
+                        "---\ntitle: Git worktree\ntype: concept\ntags: [git]\n"
+                        "sources:\n  - DailySiftWiki/2026-11-30.md\nupdated: 2026-11-30\n---\n\n"
+                        "## 一句话\n\n多工作区。\n"
+                    ),
+                }
+            ],
+            "log": "新增 concepts/git-worktree.md",
+        },
+        ensure_ascii=False,
+    )
+    monkeypatch.setattr(api, "chat", lambda *a, **k: normal)
+    args = cli.build_parser().parse_args(["compile", "--date", "2026-11-30", "--json"])
+    args.func(args)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert list(payload) == [
+        "date",
+        "pages",
+        "skipped",
+        "log",
+        "linked",
+        "input_chars",
+        "output_chars",
+    ]
+    assert "secret_warnings" not in payload
+    assert "凭据" not in captured.err
+
+
+def _ingest_cli_kb(tmp_path, monkeypatch):
+    from chatsift import api, ingest as wiki_ingest
+
+    kb = tmp_path / "kb"
+    _cli_isolate_xdg(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_KB_DIR", str(kb))
+    folder = kb / "raw" / "articles"
+    folder.mkdir(parents=True)
+    (folder / "git.md").write_text(_INGEST_DOC, encoding="utf-8")
+    return kb, api, wiki_ingest
+
+
+def test_cmd_ingest_json_warn_redact_allow(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, secrets_guard
+
+    # 每个模式用独立知识库，避免前一次 warn 写入的旧日志行影响后续断言
+    cases = [
+        ([], "warn"),
+        (["--redact-secrets", "--force"], "redact"),
+        (["--allow-secrets", "--force"], "allow"),
+    ]
+    for mode_args, mode in cases:
+        case = tmp_path / mode
+        case.mkdir()
+        kb, api, wiki_ingest = _ingest_cli_kb(case, monkeypatch)
+        monkeypatch.setattr(api, "chat", lambda *a, **k: _secret_ingest_output())
+        args = cli.build_parser().parse_args(["ingest", "--json", *mode_args])
+        args.func(args)
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        page = kb / "wiki" / "concepts" / "git-worktree.md"
+        log_path = kb / "wiki" / "log.md"
+        page_text = page.read_text(encoding="utf-8")
+        log_text = log_path.read_text(encoding="utf-8")
+        if mode == "allow":
+            assert CLI_SECRET in page_text
+            assert CLI_SECRET in log_text
+            assert "secret_warnings" not in payload
+            assert "secret_warnings_truncated" not in payload
+            assert "凭据" not in captured.err
+            continue
+        assert CLI_SECRET not in captured.out and CLI_SECRET not in captured.err
+        assert CLI_SECRET not in payload["items"][0]["log"]
+        assert "[REDACTED:openai_key]" in payload["items"][0]["log"]
+        assert payload["secret_warnings_truncated"] is False
+        assert {entry["file"] for entry in payload["secret_warnings"]} == {
+            str(page),
+            str(log_path),
+        }
+        if mode == "warn":
+            assert CLI_SECRET in page_text
+            assert CLI_SECRET in log_text
+            assert "提示：发现 2 处疑似凭据" in captured.err
+            # warn 模式输出脱敏，但写盘原字节不变
+            assert f"⚠️ 凭据提示：{page}:" in captured.err
+            assert f"⚠️ 凭据提示：{log_path}:1" in captured.err
+        else:
+            assert CLI_SECRET not in page_text
+            assert CLI_SECRET not in log_text
+            assert "[REDACTED:openai_key]" in page_text
+            assert "[REDACTED:openai_key]" in log_text
+            assert secrets_guard.scan(page_text).findings == ()
+            assert secrets_guard.scan(log_text).findings == ()
+            assert "已打码 2 处疑似凭据" in captured.err
+            assert f"⚠️ 凭据提示：{page}:" in captured.err
+            assert f"⚠️ 凭据提示：{log_path}:1" in captured.err
+
+
+def test_cmd_compile_ingest_digest_dry_run_does_not_scan(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    _cli_isolate_xdg(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    folder = tmp_path / "vault" / "Daily"
+    folder.mkdir(parents=True)
+    (folder / "__none__")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("dry-run 不应扫描")
+
+    for module_name in ("digest", "compile", "ingest"):
+        module = getattr(cli, "wiki_" + module_name if module_name != "digest" else "digest")
+        monkeypatch.setattr(module.secrets_guard, "apply_secret_mode", boom)
+
+    # digest dry-run（有来源笔记）
+    note_dir = tmp_path / "vault" / "Daily" / "2026-11-30"
+    note_dir.mkdir(parents=True)
+    (note_dir / "claude.md").write_text(_DIGEST_SOURCE_NOTE, encoding="utf-8")
+    args = cli.build_parser().parse_args(
+        ["digest", "--date", "2026-11-30", "--dry-run"]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    assert "凭据" not in captured.err and "凭据" not in captured.out
+
+
+def test_cmd_pipeline_json_combines_reports_and_passes_secret_mode(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import api, cli, secrets_guard
+
+    def fake_chat(messages, **kwargs):
+        prompt = messages[0]["content"]
+        return _secret_digest_output() if "# 当日整体总结" in prompt else _secret_compile_output(log_secret=True)
+
+    # warn / redact / allow 三套隔离知识库
+    for mode_args, expect_masked in (
+        ([], False),
+        (["--redact-secrets"], True),
+        (["--allow-secrets"], False),
+    ):
+        case = tmp_path / ("case-" + ("".join(mode_args) or "warn"))
+        vault = case / "vault"
+        _cli_isolate_xdg(case, monkeypatch)
+        monkeypatch.setenv("SIFT_VAULT", str(vault))
+        daily = vault / "Daily" / "2026-11-30"
+        daily.mkdir(parents=True)
+        (daily / "claude.md").write_text(_DIGEST_SOURCE_NOTE, encoding="utf-8")
+        monkeypatch.setattr(api, "chat", fake_chat)
+
+        args = cli.build_parser().parse_args(
+            ["pipeline", "--date", "2026-11-30", "--json", *mode_args]
+        )
+        args.func(args)
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        wiki = vault / "DailySiftWiki" / "2026-11-30.md"
+        page = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+        log_path = vault / "SiftWiki" / "log.md"
+        if mode_args == ["--allow-secrets"]:
+            assert "secret_warnings" not in payload
+            assert "secret_warnings_truncated" not in payload
+            assert "凭据" not in captured.err
+            assert CLI_SECRET in wiki.read_text(encoding="utf-8")
+            assert CLI_SECRET in page.read_text(encoding="utf-8")
+        else:
+            assert payload["secret_warnings_truncated"] is False
+            files = {entry["file"] for entry in payload["secret_warnings"]}
+            assert str(wiki) in files
+            assert str(page) in files
+            assert str(log_path) in files
+            assert CLI_SECRET not in captured.out
+            assert CLI_SECRET not in captured.err
+            assert CLI_SECRET not in payload["compile"]["log"]
+            if expect_masked:
+                wiki_text = wiki.read_text(encoding="utf-8")
+                page_text = page.read_text(encoding="utf-8")
+                log_text = log_path.read_text(encoding="utf-8")
+                assert CLI_SECRET not in wiki_text
+                assert CLI_SECRET not in page_text
+                assert CLI_SECRET not in log_text
+                assert "[REDACTED:openai_key]" in wiki_text
+                assert "[REDACTED:openai_key]" in page_text
+                assert "[REDACTED:openai_key]" in log_text
+                assert "已打码 2 处疑似凭据" in captured.err
+                assert secrets_guard.scan(wiki_text).findings == ()
+                assert secrets_guard.scan(page_text).findings == ()
+            else:
+                assert CLI_SECRET in wiki.read_text(encoding="utf-8")
+                assert CLI_SECRET in page.read_text(encoding="utf-8")
+                assert CLI_SECRET in log_path.read_text(encoding="utf-8")
+                assert "提示：发现 1 处疑似凭据" in captured.err
+                assert "提示：发现 2 处疑似凭据" in captured.err
+
+
+def test_pipeline_secret_mode_passthrough_to_core(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from chatsift import cli
+
+    _cli_isolate_xdg(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path))
+    seen: list[tuple[str, str]] = []
+
+    def fake_digest(target, **kwargs):
+        seen.append(("digest", kwargs["secret_mode"]))
+        return SimpleNamespace(
+            wiki_path=tmp_path / "w.md",
+            todo_path=tmp_path / "t.md",
+            sources=["claude"],
+            skipped=False,
+            secret_report=cli.secrets_guard.EMPTY_REPORT,
+        )
+
+    def fake_compile(target, **kwargs):
+        seen.append(("compile", kwargs["secret_mode"]))
+        return SimpleNamespace(
+            pages=[],
+            skipped=False,
+            log="",
+            linked=[],
+            secret_report=cli.secrets_guard.EMPTY_REPORT,
+        )
+
+    monkeypatch.setattr(cli.digest, "digest", fake_digest)
+    monkeypatch.setattr(cli.wiki_compile, "compile_wiki", fake_compile)
+    args = cli.build_parser().parse_args(
+        ["pipeline", "--date", "2026-12-23", "--redact-secrets"]
+    )
+    args.func(args)
+    assert seen == [("digest", "redact"), ("compile", "redact")]

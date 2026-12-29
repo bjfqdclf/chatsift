@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from chatsift import collect, exclusions
+from chatsift import collect, exclusions, secrets_guard
 from chatsift.hook import INTERNAL_RUN_ENV, is_summary, normalize_summary
 from chatsift.skills import render_body
 from chatsift.vault import data_root, note_path, save_daily_summary
@@ -587,6 +587,7 @@ class SummaryResult:
     elapsed: float
     counts: dict[str, int] = field(default_factory=dict)
     backup: Path | None = None
+    secret_report: secrets_guard.SecretReport = secrets_guard.EMPTY_REPORT
 
 
 def build_prompt(
@@ -611,6 +612,7 @@ def summarize(
     write: bool = True,
     skill_name: str = DEFAULT_SKILL,
     force: bool = False,
+    secret_mode: str = "warn",
 ) -> SummaryResult:
     """读素材 → 跑 agent → 校验 → 写笔记。
 
@@ -619,6 +621,7 @@ def summarize(
     ``write=True`` 且 ``force=False`` 时在调 agent 前记录目标笔记快照，生成期间
     目标被修改 / 新建 / 删除 / 读取失败会在写盘前中止，除非显式 ``force=True``。
     """
+    secrets_guard.validate_secret_mode(secret_mode)
     def stage(message: str) -> None:
         if on_stage:
             on_stage(message)
@@ -694,6 +697,12 @@ def summarize(
     if not is_summary(text):
         raise SummarizeError(_not_summary_hint(agent.label, result, text))
 
+    secret_report = secrets_guard.EMPTY_REPORT
+    if write and target_path is not None:
+        text, secret_report = secrets_guard.apply_secret_mode(
+            text, target_path, secret_mode
+        )
+
     from chatsift.parse import parse_summary
 
     parsed = parse_summary(text, raw_path="")
@@ -733,6 +742,7 @@ def summarize(
         elapsed=result.elapsed,
         counts=counts,
         backup=backup,
+        secret_report=secret_report,
     )
 
 

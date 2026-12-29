@@ -1337,3 +1337,202 @@ def test_compile_caches_summary_projects_per_day_and_skip_dry_run_do_not_inject(
         for path in (vault / "SiftWiki" / "concepts").glob("*.md")
     }
     assert before == after
+
+
+# ---------------------------------------------------------------- 凭据扫描与打码
+
+COMPILE_SECRET = "sk-proj-CompileSentinelValue1234567890"
+
+PAGE2 = (
+    "---\n"
+    "title: Anthropic\n"
+    "type: entity\n"
+    "tags: [ai]\n"
+    "sources:\n"
+    "  - DailySiftWiki/2026-11-30.md\n"
+    "updated: 2026-11-30\n"
+    "---\n\n"
+    "## 是什么\n\n一家人工智能公司。\n"
+)
+
+
+def _secret_page(page: str = PAGE) -> str:
+    if "多工作区。" in page:
+        return page.replace("多工作区。", f"多工作区。\n\n凭据：{COMPILE_SECRET}")
+    return page.replace("一家人工智能公司。", f"一家人工智能公司。\n\n凭据：{COMPILE_SECRET}")
+
+
+def _secret_output(pages=None, log=None):
+    return _output(
+        pages=pages
+        if pages is not None
+        else [{"path": "concepts/git-worktree.md", "content": _secret_page()}],
+        log=log if log is not None else f"新增 concepts/git-worktree.md {COMPILE_SECRET}",
+    )
+
+
+def _compile_secret_line(text: str) -> int:
+    for number, line in enumerate(text.splitlines(), 1):
+        if COMPILE_SECRET in line:
+            return number
+    raise AssertionError("secret line missing")
+
+
+def test_compile_warn_reports_multi_pages_and_log_with_lines(vault, monkeypatch):
+    from datetime import date
+
+    output = _secret_output(
+        pages=[
+            {"path": "concepts/git-worktree.md", "content": _secret_page()},
+            {"path": "entities/anthropic.md", "content": _secret_page(PAGE2)},
+        ]
+    )
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: output)
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    root = vault / "SiftWiki"
+    page1 = root / "concepts" / "git-worktree.md"
+    page2 = root / "entities" / "anthropic.md"
+    log_path = root / "log.md"
+    assert COMPILE_SECRET in page1.read_text(encoding="utf-8")
+    assert COMPILE_SECRET in page2.read_text(encoding="utf-8")
+    assert COMPILE_SECRET in log_path.read_text(encoding="utf-8")
+    by_target = {finding.target: finding for finding in result.secret_report.findings}
+    assert set(by_target) == {str(page1), str(page2), str(log_path)}
+    assert by_target[str(page1)].line == _compile_secret_line(
+        page1.read_text(encoding="utf-8")
+    )
+    assert by_target[str(page2)].line == _compile_secret_line(
+        page2.read_text(encoding="utf-8")
+    )
+    assert by_target[str(log_path)].line == 1
+    assert by_target[str(log_path)].kind == "openai_key"
+    assert all(finding.kind == "openai_key" for finding in result.secret_report.findings)
+    assert COMPILE_SECRET not in repr(result.secret_report)
+
+
+def test_compile_redact_masks_page_and_log_and_backup_keeps_old_bytes(
+    vault, monkeypatch
+):
+    from datetime import date
+
+    from chatsift import secrets_guard
+
+    old_page = vault / "SiftWiki" / "concepts" / "git-worktree.md"
+    old_page.parent.mkdir(parents=True)
+    old_page.write_text("旧页面原字节\n", encoding="utf-8")
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _secret_output())
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30), secret_mode="redact")
+
+    root = vault / "SiftWiki"
+    page_text = old_page.read_text(encoding="utf-8")
+    log_text = (root / "log.md").read_text(encoding="utf-8")
+    assert COMPILE_SECRET not in page_text
+    assert COMPILE_SECRET not in log_text
+    assert "[REDACTED:openai_key]" in page_text
+    assert "[REDACTED:openai_key]" in log_text
+    assert result.secret_report.redacted == 2
+    assert secrets_guard.scan(page_text).findings == ()
+    assert secrets_guard.scan(log_text).findings == ()
+    backups = list((root / ".backups").rglob("git-worktree.md"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "旧页面原字节\n"
+
+
+def test_compile_allow_skips_scan(vault, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _secret_output())
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30), secret_mode="allow")
+
+    root = vault / "SiftWiki"
+    assert COMPILE_SECRET in (root / "concepts" / "git-worktree.md").read_text(
+        encoding="utf-8"
+    )
+    assert COMPILE_SECRET in (root / "log.md").read_text(encoding="utf-8")
+    assert result.secret_report.findings == ()
+
+
+def test_compile_empty_pages_still_scans_model_log_line(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift import secrets_guard
+
+    output = _output(pages=[], log=f"无新增页面 {COMPILE_SECRET}")
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: output)
+
+    result = wiki_compile.compile_wiki(date(2026, 11, 30), secret_mode="redact")
+
+    root = vault / "SiftWiki"
+    assert result.pages == []
+    assert "[REDACTED:openai_key]" in result.log
+    assert COMPILE_SECRET not in result.log
+    assert len(result.secret_report.findings) == 1
+    assert result.secret_report.findings[0].target == str(root / "log.md")
+    assert secrets_guard.scan(result.log).findings == ()
+
+
+def test_compile_default_result_secret_report_empty():
+    from datetime import date
+
+    from chatsift import compile as compile_mod
+
+    result = compile_mod.CompileResult(date=date(2026, 11, 30))
+    assert result.secret_report.findings == ()
+
+
+def test_compile_skipped_dry_run_and_conflict_do_not_scan(vault, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _output())
+
+    def boom(*args, **kwargs):
+        raise AssertionError("不应扫描")
+
+    monkeypatch.setattr(wiki_compile.secrets_guard, "apply_secret_mode", boom)
+    dry = wiki_compile.compile_wiki(date(2026, 11, 30), dry_run=True)
+    assert dry.prompt
+    assert dry.secret_report.findings == ()
+
+    monkeypatch.setattr(
+        wiki_compile.secrets_guard, "apply_secret_mode", lambda text, *a, **k: (text, wiki_compile.secrets_guard.EMPTY_REPORT)
+    )
+    wiki_compile.compile_wiki(date(2026, 11, 30), secret_mode="allow")
+    monkeypatch.setattr(wiki_compile.secrets_guard, "apply_secret_mode", boom)
+    second = wiki_compile.compile_wiki(date(2026, 11, 30))
+    assert second.skipped is True
+    assert second.secret_report.findings == ()
+
+    monkeypatch.setattr(
+        wiki_compile, "_detect_conflicts", lambda *a, **k: ["concepts/git-worktree.md（已修改）"]
+    )
+    with pytest.raises(wiki_compile.CompileConflictError):
+        wiki_compile.compile_wiki(date(2026, 11, 30), force=True)
+
+
+def test_compile_scan_error_does_not_block_write(vault, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr(wiki_compile.api, "chat", lambda *a, **k: _secret_output())
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(wiki_compile.secrets_guard, "scan", boom)
+    result = wiki_compile.compile_wiki(date(2026, 11, 30))
+
+    root = vault / "SiftWiki"
+    assert COMPILE_SECRET in (root / "concepts" / "git-worktree.md").read_text(
+        encoding="utf-8"
+    )
+    assert result.secret_report.findings == ()
+
+
+def test_compile_rejects_unknown_secret_mode(vault):
+    from datetime import date
+
+    with pytest.raises(ValueError):
+        wiki_compile.compile_wiki(date(2026, 11, 30), secret_mode="strict")

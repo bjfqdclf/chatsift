@@ -1888,3 +1888,230 @@ def test_cli_ingest_reports_failure_report_write_error_to_stderr(
     assert "写入失败报告失败：磁盘满" in captured.err
     assert "失败报告：" not in captured.out
     assert not (tmp_path / "outputs" / "ingest-failures.md").exists()
+
+
+# ---------------------------------------------------------------- 凭据扫描与打码
+
+INGEST_SECRET = "sk-proj-IngestSentinelValue1234567890"
+
+
+def _secret_page(page: str = PAGE) -> str:
+    if "多工作区。" in page:
+        return page.replace("多工作区。", f"多工作区。\n\n凭据：{INGEST_SECRET}")
+    return page.replace("一家人工智能公司。", f"一家人工智能公司。\n\n凭据：{INGEST_SECRET}")
+
+
+def _secret_output(pages=None, log=None):
+    return _output(
+        pages=pages
+        if pages is not None
+        else [{"path": "concepts/git-worktree.md", "content": _secret_page()}],
+        log=log if log is not None else f"新增 concepts/git-worktree.md {INGEST_SECRET}",
+    )
+
+
+def _ingest_secret_line(text: str) -> int:
+    for number, line in enumerate(text.splitlines(), 1):
+        if INGEST_SECRET in line:
+            return number
+    raise AssertionError("secret line missing")
+
+
+def test_ingest_warn_reports_pages_and_log_and_json_fields(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC, "anthropic.md": DOC.replace("Git worktree", "Anthropic")})
+
+    def fake_chat(messages, **kwargs):
+        prompt = messages[0]["content"]
+        if "raw/articles/anthropic.md" in prompt:
+            return _secret_output(
+                [{"path": "entities/anthropic.md", "content": _secret_page(ENTITY_PAGE)}],
+                log=f"新增 entities/anthropic.md {INGEST_SECRET}",
+            )
+        return _secret_output()
+
+    monkeypatch.setattr(wiki_ingest.api, "chat", fake_chat)
+
+    result = wiki_ingest.ingest()
+
+    wiki = tmp_path / "wiki"
+    page1 = wiki / "concepts" / "git-worktree.md"
+    page2 = wiki / "entities" / "anthropic.md"
+    log_path = wiki / "log.md"
+    assert INGEST_SECRET in page1.read_text(encoding="utf-8")
+    assert INGEST_SECRET in page2.read_text(encoding="utf-8")
+    assert INGEST_SECRET in log_path.read_text(encoding="utf-8")
+    findings = result.secret_report.findings
+    by_page = {f.target: f for f in findings if f.target != str(log_path)}
+    assert set(by_page) == {str(page1), str(page2)}
+    assert by_page[str(page1)].line == _ingest_secret_line(
+        page1.read_text(encoding="utf-8")
+    )
+    assert by_page[str(page2)].line == _ingest_secret_line(
+        page2.read_text(encoding="utf-8")
+    )
+    log_findings = [f for f in findings if f.target == str(log_path)]
+    assert len(log_findings) == 2
+    assert all(f.line == 1 and f.kind == "openai_key" for f in log_findings)
+    assert len(result.items) == 2
+    assert all(item.secret_report.findings for item in result.items)
+
+    payload = json.loads(wiki_ingest.as_json(result))
+    assert payload["secret_warnings_truncated"] is False
+    assert len(payload["secret_warnings"]) == 4
+    assert {
+        (entry["file"], entry["kind"])
+        for entry in payload["secret_warnings"]
+    } == {
+        (str(page1), "openai_key"),
+        (str(page2), "openai_key"),
+        (str(log_path), "openai_key"),
+    }
+    assert INGEST_SECRET not in wiki_ingest.as_json(result)
+    assert INGEST_SECRET not in repr(result.secret_report)
+    assert INGEST_SECRET not in repr(result.items[0].secret_report)
+
+
+def test_ingest_redact_masks_pages_and_log_and_backup_keeps_old_bytes(
+    tmp_path, monkeypatch
+):
+    from chatsift import secrets_guard
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _kb(tmp_path)
+    wiki, target = _seed_target(tmp_path)
+    old_page = target.read_text(encoding="utf-8")
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _secret_output())
+
+    result = wiki_ingest.ingest(secret_mode="redact")
+
+    page_text = target.read_text(encoding="utf-8")
+    log_text = (wiki / "log.md").read_text(encoding="utf-8")
+    assert INGEST_SECRET not in page_text
+    assert INGEST_SECRET not in log_text
+    assert "[REDACTED:openai_key]" in page_text
+    assert "[REDACTED:openai_key]" in log_text
+    assert result.secret_report.redacted == 2
+    assert secrets_guard.scan(page_text).findings == ()
+    assert secrets_guard.scan(log_text).findings == ()
+    backups = list((wiki / ".backups").rglob("git-worktree.md"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == old_page
+
+
+def test_ingest_allow_skips_scan_and_default_report_empty(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _kb(tmp_path)
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _secret_output())
+
+    result = wiki_ingest.ingest(secret_mode="allow")
+
+    wiki = tmp_path / "wiki"
+    assert INGEST_SECRET in (wiki / "concepts" / "git-worktree.md").read_text(
+        encoding="utf-8"
+    )
+    assert INGEST_SECRET in (wiki / "log.md").read_text(encoding="utf-8")
+    assert result.secret_report.findings == ()
+    payload = json.loads(wiki_ingest.as_json(result))
+    assert "secret_warnings" not in payload
+    assert "secret_warnings_truncated" not in payload
+
+
+def test_ingest_default_result_and_item_secret_report_empty():
+    result = wiki_ingest.IngestResult(root=Path("/tmp/wiki"), dry_run=False)
+    assert result.secret_report.findings == ()
+    item = wiki_ingest.IngestItem(source=Path("/tmp/a.md"), relative="raw/a.md", title="a", digest="x")
+    assert item.secret_report.findings == ()
+
+
+def test_ingest_empty_pages_still_scans_model_log_line(tmp_path, monkeypatch):
+    from chatsift import secrets_guard
+
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _kb(tmp_path)
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: _output(pages=[], log=f"无值得沉淀的内容 {INGEST_SECRET}"),
+    )
+
+    result = wiki_ingest.ingest(secret_mode="redact")
+
+    item = result.items[0]
+    assert "[REDACTED:openai_key]" in item.log
+    assert INGEST_SECRET not in item.log
+    assert len(item.secret_report.findings) == 1
+    assert item.secret_report.findings[0].target == str(tmp_path / "wiki" / "log.md")
+    assert secrets_guard.scan(item.log).findings == ()
+
+
+def test_ingest_dry_run_skipped_and_conflict_do_not_scan(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _write_docs(tmp_path, {"git.md": DOC})
+
+    def boom(*args, **kwargs):
+        raise AssertionError("不应扫描")
+
+    monkeypatch.setattr(wiki_ingest.secrets_guard, "apply_secret_mode", boom)
+    dry = wiki_ingest.ingest(dry_run=True)
+    assert dry.prompt
+    assert dry.secret_report.findings == ()
+
+    monkeypatch.setattr(
+        wiki_ingest.secrets_guard,
+        "apply_secret_mode",
+        lambda text, *a, **k: (text, wiki_ingest.secrets_guard.EMPTY_REPORT),
+    )
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _output())
+    wiki_ingest.ingest(secret_mode="allow")
+
+    monkeypatch.setattr(wiki_ingest.secrets_guard, "apply_secret_mode", boom)
+    skipped = wiki_ingest.ingest()
+    assert len(skipped.skipped) == 1
+    assert skipped.secret_report.findings == ()
+
+    # 冲突分支不扫描
+    _write_docs(tmp_path, {"new.md": DOC.replace("Git worktree", "New topic")})
+    monkeypatch.setattr(
+        wiki_ingest.secrets_guard,
+        "apply_secret_mode",
+        lambda text, *a, **k: (text, wiki_ingest.secrets_guard.EMPTY_REPORT),
+    )
+    monkeypatch.setattr(
+        wiki_ingest.api,
+        "chat",
+        lambda *a, **k: _output(
+            [{"path": "concepts/new-topic.md", "content": PAGE.replace("Git worktree", "New topic")}]
+        ),
+    )
+    monkeypatch.setattr(
+        wiki_ingest, "_detect_conflicts", lambda *a, **k: ["concepts/new-topic.md（已修改）"]
+    )
+    monkeypatch.setattr(wiki_ingest.secrets_guard, "apply_secret_mode", boom)
+    conflicted = wiki_ingest.ingest()
+    assert conflicted.errors
+    assert conflicted.secret_report.findings == ()
+
+
+def test_ingest_scan_error_does_not_block_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    _kb(tmp_path)
+    monkeypatch.setattr(wiki_ingest.api, "chat", lambda *a, **k: _secret_output())
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(wiki_ingest.secrets_guard, "scan", boom)
+    result = wiki_ingest.ingest()
+
+    wiki = tmp_path / "wiki"
+    assert INGEST_SECRET in (wiki / "concepts" / "git-worktree.md").read_text(
+        encoding="utf-8"
+    )
+    assert result.secret_report.findings == ()
+
+
+def test_ingest_rejects_unknown_secret_mode(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIFT_KB_DIR", str(tmp_path))
+    with pytest.raises(ValueError):
+        wiki_ingest.ingest(secret_mode="strict")

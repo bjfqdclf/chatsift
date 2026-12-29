@@ -40,6 +40,17 @@ struct LogConsole: View {
                 TaskProgressStrip(progress: progress)
                     .transition(.opacity)
             }
+            if source == .run, let notice = model.secretWarningNotice, let caption = notice.caption() {
+                Divider().opacity(0.35)
+                Text(caption)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(model.secretWarningIsRedacted ? Color.secondary : DS.StatusColor.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DS.Space.md)
+                    .padding(.vertical, DS.Space.sm)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel(notice.accessibilityLabel() ?? caption)
+            }
             Divider().opacity(0.4)
             console
         }

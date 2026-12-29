@@ -22,7 +22,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 
-from chatsift import api, kb, wiki_link, wiki_map
+from chatsift import api, kb, secrets_guard, wiki_link, wiki_map
 from chatsift.digest import (
     _render_code,
     _render_decisions,
@@ -83,6 +83,7 @@ class CompileResult:
     input_chars: int = 0
     output_chars: int = 0
     linked: list[str] = field(default_factory=list)
+    secret_report: secrets_guard.SecretReport = secrets_guard.EMPTY_REPORT
 
 
 # ---------------------------------------------------------------------------
@@ -612,6 +613,7 @@ def compile_wiki(
     on_stage: StageFn | None = None,
     on_progress: api.ProgressFn | None = None,
     abort: Event | None = None,
+    secret_mode: str = "warn",
 ) -> CompileResult:
     """把某天的 DailySiftWiki 编译成 SiftWiki 概念页。
 
@@ -619,6 +621,7 @@ def compile_wiki(
     交给交互界面打日志；``on_progress(正文, 思考)`` 把流式已收字数报给进度条；
     ``abort`` 被置位时说明用户在界面上中断了，模型返回后直接放弃，不写盘。
     """
+    secrets_guard.validate_secret_mode(secret_mode)
     markdown = _source_markdown(target)
     summary = parse_summary(markdown, raw_path=str(wiki_summary_path(target)))
     if not _has_entries(summary):
@@ -680,6 +683,17 @@ def compile_wiki(
     result.log = log_line
 
     if not compiled:
+        if log_line:
+            raw_log_line = log_line
+            log_line, log_report = secrets_guard.apply_secret_mode(
+                log_line, root / "log.md", secret_mode
+            )
+            if log_report.findings and secret_mode == "warn":
+                log_line, _ = secrets_guard.apply_secret_mode(
+                    raw_log_line, root / "log.md", "redact"
+                )
+            result.log = log_line
+            result.secret_report = log_report
         notify(on_stage, "没有需要沉淀的页面")
         state[target.isoformat()] = digest_hash
         try:
@@ -698,6 +712,26 @@ def compile_wiki(
         relative: _inject_page_projects(relative, content, snapshot, project_cache)
         for relative, content in compiled.items()
     }
+    secret_reports: list[secrets_guard.SecretReport] = []
+    for relative in compiled:
+        prepared[relative], page_report = secrets_guard.apply_secret_mode(
+            prepared[relative], root / relative, secret_mode
+        )
+        secret_reports.append(page_report)
+    if log_line:
+        raw_log_line = log_line
+        log_line, log_report = secrets_guard.apply_secret_mode(
+            log_line, root / "log.md", secret_mode
+        )
+        display_log = log_line
+        if log_report.findings and secret_mode == "warn":
+            # 默认 warn 不改写盘日志字节，但结果字段/JSON 不得携带原值
+            display_log, _ = secrets_guard.apply_secret_mode(
+                raw_log_line, root / "log.md", "redact"
+            )
+        result.log = display_log
+        secret_reports.append(log_report)
+    result.secret_report = secrets_guard.merge_reports(*secret_reports)
     notify(on_stage, f"校验通过：{len(compiled)} 页，备份旧版本并写盘…")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     _backup(root, list(compiled), stamp)

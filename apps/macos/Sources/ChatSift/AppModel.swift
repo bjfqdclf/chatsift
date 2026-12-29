@@ -430,6 +430,7 @@ final class AppModel: ObservableObject {
         didSet {
             guard SiftDate.day(for: summarizeDate) != SiftDate.day(for: oldValue) else { return }
             clearSummarizeExclusions()
+            clearSecretWarnings()
             refreshSummaryCoverage()
         }
     }
@@ -561,6 +562,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var summarizeExcludedCounts: [AgentSource: Int] = [:]
     /// 本轮总结中整来源全部会话命中排除规则并被跳过的来源。
     @Published private(set) var summarizeExcludedAll: Set<AgentSource> = []
+    /// 最近一次 / 本轮任务命中的本地凭据扫描条目（仅内存，不持久化，不含原值）。
+    @Published private(set) var secretWarningItems: [SecretWarningItem] = []
+    /// 按凭据类型汇总的命中条数。
+    @Published private(set) var secretWarningCounts: [String: Int] = [:]
+    @Published private(set) var secretWarningTotal = 0
+    @Published private(set) var secretWarningIsRedacted = false
+    @Published private(set) var secretWarningTruncated = false
+    @Published private(set) var secretWarningSuggestsRedact = false
     /// 单条总结命令最多尝试 4 次：首次 + 3 次重试。
     private static let maxAttemptsPerCommand = 4
     private var runArguments: [String] = []
@@ -1129,6 +1138,8 @@ final class AppModel: ObservableObject {
             append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知", bundle: AppLanguage.currentBundle))", bundle: AppLanguage.currentBundle), kind: .notice)
             return
         }
+        // 队列内的步骤共用同一轮凭据提示；独立启动的新命令先清掉上一轮结果。
+        if currentCommand == nil { clearSecretWarnings() }
         guard let binary = binaryURL else {
             append(String(localized: "找不到 sift 可执行文件，先去「设置」里指定路径。", bundle: AppLanguage.currentBundle), kind: .failure)
             return
@@ -1227,6 +1238,11 @@ final class AppModel: ObservableObject {
         let wasIngestJSON = runCommand == "ingest" && runArguments.contains("--json")
         if wasIngestJSON {
             finishIngestCapture(code: code)
+        } else if ["summarize", "digest", "compile", "ingest", "pipeline"].contains(runCommand) {
+            if let notice = SecretWarningNotice.parse(text: runOutputBuffer)
+                ?? SecretWarningNotice.parse(lines: outputTail) {
+                recordSecretWarningNotice(notice)
+            }
         }
         if let started = runStartedAt {
             let record = RunRecord(
@@ -1426,6 +1442,7 @@ final class AppModel: ObservableObject {
         isCancelling = true
         cancelledRun = true
         pendingRuns.removeAll()
+        clearSecretWarnings()
         append(String(localized: "正在中断：整棵进程树 SIGINT，2.5 秒不退出就升级 SIGTERM / SIGKILL…", bundle: AppLanguage.currentBundle), kind: .notice)
         runner.interrupt()
     }
@@ -1441,6 +1458,9 @@ final class AppModel: ObservableObject {
         let output = ingestOutputBuffer
         ingestOutputBuffer = ""
         guard !cancelledRun, !PipelineExit.isOperationBusy(code) else { return }
+        if let notice = SecretWarningNotice.parse(text: output) {
+            recordSecretWarningNotice(notice)
+        }
         if let json = IngestCLI.extractJSONObject(from: output),
            let response = IngestCLI.parseResponse(json) {
             ingestResult = response
@@ -2575,6 +2595,7 @@ final class AppModel: ObservableObject {
         queueDay = commands.first?.day
         summarizeOutcomes.removeAll()
         clearSummarizeExclusions()
+        clearSecretWarnings()
         let steps = Set(commands.compactMap(\.step))
         let batchTitle: String
         if steps.count > 1 {
@@ -2657,12 +2678,48 @@ final class AppModel: ObservableObject {
         settleTaskBatch(outcome: outcome)
         summarizeOutcomes.removeAll()
         clearSummarizeExclusions()
+        clearSecretWarnings()
     }
 
     /// 清空本轮总结的本地排除提示（重新运行 / 切换任务 / 切换日期时）。
     private func clearSummarizeExclusions() {
         summarizeExcludedCounts.removeAll()
         summarizeExcludedAll.removeAll()
+    }
+
+    /// 当前展示用的凭据提示（无命中返回 nil）。
+    var secretWarningNotice: SecretWarningNotice? {
+        guard secretWarningTotal > 0 || !secretWarningItems.isEmpty else { return nil }
+        return SecretWarningNotice(
+            items: secretWarningItems,
+            totalCount: max(secretWarningTotal, secretWarningItems.count),
+            isRedacted: secretWarningIsRedacted,
+            truncated: secretWarningTruncated,
+            suggestsRedact: secretWarningSuggestsRedact
+        )
+    }
+
+    /// 合并一条新的凭据提示；跨步骤累加汇总计数，条目去重，不保存原文值。
+    private func recordSecretWarningNotice(_ notice: SecretWarningNotice) {
+        guard notice.hasWarnings else { return }
+        for item in notice.items where !secretWarningItems.contains(item) {
+            secretWarningItems.append(item)
+            secretWarningCounts[item.kind, default: 0] += 1
+        }
+        secretWarningTotal += max(notice.totalCount, notice.items.count)
+        secretWarningIsRedacted = secretWarningIsRedacted || notice.isRedacted
+        secretWarningTruncated = secretWarningTruncated || notice.truncated
+        secretWarningSuggestsRedact = secretWarningSuggestsRedact || notice.suggestsRedact
+    }
+
+    /// 清空本地凭据提示（任务开始 / 切换 / 取消 / 跨日时）。
+    private func clearSecretWarnings() {
+        secretWarningItems.removeAll()
+        secretWarningCounts.removeAll()
+        secretWarningTotal = 0
+        secretWarningIsRedacted = false
+        secretWarningTruncated = false
+        secretWarningSuggestsRedact = false
     }
 
     private func settleTaskBatch(outcome: TaskBatchAbortOutcome) {

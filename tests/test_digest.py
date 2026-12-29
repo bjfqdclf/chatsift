@@ -910,3 +910,182 @@ def test_digest_without_notes_does_not_create_todo_page(vault):
     with pytest.raises(DigestError, match="没有可汇总"):
         digest.digest(date(2026, 11, 30))
     assert not (vault / "SiftWiki" / "TODO.md").exists()
+
+
+# ---------------------------------------------------------------- 凭据扫描与打码
+
+DIGEST_SECRET = "sk-proj-DigestSentinelValue1234567890"
+
+
+def _secret_output() -> str:
+    return OUTPUT.replace(
+        "- 问：worktree 是什么",
+        f"- 问：worktree 是什么 {DIGEST_SECRET}",
+    ).replace(
+        "- 完成：合并 feature",
+        f"- 完成：合并 feature {DIGEST_SECRET}",
+    )
+
+
+def _secret_line(text: str) -> int:
+    for number, line in enumerate(text.splitlines(), 1):
+        if DIGEST_SECRET in line:
+            return number
+    raise AssertionError("secret line missing")
+
+
+def test_digest_warn_keeps_written_bytes_and_reports_both_files(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: _secret_output())
+
+    result = digest.digest(date(2026, 11, 30))
+
+    wiki_text = result.wiki_path.read_text(encoding="utf-8")
+    todo_text = result.todo_path.read_text(encoding="utf-8")
+    assert DIGEST_SECRET in wiki_text
+    assert DIGEST_SECRET in todo_text
+    findings = result.secret_report.findings
+    assert len(findings) == 2
+    assert {finding.target for finding in findings} == {
+        str(result.wiki_path),
+        str(result.todo_path),
+    }
+    assert all(finding.kind == "openai_key" for finding in findings)
+    assert {finding.line for finding in findings} == {
+        _secret_line(wiki_text),
+        _secret_line(todo_text),
+    }
+    assert DIGEST_SECRET not in repr(result.secret_report)
+
+
+def test_digest_redact_masks_both_files_and_backup_keeps_old_bytes(vault, monkeypatch):
+    from datetime import date
+
+    from chatsift import secrets_guard
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    first = digest.digest(date(2026, 11, 30))
+    old_wiki = first.wiki_path.read_text(encoding="utf-8")
+    old_todo = first.todo_path.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: _secret_output())
+    result = digest.digest(date(2026, 11, 30), force=True, secret_mode="redact")
+
+    wiki_text = result.wiki_path.read_text(encoding="utf-8")
+    todo_text = result.todo_path.read_text(encoding="utf-8")
+    assert DIGEST_SECRET not in wiki_text
+    assert DIGEST_SECRET not in todo_text
+    assert "[REDACTED:openai_key]" in wiki_text
+    assert "[REDACTED:openai_key]" in todo_text
+    assert result.secret_report.redacted == 2
+    assert secrets_guard.scan(wiki_text).findings == ()
+    assert secrets_guard.scan(todo_text).findings == ()
+
+    backups = sorted((vault / ".backups" / "digest").iterdir())
+    assert len(backups) == 1
+    assert (backups[0] / "DailySiftWiki" / f"{DAY}.md").read_text(
+        encoding="utf-8"
+    ) == old_wiki
+    assert (backups[0] / "DailySiftTODO" / f"{DAY}.md").read_text(
+        encoding="utf-8"
+    ) == old_todo
+
+
+def test_digest_allow_skips_scan(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: _secret_output())
+
+    result = digest.digest(date(2026, 11, 30), secret_mode="allow")
+
+    assert DIGEST_SECRET in result.wiki_path.read_text(encoding="utf-8")
+    assert DIGEST_SECRET in result.todo_path.read_text(encoding="utf-8")
+    assert result.secret_report.findings == ()
+
+
+def test_digest_default_result_secret_report_empty_and_legacy_constructor():
+    from datetime import date
+
+    from chatsift import digest as digest_mod
+
+    result = digest_mod.DigestResult(date=date(2026, 11, 30))
+    assert result.secret_report.findings == ()
+
+
+def test_digest_dry_run_does_not_scan(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("dry-run 不应扫描")
+
+    monkeypatch.setattr(digest.secrets_guard, "apply_secret_mode", boom)
+    dry = digest.digest(date(2026, 11, 30), dry_run=True)
+    assert dry.prompt
+    assert dry.secret_report.findings == ()
+
+
+def test_digest_skipped_branch_does_not_scan(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    digest.digest(date(2026, 11, 30))
+
+    def boom(*args, **kwargs):
+        raise AssertionError("skipped 不应扫描")
+
+    monkeypatch.setattr(digest.secrets_guard, "apply_secret_mode", boom)
+    second = digest.digest(date(2026, 11, 30))
+    assert second.skipped is True
+    assert second.secret_report.findings == ()
+
+
+def test_digest_projects_only_refresh_does_not_scan(vault, monkeypatch):
+    from datetime import date
+
+    note = _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: OUTPUT)
+    digest.digest(date(2026, 11, 30))
+
+    def boom(*args, **kwargs):
+        raise AssertionError("projects-only 不应扫描")
+
+    note.write_text(
+        note.read_text(encoding="utf-8").replace(
+            "schema: 2\n", "schema: 2\nprojects:\n  - chatsift\n", 1
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(digest.secrets_guard, "apply_secret_mode", boom)
+    refreshed = digest.digest(date(2026, 11, 30))
+    assert refreshed.projects_updated is True
+    assert refreshed.secret_report.findings == ()
+
+
+def test_digest_scan_error_does_not_block_write(vault, monkeypatch):
+    from datetime import date
+
+    _write_note(vault, "claude", "做了 A")
+    monkeypatch.setattr(digest.api, "chat", lambda *a, **k: _secret_output())
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(digest.secrets_guard, "scan", boom)
+    result = digest.digest(date(2026, 11, 30))
+
+    assert DIGEST_SECRET in result.wiki_path.read_text(encoding="utf-8")
+    assert result.secret_report.findings == ()
+
+
+def test_digest_rejects_unknown_secret_mode(vault):
+    from datetime import date
+
+    with pytest.raises(ValueError):
+        digest.digest(date(2026, 11, 30), secret_mode="strict")
