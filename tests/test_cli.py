@@ -3092,3 +3092,301 @@ def test_pipeline_secret_mode_passthrough_to_core(tmp_path, monkeypatch):
     )
     args.func(args)
     assert seen == [("digest", "redact"), ("compile", "redact")]
+
+
+def test_hook_status_filters_by_since_source_and_result(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    entries = [
+        {
+            "at": "2026-12-29T10:00:00+08:00",
+            "source": "claude",
+            "result": "written",
+            "day": "2026-12-29",
+            "project": "3f9a1c2e",
+        },
+        {
+            "at": "2026-12-29T11:00:00+08:00",
+            "source": "codex",
+            "result": "skipped_not_summary",
+        },
+        {
+            "at": "2026-12-28T10:00:00+08:00",
+            "source": "claude",
+            "result": "written",
+            "day": "2026-12-28",
+        },
+    ]
+    _hook_status_fixture(tmp_path, monkeypatch, entries)
+
+    args = cli.build_parser().parse_args(
+        [
+            "hook-status",
+            "--since",
+            "2026-12-29T00:00:00+08:00",
+            "--source",
+            "claude",
+            "--result",
+            "written",
+        ]
+    )
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "筛选：" in out
+    assert "since=2026-12-29T00:00:00+08:00" in out
+    assert "source=claude" in out
+    assert "result=written" in out
+    assert "最近 1 条：" in out
+    assert "最近触发：2026-12-29 10:00:00 · claude · 已写入（日期：2026-12-29）" in out
+    assert "2026-12-28 10:00:00" not in out
+    assert "codex" not in out
+
+    json_args = cli.build_parser().parse_args(
+        ["hook-status", "--json", "--source", "codex", "--result", "skipped_not_summary"]
+    )
+    json_args.func(json_args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["filters"] == {
+        "since": None,
+        "sources": ["codex"],
+        "results": ["skipped_not_summary"],
+    }
+    assert len(payload["entries"]) == 1
+    assert payload["entries"][0]["source"] == "codex"
+    assert payload["counts"]["skipped_not_summary"] == 1
+    assert payload["counts"]["written"] == 0
+    assert payload["last"]["source"] == "codex"
+
+    empty_args = cli.build_parser().parse_args(
+        ["hook-status", "--result", "error"]
+    )
+    empty_args.func(empty_args)
+    out = capsys.readouterr().out
+    assert "暂无符合筛选条件的 hook 触发记录" in out
+
+
+def test_hook_status_invalid_since_exits_with_usage_error(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli
+
+    _hook_status_fixture(tmp_path, monkeypatch, _sample_entries())
+    args = cli.build_parser().parse_args(["hook-status", "--since", "not-a-time"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 2
+    assert "无法解析的时间" in capsys.readouterr().err
+
+
+def test_hook_status_follow_prints_only_new_matching_entries(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    initial = _sample_entries()[:1]
+    path, _ = _hook_status_fixture(tmp_path, monkeypatch, initial)
+    appended = [
+        *initial,
+        {
+            "at": "2026-12-29T12:00:00+08:00",
+            "source": "codex",
+            "result": "written",
+            "day": "2026-12-29",
+        },
+        {
+            "at": "2026-12-29T12:01:00+08:00",
+            "source": "claude",
+            "result": "error",
+        },
+    ]
+    state = {"calls": 0}
+
+    def fake_sleep(_interval):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            path.write_text(
+                json.dumps({"version": 1, "entries": appended}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            return
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "HOOK_FOLLOW_INTERVAL", 0)
+    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+
+    args = cli.build_parser().parse_args(
+        ["hook-status", "--follow", "--source", "codex", "--result", "written"]
+    )
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "正在跟踪 hook 运行记录（Ctrl-C 退出）" in out
+    assert "2026-12-29 12:00:00 · codex · 已写入（2026-12-29）" in out
+    assert "2026-12-29 12:01:00" not in out
+    assert "2026-12-29 10:00:00" not in out
+    assert state["calls"] >= 2
+
+
+def test_hook_status_export_bundle_is_redacted(tmp_path, monkeypatch, capsys):
+    from chatsift import cli, status
+
+    secret_path = str(tmp_path / "PrivateVault" / "nested")
+    entries = [
+        {
+            "at": "2026-12-29T10:00:00+08:00",
+            "source": "claude",
+            "result": "written",
+            "day": "2026-12-29",
+            "project": "3f9a1c2e",
+        },
+        {
+            "at": "2026-12-29T11:00:00+08:00",
+            "source": "codex",
+            "result": "failed_write",
+            "project": "deadbeef",
+        },
+    ]
+    _hook_status_fixture(tmp_path, monkeypatch, entries)
+    checks = [
+        status.Check(status.OK, f"知识库可用：{secret_path}", f"详情 {secret_path}"),
+        status.Check(status.WARN, "最近一次失败", "运行 sift doctor"),
+    ]
+    monkeypatch.setattr(cli.status, "collect", lambda: checks)
+
+    target = tmp_path / "diag.json"
+    args = cli.build_parser().parse_args(
+        ["hook-status", "--export", str(target), "--source", "claude"]
+    )
+    args.func(args)
+    assert "已导出脱敏诊断包" in capsys.readouterr().out
+    raw = target.read_text(encoding="utf-8")
+    assert secret_path not in raw
+    assert "PrivateVault" not in raw
+    assert "3f9a1c2e" not in raw
+    assert "deadbeef" not in raw
+    payload = json.loads(raw)
+    assert payload["schema"] == "chatsift-hook-diagnostics"
+    assert payload["version"] == 1
+    assert payload["hook_status"]["total"] == 1
+    assert payload["hook_status"]["counts"]["written"] == 1
+    assert len(payload["hook_status"]["entries"]) == 1
+    assert set(payload["hook_status"]["entries"][0]) == {
+        "at",
+        "source",
+        "result",
+        "day",
+    }
+    assert payload["hook_status"]["last"]["source"] == "claude"
+    assert "project" not in payload["hook_status"]["last"]
+    assert payload["doctor"]["status"] == "warn"
+    assert payload["doctor"]["summary"] == {"ok": 1, "warn": 1, "fail": 0}
+    assert "<path>" in payload["doctor"]["checks"][0]["title"]
+    assert "<path>" in payload["doctor"]["checks"][0]["detail"]
+
+
+def test_hook_status_export_stdout_and_failure(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, status
+
+    _hook_status_fixture(tmp_path, monkeypatch, _sample_entries())
+    monkeypatch.setattr(
+        cli.status,
+        "collect",
+        lambda: [status.Check(status.OK, "一切正常", "")],
+    )
+    args = cli.build_parser().parse_args(["hook-status", "--export", "-"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["doctor"]["status"] == "ok"
+    assert payload["hook_status"]["total"] == 2
+
+    bad_dir = tmp_path / "not-a-dir"
+    bad_dir.write_text("x", encoding="utf-8")
+    args = cli.build_parser().parse_args(
+        ["hook-status", "--export", str(bad_dir / "diag.json")]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
+    assert "导出诊断包失败" in capsys.readouterr().err
+
+
+def test_hook_status_audit_association_json_and_text(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    _hook_status_fixture(tmp_path, monkeypatch, _sample_entries())
+    monkeypatch.setattr(
+        cli.session_audit,
+        "sessions_without_notes",
+        lambda entries: [
+            {"day": "2026-12-29", "source": "claude", "materials_chars": 123}
+        ],
+    )
+    args = cli.build_parser().parse_args(["hook-status", "--audit"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "有会话但无笔记：2026-12-29 claude（123 字符）" in out
+
+    json_args = cli.build_parser().parse_args(["hook-status", "--json", "--audit"])
+    json_args.func(json_args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["sessions_without_notes"] == [
+        {"day": "2026-12-29", "source": "claude", "materials_chars": 123}
+    ]
+
+    # 未带 --audit 时不触发扫描，也不新增字段
+    monkeypatch.setattr(
+        cli.session_audit,
+        "sessions_without_notes",
+        lambda entries: (_ for _ in ()).throw(AssertionError("should not scan")),
+    )
+    plain_args = cli.build_parser().parse_args(["hook-status", "--json"])
+    plain_args.func(plain_args)
+    payload = json.loads(capsys.readouterr().out)
+    assert "sessions_without_notes" not in payload
+
+
+def test_doctor_json_output_and_exit_code(monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, status
+
+    checks = [
+        status.Check(status.OK, "知识库正常", "详情"),
+        status.Check(status.WARN, "模型未配置", "可选"),
+    ]
+    monkeypatch.setattr(cli, "status", status)
+    monkeypatch.setattr(cli.status, "collect", lambda: checks)
+    args = cli.build_parser().parse_args(["doctor", "--json"])
+    assert args.func.__name__ == "cmd_doctor"
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == {"status", "summary", "checks"}
+    assert payload["status"] == "warn"
+    assert payload["summary"] == {"ok": 1, "warn": 1, "fail": 0}
+    assert payload["checks"][0] == {
+        "level": "ok",
+        "title": "知识库正常",
+        "detail": "详情",
+    }
+
+    monkeypatch.setattr(
+        cli.status,
+        "collect",
+        lambda: [status.Check(status.FAIL, "库目录不存在", "检查路径")],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "fail"
+    assert payload["summary"] == {"ok": 0, "warn": 0, "fail": 1}
+
+
+def test_hook_status_export_and_other_modes_mutually_exclusive():
+    import pytest
+
+    from chatsift import cli
+
+    for extra in ("--clear", "--json", "--follow"):
+        with pytest.raises(SystemExit) as excinfo:
+            cli.build_parser().parse_args(["hook-status", "--export", "x.json", extra])
+        assert excinfo.value.code == 2

@@ -9,6 +9,7 @@ import SwiftUI
 struct IntegrationView: View {
     @EnvironmentObject private var model: AppModel
     @State private var removal: RemovalTarget?
+    @State private var showClearHookConfirm = false
     @State private var showSkills = false
     @State private var showCommands = false
 
@@ -21,6 +22,7 @@ struct IntegrationView: View {
                 if model.binaryURL == nil { missingCLI }
                 if model.integrations.isEmpty { placeholder } else {
                     summary
+                    hookSummary
                     MCPSyncBanner()
                     ForEach(model.mergedIntegrations) { item in
                         card(item)
@@ -187,6 +189,51 @@ struct IntegrationView: View {
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.card))
     }
 
+    /// 顶部原因分布汇总（读取全部记录，只展示非零项）与清空入口；清空仍交给 CLI。
+    private var hookSummary: some View {
+        let status = model.hookStatus
+        let caption = HookSummaryPresentation.caption(for: status)
+        let stale = HookSummaryPresentation.staleNotice(for: status)
+        let corrupt = status.corrupt && status.entries.isEmpty
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(alignment: .firstTextBaseline, spacing: DS.Space.sm) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Hook 运行记录")
+                        .font(DS.Typo.rowTitle)
+                    Text(caption)
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(corrupt ? DS.StatusColor.warn : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let stale {
+                        Text(stale)
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(DS.StatusColor.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: DS.Space.sm)
+                Button("清空…") { showClearHookConfirm = true }
+                    .buttonStyle(.pressable)
+                    .disabled(busy || (status.entries.isEmpty && !status.corrupt))
+                    .help("通过 sift hook-status --clear 删除本地运行记录")
+            }
+        }
+        .padding(DS.Space.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.card))
+        .alert("清空 hook 运行记录？", isPresented: $showClearHookConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清空", role: .destructive) { model.clearHookStatus() }
+        } message: {
+            Text("会通过 sift hook-status --clear 删除本机 hook-status.json 里的运行记录，不影响 Hook、Skill、MCP 和已有笔记；下次触发 hook 后会重新记录。")
+        }
+    }
+
     // MARK: - 每个 agent
 
     private func card(_ item: AgentIntegration) -> some View {
@@ -218,6 +265,7 @@ struct IntegrationView: View {
         let source = item.source
         let caption = HookActivityPresentation.caption(for: item.hookActivity)
         let failure = HookActivityPresentation.isFailure(item.hookActivity)
+        let stale = HookActivityPresentation.isStale(item.hookActivity)
         return VStack(alignment: .leading, spacing: DS.Space.xs) {
             row(
                 "Hook",
@@ -242,7 +290,7 @@ struct IntegrationView: View {
             if item.hook.isConfigured {
                 Text(caption)
                     .font(DS.Typo.caption)
-                    .foregroundStyle(failure ? DS.StatusColor.warn : .secondary)
+                    .foregroundStyle(failure || stale ? DS.StatusColor.warn : .secondary)
                     .padding(.leading, 52)
                     .help(caption)
                     .accessibilityLabel(caption)
@@ -418,6 +466,8 @@ struct IntegrationView: View {
                 command("sift setup-skills --claude", "安装 5 个内置 skill")
                 command("sift mcp install --agent claude", "注册 chatsift-wiki MCP")
                 command("sift setup-hooks --remove", "移除全部 agent 的 hook")
+                command("sift hook-status --clear", "清空本地 hook 运行记录")
+                command("sift hook-status --audit", "关联最近有会话但无笔记的日期 / 来源（只读）")
                 Text("写配置前 sift 会把原文件备份到同目录 .codex-backups/，只保留最近 20 份。Codex 的 hook 需要重启 codex 后在 /hooks 里手动信任，否则不会执行。")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.tertiary)

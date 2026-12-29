@@ -349,3 +349,62 @@ def test_record_file_stays_bounded_and_utf8(tmp_path, monkeypatch):
     assert path.stat().st_size <= 16 * 1024
     assert len(hook_status.read(path)["entries"]) <= hook_status.MAX_ENTRIES
     assert os.stat(path).st_mode & 0o777 == 0o600
+
+
+def test_parse_since_accepts_relative_and_iso(monkeypatch):
+    from datetime import datetime
+
+    base = datetime(2026, 12, 29, 12, 0, 0).astimezone()
+    assert hook_status.parse_since("30m", now=base) == base - timedelta(minutes=30)
+    assert hook_status.parse_since("2h", now=base) == base - timedelta(hours=2)
+    assert hook_status.parse_since("7d", now=base) == base - timedelta(days=7)
+    assert hook_status.parse_since("1w", now=base) == base - timedelta(weeks=1)
+    explicit = hook_status.parse_since("2026-12-29T08:30:00+08:00")
+    assert explicit.isoformat() == "2026-12-29T08:30:00+08:00"
+    day = hook_status.parse_since("2026-12-29")
+    assert day.date().isoformat() == "2026-12-29"
+    for bad in ("", "nope", "2026-13-40", "5x"):
+        try:
+            hook_status.parse_since(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {bad!r}")
+
+
+def test_filter_entries_by_since_source_and_result():
+    entries = [
+        {
+            "at": "2026-12-29T10:00:00+08:00",
+            "source": "claude",
+            "result": "written",
+            "day": "2026-12-29",
+            "project": "3f9a1c2e",
+            "extra": "drop-me",
+        },
+        {
+            "at": "2026-12-29T11:00:00+08:00",
+            "source": "codex",
+            "result": "skipped_not_summary",
+        },
+        {
+            "at": "2026-12-28T10:00:00+08:00",
+            "source": "claude",
+            "result": "failed_write",
+        },
+        {"source": "claude", "result": "written"},
+    ]
+    since = hook_status.parse_since("2026-12-29T00:00:00+08:00")
+    assert [
+        entry["result"]
+        for entry in hook_status.filter_entries(
+            entries, since=since, sources=["claude"], results=["written"]
+        )
+    ] == ["written"]
+    filtered = hook_status.filter_entries(entries, sources=["claude"])
+    assert [entry["result"] for entry in filtered] == ["written", "failed_write"]
+    assert "extra" not in filtered[0]
+    assert filtered[0]["project"] == "3f9a1c2e"
+    assert hook_status.filter_entries(entries, results=["failed_write"]) == [
+        {"at": "2026-12-28T10:00:00+08:00", "source": "claude", "result": "failed_write"}
+    ]
+    assert hook_status.filter_entries(entries, since=since, results=["error"]) == []

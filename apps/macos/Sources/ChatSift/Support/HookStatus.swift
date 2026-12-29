@@ -38,6 +38,29 @@ struct HookStatus: Equatable {
         "error": "异常"
     ]
 
+    /// 原因分布的固定展示顺序（与 Python 文本输出一致）。
+    static let resultOrder: [String] = [
+        "written",
+        "skipped_not_summary",
+        "skipped_no_text",
+        "skipped_internal",
+        "skipped_excluded",
+        "skipped_invalid_config",
+        "failed_write",
+        "error"
+    ]
+
+    /// 非零原因分布（只包含 count > 0 的项）。
+    var distribution: [HookResultCount] {
+        Self.resultOrder.compactMap { result in
+            let count = entries.filter { $0.result == result }.count
+            guard count > 0 else { return nil }
+            return HookResultCount(result: result, label: HookStatus.resultLabel(result), count: count)
+        }
+    }
+
+    var latestEntry: HookEntry? { entries.last }
+
     static func resultLabel(_ result: String) -> String {
         resultLabels[result] ?? result
     }
@@ -48,6 +71,51 @@ struct HookStatus: Equatable {
         if let date = formatter.date(from: raw) { return date }
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.date(from: raw)
+    }
+}
+
+struct HookResultCount: Equatable, Identifiable {
+    let result: String
+    let label: String
+    let count: Int
+
+    var id: String { result }
+}
+
+/// 集成页顶部原因分布汇总与超期提醒（纯展示逻辑，便于单测）。
+enum HookSummaryPresentation {
+    static let staleDays = 7
+
+    static func caption(for status: HookStatus) -> String {
+        if status.corrupt && status.entries.isEmpty {
+            return "运行记录文件无法解析，可用 sift hook-status --clear 重建"
+        }
+        if status.entries.isEmpty {
+            return "暂无 hook 触发记录"
+        }
+        let parts = status.distribution.map { "\($0.label) \($0.count)" }
+        let base = "最近 \(status.entries.count) 条：" + parts.joined(separator: " · ")
+        if status.corrupt {
+            return base + " · 有无法解析的记录"
+        }
+        return base
+    }
+
+    /// 最近一条记录超过阈值天数时返回提醒文案；无记录或未超期返回 nil。
+    static func staleNotice(
+        for status: HookStatus,
+        now: Date = Date(),
+        thresholdDays: Int = staleDays
+    ) -> String? {
+        guard let latest = status.entries.last,
+              let date = HookStatus.parseDate(latest.at) else { return nil }
+        let elapsed = now.timeIntervalSince(date)
+        guard elapsed > Double(thresholdDays) * 86400 else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.timeZone = .current
+        return "最近触发已超过 \(thresholdDays) 天（\(formatter.string(from: date))），hook 可能未生效"
     }
 }
 
@@ -129,13 +197,25 @@ struct HookActivity: Equatable {
 
 /// 把 hook 活动格式化为界面文案；抽成纯函数以便单测断言。
 enum HookActivityPresentation {
+    static let staleDays = 7
+
     static func caption(for activity: HookActivity?, now: Date = Date()) -> String {
         guard let activity else { return "尚无触发记录" }
-        return "最近触发：\(timeText(activity.at, now: now)) · \(activity.resultLabel)"
+        let base = "最近触发：\(timeText(activity.at, now: now)) · \(activity.resultLabel)"
+        if isStale(activity, now: now) {
+            return base + " · 超过 \(staleDays) 天未触发"
+        }
+        return base
     }
 
     static func isFailure(_ activity: HookActivity?) -> Bool {
         activity?.isFailure ?? false
+    }
+
+    /// 最近触发是否超过阈值天数（无记录 / 无法解析时间不算超期）。
+    static func isStale(_ activity: HookActivity?, now: Date = Date()) -> Bool {
+        guard let activity, let date = HookStatus.parseDate(activity.at) else { return false }
+        return now.timeIntervalSince(date) > Double(staleDays) * 86400
     }
 
     static func timeText(_ at: String, now: Date = Date()) -> String {

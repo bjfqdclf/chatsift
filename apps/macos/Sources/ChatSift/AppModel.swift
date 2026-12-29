@@ -209,6 +209,7 @@ final class AppModel: ObservableObject {
 
     // Agent 集成（Hook / Skill / MCP）
     @Published private(set) var integrations: [AgentIntegration] = []
+    @Published private(set) var hookStatus: HookStatus = HookStatus()
     @Published private(set) var builtinSkills: [SkillSpec] = []
     @Published private(set) var integrationsRefreshing = false
     private var integrationSession = UUID()
@@ -3240,10 +3241,17 @@ final class AppModel: ObservableObject {
             let specs = binary.map {
                 IntegrationScanner.fetchSkillSpecs(binary: $0, environment: env)
             } ?? []
-            let scanned = IntegrationScanner.scan(expectedSkills: specs)
+            let configDirectory = SiftConfigDirectory.current
+            let loadedHookStatus = HookStatusStore.load(url: configDirectory.hookStatusURL)
+            let scanned = IntegrationScanner.scan(
+                expectedSkills: specs,
+                configDirectory: configDirectory,
+                hookStatus: loadedHookStatus
+            )
             await MainActor.run { [weak self] in
                 guard let self, self.integrationSession == session else { return }
                 self.builtinSkills = specs
+                self.hookStatus = loadedHookStatus
                 self.integrations = scanned
                 self.integrationsRefreshing = false
             }
@@ -3397,6 +3405,9 @@ final class AppModel: ObservableObject {
             refreshIntegrations()
             refreshMCPPathStatus()
         }
+        if code == 0 && command == "hook-status" && arguments.contains("--clear") {
+            refreshIntegrations()
+        }
     }
 
     /// hook 命令锁定 app 正在用的 sift，避免 PATH 里找不到时写成 `uv run`。
@@ -3432,6 +3443,11 @@ final class AppModel: ObservableObject {
 
     func removeMCP(_ source: AgentSource) {
         run(String(localized: "移除 \(source.title) MCP", bundle: AppLanguage.currentBundle), arguments: ["mcp", "install", "--agent", source.rawValue, "--remove"])
+    }
+
+    /// 通过 CLI 删除本地 hook 运行记录（客户端不直接写配置目录）。
+    func clearHookStatus() {
+        run(String(localized: "清空 hook 运行记录", bundle: AppLanguage.currentBundle), arguments: ["hook-status", "--clear"])
     }
 
     /// 一键装到全部 agent：Hook → Skill → MCP，前一条成功才继续。

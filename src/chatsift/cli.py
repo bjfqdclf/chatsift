@@ -4,7 +4,9 @@ import argparse
 import functools
 import json
 import os
+import re
 import sys
+import time
 import traceback
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -28,6 +30,7 @@ from chatsift import (
     schedule as schedule_mod,
     search as search_mod,
     secrets_guard,
+    session_audit,
     setup as quickstart,
     status,
     style,
@@ -1557,8 +1560,192 @@ def _hook_status_time(value: object) -> str:
     return text[:19] if len(text) >= 19 else text
 
 
+HOOK_FOLLOW_INTERVAL = 1.0
+
+
+def _hook_entry_signature(entry: dict) -> tuple:
+    return (
+        entry.get("at"),
+        entry.get("source"),
+        entry.get("result"),
+        entry.get("day"),
+        entry.get("project"),
+    )
+
+
+def _hook_entry_line(entry: dict, *, prefix: str = "  ") -> str:
+    day = f"（{entry['day']}）" if entry.get("day") else ""
+    return (
+        f"{prefix}{_hook_status_time(entry['at'])} · {entry['source']} · "
+        f"{hook_status.result_label(entry['result'])}{day}"
+    )
+
+
+def _hook_filters(
+    args: argparse.Namespace,
+) -> tuple[object, list[str] | None, list[str] | None]:
+    """解析 hook-status 的过滤参数；无法解析的 --since 转成退出码 2。"""
+    raw_since = getattr(args, "since", None)
+    since = None
+    if raw_since:
+        try:
+            since = hook_status.parse_since(raw_since)
+        except ValueError as exc:
+            print(style.error(str(exc)), file=sys.stderr)
+            raise SystemExit(2) from exc
+    sources = [str(item) for item in (getattr(args, "source", None) or [])]
+    results = [str(item) for item in (getattr(args, "result", None) or [])]
+    return since, (sources or None), (results or None)
+
+
+def _hook_filters_payload(
+    raw_since: object,
+    sources: list[str] | None,
+    results: list[str] | None,
+) -> dict | None:
+    if not raw_since and not sources and not results:
+        return None
+    return {
+        "since": raw_since or None,
+        "sources": sources or [],
+        "results": results or [],
+    }
+
+
+def _follow_hook_status(
+    path: Path,
+    *,
+    since=None,
+    sources: list[str] | None = None,
+    results: list[str] | None = None,
+) -> None:
+    """持续跟踪新追加的记录，直到 Ctrl-C；只打印匹配过滤条件的新记录。"""
+    print("正在跟踪 hook 运行记录（Ctrl-C 退出）")
+    seen: set[tuple] = set()
+    warned_corrupt = False
+    try:
+        initial = hook_status.read(path)
+        if initial["corrupt"] and not warned_corrupt:
+            print("hook 运行记录文件无法解析，可用 sift hook-status --clear 重建")
+            warned_corrupt = True
+        for entry in initial["entries"]:
+            seen.add(_hook_entry_signature(entry))
+        while True:
+            time.sleep(HOOK_FOLLOW_INTERVAL)
+            data = hook_status.read(path)
+            if data["corrupt"] and not warned_corrupt:
+                print("hook 运行记录文件无法解析，可用 sift hook-status --clear 重建")
+                warned_corrupt = True
+            for entry in data["entries"]:
+                signature = _hook_entry_signature(entry)
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                matched = hook_status.filter_entries(
+                    [entry], since=since, sources=sources, results=results
+                )
+                if not matched:
+                    continue
+                print(_hook_entry_line(matched[0], prefix=""))
+    except KeyboardInterrupt:
+        return
+
+
+def _doctor_summary(checks: list) -> dict:
+    summary = {"ok": 0, "warn": 0, "fail": 0}
+    for check in checks:
+        if check.level in summary:
+            summary[check.level] += 1
+    return summary
+
+
+def _doctor_status(checks: list) -> str:
+    summary = _doctor_summary(checks)
+    if summary["fail"]:
+        return "fail"
+    if summary["warn"]:
+        return "warn"
+    return "ok"
+
+
+def _redact_bundle_text(text: str) -> str:
+    """诊断包脱敏：去掉本机目录前缀与用户路径，只保留可读诊断标题。"""
+    if not text:
+        return text
+    replacements: list[tuple[str, str]] = []
+    try:
+        replacements.append((str(Path.home()), "~"))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        replacements.append((str(user_config_path().parent), "<config>"))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        replacements.append((str(vault_path()), "<vault>"))
+    except SystemExit:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    result = text
+    for raw, placeholder in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
+        if raw:
+            result = result.replace(raw, placeholder)
+    result = re.sub(r"/(?:Users|home)/[^\s，；:：]+", "<path>", result)
+    result = re.sub(r"~/[^\s，；:：()（）<>\"']+", "<path>", result)
+    result = re.sub(
+        r"(?<![\w:/])/(?:[^\s/，；:：()（）<>\"']+/)*[^\s/，；:：()（）<>\"']*",
+        "<path>",
+        result,
+    )
+    return result
+
+
+def _hook_diagnostic_bundle(
+    *,
+    data: dict,
+    entries: list[dict],
+    summary: dict,
+    enabled: bool,
+    filters: dict | None,
+    associations: list[dict] | None,
+    checks: list,
+) -> dict:
+    """构造脱敏诊断包：不含本机路径、project 短哈希、正文或玩家配置。"""
+    payload: dict = {
+        "schema": "chatsift-hook-diagnostics",
+        "version": 1,
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "filters": filters,
+        "hook_status": {
+            "enabled": enabled,
+            "corrupt": bool(data.get("corrupt")),
+            "total": summary["total"],
+            "counts": summary["counts"],
+            "sources": summary["sources"],
+            "last": summary["last"],
+            "entries": [hook_status.entry_view(entry) for entry in entries],
+        },
+        "doctor": {
+            "status": _doctor_status(checks),
+            "summary": _doctor_summary(checks),
+            "checks": [
+                {
+                    "level": check.level,
+                    "title": _redact_bundle_text(check.title),
+                    "detail": _redact_bundle_text(check.detail),
+                }
+                for check in checks
+            ],
+        },
+    }
+    if associations is not None:
+        payload["hook_status"]["sessions_without_notes"] = associations
+    return payload
+
+
 def cmd_hook_status(args: argparse.Namespace) -> None:
-    """查看或清空 hook 最近触发与跳过原因记录（只读展示，--clear 删除文件）。"""
+    """查看 / 筛选 / 跟踪 / 导出 / 清空 hook 最近触发与跳过原因记录。"""
     path = config.hook_status_path()
     if args.clear:
         if not path.exists():
@@ -1570,37 +1757,89 @@ def cmd_hook_status(args: argparse.Namespace) -> None:
         print(style.error(f"清空 hook 运行记录失败：{path}"), file=sys.stderr)
         raise SystemExit(1)
 
+    since, sources, results = _hook_filters(args)
+    if getattr(args, "follow", False):
+        _follow_hook_status(path, since=since, sources=sources, results=results)
+        return
+
     data = hook_status.read(path)
-    summary = hook_status.summarize(data["entries"])
+    entries = hook_status.filter_entries(
+        data["entries"], since=since, sources=sources, results=results
+    )
+    summary = hook_status.summarize(entries)
     enabled = hook_status.is_enabled()
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "enabled": enabled,
-                    "path": str(path),
-                    "version": data["version"],
-                    "corrupt": data["corrupt"],
-                    "counts": summary["counts"],
-                    "sources": summary["sources"],
-                    "last": summary["last"],
-                    "entries": data["entries"][-20:],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+    filters = _hook_filters_payload(getattr(args, "since", None), sources, results)
+    associations = (
+        session_audit.sessions_without_notes(entries)
+        if getattr(args, "audit", False)
+        else None
+    )
+
+    export_target = getattr(args, "export", None)
+    if export_target:
+        checks = status.collect()
+        payload = _hook_diagnostic_bundle(
+            data=data,
+            entries=entries,
+            summary=summary,
+            enabled=enabled,
+            filters=filters,
+            associations=associations,
+            checks=checks,
         )
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        if export_target == "-":
+            print(text, end="")
+            return
+        target = Path(export_target).expanduser()
+        try:
+            target.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            print(style.error(f"导出诊断包失败：{exc}"), file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(f"已导出脱敏诊断包：{target}")
+        return
+
+    if args.json:
+        payload = {
+            "enabled": enabled,
+            "path": str(path),
+            "version": data["version"],
+            "corrupt": data["corrupt"],
+            "counts": summary["counts"],
+            "sources": summary["sources"],
+            "last": summary["last"],
+            "entries": entries[-20:],
+        }
+        if filters is not None:
+            payload["filters"] = filters
+        if associations is not None:
+            payload["sessions_without_notes"] = associations
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     state = "开启" if enabled else "已关闭（SIFT_HOOK_STATUS=0）"
     print(f"hook 运行记录：{state} · {path}")
+    if filters is not None:
+        parts = []
+        if filters["since"]:
+            parts.append(f"since={filters['since']}")
+        if filters["sources"]:
+            parts.append("source=" + ",".join(filters["sources"]))
+        if filters["results"]:
+            parts.append("result=" + ",".join(filters["results"]))
+        print("筛选：" + " · ".join(parts))
     if data["corrupt"]:
         print("hook 运行记录文件无法解析，可用 sift hook-status --clear 重建")
         if not data["entries"]:
             return
-    entries = data["entries"]
     if not entries:
-        print("暂无 hook 触发记录（下次 agent 触发 hook 后会出现）")
+        if data["entries"] and filters is not None:
+            print("暂无符合筛选条件的 hook 触发记录")
+        else:
+            print("暂无 hook 触发记录（下次 agent 触发 hook 后会出现）")
+        if associations is not None:
+            print("有会话但无笔记：最近 7 天未发现")
         return
 
     last = summary["last"]
@@ -1627,11 +1866,16 @@ def cmd_hook_status(args: argparse.Namespace) -> None:
         print("按来源最近：" + " · ".join(source_parts))
     print("最近记录：")
     for entry in reversed(entries[-10:]):
-        day = f"（{entry['day']}）" if entry.get("day") else ""
-        print(
-            f"  {_hook_status_time(entry['at'])} · {entry['source']} · "
-            f"{hook_status.result_label(entry['result'])}{day}"
-        )
+        print(_hook_entry_line(entry))
+    if associations is not None:
+        if associations:
+            parts = [
+                f"{item['day']} {item['source']}（{item['materials_chars']} 字符）"
+                for item in associations
+            ]
+            print("有会话但无笔记：" + " · ".join(parts))
+        else:
+            print("有会话但无笔记：最近 7 天未发现")
 
 
 def _selected_agents(args: argparse.Namespace) -> set[str]:
@@ -3395,6 +3639,28 @@ def cmd_usage(args: argparse.Namespace) -> None:
 def cmd_doctor(args: argparse.Namespace) -> None:
     """打印体检结果；有 fail 时以非零退出码结束，便于脚本判断。"""
     checks = status.collect()
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "status": _doctor_status(checks),
+                    "summary": _doctor_summary(checks),
+                    "checks": [
+                        {
+                            "level": check.level,
+                            "title": check.title,
+                            "detail": check.detail,
+                        }
+                        for check in checks
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        if any(check.level == status.FAIL for check in checks):
+            raise SystemExit(1)
+        return
     for check in checks:
         if check.level == status.OK:
             head = style.ok(f"{check.icon} {check.title}")
@@ -4187,7 +4453,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook.set_defaults(func=cmd_hook)
 
     p_hook_status = subparsers.add_parser(
-        "hook-status", help="查看 / 清空 hook 最近触发与跳过原因记录"
+        "hook-status", help="查看 / 筛选 / 跟踪 / 导出 / 清空 hook 最近触发与跳过原因记录"
     )
     hook_status_group = p_hook_status.add_mutually_exclusive_group()
     hook_status_group.add_argument(
@@ -4195,6 +4461,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     hook_status_group.add_argument(
         "--clear", action="store_true", help="删除 hook 运行记录文件"
+    )
+    hook_status_group.add_argument(
+        "--follow", action="store_true", help="持续跟踪新追加的记录（Ctrl-C 退出）"
+    )
+    hook_status_group.add_argument(
+        "--export",
+        metavar="PATH",
+        help="导出脱敏诊断包到文件（- 输出到 stdout）",
+    )
+    p_hook_status.add_argument(
+        "--since",
+        metavar="WHEN",
+        help="只看该时间之后的记录：30m / 2h / 7d 或 2026-12-29 / ISO 时间",
+    )
+    p_hook_status.add_argument(
+        "--source",
+        action="append",
+        choices=list(hook_status.SOURCES),
+        help="按来源筛选，可重复指定",
+    )
+    p_hook_status.add_argument(
+        "--result",
+        action="append",
+        choices=list(hook_status.RESULTS),
+        help="按结果筛选，可重复指定",
+    )
+    p_hook_status.add_argument(
+        "--audit",
+        action="store_true",
+        help="关联展示最近有会话但无笔记的日期 / 来源（只读）",
     )
     p_hook_status.set_defaults(func=cmd_hook_status)
 
@@ -4546,6 +4842,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_usage.set_defaults(func=cmd_usage)
 
     p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
+    p_doctor.add_argument("--json", action="store_true", help="输出结构化 JSON")
     p_doctor.set_defaults(func=cmd_doctor)
 
     p_ui = subparsers.add_parser("ui", help="交互式界面（等价于不带子命令运行 sift）")

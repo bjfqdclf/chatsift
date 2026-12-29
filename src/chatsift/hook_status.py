@@ -187,13 +187,91 @@ def read(path: Path | None = None) -> dict:
     return {"version": VERSION, "entries": entries, "corrupt": dropped}
 
 
-def _parse_at(value: object) -> datetime | None:
+def parse_at(value: object) -> datetime | None:
+    """解析记录里的 ISO 8601 时间；无法解析返回 None。"""
     if not isinstance(value, str) or not value.strip():
         return None
     try:
         return datetime.fromisoformat(value)
     except ValueError:
         return None
+
+
+# 兼容内部旧引用
+_parse_at = parse_at
+
+
+_DURATION_RE = re.compile(r"^(\d+)\s*([smhdw])$", re.IGNORECASE)
+_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def parse_since(value: str, *, now: datetime | None = None) -> datetime:
+    """解析 ``--since``：相对时长（30m / 2h / 7d / 1w）或 ISO 日期 / 时间。
+
+    返回带时区的 datetime；无法解析时抛出 ValueError（由 CLI 转成参数错误）。
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"无法解析的时间：{value!r}")
+    text = value.strip()
+    current = now or _now()
+    if current.tzinfo is None:
+        current = current.astimezone()
+
+    matched = _DURATION_RE.match(text)
+    if matched:
+        amount = int(matched.group(1))
+        unit = matched.group(2).lower()
+        return current - timedelta(seconds=amount * _UNIT_SECONDS[unit])
+
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            day = date.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(f"无法解析的时间：{value}") from exc
+        return datetime.combine(day, datetime.min.time()).astimezone()
+
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"无法解析的时间：{value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed
+
+
+def filter_entries(
+    entries: list,
+    *,
+    since: datetime | None = None,
+    sources: list[str] | tuple[str, ...] | set[str] | None = None,
+    results: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> list[dict]:
+    """按时间起点 / 来源 / 结果过滤合法记录；不改变原顺序。"""
+    selected_sources = {str(item) for item in sources or () if str(item)}
+    selected_results = {str(item) for item in results or () if str(item)}
+    cutoff = since
+    if cutoff is not None and cutoff.tzinfo is None:
+        cutoff = cutoff.astimezone()
+
+    filtered: list[dict] = []
+    for raw in entries or []:
+        entry = _valid_entry(raw)
+        if entry is None:
+            continue
+        if selected_sources and entry["source"] not in selected_sources:
+            continue
+        if selected_results and entry["result"] not in selected_results:
+            continue
+        if cutoff is not None:
+            parsed = parse_at(entry["at"])
+            if parsed is None:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.astimezone()
+            if parsed < cutoff:
+                continue
+        filtered.append(entry)
+    return filtered
 
 
 def _prune(entries: list[dict], *, now: datetime | None = None) -> list[dict]:
@@ -306,7 +384,8 @@ def clear(path: Path | None = None) -> bool:
     return True
 
 
-def _entry_view(entry: dict) -> dict:
+def entry_view(entry: dict) -> dict:
+    """脱敏视图：只保留时间 / 来源 / 结果 / 可选日期，不含 project 短哈希。"""
     view = {
         "at": entry["at"],
         "source": entry["source"],
@@ -315,6 +394,9 @@ def _entry_view(entry: dict) -> dict:
     if "day" in entry:
         view["day"] = entry["day"]
     return view
+
+
+_entry_view = entry_view
 
 
 def summarize(entries: list, *, now: datetime | None = None) -> dict:

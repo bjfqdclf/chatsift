@@ -140,5 +140,73 @@ struct HookStatusTests {
         #expect(caption.hasPrefix("最近触发："))
         #expect(caption.hasSuffix("· 无文本"))
         #expect(caption.range(of: #"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"#, options: .regularExpression) != nil)
+        #expect(!HookActivityPresentation.isStale(old, now: now))
+
+        let stale = HookActivity(
+            at: "2026-12-20T16:40:12+08:00",
+            result: "written",
+            resultLabel: "已写入",
+            recentCount: 1
+        )
+        #expect(HookActivityPresentation.isStale(stale, now: now))
+        let staleCaption = HookActivityPresentation.caption(for: stale, now: now)
+        #expect(staleCaption.hasPrefix("最近触发："))
+        #expect(staleCaption.hasSuffix("· 已写入 · 超过 7 天未触发"))
+    }
+
+    @Test func distributionOmitsZeroCountsAndKeepsFixedOrder() {
+        let entries = [
+            HookEntry(at: "2026-12-29T16:40:12+08:00", source: "claude", result: "error", day: nil, project: nil),
+            HookEntry(at: "2026-12-29T16:41:12+08:00", source: "claude", result: "written", day: "2026-12-29", project: nil),
+            HookEntry(at: "2026-12-29T16:42:12+08:00", source: "codex", result: "written", day: "2026-12-29", project: nil),
+            HookEntry(at: "2026-12-29T16:43:12+08:00", source: "codex", result: "skipped_not_summary", day: nil, project: nil)
+        ]
+        let status = HookStatus(entries: entries)
+        let distribution = status.distribution
+        #expect(distribution.map(\.result) == ["written", "skipped_not_summary", "error"])
+        #expect(distribution.map(\.count) == [2, 1, 1])
+        #expect(distribution.map(\.label) == ["已写入", "非总结", "异常"])
+        #expect(HookSummaryPresentation.caption(for: status) == "最近 4 条：已写入 2 · 非总结 1 · 异常 1")
+    }
+
+    @Test func summaryCaptionHandlesEmptyCorruptAndStale() throws {
+        let empty = HookStatus()
+        #expect(HookSummaryPresentation.caption(for: empty) == "暂无 hook 触发记录")
+        let corrupt = HookStatus(entries: [], corrupt: true)
+        #expect(HookSummaryPresentation.caption(for: corrupt)
+            == "运行记录文件无法解析，可用 sift hook-status --clear 重建")
+        #expect(HookSummaryPresentation.staleNotice(for: corrupt) == nil)
+
+        let latest = HookEntry(at: "2026-12-29T16:40:12+08:00", source: "claude", result: "written", day: nil, project: nil)
+        let fresh = HookStatus(entries: [latest])
+        let now = try #require(HookStatus.parseDate("2026-12-29T18:00:00+08:00"))
+        #expect(HookSummaryPresentation.staleNotice(for: fresh, now: now) == nil)
+        let later = now.addingTimeInterval(8 * 86400)
+        let notice = try #require(HookSummaryPresentation.staleNotice(for: fresh, now: later))
+        #expect(notice.contains("超过 7 天"))
+        #expect(notice.contains("hook 可能未生效"))
+        let partial = HookStatus(entries: [latest], corrupt: true)
+        #expect(HookSummaryPresentation.caption(for: partial)
+            == "最近 1 条：已写入 1 · 有无法解析的记录")
+    }
+}
+
+@MainActor
+struct HookStatusClearModelTests {
+    @Test func clearHookStatusInvokesCLI() throws {
+        let suite = "ChatSiftHookStatusClearTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defaults.set("/usr/bin/true", forKey: "siftBinaryPath")
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = AppModel(defaults: defaults)
+        var calls: [[String]] = []
+        model.runProcessLauncher = { _, arguments, _, _, _ in
+            calls.append(arguments)
+        }
+        model.clearHookStatus()
+        #expect(calls == [["hook-status", "--clear"]])
+        #expect(model.runningTask == "清空 hook 运行记录")
     }
 }
