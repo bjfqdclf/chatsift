@@ -2,121 +2,127 @@
 
 <img src="images/logo.svg" alt="ChatSift Logo" width="112" height="112">
 
-# ChatSift · 筛知
+# ChatSift
 
-**把每天和 AI 的对话整理成 Obsidian 笔记，让不同日期、不同工具里的经验按主题汇集到 Wiki。**
+**Turn your daily AI conversations into structured Obsidian notes and an evolving, topic-organized Wiki.**
 
 [![CI](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml/badge.svg)](https://github.com/bjfqdclf/chatsift/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 
-[官网](https://sift.bjfqdclf.cn) · [下载 macOS 客户端](#macos-客户端推荐) · [安装 CLI](#安装-cli) · [首次配置](#首次配置) · [日常使用](#日常使用) · [更多文档](#更多文档)
+**English** · [简体中文](README.zh-CN.md)
+
+[Website](https://sift.bjfqdclf.cn/en/) · [macOS App](#macos-app-recommended) · [Install CLI](#install-cli) · [First-Time Setup](#first-time-setup) · [Daily Usage](#daily-usage) · [Documentation](#more-documentation)
 
 </div>
 
-ChatSift 由**一个终端工具**和一个 **macOS 原生客户端**组成，两者共用同一套 `sift` 命令，支持 **Claude Code、Codex、OpenCode、Gemini CLI 和 Antigravity**。比如你上午用 Codex 排查了部署故障，下午用 Claude Code 验证了修复方案，晚上就可以把两边的结论和待办整理到一起。下次再遇到同类问题，可以直接从 Wiki 里的主题页回看处理步骤。
+ChatSift consists of a **CLI tool** and a **native macOS app** sharing the same `sift` command engine, supporting **Claude Code, Codex, OpenCode, Gemini CLI, and Antigravity**. For example, if you debug a deployment outage with Codex in the morning and verify the fix with Claude Code in the afternoon, you can consolidate conclusions and action items from both tools in the evening—and revisit the exact troubleshooting steps on a topic page in your Wiki next time.
 
-## macOS 客户端（推荐）
+## macOS App (Recommended)
 
-**用 macOS 就直接装客户端**，不用先开终端：下载 `.dmg` → 拖进「应用程序」 → 打开后跟着首次启动的「新手指引」点几下，CLI、Agent 接入、大模型和知识库都在弹窗里装好，之后每天点一下「运行全部」即可。
+**On macOS, install the desktop app directly**—no terminal required to get started: download the `.dmg` → drag into **Applications** → follow the built-in 6-step **Onboarding Guide** on first launch to install the CLI, connect your AI agents, configure your LLM endpoint, and set up your knowledge base. After that, just click **Run All** once a day.
 
-- 下载：[sift.bjfqdclf.cn/dmg](https://sift.bjfqdclf.cn/dmg)（约 2.3 MB，需 macOS 14+）
-- 官网与文档：[sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · [客户端文档](https://sift.bjfqdclf.cn/docs/macos.html)
-- ad-hoc 签名，首次打开若被 Gatekeeper 拦下：右键 →「打开」，或 `xattr -dr com.apple.quarantine /Applications/ChatSift.app`
+- Download: [sift.bjfqdclf.cn/dmg](https://sift.bjfqdclf.cn/dmg) (~2.3 MB, requires macOS 14+)
+- Website & Docs: [sift.bjfqdclf.cn/en/](https://sift.bjfqdclf.cn/en/) · [macOS App Guide](https://sift.bjfqdclf.cn/en/docs/macos.html)
+- Ad-hoc signed: if macOS Gatekeeper blocks the first launch, right-click → **Open**, or run `xattr -dr com.apple.quarantine /Applications/ChatSift.app`
 
-客户端只负责界面与编排：原生窗口 + 菜单栏常驻，业务始终交给本机 `sift` 子进程，所以笔记格式、命令行为和终端完全一致。2.0 新增了 **CLI 管理页**（装 / 更新 / 卸载，并判断是不是最新）、**集成页**（Hook / Skill / MCP 按 agent 可视化安装与移除）、**新手指引**（首启六步，能当场装好），2.0.2 补上了**更新检查**（客户端与 CLI 定期查最新 Release，有新版就弹窗，客户端可一键更新并自动重启），再加上原有的总览、总结、活动、图谱、体检、设置；侧边栏新增「定时任务」页，与终端「设置 → 定时任务」都能按每天设定时间自动总结（当天或前一天），由系统调度器（launchd / cron）触发；2.1.0 新增**搜索**页（⌘9），可只读检索 Wiki 页面与每日笔记（来源页 / 会话 / 待办），支持关键词高亮、范围切换、方向键选中后回车打开 / 点击打开原笔记与在 Finder 中显示，同一能力也提供 `sift search` 命令行入口；「总结」页新增**摄入原文**卡片，只读预览 `raw/` 下待摄入的 Markdown，确认后经任务队列逐篇摄入成 Wiki 页面并展示逐篇结果，默认不并入「运行全部」（可在卡片开启）。
+The app focuses purely on UI and orchestration (native SwiftUI window + menu bar control center) while delegating all core workflows to your local `sift` subprocess, so note formats and CLI behavior stay 100% consistent with the terminal. Key capabilities include:
 
-Linux 或者更喜欢终端的话，往下走 CLI 路线，功能完全一样。
+- **CLI Manager** (install / upgrade / uninstall via `uv tool`, automatically checking whether you're on the latest GitHub Release) and **Integrations** (visual Hook / Skill / MCP management per agent)
+- **6-step Onboarding Guide** on first launch and **automatic update checks** (with one-click in-app self-update and relaunch)
+- **Scheduled Tasks** (daily automated summarize → digest → compile for today or yesterday via `launchd` / `cron`, with missed-run catch-up)
+- **Local Search (`⌘9`)** for read-only full-text search across Wiki pages and daily notes (sources / sessions / TODOs) with keyword highlighting, scope filters, keyboard navigation, and Finder reveal (matching `sift search` in the terminal)
+- **Ingest Raw Sources** card on the Summarize page to preview Markdown files under `raw/`, selectively ingest chosen articles into Wiki pages via the task queue, and inspect per-file results (excluded from **Run All** by default; toggleable on the card)
 
-## 安装 CLI
+On Linux or prefer the terminal? Follow the CLI setup below—all core features are identical.
 
-准备好 Python 3.12+、[uv](https://docs.astral.sh/uv/) 和至少一个已登录、可正常对话的 AI 命令行工具。在 macOS 或 Linux 终端运行：
+## Install CLI
+
+Make sure you have Python 3.12+, [uv](https://docs.astral.sh/uv/), and at least one logged-in AI CLI tool. On macOS or Linux, run:
 
 ```bash
 uv tool install git+https://github.com/bjfqdclf/chatsift
 sift
 ```
 
-如果安装后找不到 `sift`，运行 `uv tool update-shell`，重新打开终端再试。
+If `sift` is not found after installation, run `uv tool update-shell` and reopen your terminal.
 
-装好之后 `sift` 就是全部功能的入口：↑ ↓ 选择，Enter 确认，`q` 退出。
+Once installed, `sift` is the entry point for everything: ↑ ↓ to navigate, Enter to confirm, `q` to quit.
 
-| 交互界面（`sift`） | Wiki 图谱（`sift wiki serve`） |
+| Interactive TUI (`sift`) | Wiki Graph (`sift wiki serve`) |
 | --- | --- |
-| [![交互界面](images/tui.png)](images/tui.png) | [![Wiki 图谱](images/graph.png)](images/graph.png) |
+| [![Interactive TUI](images/tui.png)](images/tui.png) | [![Wiki Graph](images/graph.png)](images/graph.png) |
 
-## 首次配置
+## First-Time Setup
 
-客户端首次打开会自动弹出「新手指引」，六步里能当场装 CLI、接 Agent、填大模型、选知识库，跟着点完就等价于下面三步。纯终端用户按顺序操作即可。
+On macOS, the app launches a 6-step **Onboarding Guide** that walks you through installing the CLI, connecting agents, configuring your LLM API, and picking a knowledge base directory—equivalent to the three CLI steps below.
 
-1. **选择「一键配置」**。按提示填写项目地址。直接回车会在 `~/chatsift/chatsift-knowledge/` 建库。已有配置时会显示当前知识库路径。
-2. **选择要接入的工具**。通常选「自动检测」即可。想让 AI 工具只读检索 Wiki 与每日笔记（会话 / 日汇总 / 待办），可以同时注册 `chatsift-wiki` MCP。核对计划后确认，ChatSift 会安装总结提示词（skill）和保存总结的钩子（hook），并自动体检。
-3. **按需配置「设置 → 大模型接口」**。想用「一键总结」生成 Wiki，填入 OpenAI 兼容接口地址和 API Key，选择模型并确认连接测试成功。只写每日笔记可以跳过这一步。
+1. **Choose "One-Click Setup" (`sift setup`)**. Enter a project directory when prompted (press Enter to initialize the default vault at `~/chatsift/chatsift-knowledge/`). Existing configurations display the current vault path.
+2. **Select AI tools to integrate**. Usually "Auto-detect" is all you need. To let your AI agents query your Wiki and daily notes (sessions / digests / TODOs) read-only, register the `chatsift-wiki` MCP server at the same time. Review and confirm the plan to install skills, hooks, and run an automatic health check.
+3. **Configure "Settings → LLM Endpoint" (optional)**. Required for merging daily digests and compiling Wiki pages via an OpenAI-compatible API base URL, API key, and model (verified with a live connection test before saving). Skip this step if you only need daily notes.
 
-之后如果更换知识库目录，已注册的 Agent MCP 仍会指向旧库。客户端会在换库后只读检查各 Agent 的 MCP 路径并显示「MCP 仍指向旧库」提示，由你点「立即同步」确认后再调用 `sift mcp install --agent <id>` 重新注册 `chatsift-wiki`（写前备份到同目录 `.codex-backups/`，保留第三方 MCP 条目、不改全局配置；客户端本身不会自动改写任何配置或 `.env`）。终端可用 `sift mcp status --json` 查看同样的只读检查结果。
+If you later switch to a different knowledge base directory, previously registered agent MCP configs still point to the old vault. The macOS app runs a read-only check after switching and displays an **"MCP still points to old vault"** banner; clicking **Sync Now** confirms and runs `sift mcp install --agent <id>` (backing up configs to `.codex-backups/` before writing, preserving third-party MCP entries, and never silently modifying `.env`). In the terminal, run `sift mcp status --json` for the same read-only check.
 
-使用 Codex 时，需在 Codex 的 `/hooks` 中手动信任 ChatSift hook，才能自动保存会话内生成的总结。`sift doctor` 与客户端集成页只把 `hooks.json` 中 sift Stop 条目对应到 `config.toml` 的 `[hooks.state.*]` 记录（`trusted = true` 或 `trusted_hash`）时才判为已信任；只信任其他 hook、sift 记录为 `trusted = false` 或无法确认时都会提示运行 `/hooks`，不会误报就绪。随时可以在「设置 → 体检」检查配置。
+For **Codex**, you must manually trust the ChatSift hook inside Codex's `/hooks` menu before in-session summaries auto-save. Both `sift doctor` and the macOS Integrations view verify the exact `[hooks.state.*]` entry in `config.toml` matching ChatSift's Stop hook (`trusted = true` or `trusted_hash`), preventing false positives when only other hooks are trusted. Run **Settings → Doctor** (`sift doctor`) at any time to verify your setup.
 
-## 日常使用
+## Daily Usage
 
-每天结束工作时，运行 `sift` 打开主菜单；装了客户端的话，直接点「运行全部」（⌘↩）即可，下面这些步骤会在客户端里依次排队执行。
+At the end of your workday, run `sift` in the terminal—or click **Run All (`⌘↩`)** in the macOS app to queue the full pipeline automatically.
 
-### 生成每日笔记和 Wiki（推荐）
+### Generate Daily Notes & Wiki (Recommended)
 
-1. 选 **「一键总结」**，用空格勾选当天用过的工具，按 Enter 确认，再选择日期。
-2. ChatSift 依次调用各工具生成每日笔记，然后合并当天的总结、提取待办，最后按主题生成或更新 Wiki 页面。
-3. 选 **「打开 Wiki 图谱」**，在本地网页中点击节点阅读笔记。也可以在 Obsidian 中将 `chatsift-knowledge/` 作为仓库打开。图谱打开时显示「加载中…」，节点超过 200 页时自动改用空间网格降载，布局稳定或达到迭代上限后停止重绘，拖拽、筛选、缩放与调整窗口时再按需唤醒；大图筛选只重新排布当前可见节点，清空筛选后恢复全图。
+1. Choose **"One-Click Summarize"**, check the tools you used today with Space, press Enter, and pick the date.
+2. ChatSift invokes each selected agent to generate its daily summary, merges and deduplicates the day's notes, extracts TODOs, and incrementally compiles or updates topic pages in your Wiki.
+3. Choose **"Open Wiki Graph"** (`sift wiki serve`) to browse nodes in your local browser, or open `chatsift-knowledge/` directly as an Obsidian vault. For graphs exceeding 200 nodes, the viewer automatically switches to a spatial grid for smooth rendering, pauses layout updates once settled, and wakes on demand during drag, filter, zoom, or resize; filtering large graphs re-layouts only visible nodes and restores the full graph when cleared.
 
-### 搜索历史记录
+### Search Local History
 
-在客户端按 `⌘9` 进入「搜索」页，或终端运行：
+Press `⌘9` in the macOS app to open **Search**, or run `sift search` in the terminal:
 
 ```bash
-sift search "git worktree"              # 全部：Wiki 页面 + 每日笔记
-sift search "待办" --scope daily        # 只看每日笔记（来源页 / 会话 / 待办）
-sift search "配置" --scope wiki --json  # 只搜编译页，JSON 输出
+sift search "git worktree"              # All: Wiki pages + daily notes
+sift search "todo" --scope daily        # Daily notes only (sources / sessions / TODOs)
+sift search "config" --scope wiki --json # Compiled Wiki pages only, JSON output
 ```
 
-### 摄入 raw/ 原文
+Search is strictly local and read-only—no LLM or agent calls, no network access, and no disk writes. Directories like `raw/articles`, `.backups/`, and hidden files are excluded. See [CLI Reference](https://sift.bjfqdclf.cn/en/docs/cli.html#search) and [Knowledge Base & Wiki](https://sift.bjfqdclf.cn/en/docs/wiki.html#search).
 
-把想沉淀的文章、剪藏或笔记放进知识库 `raw/articles/`、`raw/clippings/`、`raw/notes/`、`raw/personal/` 下的 Markdown，然后在客户端「总结」页的「摄入原文」卡片里：
+### Ingest `raw/` Markdown Sources
 
-1. 首次进入自动只读预览（也可点「刷新预览」重新扫描），不调模型、不写盘；预览默认全选全部待摄入原文（含超出 50 条未显示的项），可按篇勾选或取消，未变化项不可勾选。提供「全选待摄入」「清空」「仅选新增」；按篇单选最多 300 篇（超限会保持原选择并提示），全选待摄入不受此限制。
-2. 有待摄入的原文且已选至少 1 篇时点「摄入 N 篇原文」（N 为已选数；全选时 N 为待摄入总数）；确认面板列出已选 / 未选待摄入 / 未变化数量与隐藏项已选情况。确认后经现有任务队列执行：全选待摄入仍走不带路径的 `sift ingest --json`，严格子集只把所选原文的绝对路径按预览顺序传给 `sift ingest --json <路径...>`；未选原文留在 `raw/`。活动页显示写入 / 跳过 / 失败摘要，完成后卡片结果区可直接打开生成页面或在 Finder 中显示。若所选文件在预览后被删除 / 改名或不是 Markdown，该项记为失败原因，其余所选继续。
-3. 旧版 CLI 未在 JSON 中返回 `path` 字段时，卡片降级为现有全量模式并提示更新 CLI（不提供可操作的按篇复选框，仍按 `sift ingest --json` 摄入全部待摄入项）。
-4. 需要的话可勾选卡片上的「运行全部时包含原文摄入」（默认关闭），之后「运行全部」会在总结 → 汇总 → 编译后追加一次 `sift ingest --json`（不受按篇选择影响）；也可以直接在终端运行 `sift ingest --dry-run` / `sift ingest`。
+Drop articles, clippings, or personal notes as Markdown files under `raw/articles/`, `raw/clippings/`, `raw/notes/`, or `raw/personal/`, then use the **Ingest Raw Sources** card on the macOS app's Summarize page:
 
-原文只读，`raw/` 不会被修改、移动或删除；详情见 [知识库与 Wiki](docs/wiki.md#摄入-rawsift-ingest)。
+1. Opening the page triggers an automatic read-only preview (or click **Refresh Preview**), making zero LLM calls and writing nothing to disk. All pending items (including those beyond the 50-item display cap) are selected by default; unchanged items are disabled. Quick actions include **Select All Pending**, **Clear**, and **New Only** (individual selection supports up to 300 items; selecting all pending has no cap).
+2. Click **Ingest N Sources** when at least one pending item is selected. The confirmation panel summarizes selected, unselected pending, unchanged, and hidden selected counts before queuing execution: selecting all pending runs `sift ingest --json`, while a strict subset passes exact absolute paths in preview order (`sift ingest --json <paths...>`), leaving unselected files untouched in `raw/`. The Activity view reports written / skipped / failed counts, and completed items can be opened directly or revealed in Finder. Files removed, renamed, or non-Markdown after preview are reported as per-item failures without blocking the rest.
+3. If an older CLI does not return `path` fields in preview JSON, the card gracefully falls back to full-batch ingestion (`sift ingest --json`) and prompts you to upgrade the CLI.
+4. Optionally check **"Include raw ingestion in Run All"** (off by default) to append `sift ingest --json` after summarize → digest → compile. You can also run `sift ingest --dry-run` or `sift ingest` directly in the terminal.
 
-搜索只读本地知识库，不调用模型 / agent、不联网、不写盘；不会把 `raw/articles` 等资料目录、`.backups/` 或隐藏文件纳入结果。详见 [命令参考](docs/cli.md#本地搜索) 与 [知识库文档](docs/wiki.md#检索sift-search)。
+Original files under `raw/` are strictly read-only and are never modified, moved, or deleted. See [Knowledge Base & Wiki](https://sift.bjfqdclf.cn/en/docs/wiki.html#ingest).
 
-### 只写每日笔记
+### Daily Notes Only & Scheduled Runs
 
-选 **「总结今天」**，选择工具，完成后用 **「查看笔记」** 检查结果。想补记之前的对话，选「按日期总结」。
+Choose **"Summarize Today"** to generate notes for selected tools and inspect them via **"View Notes"**, or use **"Summarize by Date"** to backfill past conversations. If daily notes already exist, you can run **"Digest Day"** and **"Compile Wiki"** independently, or re-run **"Compile Wiki"** alone if only compilation failed.
 
-已有每日笔记时，可以直接选「汇总当天」，完成后按提示继续「编译 Wiki」。如果只有编译失败，单独重跑「编译 Wiki」即可。
+To automate summarize, digest, and compile at a fixed time every day, configure a schedule: run `sift schedule set --time 23:30 --target today` (summarize today at 23:30) or `sift schedule set --time 00:30 --target yesterday` (summarize yesterday at 00:30), or configure it in the TUI / macOS **Schedule** view (`⌘8`). Before saving or enabling, ChatSift runs a preflight check on the selected agent CLIs and LLM endpoint (listing remediation hints on missing prerequisites; pass `--yes` in scripts or `--only-summary` for summary-only runs). Missed runs due to sleep or shutdown are automatically caught up within 3 days, with up to 1 automatic retry on failure. View execution history, failure reasons, and catch-up timestamps via **Schedule → Execution History** or `sift schedule history`, and retry failed runs in one click. See [CLI Reference](https://sift.bjfqdclf.cn/en/docs/cli.html#schedule).
 
-想每天固定时间自动跑完总结、汇总和编译，可以配置定时任务：终端运行 `sift schedule set --time 23:30 --target today`（每天 23:30 总结当天），或 `sift schedule set --time 00:30 --target yesterday`（每天 00:30 总结前一天）；也可以在交互界面或客户端的「定时任务」页里设置。保存或启用前会自动检查所选来源的 agent 命令行是否存在，以及需要汇总 / 编译时模型接口是否配齐；缺失项会列出修复提示，确认后才能继续（脚本可加 `--yes`，仅总结用 `--only-summary`）。电脑休眠、关机错过准点会在最近 3 天内自动补跑，失败最多自动重试 1 次；执行记录、失败原因与补偿时间可在「定时任务 → 执行记录」或 `sift schedule history` 查看，错过窗口或重试仍失败的记录可一键重跑。详情见 [命令参考](docs/cli.md#定时任务)。
-
-| 想回看什么 | 在知识库里打开 |
+| What you want to review | Path inside your vault |
 | --- | --- |
-| 某个工具当天的问答、命令和决策 | `raw/sessions/<日期>/<来源>.md` |
-| 多个工具合并后的当日记录 | `wiki/sources/<日期>.md` |
-| 当天提取的待办 | `raw/todo/<日期>.md` |
-| 跨日期整理的知识和操作步骤 | `wiki/index.md` |
+| A single tool's Q&A, commands, and decisions for a day | `raw/sessions/<date>/<source>.md` |
+| Merged daily record across all tools | `wiki/sources/<date>.md` |
+| Action items and TODOs extracted for that day | `raw/todo/<date>.md` |
+| Topic-organized knowledge and workflows across dates | `wiki/index.md` |
 
-### 会读取哪些数据
+### What Data Is Read
 
-- **从菜单发起总结**会读取所选工具在指定日期的本地会话记录，交给对应工具生成总结，消耗该工具的模型额度。同一天、同一来源再次总结会覆盖原笔记：覆盖前自动把旧笔记备份到数据根 `.backups/daily/`（保留最近 20 份）并原子替换；等待生成期间如果手改了同名笔记，会暂停写入并提示，不会覆盖你的改动（终端可用 `sift summarize --force` 确认覆盖）。hook 写入同一路径时也会先备份再原子替换。
-- **汇总和编译**会将笔记内容发送到你配置的模型接口，可能产生额外费用。
-- **在 AI 会话中使用 `sift-daily-summary`** 时，ChatSift 的 hook 只保存符合格式的总结，不扫描历史会话。普通回复会被跳过。
+- **Menu / CLI summarization (`sift summarize`)** reads local session logs from the selected tool for the target date and sends them to that tool to generate a summary (using that tool's own model quota). Re-running for the same date and source backs up the existing note to `.backups/daily/` (keeping the last 20 backups) before atomic replacement. If you manually edit the note while generation is in progress, ChatSift pauses and warns instead of overwriting your edits (use `sift summarize --force` in the terminal to override). Hooks writing to the same path also back up and replace atomically.
+- **Digest, compile, and ingest** send structured notes or `raw/` documents to your configured OpenAI-compatible LLM endpoint, which may incur API usage costs.
+- **Using `/sift-daily-summary` inside an AI session** triggers the ChatSift hook only when a response matches the structured summary format. It never scans historical sessions and silently ignores ordinary replies.
 
-## 更多文档
+## More Documentation
 
-- [官网 sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · 特性总览、双端协同说明与完整文档中心
-- [文档中心](https://sift.bjfqdclf.cn/docs/) · [安装与配置](https://sift.bjfqdclf.cn/docs/setup.html) · [知识库与 Wiki](https://sift.bjfqdclf.cn/docs/wiki.html) · [命令参考](https://sift.bjfqdclf.cn/docs/cli.html) · [macOS 客户端](https://sift.bjfqdclf.cn/docs/macos.html)
-- [macOS 客户端源码说明](apps/macos/README.md) · 原生 SwiftUI 窗口 + 菜单栏，包装 `sift` 命令，内置 CLI 安装 / 更新、Hook / Skill / MCP 集成与首次启动的新手指引（需 macOS 14+）
-- [下载 macOS 客户端](https://sift.bjfqdclf.cn/dmg) · 当前版本 `ChatSift-2.1.2.dmg`，拖进「应用程序」即可；历史版本在 [Releases](https://github.com/bjfqdclf/chatsift/releases)
+- [Official Website — sift.bjfqdclf.cn/en/](https://sift.bjfqdclf.cn/en/) · Feature overview, desktop + CLI workflow, and full documentation hub
+- [Documentation](https://sift.bjfqdclf.cn/en/docs/) · [Setup & Configuration](https://sift.bjfqdclf.cn/en/docs/setup.html) · [Knowledge Base & Wiki](https://sift.bjfqdclf.cn/en/docs/wiki.html) · [CLI Reference](https://sift.bjfqdclf.cn/en/docs/cli.html) · [macOS App](https://sift.bjfqdclf.cn/en/docs/macos.html)
+- [macOS App Source & Architecture](apps/macos/README.md) · Native SwiftUI window + menu bar app wrapping `sift` with built-in CLI manager, Hook / Skill / MCP integrations, and onboarding guide (macOS 14+)
+- [Download macOS App](https://sift.bjfqdclf.cn/dmg) · Current release `ChatSift-2.1.2.dmg` (drag to Applications); previous builds on [Releases](https://github.com/bjfqdclf/chatsift/releases)
 
 [MIT](LICENSE) © 2026 Leianhua
