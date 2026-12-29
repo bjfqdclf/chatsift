@@ -30,6 +30,23 @@ def _migrate(todo, *, day="2026-12-25", now=None):
     )
 
 
+def _seed_completion(
+    base, text, *, day="2026-12-25", source="claude"
+):
+    folder = base / "raw" / "sessions" / day
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{source}.md"
+    path.write_text(f"## 今日完成\n\n- {text}\n", encoding="utf-8")
+    return path
+
+
+def _only_completion_id(todo, *, day="2026-12-25"):
+    ledger = todo_ledger.load_ledger(todo)
+    evidence = todo_reconcile.collect_evidence(todo, ledger, today=day)
+    assert len(evidence["completions"]) == 1
+    return evidence["completions"][0]["id"]
+
+
 class MockChat:
     def __init__(self, *responses):
         self.responses = list(responses)
@@ -199,7 +216,9 @@ def test_reconcile_confidence_grading_and_markdown_sync(tmp_path):
         ],
     )
     _migrate(todo)
+    _seed_completion(tmp_path, "发布日志显示已上线")
     ids = _item_ids(todo)
+    evidence_id = _only_completion_id(todo)
     mock = MockChat(
         {
             "items": [
@@ -208,7 +227,7 @@ def test_reconcile_confidence_grading_and_markdown_sync(tmp_path):
                     "action": "complete",
                     "confidence": 0.92,
                     "evidence": "发布日志显示已上线",
-                    "evidence_ref": "log:2026-12-25",
+                    "evidence_ref": evidence_id,
                 },
                 {
                     "id": ids["疑似完成"],
@@ -243,7 +262,7 @@ def test_reconcile_confidence_grading_and_markdown_sync(tmp_path):
     assert high.resolution.by == "llm"
     assert high.resolution.confidence == 0.92
     assert high.resolution.evidence == "发布日志显示已上线"
-    assert high.resolution.evidence_ref == "log:2026-12-25"
+    assert high.resolution.evidence_ref == evidence_id
     assert high.history[-1].event == "auto_done"
     assert high.version == 2
     assert mid.status == todo_ledger.STATUS_NEEDS_CONFIRM
@@ -266,10 +285,111 @@ def test_reconcile_confidence_grading_and_markdown_sync(tmp_path):
     assert result.written
 
 
+def test_reconcile_rejects_unmatched_evidence_ref(tmp_path):
+    todo, target_file = _seed(
+        tmp_path,
+        [
+            "- [ ] 伪造引用｜优先级：高",
+            "- [ ] 缺失引用｜优先级：高",
+            "- [ ] 覆盖伪造｜优先级：中",
+            "- [ ] 有效引用｜优先级：高",
+        ],
+    )
+    _migrate(todo)
+    _seed_completion(tmp_path, "发布日志显示已上线")
+    ids = _item_ids(todo)
+    evidence = todo_reconcile.collect_evidence(
+        todo, todo_ledger.load_ledger(todo), today=date(2026, 12, 25)
+    )
+    evidence_id = evidence["completions"][0]["id"]
+    assert evidence_id.startswith("ev_")
+    mock = MockChat(
+        {
+            "items": [
+                {
+                    "id": ids["伪造引用"],
+                    "action": "complete",
+                    "confidence": 0.95,
+                    "evidence": "日志显示已上线",
+                    "evidence_ref": "log:2026-12-25",
+                },
+                {
+                    "id": ids["缺失引用"],
+                    "action": "complete",
+                    "confidence": 0.95,
+                    "evidence": "日志显示已上线",
+                },
+                {
+                    "id": ids["覆盖伪造"],
+                    "action": "superseded",
+                    "confidence": 0.95,
+                    "evidence": "已被新版替代",
+                    "evidence_ref": "ev_not_in_input",
+                },
+                {
+                    "id": ids["有效引用"],
+                    "action": "complete",
+                    "confidence": 0.95,
+                    "evidence": "发布日志显示已上线",
+                    "evidence_ref": evidence_id,
+                },
+            ]
+        }
+    )
+    result = todo_reconcile.reconcile(
+        todo,
+        today=date(2026, 12, 25),
+        now=datetime(2026, 12, 25, 11, 0),
+        chat_fn=mock,
+    )
+    assert result.status == "ok"
+    assert result.auto_done == [ids["有效引用"]]
+    assert result.superseded == []
+    assert result.needs_confirm == [ids["伪造引用"], ids["缺失引用"]]
+    assert ids["覆盖伪造"] in result.blocked
+
+    forged = _item(todo, ids["伪造引用"])
+    assert forged.status == todo_ledger.STATUS_NEEDS_CONFIRM
+    assert forged.resolution.evidence_ref == "log:2026-12-25"
+    missing = _item(todo, ids["缺失引用"])
+    assert missing.status == todo_ledger.STATUS_NEEDS_CONFIRM
+    superseded = _item(todo, ids["覆盖伪造"])
+    assert superseded.status == todo_ledger.STATUS_OPEN
+    assert superseded.resolution.by == ""
+    assert superseded.version == 1
+
+    text = target_file.read_text(encoding="utf-8")
+    assert "- [x] 有效引用" in text
+    assert "- [ ] 伪造引用" in text
+    assert "- [ ] 缺失引用" in text
+    assert "- [ ] 覆盖伪造" in text
+
+
+def test_collect_evidence_assigns_stable_distinct_ids(tmp_path):
+    todo, _ = _seed(tmp_path, ["- [ ] 本地同步事项｜优先级：中"])
+    _migrate(todo)
+    _seed_completion(tmp_path, "第一条完成", day="2026-12-25", source="claude")
+    _seed_completion(tmp_path, "第二条完成", day="2026-12-25", source="codex")
+    ledger = todo_ledger.load_ledger(todo)
+    first = todo_reconcile.collect_evidence(
+        todo, ledger, today=date(2026, 12, 25)
+    )["completions"]
+    second = todo_reconcile.collect_evidence(
+        todo, ledger, today=date(2026, 12, 25)
+    )["completions"]
+    assert len(first) == 2
+    assert [entry["id"] for entry in first] == [
+        entry["id"] for entry in second
+    ]
+    assert len({entry["id"] for entry in first}) == 2
+
+
 def test_reconcile_superseded(tmp_path):
     todo, target_file = _seed(tmp_path, ["- [ ] 旧版发布计划｜优先级：中"])
     _migrate(todo)
+    _seed_completion(tmp_path, "发布计划已升级到 v2")
     item_id = next(iter(_item_ids(todo).values()))
+    evidence_id = _only_completion_id(todo)
     mock = MockChat(
         {
             "items": [
@@ -278,6 +398,7 @@ def test_reconcile_superseded(tmp_path):
                     "action": "superseded",
                     "confidence": 0.9,
                     "evidence": "已被 v2 发布计划替代",
+                    "evidence_ref": evidence_id,
                 }
             ]
         }
@@ -292,6 +413,7 @@ def test_reconcile_superseded(tmp_path):
     item = _item(todo, item_id)
     assert item.status == todo_ledger.STATUS_SUPERSEDED
     assert item.resolution.evidence == "已被 v2 发布计划替代"
+    assert item.resolution.evidence_ref == evidence_id
     assert item.history[-1].event == "superseded"
     # superseded 不是用户完成，不回写 - [x]
     assert "- [ ] 旧版发布计划" in target_file.read_text(encoding="utf-8")
@@ -300,7 +422,9 @@ def test_reconcile_superseded(tmp_path):
 def test_reconcile_reopen_guard_blocks_same_evidence_rebounce(tmp_path):
     todo, _ = _seed(tmp_path, ["- [ ] 部署发布脚本｜优先级：高"])
     _migrate(todo)
+    _seed_completion(tmp_path, "发布日志确认完成")
     item_id = next(iter(_item_ids(todo).values()))
+    evidence_id = _only_completion_id(todo)
     response = {
         "items": [
             {
@@ -308,6 +432,7 @@ def test_reconcile_reopen_guard_blocks_same_evidence_rebounce(tmp_path):
                 "action": "complete",
                 "confidence": 0.95,
                 "evidence": "发布日志确认完成",
+                "evidence_ref": evidence_id,
             }
         ]
     }
@@ -327,6 +452,7 @@ def test_reconcile_reopen_guard_blocks_same_evidence_rebounce(tmp_path):
     assert reopened.guard.rejected_evidence_hashes
     rejected_hash = todo_ledger.evidence_hash("发布日志确认完成")
     assert rejected_hash in reopened.guard.rejected_evidence_hashes
+    assert evidence_id in reopened.guard.rejected_evidence_hashes
 
     # 新证据触发第二轮（版本已变），模型如果想拿同一证据回弹必须被拦截
     _seed(tmp_path, ["- [ ] 另一项工作｜优先级：低"], day="2026-12-26")
@@ -486,7 +612,9 @@ def test_cli_todo_reconcile_dry_run_then_write(
     base = tmp_path / "kb"
     todo, target_file = _seed(base, ["- [ ] CLI 对账事项｜优先级：高"])
     _migrate(todo)
+    _seed_completion(base, "CLI 完成证据")
     item_id = next(iter(_item_ids(todo).values()))
+    evidence_id = _only_completion_id(todo)
     monkeypatch.setenv("SIFT_KB_DIR", str(base))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -499,6 +627,7 @@ def test_cli_todo_reconcile_dry_run_then_write(
                     "action": "complete",
                     "confidence": 0.93,
                     "evidence": "CLI 测试证据",
+                    "evidence_ref": evidence_id,
                 }
             ]
         }

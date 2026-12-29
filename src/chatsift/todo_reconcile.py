@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -292,6 +293,15 @@ def _collect_session_completions(
     return entries
 
 
+def _completion_evidence_id(entry: dict[str, str]) -> str:
+    key = json.dumps(
+        [entry.get("day", ""), entry.get("source", ""), entry.get("text", "")],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return "ev_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
 def collect_evidence(
     todo: Path | str,
     ledger: todo_ledger.TodoLedger,
@@ -337,7 +347,11 @@ def collect_evidence(
     unique.sort(key=lambda entry: (entry["day"], entry["source"], entry["text"]))
     if len(unique) > MAX_COMPLETION_ENTRIES:
         unique = unique[-MAX_COMPLETION_ENTRIES:]
-    return {"active": active, "completions": unique}
+    completions = [
+        {**entry, "id": _completion_evidence_id(entry)}
+        for entry in unique
+    ]
+    return {"active": active, "completions": completions}
 
 
 def evidence_hash(evidence: dict[str, Any]) -> str:
@@ -359,12 +373,15 @@ def build_prompt(evidence: dict[str, Any], target: date) -> str:
         "JSON 必须形如：\n"
         '{"items":[{"id":"td_...","action":"keep|complete|superseded|rename|merge",'
         '"confidence":0.0,"title":"可选精炼标题","detail":"可补充细节",'
-        '"evidence":"一句依据","evidence_ref":"证据定位","merge_into":"td_..."}]}\n'
+        '"evidence":"一句依据","evidence_ref":"completions 中的证据 id","merge_into":"td_..."}]}\n'
         "规则：\n"
         "1. 只处理 active 中列出的 id，不要编造 id；每个 id 最多一条。\n"
         "2. 若 completions 明确证明某待办已完成，action 用 complete 并给 confidence"
-        " 与 evidence；confidence >= 0.85 视为高置信完成，0.55~0.85 进入待确认。\n"
-        "3. 若新进展覆盖 / 替代了某待办，action 用 superseded 并给 confidence 与 evidence。\n"
+        " 与 evidence；evidence_ref 必须填写 completions 中实际支持该判断的 id，"
+        "不得编造。confidence >= 0.85 且引用有效才视为高置信完成，"
+        "0.55~0.85 进入待确认；引用缺失或不在输入中时不得自动完成。\n"
+        "3. 若新进展覆盖 / 替代了某待办，action 用 superseded 并给 confidence 与 evidence，"
+        "evidence_ref 同样必须引用 completions 中的真实 id，否则不会生效。\n"
         "4. 若某条新候选与另一条活跃待办是同一事项，对重复项用 merge 并填 merge_into 目标 id，"
         "不要编造目标。\n"
         "5. 若标题超过 20 字、含括号长细节或表达啰嗦，用 rename 给出不超过 20 字的精炼标题"
@@ -639,8 +656,10 @@ def _apply_decisions(
     now: datetime | str | None,
     dry_run: bool,
     result: ReconcileResult,
+    evidence_ids: set[str] | None = None,
 ) -> bool:
     changed = False
+    valid_evidence_ids = set(evidence_ids or ())
     by_id = {item.id: item for item in ledger.items}
     # 先语义合并，避免后续决策引用已删除的重复项
     for decision in decisions:
@@ -681,7 +700,8 @@ def _apply_decisions(
         if action in _COMPLETION_ACTIONS:
             confidence = decision["confidence"]
             evidence = decision["evidence"]
-            evidence_ref = decision.get("evidence_ref") or todo_ledger.evidence_hash(evidence)
+            raw_ref = decision.get("evidence_ref") or ""
+            evidence_ref = raw_ref or todo_ledger.evidence_hash(evidence)
             if _guard_blocks(item, evidence, evidence_ref):
                 result.blocked.append(item.id)
                 continue
@@ -691,7 +711,8 @@ def _apply_decisions(
                 if _apply_refinement(item, decision, stamp=stamp):
                     result.refined.append(item.id)
                     changed = True
-            if confidence >= auto_threshold:
+            ref_matches_input = bool(raw_ref) and raw_ref in valid_evidence_ids
+            if confidence >= auto_threshold and ref_matches_input:
                 status, event = todo_ledger.STATUS_AUTO_DONE, "auto_done"
             else:
                 status, event = todo_ledger.STATUS_NEEDS_CONFIRM, "needs_confirm"
@@ -718,11 +739,15 @@ def _apply_decisions(
         if action == "superseded":
             confidence = decision["confidence"]
             evidence = decision["evidence"]
-            evidence_ref = decision.get("evidence_ref") or todo_ledger.evidence_hash(evidence)
+            raw_ref = decision.get("evidence_ref") or ""
+            evidence_ref = raw_ref or todo_ledger.evidence_hash(evidence)
             if _guard_blocks(item, evidence, evidence_ref):
                 result.blocked.append(item.id)
                 continue
             if confidence < confirm_threshold:
+                continue
+            if not raw_ref or raw_ref not in valid_evidence_ids:
+                result.blocked.append(item.id)
                 continue
             if decision.get("title") or decision.get("detail"):
                 if _apply_refinement(item, decision, stamp=stamp):
@@ -931,6 +956,11 @@ def reconcile(
             todo_ledger.save_ledger(root, ledger, now=now, backup=True)
         raise
 
+    evidence_ids = {
+        entry["id"]
+        for entry in evidence.get("completions", [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
     changed = _apply_decisions(
         ledger,
         decisions,
@@ -941,6 +971,7 @@ def reconcile(
         now=now,
         dry_run=dry_run,
         result=result,
+        evidence_ids=evidence_ids,
     )
     ledger.budget.last_evidence_hash = digest
     result.last_evidence_hash = digest
