@@ -66,9 +66,9 @@ struct ScheduleFreshRetryConfirmation: Equatable {
     /// 按当前定时任务来源配置预计会重新调用的来源（展示数量 / 列表，不改变调用范围）。
     var expectedSources: [String] = []
 
-    var alertTitle: String { "强制全新重跑 \(target)？" }
-    var confirmLabel: String { "仍要全新重跑" }
-    var cancelLabel: String { "取消" }
+    var alertTitle: String { String(localized: "强制全新重跑 \(target)？") }
+    var confirmLabel: String { String(localized: "仍要全新重跑") }
+    var cancelLabel: String { String(localized: "取消") }
     var message: String {
         ScheduleRetryUI.freshRetryMessage(
             target: target,
@@ -81,12 +81,12 @@ struct ScheduleFreshRetryConfirmation: Equatable {
 /// 定时任务重跑相关的纯函数：版本门控、旧 CLI 拒绝判定、复用来源与确认文案。
 enum ScheduleRetryUI {
     static let minimumFreshCLIVersion = "2.0.6"
-    static let oldCLIHint = "当前 sift CLI 版本较旧，请更新后使用强制全新重跑"
-    static let unsupportedFreshHint = "当前 sift CLI 不支持强制全新重跑，请更新 CLI 后重试"
-    static let forceFreshEntryTitle = "强制全新重跑…"
-    static let defaultReuseAccessibilityLabel = "重新运行（默认复用已成功来源）"
-    static let forceFreshAccessibilityLabel = "强制全新重跑（重新调用所有来源）"
-    static let forceFreshHelp = "强制全新重跑：重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用（需确认）"
+    static let oldCLIHint = String(localized: "当前 sift CLI 版本较旧，请更新后使用强制全新重跑")
+    static let unsupportedFreshHint = String(localized: "当前 sift CLI 不支持强制全新重跑，请更新 CLI 后重试")
+    static let forceFreshEntryTitle = String(localized: "强制全新重跑…")
+    static let defaultReuseAccessibilityLabel = String(localized: "重新运行（默认复用已成功来源）")
+    static let forceFreshAccessibilityLabel = String(localized: "强制全新重跑（重新调用所有来源）")
+    static let forceFreshHelp = String(localized: "强制全新重跑：重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用（需确认）")
 
     /// 已知 CLI 版本可解析且 `< 2.0.6` 时判定不支持 `--fresh`；版本未知 / 无法解析时允许尝试。
     static func isFreshRetrySupported(cliVersion: String?) -> Bool {
@@ -138,7 +138,7 @@ enum ScheduleRetryUI {
     static func attemptReuseLabel(_ sources: [String]?) -> String? {
         let names = cleanedSourceNames(sources ?? [])
         guard !names.isEmpty else { return nil }
-        return "复用 " + names.joined(separator: "、")
+        return String(localized: "复用 \(names.joined(separator: "、"))")
     }
 
     /// 单次 attempt 行文本；复用来源为空或缺失时保持原有格式、不追加任何推断。
@@ -150,7 +150,7 @@ enum ScheduleRetryUI {
         outcome: String,
         reusedSources: [String]?
     ) -> String {
-        let base = "第 \(index) 次 · \(when) ～ \(finish) · \(trigger) · \(outcome)"
+        let base = String(localized: "第 \(index) 次 · \(when) ～ \(finish) · \(trigger) · \(outcome)")
         guard let reuse = attemptReuseLabel(reusedSources) else { return base }
         return base + " · " + reuse
     }
@@ -176,7 +176,7 @@ enum ScheduleRetryUI {
     static func lastRunReusedLabel(_ lastRun: ScheduleLastRun?) -> String? {
         let names = lastRunReusedSources(lastRun)
         guard !names.isEmpty else { return nil }
-        return "上次复用：" + names.joined(separator: "、")
+        return String(localized: "上次复用：\(names.joined(separator: "、"))")
     }
 
     static func freshRetryMessage(
@@ -185,17 +185,17 @@ enum ScheduleRetryUI {
         expectedSources: [String] = []
     ) -> String {
         var lines = [
-            "将重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用；自动重试仍复用已成功来源。"
+            String(localized: "将重新生成所有来源的总结、重新调用 agent / 模型，耗时与额度高于默认复用；自动重试仍复用已成功来源。")
         ]
         let expected = cleanedSourceNames(expectedSources)
         if !expected.isEmpty {
-            lines.append("预计重新调用 \(expected.count) 个来源：\(expected.joined(separator: "、"))。")
+            lines.append(String(localized: "预计重新调用 \(expected.count) 个来源：\(expected.joined(separator: "、"))。"))
         }
         let names = cleanedSourceNames(reusedSources ?? [])
         if !names.isEmpty {
-            lines.append("上次复用来源：\(names.joined(separator: "、"))。")
+            lines.append(String(localized: "上次复用来源：\(names.joined(separator: "、"))。"))
         }
-        lines.append("目标日期：\(target)。")
+        lines.append(String(localized: "目标日期：\(target)。"))
         return lines.joined(separator: "\n")
     }
 }
@@ -268,7 +268,7 @@ enum ScheduleRecordUI {
     }
 
     static func startedLabel(trigger: String?) -> String {
-        isCompensation(trigger: trigger) ? "实际补偿" : "实际开始"
+        isCompensation(trigger: trigger) ? String(localized: "实际补偿") : String(localized: "实际开始")
     }
 
     /// nil 表示不显示；准点触发的分钟级启动耗时显示为「启动耗时」，真正的延后才显示「延迟」。
@@ -276,35 +276,35 @@ enum ScheduleRecordUI {
         guard let seconds, seconds > 0 else { return nil }
         let duration = formatDuration(seconds)
         if !isCompensation(trigger: trigger), seconds < startupGraceSeconds {
-            return "启动耗时 \(duration)"
+            return String(localized: "启动耗时 \(duration)")
         }
-        return "延迟 \(duration)"
+        return String(localized: "延迟 \(duration)")
     }
 
     static func delayHelp(seconds: Int?, trigger: String?) -> String {
         if let seconds, seconds > 0, !isCompensation(trigger: trigger), seconds < startupGraceSeconds {
-            return "到点触发后 CLI 启动耗时（Python 解释器与配置加载），不是重试"
+            return String(localized: "到点触发后 CLI 启动耗时（Python 解释器与配置加载），不是重试")
         }
-        return "实际开始时间晚于原定时间"
+        return String(localized: "实际开始时间晚于原定时间")
     }
 
     static func attemptsText(attempts: Int?, autoAttempts: Int?) -> String {
-        "执行 \(attempts ?? 0) 次（自动触发 \(autoAttempts ?? 0) 次）"
+        String(localized: "执行 \(attempts ?? 0) 次（自动触发 \(autoAttempts ?? 0) 次）")
     }
 
     static func formatDuration(_ seconds: Int) -> String {
         if seconds >= 86400 {
             let days = seconds / 86400
             let hours = (seconds % 86400) / 3600
-            return "\(days) 天 \(hours) 小时"
+            return String(localized: "\(days) 天 \(hours) 小时")
         }
         if seconds >= 3600 {
-            return "\(seconds / 3600) 小时 \((seconds % 3600) / 60) 分钟"
+            return String(localized: "\(seconds / 3600) 小时 \((seconds % 3600) / 60) 分钟")
         }
         if seconds >= 60 {
-            return "\(seconds / 60) 分钟"
+            return String(localized: "\(seconds / 60) 分钟")
         }
-        return "\(seconds) 秒"
+        return String(localized: "\(seconds) 秒")
     }
 }
 
@@ -347,7 +347,7 @@ struct ScheduleManualRecord: Codable, Equatable, Identifiable {
     var resolvedExitCode: Int { exit_code ?? 1 }
     var isFailed: Bool { resolvedExitCode != 0 }
     var statusLabel: String {
-        isFailed ? ExitStatusPresentation.shortTitle(for: Int32(clamping: resolvedExitCode)) : "成功"
+        isFailed ? ExitStatusPresentation.shortTitle(for: Int32(clamping: resolvedExitCode)) : String(localized: "成功")
     }
 }
 
@@ -511,7 +511,7 @@ enum ScheduleCLI {
         environment: [String: String]
     ) -> Result<SchedulePreflightResult, SchedulePreflightFailure> {
         guard let binary else {
-            return .failure(SchedulePreflightFailure(message: "找不到 sift 可执行文件"))
+            return .failure(SchedulePreflightFailure(message: String(localized: "找不到 sift 可执行文件")))
         }
         let process = Process()
         process.executableURL = binary
@@ -528,7 +528,7 @@ enum ScheduleCLI {
         do {
             try process.run()
         } catch {
-            return .failure(SchedulePreflightFailure(message: "无法运行 sift：\(error.localizedDescription)"))
+            return .failure(SchedulePreflightFailure(message: String(localized: "无法运行 sift：\(error.localizedDescription)")))
         }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
@@ -537,12 +537,12 @@ enum ScheduleCLI {
             let text = String(decoding: errData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let message = text.isEmpty
-                ? "启用前检查失败（\(ExitStatusPresentation.shortTitle(for: process.terminationStatus))）"
+                ? String(localized: "启用前检查失败（\(ExitStatusPresentation.shortTitle(for: process.terminationStatus))）")
                 : text
             return .failure(SchedulePreflightFailure(message: message))
         }
         guard let result = parsePreflight(outData) else {
-            return .failure(SchedulePreflightFailure(message: "启用前检查返回的不是合法 JSON，请更新 sift CLI 后重试"))
+            return .failure(SchedulePreflightFailure(message: String(localized: "启用前检查返回的不是合法 JSON，请更新 sift CLI 后重试")))
         }
         return .success(result)
     }
@@ -638,7 +638,7 @@ enum ScheduleCLI {
     static func load(binary: URL?, environment: [String: String]) -> ScheduleState {
         guard let binary else {
             var state = ScheduleState()
-            state.error = "找不到 sift 可执行文件"
+            state.error = String(localized: "找不到 sift 可执行文件")
             return state
         }
         let process = Process()
@@ -656,7 +656,7 @@ enum ScheduleCLI {
             try process.run()
         } catch {
             var state = ScheduleState()
-            state.error = "读取定时任务失败：\(error.localizedDescription)"
+            state.error = String(localized: "读取定时任务失败：\(error.localizedDescription)")
             return state
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -664,12 +664,12 @@ enum ScheduleCLI {
         guard process.terminationStatus == 0 else {
             var state = ScheduleState()
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            state.error = text.isEmpty ? "读取定时任务失败（\(ExitStatusPresentation.shortTitle(for: process.terminationStatus))）" : text
+            state.error = text.isEmpty ? String(localized: "读取定时任务失败（\(ExitStatusPresentation.shortTitle(for: process.terminationStatus))）") : text
             return state
         }
         return parseStatus(data) ?? {
             var state = ScheduleState()
-            state.error = "定时任务状态不是合法 JSON"
+            state.error = String(localized: "定时任务状态不是合法 JSON")
             return state
         }()
     }

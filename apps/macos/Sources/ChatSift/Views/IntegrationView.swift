@@ -153,7 +153,7 @@ struct IntegrationView: View {
                 symbol: "antenna.radiowaves.left.and.right",
                 done: mcp,
                 total: total,
-                note: needsSync > 0 ? "\(needsSync) 个需同步" : nil
+                note: needsSync > 0 ? String(localized: "\(needsSync) 个需同步") : nil
             )
         }
     }
@@ -395,7 +395,7 @@ struct IntegrationView: View {
     // MARK: - 日志与命令
 
     private var console: some View {
-        LogConsole(minHeight: 180, title: "配置日志", showsProgress: false)
+        LogConsole(minHeight: 180, title: String(localized: "配置日志"), showsProgress: false)
             .frame(height: 200)
     }
 
@@ -424,7 +424,7 @@ struct IntegrationView: View {
         .cardSurface()
     }
 
-    private func command(_ text: String, _ note: String) -> some View {
+    private func command(_ text: String, _ note: LocalizedStringKey) -> some View {
         HStack(spacing: DS.Space.sm) {
             Text(verbatim: "$ " + text)
                 .font(DS.Typo.mono)
@@ -446,7 +446,7 @@ struct IntegrationView: View {
                     .font(DS.Typo.body)
                     .foregroundStyle(.secondary)
             } else {
-                EmptyState(title: "还没有读到配置", detail: "确认 sift CLI 可用后重新读取。")
+                EmptyState(title: String(localized: "还没有读到配置"), detail: String(localized: "确认 sift CLI 可用后重新读取。"))
                 Button("重新读取") { model.refreshIntegrations() }
                     .buttonStyle(.pressable)
             }
@@ -456,15 +456,16 @@ struct IntegrationView: View {
     }
 
     private func hookText(_ item: AgentIntegration) -> String {
-        if item.hook.state == .needsTrust, item.hook.detail.contains("无法确认") {
-            return "已写入，信任待确认"
+        if item.hook.state == .needsTrust,
+           item.hook.detail.contains("无法确认") || item.hook.detail.localizedCaseInsensitiveContains("unable to verify") {
+            return String(localized: "已写入，信任待确认")
         }
         return switch item.hook.state {
-        case .installed: "已配置"
-        case .needsTrust: "已写入，尚未信任"
-        case .outdated: "待更新"
-        case .missing: "未配置"
-        case .broken: "配置无法读取"
+        case .installed: String(localized: "已配置")
+        case .needsTrust: String(localized: "已写入，尚未信任")
+        case .outdated: String(localized: "待更新")
+        case .missing: String(localized: "未配置")
+        case .broken: String(localized: "配置无法读取")
         }
     }
 
@@ -473,11 +474,11 @@ struct IntegrationView: View {
             return warning
         }
         return switch item.mcp.state {
-        case .installed: "已注册"
-        case .outdated: "MCP 仍指向旧库"
-        case .needsTrust: "已注册"
-        case .missing: "未注册"
-        case .broken: item.mcp.pathWarning ?? "配置无法读取"
+        case .installed: String(localized: "已注册")
+        case .outdated: String(localized: "MCP 仍指向旧库")
+        case .needsTrust: String(localized: "已注册")
+        case .missing: String(localized: "未注册")
+        case .broken: item.mcp.pathWarning ?? String(localized: "配置无法读取")
         }
     }
 
@@ -528,23 +529,23 @@ private enum RemovalTarget: Identifiable {
 
     var title: String {
         switch self {
-        case let .hook(source): "移除 \(source.title) 的 sift Hook？"
-        case let .skills(source): "移除 \(source.title) 的内置 Skill？"
-        case let .mcp(source): "移除 \(source.title) 的 chatsift-wiki MCP？"
-        case .all: "移除全部 agent 的 sift 配置？"
+        case let .hook(source): String(localized: "移除 \(source.title) 的 sift Hook？")
+        case let .skills(source): String(localized: "移除 \(source.title) 的内置 Skill？")
+        case let .mcp(source): String(localized: "移除 \(source.title) 的 chatsift-wiki MCP？")
+        case .all: String(localized: "移除全部 agent 的 sift 配置？")
         }
     }
 
     var message: String {
         switch self {
         case let .hook(source):
-            "会从 \(source.hookConfigPath.path) 里删掉 sift 的 hook，其他 hook 保留；写前会备份原文件。"
+            String(localized: "会从 \(source.hookConfigPath.path) 里删掉 sift 的 hook，其他 hook 保留；写前会备份原文件。")
         case let .skills(source):
-            "会删掉 \(source.skillsRoot.path) 下的内置 sift skill，其他 skill 不受影响。"
+            String(localized: "会删掉 \(source.skillsRoot.path) 下的内置 sift skill，其他 skill 不受影响。")
         case let .mcp(source):
-            "会从 \(source.mcpConfigPath.path) 里删掉 chatsift-wiki 这一项，其他 MCP 服务保留；写前会备份原文件。"
+            String(localized: "会从 \(source.mcpConfigPath.path) 里删掉 chatsift-wiki 这一项，其他 MCP 服务保留；写前会备份原文件。")
         case .all:
-            "会删掉 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity 里 sift 的 hook、内置 skill 和 MCP 注册项；其他 hook、skill 和 MCP 服务不受影响，写前仍会备份。"
+            String(localized: "会删掉 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity 里 sift 的 hook、内置 skill 和 MCP 注册项；其他 hook、skill 和 MCP 服务不受影响，写前仍会备份。")
         }
     }
 }

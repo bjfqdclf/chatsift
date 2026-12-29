@@ -16,16 +16,16 @@ enum AppSection: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .dashboard: "总览"
-        case .summarize: "总结"
-        case .schedule: "定时任务"
-        case .activity: "活动"
-        case .graph: "图谱"
-        case .search: "搜索"
-        case .doctor: "体检"
+        case .dashboard: String(localized: "总览")
+        case .summarize: String(localized: "总结")
+        case .schedule: String(localized: "定时任务")
+        case .activity: String(localized: "活动")
+        case .graph: String(localized: "图谱")
+        case .search: String(localized: "搜索")
+        case .doctor: String(localized: "体检")
         case .cli: "CLI"
-        case .integrations: "集成"
-        case .settings: "设置"
+        case .integrations: String(localized: "集成")
+        case .settings: String(localized: "设置")
         }
     }
 

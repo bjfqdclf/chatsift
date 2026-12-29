@@ -116,16 +116,16 @@ struct SummaryExclusionNotice: Equatable {
             let all = excludedAll.contains(source)
             if all {
                 if count > 0 {
-                    pieces.append("\(source.rawValue) \(count) 个会话（来源已按排除规则跳过）")
+                    pieces.append(String(localized: "\(source.rawValue) \(count) 个会话（来源已按排除规则跳过）"))
                 } else {
-                    pieces.append("\(source.rawValue) 来源已按排除规则跳过")
+                    pieces.append(String(localized: "\(source.rawValue) 来源已按排除规则跳过"))
                 }
             } else if count > 0 {
-                pieces.append("\(source.rawValue) \(count) 个会话")
+                pieces.append(String(localized: "\(source.rawValue) \(count) 个会话"))
             }
         }
         guard !pieces.isEmpty else { return nil }
-        return "本次运行已按排除规则跳过：" + pieces.joined(separator: "、")
+        return String(localized: "本次运行已按排除规则跳过：\(pieces.joined(separator: "、"))")
     }
 
     /// 给 VoiceOver 的完整可访问性文案；无命中返回 nil。
@@ -134,7 +134,7 @@ struct SummaryExclusionNotice: Equatable {
         excludedAll: Set<AgentSource>
     ) -> String? {
         guard let caption = caption(counts: counts, excludedAll: excludedAll) else { return nil }
-        return caption + "。被排除的会话不会发送给模型或写入每日笔记"
+        return String(localized: "\(caption)。被排除的会话不会发送给模型或写入每日笔记")
     }
 
     // MARK: - 私有解析
@@ -231,18 +231,18 @@ enum SummaryCalendarMarker: Equatable {
 
 /// 覆盖展示、缺失选择、月历标记的纯规则与文案，视图与测试共用。
 enum SummaryCoverageRules {
-    static let statusHasNote = "已有笔记"
-    static let statusNoNote = "暂无笔记"
-    static let statusChecking = "检查中…"
-    static let statusUnavailable = "无法检查"
-    static let runningNotice = "运行中，完成后自动刷新"
-    static let openButtonTitle = "打开"
-    static let refreshButtonTitle = "刷新覆盖"
-    static let refreshButtonHelp = "重新只读检查所选日期的已有笔记（停留页面时每 60 秒自动刷新）；不会自动运行"
+    static let statusHasNote = String(localized: "已有笔记")
+    static let statusNoNote = String(localized: "暂无笔记")
+    static let statusChecking = String(localized: "检查中…")
+    static let statusUnavailable = String(localized: "无法检查")
+    static let runningNotice = String(localized: "运行中，完成后自动刷新")
+    static let openButtonTitle = String(localized: "打开")
+    static let refreshButtonTitle = String(localized: "刷新覆盖")
+    static let refreshButtonHelp = String(localized: "重新只读检查所选日期的已有笔记（停留页面时每 60 秒自动刷新）；不会自动运行")
     static let autoRefreshIntervalSeconds = 60
-    static let autoRefreshCaption = "每 60 秒自动刷新"
-    static let missingRunButtonTitle = "只选缺失并运行…"
-    static let defaultOnlyToggleTitle = "仅默认来源"
+    static let autoRefreshCaption = String(localized: "每 60 秒自动刷新")
+    static let missingRunButtonTitle = String(localized: "只选缺失并运行…")
+    static let defaultOnlyToggleTitle = String(localized: "仅默认来源")
 
     // MARK: - 日期校验与月份
 
@@ -346,7 +346,7 @@ enum SummaryCoverageRules {
     }
 
     static func missingButtonTitle(missingCount: Int) -> String {
-        missingCount > 0 ? "只选缺失来源（\(missingCount)）" : "只选缺失来源"
+        missingCount > 0 ? String(localized: "只选缺失来源（\(missingCount)）") : String(localized: "只选缺失来源")
     }
 
     static func missingButtonTitle(load: SummaryCoverageLoad) -> String {
@@ -366,13 +366,15 @@ enum SummaryCoverageRules {
     ) -> String? {
         switch load {
         case .loading:
-            return "正在检查所选日期的已有笔记"
+            return String(localized: "正在检查所选日期的已有笔记")
         case .unavailable:
-            return "未连接知识库或无法读取该日期笔记，无法检查覆盖"
+            return String(localized: "未连接知识库或无法读取该日期笔记，无法检查覆盖")
         case let .loaded(coverage):
-            if selectedDayRunning { return "所选日期正在运行总结，完成后自动刷新" }
+            if selectedDayRunning { return String(localized: "所选日期正在运行总结，完成后自动刷新") }
             if missingSources(in: coverage, candidates: candidates).isEmpty {
-                return onlyDefaults ? "所选日期的默认来源没有缺失" : "所选日期没有缺失的内置来源"
+                return onlyDefaults
+                    ? String(localized: "所选日期的默认来源没有缺失")
+                    : String(localized: "所选日期没有缺失的内置来源")
             }
             return nil
         }
@@ -386,25 +388,26 @@ enum SummaryCoverageRules {
     ) -> String {
         let missing = missingSources(in: load, candidates: candidates)
         let count = missing.count
-        let scopePrefix = onlyDefaults ? "仅默认来源中，" : ""
         var text: String
         switch load {
         case .loading:
-            text = "正在检查所选日期的已有笔记，检查完成前不能按缺失来源改选；不会自动运行"
+            text = String(localized: "正在检查所选日期的已有笔记，检查完成前不能按缺失来源改选；不会自动运行")
         case .unavailable:
-            text = "未连接知识库或无法读取该日期笔记，无法按缺失来源改选；不会自动运行"
+            text = String(localized: "未连接知识库或无法读取该日期笔记，无法按缺失来源改选；不会自动运行")
         case .loaded:
             if count > 0 {
                 let names = missing.map(\.title).joined(separator: "、")
-                text = "\(scopePrefix)按所选日期已有笔记，只勾选缺失的 \(count) 个来源并替换当前勾选；不会自动运行。将选择：\(names)"
+                text = onlyDefaults
+                    ? String(localized: "仅默认来源中，按所选日期已有笔记，只勾选缺失的 \(count) 个来源并替换当前勾选；不会自动运行。将选择：\(names)")
+                    : String(localized: "按所选日期已有笔记，只勾选缺失的 \(count) 个来源并替换当前勾选；不会自动运行。将选择：\(names)")
             } else {
                 text = onlyDefaults
-                    ? "所选日期的默认来源没有缺失；不会自动运行"
-                    : "所选日期没有缺失的内置来源；不会自动运行"
+                    ? String(localized: "所选日期的默认来源没有缺失；不会自动运行")
+                    : String(localized: "所选日期没有缺失的内置来源；不会自动运行")
             }
         }
         if selectedDayRunning, load.isLoaded, count > 0 {
-            text += "。所选日期正在运行总结，完成后自动刷新"
+            text += String(localized: "。所选日期正在运行总结，完成后自动刷新")
         }
         return text
     }
@@ -426,8 +429,8 @@ enum SummaryCoverageRules {
         ) {
             return base
         }
-        if anyRunning { return "还有一条命令在跑，完成后再试" }
-        if !hasBinary { return "未安装 sift，无法运行" }
+        if anyRunning { return String(localized: "还有一条命令在跑，完成后再试") }
+        if !hasBinary { return String(localized: "未安装 sift，无法运行") }
         return nil
     }
 
@@ -447,39 +450,39 @@ enum SummaryCoverageRules {
             candidates: candidates,
             onlyDefaults: onlyDefaults
         )
-        if let reason { return "\(reason)；不会自动运行" }
+        if let reason { return String(localized: "\(reason)；不会自动运行") }
         let missing = missingSources(in: load, candidates: candidates)
         let names = missing.map(\.title).joined(separator: "、")
-        return "替换当前勾选并只运行「总结来源」，运行前会二次确认；将运行：\(names)。不会运行合并汇总、编译 Wiki 或原文摄入"
+        return String(localized: "替换当前勾选并只运行「总结来源」，运行前会二次确认；将运行：\(names)。不会运行合并汇总、编译 Wiki 或原文摄入")
     }
 
     static func missingRunConfirmationMessage(missing: [AgentSource]) -> String {
         let names = missing.map(\.title).joined(separator: "、")
-        return "将把当前勾选替换为缺失的 \(missing.count) 个来源（\(names)），并仅运行「1. 总结来源」。\n不会运行合并汇总、编译 Wiki 或原文摄入。"
+        return String(localized: "将把当前勾选替换为缺失的 \(missing.count) 个来源（\(names)），并仅运行「1. 总结来源」。\n不会运行合并汇总、编译 Wiki 或原文摄入。")
     }
 
     static func missingScopeCaption(defaultSources: [AgentSource], onlyDefaults: Bool) -> String {
         if onlyDefaults {
             let names = defaultSources.map(\.title).joined(separator: "、")
-            return "仅默认来源：\(names)；其余内置来源不参与缺失判断。"
+            return String(localized: "仅默认来源：\(names)；其余内置来源不参与缺失判断。")
         }
-        return "候选：全部内置来源（可开启「仅默认来源」缩小范围）。"
+        return String(localized: "候选：全部内置来源（可开启「仅默认来源」缩小范围）。")
     }
 
     static func openAccessibilityLabel(source: AgentSource, day: String) -> String {
-        "\(openButtonTitle) \(source.title) 的 \(day) 笔记"
+        String(localized: "\(openButtonTitle) \(source.title) 的 \(day) 笔记")
     }
 
     static func customSourceAccessibilityLabel(name: String, day: String) -> String {
-        "自定义来源 \(name)，\(statusHasNote)，\(day)"
+        String(localized: "自定义来源 \(name)，\(statusHasNote)，\(day)")
     }
 
     static func customOpenAccessibilityLabel(name: String, day: String) -> String {
-        "\(openButtonTitle) \(name) 的 \(day) 笔记"
+        String(localized: "\(openButtonTitle) \(name) 的 \(day) 笔记")
     }
 
     static func calendarAccessibilityLabel(day: String, hasCoverage: Bool) -> String {
-        hasCoverage ? "\(day)，已有笔记" : day
+        hasCoverage ? String(localized: "\(day)，已有笔记") : day
     }
 
     /// 月历日期的完整无障碍文案：包含覆盖数量与已有来源列表。
@@ -488,7 +491,7 @@ enum SummaryCoverageRules {
             return calendarAccessibilityLabel(day: day, hasCoverage: false)
         }
         let covered = AgentSource.allCases.filter { coverage.hasNote($0) }.map(\.title)
-        return "\(day)，已有笔记 \(coverage.coveredCount)/\(AgentSource.allCases.count)：\(covered.joined(separator: "、"))"
+        return String(localized: "\(day)，已有笔记 \(coverage.coveredCount)/\(AgentSource.allCases.count)：\(covered.joined(separator: "、"))")
     }
 
     /// 月历日期悬浮提示：显示已有 / 缺失来源列表；无覆盖的日期不显示。
@@ -497,16 +500,16 @@ enum SummaryCoverageRules {
         let covered = AgentSource.allCases.filter { coverage.hasNote($0) }.map(\.title)
         let missing = coverage.missingSources().map(\.title)
         var lines = [
-            "\(day) · 已有笔记 \(coverage.coveredCount)/\(AgentSource.allCases.count)：\(covered.joined(separator: "、"))",
+            String(localized: "\(day) · 已有笔记 \(coverage.coveredCount)/\(AgentSource.allCases.count)：\(covered.joined(separator: "、"))"),
         ]
         if missing.isEmpty {
-            lines.append("五个内置来源齐全")
+            lines.append(String(localized: "五个内置来源齐全"))
         } else {
-            lines.append("缺失来源：\(missing.joined(separator: "、"))")
+            lines.append(String(localized: "缺失来源：\(missing.joined(separator: "、"))"))
         }
         let custom = coverage.sortedCustomNotes.map(\.name)
         if !custom.isEmpty {
-            lines.append("自定义来源：\(custom.joined(separator: "、"))")
+            lines.append(String(localized: "自定义来源：\(custom.joined(separator: "、"))"))
         }
         return lines.joined(separator: "\n")
     }
@@ -514,8 +517,8 @@ enum SummaryCoverageRules {
     /// 芯片上显示的笔记修改时间与字数（字数读取失败时回退为字节数）。
     static func noteMetaText(for note: NoteInfo, characterCount: Int?) -> String {
         let modified = SiftDate.displayFormatter.string(from: note.modified)
-        let size = characterCount.map { "\($0) 字" } ?? "\(note.bytes) 字节"
-        return "修改于 \(modified) · \(size)"
+        let size = characterCount.map { String(localized: "\($0) 字") } ?? String(localized: "\(note.bytes) 字节")
+        return String(localized: "修改于 \(modified) · \(size)")
     }
 
     /// 只读计算笔记非空白字符数，供芯片展示「字数」；读取失败返回 nil。
@@ -535,33 +538,33 @@ enum SummaryCoverageRules {
         selection: Set<AgentSource>,
         selectedDayRunning: Bool
     ) -> String {
-        let runningSuffix = selectedDayRunning ? " \(runningNotice)。" : ""
+        let runningSuffix = selectedDayRunning ? String(localized: " \(runningNotice)。") : ""
         switch load {
         case .loading:
-            return "正在检查所选日期的已有笔记，检查完成前不会改动来源勾选。" + runningSuffix
+            return String(localized: "正在检查所选日期的已有笔记，检查完成前不会改动来源勾选。") + runningSuffix
         case .unavailable:
-            return "未连接知识库或无法读取该日期笔记，无法检查已有覆盖；重新总结会覆盖同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。" + runningSuffix
+            return String(localized: "未连接知识库或无法读取该日期笔记，无法检查已有覆盖；重新总结会覆盖同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。") + runningSuffix
         case let .loaded(coverage):
             let total = AgentSource.allCases.count
             let covered = coverage.coveredCount
             let missing = coverage.missingSources()
             let missingText = missing.isEmpty
-                ? "无缺失来源。"
-                : "缺失来源：\(missing.map(\.title).joined(separator: "、"))。"
+                ? String(localized: "无缺失来源。")
+                : String(localized: "缺失来源：\(missing.map(\.title).joined(separator: "、"))。")
             let customSuffix = coverage.customNotes.isEmpty
                 ? ""
-                : "另有 \(coverage.customNotes.count) 个自定义来源笔记。"
+                : String(localized: "另有 \(coverage.customNotes.count) 个自定义来源笔记。")
             var text: String
             if day == today {
-                text = "今天已生成 \(covered)/\(total) 个来源的笔记。" + missingText + customSuffix
+                text = String(localized: "今天已生成 \(covered)/\(total) 个来源的笔记。") + missingText + customSuffix
                 if covered == 0 {
-                    text += "（生成期间手改同名笔记会暂停写入；覆盖前自动备份）。"
+                    text += String(localized: "（生成期间手改同名笔记会暂停写入；覆盖前自动备份）。")
                 } else if coverage.notes.keys.contains(where: { selection.contains($0) }) {
-                    text += "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
+                    text += String(localized: "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。")
                 }
             } else {
-                text = "所选日期已有 \(covered)/\(total) 个内置来源笔记。" + missingText + customSuffix
-                text += "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。"
+                text = String(localized: "所选日期已有 \(covered)/\(total) 个内置来源笔记。") + missingText + customSuffix
+                text += String(localized: "重新总结会覆盖所选来源的同名笔记（覆盖前自动备份；生成期间手改会暂停写入）。")
             }
             return text + runningSuffix
         }

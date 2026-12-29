@@ -36,11 +36,11 @@ enum IngestStatus: Equatable, Decodable {
 
     var label: String {
         switch self {
-        case .new: "新增"
-        case .changed: "有更新"
-        case .unchanged: "未变化"
-        case .failed: "失败"
-        case let .unknown(raw): raw.isEmpty ? "未知" : raw
+        case .new: String(localized: "新增")
+        case .changed: String(localized: "有更新")
+        case .unchanged: String(localized: "未变化")
+        case .failed: String(localized: "失败")
+        case let .unknown(raw): raw.isEmpty ? String(localized: "未知") : raw
         }
     }
 
@@ -67,7 +67,7 @@ struct IngestItem: Decodable, Equatable {
     /// 新 CLI 用专用 `status == "failed"`；旧 CLI 仅带非空 `error`，两者都按失败处理。
     var isFailed: Bool { status == .failed || !error.isEmpty }
 
-    var failureMessage: String { error.isEmpty ? "处理失败" : error }
+    var failureMessage: String { error.isEmpty ? String(localized: "处理失败") : error }
 
     init(
         source: String,
@@ -169,14 +169,14 @@ enum IngestCLI {
     static let maxErrorLength = 160
     static let resultLimit = 50
 
-    static let unsupportedMessage = "当前 sift CLI 不支持 ingest，请更新 CLI 后重试"
-    static let missingCLIMessage = "未找到 sift · 前往设置"
-    static let timeoutMessage = "预览超时，请重试"
-    static let emptyTitle = "raw/ 下暂无可摄入的原文"
-    static let emptyDetail = "支持 raw/articles、raw/clippings、raw/notes、raw/personal 下的 Markdown；放入原文后点「刷新预览」。"
+    static let unsupportedMessage = String(localized: "当前 sift CLI 不支持 ingest，请更新 CLI 后重试")
+    static let missingCLIMessage = String(localized: "未找到 sift · 前往设置")
+    static let timeoutMessage = String(localized: "预览超时，请重试")
+    static let emptyTitle = String(localized: "raw/ 下暂无可摄入的原文")
+    static let emptyDetail = String(localized: "支持 raw/articles、raw/clippings、raw/notes、raw/personal 下的 Markdown；放入原文后点「刷新预览」。")
     static let emptyErrorNeedle = "没有可摄入的 Markdown"
-    static let legacySelectionNotice = "当前 sift CLI 未返回原文绝对路径，更新 CLI 后可按篇选择；仍可摄入全部"
-    static let maxExplicitPathsNotice = "按篇摄入一次最多 \(maxExplicitPaths) 篇，已保持原选择；可清空后重选，或全选待摄入走全量摄入"
+    static let legacySelectionNotice = String(localized: "当前 sift CLI 未返回原文绝对路径，更新 CLI 后可按篇选择；仍可摄入全部")
+    static let maxExplicitPathsNotice = String(localized: "按篇摄入一次最多 \(maxExplicitPaths) 篇，已保持原选择；可清空后重选，或全选待摄入走全量摄入")
 
     /// 显式路径参数：空路径保持现有全量命令；非空按传入顺序追加。
     static func runArguments(paths: [String]) -> [String] {
@@ -234,17 +234,17 @@ enum IngestCLI {
 
     static func summaryText(for response: IngestResponse, selectedCount: Int) -> String {
         let unselected = max(0, response.pendingCount - selectedCount)
-        let base = "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 已选 \(selectedCount) 篇，未选待摄入 \(unselected) 篇 · 未变化 \(response.unchangedCount) 篇跳过"
+        let base = String(localized: "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 已选 \(selectedCount) 篇，未选待摄入 \(unselected) 篇 · 未变化 \(response.unchangedCount) 篇跳过")
         return base + failureSuffix(for: response)
     }
 
     static func degradedSummaryText(for response: IngestResponse) -> String {
-        let base = "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 未变化 \(response.unchangedCount) 篇跳过"
+        let base = String(localized: "待摄入 \(response.pendingCount) 篇（新增 \(response.newCount) · 有更新 \(response.changedCount)）· 未变化 \(response.unchangedCount) 篇跳过")
         return base + failureSuffix(for: response)
     }
 
     private static func failureSuffix(for response: IngestResponse) -> String {
-        response.failureCount > 0 ? " · 失败 \(response.failureCount) 篇" : ""
+        response.failureCount > 0 ? String(localized: " · 失败 \(response.failureCount) 篇") : ""
     }
 
     static func hiddenNotice(
@@ -254,9 +254,9 @@ enum IngestCLI {
     ) -> String? {
         guard hidden > 0 else { return nil }
         if selectionSupported {
-            return "另有 \(hidden) 篇未显示，其中 \(selectedHidden) 篇已选"
+            return String(localized: "另有 \(hidden) 篇未显示，其中 \(selectedHidden) 篇已选")
         }
-        return "另有 \(hidden) 篇未显示，运行时仍会全部处理"
+        return String(localized: "另有 \(hidden) 篇未显示，运行时仍会全部处理")
     }
 
     static func primaryTitle(
@@ -267,16 +267,16 @@ enum IngestCLI {
         failureCount: Int = 0
     ) -> String {
         if pending == 0 && failureCount > 0 {
-            return "没有可摄入的原文（\(failureCount) 篇失败）"
+            return String(localized: "没有可摄入的原文（\(failureCount) 篇失败）")
         }
         if supportsSelection {
             if pending == 0 {
-                return "没有待摄入的原文（\(unchanged) 篇未变化）"
+                return String(localized: "没有待摄入的原文（\(unchanged) 篇未变化）")
             }
-            return selected > 0 ? "摄入 \(selected) 篇原文" : "未选择要摄入的原文"
+            return selected > 0 ? String(localized: "摄入 \(selected) 篇原文") : String(localized: "未选择要摄入的原文")
         }
-        if pending > 0 { return "摄入 \(pending) 篇原文" }
-        return "没有待摄入的原文（\(unchanged) 篇未变化）"
+        if pending > 0 { return String(localized: "摄入 \(pending) 篇原文") }
+        return String(localized: "没有待摄入的原文（\(unchanged) 篇未变化）")
     }
 
     /// 确认弹层中的选择摘要（旧 CLI 降级态返回 nil，维持现有说明）。
@@ -291,18 +291,18 @@ enum IngestCLI {
         let hidden = hiddenItemCount(in: response)
         let hiddenSelected = hiddenSelectedCount(in: response, selectedPaths: selectedPaths)
         var parts = [
-            "已选 \(selected.count) 篇，未选待摄入 \(unselected) 篇，未变化 \(response.unchangedCount) 篇跳过。"
+            String(localized: "已选 \(selected.count) 篇，未选待摄入 \(unselected) 篇，未变化 \(response.unchangedCount) 篇跳过。"),
         ]
         if hidden > 0 {
-            parts.append("另有 \(hidden) 篇未显示，其中 \(hiddenSelected) 篇已选。")
+            parts.append(String(localized: "另有 \(hidden) 篇未显示，其中 \(hiddenSelected) 篇已选。"))
         }
         if selected.count >= response.pendingCount {
-            parts.append("将按运行时 raw/ 处理全部待摄入原文（sift ingest --json）。")
+            parts.append(String(localized: "将按运行时 raw/ 处理全部待摄入原文（sift ingest --json）。"))
         } else {
-            parts.append("将只摄入已选的 \(selected.count) 篇原文，未选原文保留在 raw/。")
+            parts.append(String(localized: "将只摄入已选的 \(selected.count) 篇原文，未选原文保留在 raw/。"))
         }
         if response.failureCount > 0 {
-            parts.append("另有 \(response.failureCount) 篇失败，运行时会逐项报错且不阻塞所选原文。")
+            parts.append(String(localized: "另有 \(response.failureCount) 篇失败，运行时会逐项报错且不阻塞所选原文。"))
         }
         return parts.joined()
     }
@@ -353,7 +353,7 @@ enum IngestCLI {
     static func errorMessage(stderr: String, stdout: String = "", exitCode: Int32) -> String {
         let line = firstMeaningfulLine(in: stderr) ?? firstMeaningfulLine(in: stdout)
         guard let line, !line.isEmpty else {
-            return "摄入失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）"
+            return String(localized: "摄入失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）")
         }
         let lower = line.lowercased()
         let looksLikeIngestError = line.hasPrefix("sift ")
@@ -365,7 +365,7 @@ enum IngestCLI {
         if looksLikeIngestError {
             return clipSingleLine(line, limit: maxErrorLength)
         }
-        let prefix = "摄入失败："
+        let prefix = String(localized: "摄入失败：")
         let room = max(1, maxErrorLength - prefix.count)
         return prefix + clipSingleLine(line, limit: room)
     }
@@ -459,7 +459,7 @@ enum IngestCLI {
     }
 
     /// 结果页路径必须规范化并解析符号链接后位于 `wiki/` 根目录下。
-    static let rejectedPathHint = "该页面不在知识库 wiki/ 下或已不存在，已忽略"
+    static let rejectedPathHint = String(localized: "该页面不在知识库 wiki/ 下或已不存在，已忽略")
 
     static func isPath(_ path: String, insideWikiRoot root: String) -> Bool {
         guard !root.isEmpty, !path.isEmpty else { return false }
@@ -481,17 +481,17 @@ enum IngestCLI {
         for item in response.items {
             if item.isFailed {
                 let reason = clipSingleLine(item.failureMessage, limit: maxErrorLength)
-                lines.append("失败：\(item.source) — \(reason)")
+                lines.append(String(localized: "失败：\(item.source) — \(reason)"))
             } else if item.status == .unchanged {
-                lines.append("跳过（未变化）：\(item.source)")
+                lines.append(String(localized: "跳过（未变化）：\(item.source)"))
             } else if !item.pages.isEmpty {
                 let shown = item.pages
                     .map { displayPath($0, root: response.root) }
                     .joined(separator: "、")
-                lines.append("摄入 \(item.source)：写入 \(item.pages.count) 页（\(shown)）")
+                lines.append(String(localized: "摄入 \(item.source)：写入 \(item.pages.count) 页（\(shown)）"))
             } else {
                 let log = clipSingleLine(item.log, limit: maxErrorLength)
-                lines.append("\(item.source)：\(log.isEmpty ? "没有需要沉淀的页面" : log)")
+                lines.append("\(item.source)：\(log.isEmpty ? String(localized: "没有需要沉淀的页面") : log)")
             }
         }
         return lines

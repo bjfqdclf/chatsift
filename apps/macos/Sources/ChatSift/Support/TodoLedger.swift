@@ -13,17 +13,17 @@ enum TodoLedgerError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .ledgerMissing(let path):
-            "还没有待办账本（\(path)），先运行 sift todo migrate"
+            String(localized: "还没有待办账本（\(path)），先运行 sift todo migrate")
         case .itemNotFound(let id):
-            "账本里找不到待办：\(id)"
+            String(localized: "账本里找不到待办：\(id)")
         case .invalidDays:
-            "延期天数必须大于 0"
+            String(localized: "延期天数必须大于 0")
         case .backupFailed(let reason):
-            "备份待办账本失败：\(reason)"
+            String(localized: "备份待办账本失败：\(reason)")
         case .writeFailed(let reason):
-            "写入待办账本失败：\(reason)"
+            String(localized: "写入待办账本失败：\(reason)")
         case .readFailed(let reason):
-            "读取待办账本失败：\(reason)"
+            String(localized: "读取待办账本失败：\(reason)")
         }
     }
 }
@@ -486,7 +486,7 @@ enum TodoLedgerStore {
                let anchor = TodoScanner.parseDay(today), anchor > cutoff {
                 return TodoLedgerEffectiveStatus(
                     status: "expired",
-                    reason: "超过截止日 \(dayString(dueDay))（宽限 \(grace) 天）"
+                    reason: String(localized: "超过截止日 \(dayString(dueDay))（宽限 \(grace) 天）")
                 )
             }
             return TodoLedgerEffectiveStatus(status: item.status, reason: item.resolution.evidence)
@@ -506,7 +506,7 @@ enum TodoLedgerStore {
         if let expires, let anchor = TodoScanner.parseDay(today), anchor > expires {
             return TodoLedgerEffectiveStatus(
                 status: "expired",
-                reason: "超过有效期 \(dayString(expires))"
+                reason: String(localized: "超过有效期 \(dayString(expires))")
             )
         }
         return TodoLedgerEffectiveStatus(status: item.status, reason: item.resolution.evidence)

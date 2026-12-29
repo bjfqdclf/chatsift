@@ -242,7 +242,7 @@ struct SummarizeView: View {
     }
 
     private func dayArrow(_ offset: Int) -> some View {
-        let title = offset < 0 ? "前一天" : "后一天"
+        let title = offset < 0 ? String(localized: "前一天") : String(localized: "后一天")
         return Button {
             model.summarizeDate = SiftDate.offset(offset, from: model.summarizeDate)
         } label: {
@@ -275,8 +275,8 @@ struct SummarizeView: View {
         let onlyDefaults = model.missingSourcesOnlyDefaults
         let missing = model.missingSummarySources(for: load)
         let missingTitle = missing.count > 0
-            ? (onlyDefaults ? "选缺失（\(missing.count)·默认）" : "选缺失（\(missing.count)）")
-            : "选缺失"
+            ? (onlyDefaults ? String(localized: "选缺失（\(missing.count)·默认）") : String(localized: "选缺失（\(missing.count)）"))
+            : String(localized: "选缺失")
         let missingReason = SummaryCoverageRules.missingButtonDisabledReason(
             load: load,
             selectedDayRunning: running,
@@ -444,7 +444,7 @@ struct SummarizeView: View {
     private var pipelineCard: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             CardHeader(
-                "运行步骤",
+                String(localized: "运行步骤"),
                 symbol: "arrow.triangle.branch",
                 trailing: model.includeIngestInPipeline ? AnyView(
                     Label("运行全部含原文摄入", systemImage: "tray.and.arrow.down")
@@ -571,10 +571,10 @@ struct SummarizeView: View {
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
             case .failed:
-                ingestBadge(label: "扫描失败", color: DS.StatusColor.warn)
+                ingestBadge(label: String(localized: "扫描失败"), color: DS.StatusColor.warn)
             case .loaded:
                 if model.ingestPendingCount > 0 {
-                    ingestBadge(label: "\(model.ingestPendingCount) 篇待摄入", color: Color.accentColor)
+                    ingestBadge(label: String(localized: "\(model.ingestPendingCount) 篇待摄入"), color: Color.accentColor)
                 } else {
                     Text("全部已同步")
                         .font(DS.Typo.caption)
@@ -597,8 +597,8 @@ struct SummarizeView: View {
             switch model.ingestPreviewState {
             case .idle:
                 EmptyState(
-                    title: "还没有预览",
-                    detail: "点「刷新预览」只读扫描 raw/ 下待摄入的 Markdown（不调模型、不写盘）。"
+                    title: String(localized: "还没有预览"),
+                    detail: String(localized: "点「刷新预览」只读扫描 raw/ 下待摄入的 Markdown（不调模型、不写盘）。")
                 )
             case .loading:
                 HStack(spacing: DS.Space.sm) {
@@ -657,7 +657,7 @@ struct SummarizeView: View {
                                 ingestSelectionControl(item)
                             }
                             if item.isFailed {
-                                ingestBadge(label: "失败", color: DS.StatusColor.fail)
+                                ingestBadge(label: String(localized: "失败"), color: DS.StatusColor.fail)
                             } else {
                                 ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
                             }
@@ -783,12 +783,12 @@ struct SummarizeView: View {
     }
 
     private var ingestConfirmationMessage: String {
-        let base = """
+        let base = String(localized: """
         将逐篇调用模型，耗时并消耗额度。
         raw/ 原文只读，不会被修改、移动或删除。
         写入前会备份已有页面，并在发现手工改动时跳过该篇。
         中断影响：可能留下已写入的页面而本批 state 未推进，重跑会再次处理这些原文，不承诺回滚。
-        """
+        """)
         guard let selection = model.ingestConfirmationSelectionText else { return base }
         return selection + "\n" + base
     }
@@ -830,7 +830,7 @@ struct SummarizeView: View {
                 Text("上次摄入结果")
                     .font(DS.Typo.rowTitle)
                 if result.failureCount > 0 {
-                    ingestBadge(label: "\(result.failureCount) 篇失败", color: DS.StatusColor.fail)
+                    ingestBadge(label: String(localized: "\(result.failureCount) 篇失败"), color: DS.StatusColor.fail)
                 }
                 Spacer(minLength: 0)
             }
@@ -856,7 +856,7 @@ struct SummarizeView: View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
             HStack(spacing: DS.Space.sm) {
                 if item.isFailed {
-                    ingestBadge(label: "失败", color: DS.StatusColor.fail)
+                    ingestBadge(label: String(localized: "失败"), color: DS.StatusColor.fail)
                 } else {
                     ingestBadge(label: item.status.label, color: ingestBadgeColor(item.status))
                 }
@@ -953,7 +953,7 @@ struct SummarizeView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    CopyButton(help: "复制待执行命令") {
+                    CopyButton(help: String(localized: "复制待执行命令")) {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(plannedText, forType: .string)
                     }
@@ -1020,7 +1020,7 @@ struct SummarizeView: View {
             if model.isRunning {
                 HStack(spacing: DS.Space.sm) {
                     ProgressView().controlSize(.mini)
-                    Text(model.runningTask ?? "正在运行")
+                    Text(model.runningTask ?? String(localized: "正在运行"))
                         .font(DS.Typo.rowTitle)
                         .lineLimit(1)
                     if let queue = model.queueStatus {
@@ -1078,7 +1078,7 @@ private enum SourceCardMetaFormatter {
 
     static func compactText(for note: NoteInfo, characterCount: Int?) -> String {
         let time = compactDate.string(from: note.modified)
-        let size = characterCount.map { "\($0) 字" } ?? "\(note.bytes) B"
+        let size = characterCount.map { String(localized: "\($0) 字") } ?? "\(note.bytes) B"
         return "\(time) · \(size)"
     }
 }
@@ -1121,7 +1121,7 @@ private struct SummaryCalendar: View {
         let taskKey = "\(session.uuidString)-\(Self.monthKey(month))"
         VStack(spacing: DS.Space.sm) {
             HStack(spacing: DS.Space.sm) {
-                Text(verbatim: "\(year)年\(monthNumber)月")
+                Text("\(String(year))年\(monthNumber)月")
                     .font(DS.Typo.display(21))
                 Spacer()
                 Button("今天") { select(today) }
@@ -1133,7 +1133,16 @@ private struct SummaryCalendar: View {
             .padding(.leading, DS.Space.md)
             Grid(horizontalSpacing: 0, verticalSpacing: 2) {
                 GridRow {
-                    ForEach(["日", "一", "二", "三", "四", "五", "六"], id: \.self) { weekday in
+                    let weekdays = [
+                        String(localized: "日"),
+                        String(localized: "一"),
+                        String(localized: "二"),
+                        String(localized: "三"),
+                        String(localized: "四"),
+                        String(localized: "五"),
+                        String(localized: "六"),
+                    ]
+                    ForEach(Array(weekdays.enumerated()), id: \.offset) { _, weekday in
                         Text(weekday).font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.secondary).frame(height: 30)
                     }
@@ -1166,7 +1175,7 @@ private struct SummaryCalendar: View {
     }
 
     private func monthArrow(_ offset: Int) -> some View {
-        let title = offset < 0 ? "上个月" : "下个月"
+        let title = offset < 0 ? String(localized: "上个月") : String(localized: "下个月")
         return Button { monthOffset += offset } label: {
             Label(title, systemImage: offset < 0 ? "chevron.left" : "chevron.right")
                 .labelStyle(.iconOnly)
@@ -1288,7 +1297,7 @@ struct SourceChip: View {
         var text = source.title
         if let statusText { text += "：\(statusText)" }
         if let fullMetaText { text += "；\(fullMetaText)" }
-        return text + "；点击切换勾选，不会运行"
+        return text + String(localized: "；点击切换勾选，不会运行")
     }
 
     var body: some View {
@@ -1675,11 +1684,11 @@ private struct PipelineStepTile: View {
         switch step {
         case .summarize:
             let count = model.summarizeSelection.count
-            return count == 0 ? "尚未选择来源" : "已选 \(count) 个来源"
+            return count == 0 ? String(localized: "尚未选择来源") : String(localized: "已选 \(count) 个来源")
         case .digest:
             return "DailySiftWiki & TODO"
         case .compile:
-            return "更新 wiki/ 页面与索引"
+            return String(localized: "更新 wiki/ 页面与索引")
         }
     }
 }

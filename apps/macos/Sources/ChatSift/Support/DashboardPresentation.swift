@@ -14,10 +14,10 @@ enum TodaySourceFilter: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .all: "全部"
-        case .defaults: "默认来源"
-        case .done: "已总结"
-        case .pending: "未总结"
+        case .all: String(localized: "全部")
+        case .defaults: String(localized: "默认来源")
+        case .done: String(localized: "已总结")
+        case .pending: String(localized: "未总结")
         }
     }
 

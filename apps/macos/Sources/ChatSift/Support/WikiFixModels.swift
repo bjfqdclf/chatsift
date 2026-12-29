@@ -7,8 +7,8 @@ enum WikiFixOperation: String, Equatable {
 
     var title: String {
         switch self {
-        case .fix: "修复"
-        case .dedupe: "合并重复"
+        case .fix: String(localized: "修复")
+        case .dedupe: String(localized: "合并重复")
         }
     }
 
@@ -67,9 +67,9 @@ struct WikiFixUpdate: Identifiable, Equatable, Decodable {
 
     var actionTitle: String {
         switch action {
-        case "merge": "合并"
-        case "link": "入链改写"
-        default: "修复"
+        case "merge": String(localized: "合并")
+        case "link": String(localized: "入链改写")
+        default: String(localized: "修复")
         }
     }
 }
@@ -244,17 +244,17 @@ enum WikiFixCLI {
     static let maxOutputBytes = 16 * 1024 * 1024
     static let maxMessageLength = 160
 
-    static let missingCLIMessage = "未找到 sift，请先在「设置」里指定路径"
-    static let missingKnowledgeRootMessage = "未找到知识库，请先在「设置」里指定项目地址"
-    static let missingWikiRootMessage = "未找到 Wiki 目录，知识库可能尚未编译或 wiki 目录不存在"
-    static let planParseFailureMessage = "计划数据解析失败，请更新 sift CLI 后重试"
-    static let applyParseFailureMessage = "应用结果解析失败，请查看日志或重新检查 Wiki"
-    static let timeoutMessage = "模型操作超时，计划未生成"
-    static let applyTimeoutMessage = "应用计划超时，请重新检查 Wiki 状态"
-    static let oversizedMessage = "模型返回内容过大，已中断"
-    static let unsupportedMessage = "当前 sift CLI 不支持该操作，请更新 CLI 后重试"
-    static let busyMessage = "已有任务正在运行，请稍后再试"
-    static let conflictFallbackMessage = "应用计划前发现页面已被改动或删除，已中止（未写盘，请重新生成计划）"
+    static let missingCLIMessage = String(localized: "未找到 sift，请先在「设置」里指定路径")
+    static let missingKnowledgeRootMessage = String(localized: "未找到知识库，请先在「设置」里指定项目地址")
+    static let missingWikiRootMessage = String(localized: "未找到 Wiki 目录，知识库可能尚未编译或 wiki 目录不存在")
+    static let planParseFailureMessage = String(localized: "计划数据解析失败，请更新 sift CLI 后重试")
+    static let applyParseFailureMessage = String(localized: "应用结果解析失败，请查看日志或重新检查 Wiki")
+    static let timeoutMessage = String(localized: "模型操作超时，计划未生成")
+    static let applyTimeoutMessage = String(localized: "应用计划超时，请重新检查 Wiki 状态")
+    static let oversizedMessage = String(localized: "模型返回内容过大，已中断")
+    static let unsupportedMessage = String(localized: "当前 sift CLI 不支持该操作，请更新 CLI 后重试")
+    static let busyMessage = String(localized: "已有任务正在运行，请稍后再试")
+    static let conflictFallbackMessage = String(localized: "应用计划前发现页面已被改动或删除，已中止（未写盘，请重新生成计划）")
 
     static func fixPlanArguments(pages: [String] = [], model: String? = nil) -> [String] {
         var args = ["wiki", "fix", "--plan", "--json"]
@@ -346,7 +346,7 @@ enum WikiFixCLI {
         if let first = lines.first {
             return clip(redactPaths(first))
         }
-        return "操作未完成（\(ExitStatusPresentation.shortTitle(for: exitCode))）"
+        return String(localized: "操作未完成（\(ExitStatusPresentation.shortTitle(for: exitCode))）")
     }
 
     static func failure(
@@ -383,7 +383,7 @@ enum WikiFixCLI {
         let pattern = "(?<![A-Za-z0-9_])/[^\\s\"'()\\[\\]{}<>，。；：,;:]+"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "<路径>")
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: String(localized: "<路径>"))
     }
 
     static func clip(_ text: String, limit: Int = maxMessageLength) -> String {
@@ -398,22 +398,22 @@ enum WikiFixCLI {
     // MARK: - 摘要文案
 
     static func fixPlanSummary(_ plan: WikiFixPlan) -> String {
-        "将修复 \(plan.updates.count) 页"
+        String(localized: "将修复 \(plan.updates.count) 页")
     }
 
     static func dedupePlanSummary(_ plan: WikiFixPlan) -> String {
         let mergeCount = plan.updates.filter { $0.action == "merge" }.count
         let linkCount = plan.updates.filter { $0.action == "link" }.count
-        var parts = ["合并 \(max(mergeCount, plan.deletes.count)) 对"]
-        if !plan.deletes.isEmpty { parts.append("删除 \(plan.deletes.count) 页") }
-        if linkCount > 0 { parts.append("改写 \(linkCount) 页入链") }
-        if mergeCount > plan.deletes.count { parts.append("更新 \(max(0, mergeCount - plan.deletes.count)) 页") }
+        var parts = [String(localized: "合并 \(max(mergeCount, plan.deletes.count)) 对")]
+        if !plan.deletes.isEmpty { parts.append(String(localized: "删除 \(plan.deletes.count) 页")) }
+        if linkCount > 0 { parts.append(String(localized: "改写 \(linkCount) 页入链")) }
+        if mergeCount > plan.deletes.count { parts.append(String(localized: "更新 \(max(0, mergeCount - plan.deletes.count)) 页")) }
         return parts.joined(separator: " · ")
     }
 
     static func applySummary(_ result: WikiFixApplyResult) -> String {
-        var parts = ["更新 \(result.updated.count) 页"]
-        if !result.deleted.isEmpty { parts.append("删除 \(result.deleted.count) 页") }
+        var parts = [String(localized: "更新 \(result.updated.count) 页")]
+        if !result.deleted.isEmpty { parts.append(String(localized: "删除 \(result.deleted.count) 页")) }
         return parts.joined(separator: "，")
     }
 }

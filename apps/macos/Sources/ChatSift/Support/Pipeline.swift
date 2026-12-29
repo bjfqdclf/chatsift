@@ -31,9 +31,9 @@ enum PipelineStep: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .summarize: "总结来源"
-        case .digest: "合并汇总"
-        case .compile: "编译 Wiki"
+        case .summarize: String(localized: "总结来源")
+        case .digest: String(localized: "合并汇总")
+        case .compile: String(localized: "编译 Wiki")
         }
     }
 
@@ -56,9 +56,9 @@ enum PipelineStep: String, CaseIterable, Identifiable {
     /// 该步骤写到哪里，用来在页面上说清楚后果。
     var writesTo: String {
         switch self {
-        case .summarize: "raw/sessions/<日期>/<来源>.md"
+        case .summarize: String(localized: "raw/sessions/<日期>/<来源>.md")
         case .digest: "DailySiftWiki / DailySiftTODO"
-        case .compile: "wiki/ 页面与索引"
+        case .compile: String(localized: "wiki/ 页面与索引")
         }
     }
 }
@@ -68,7 +68,7 @@ struct QueueStatus: Equatable {
     var done: Int
     var total: Int
 
-    var label: String { "第 \(done)/\(total) 步" }
+    var label: String { String(localized: "第 \(done)/\(total) 步") }
 }
 
 /// 与 CLI 的约定：summarize 当天该来源没有对话记录时返回这个退出码，
@@ -106,7 +106,7 @@ enum PipelinePlan {
                     var args = ["summarize", "--source", source.rawValue, "--date", day]
                     if !trimmed.isEmpty { args += ["--model", trimmed] }
                     result.append(PlannedCommand(
-                        title: "总结 \(source.title) · \(day)",
+                        title: String(localized: "总结 \(source.title) · \(day)"),
                         arguments: args,
                         source: source,
                         day: day,
@@ -115,14 +115,14 @@ enum PipelinePlan {
                 }
             case .digest:
                 result.append(PlannedCommand(
-                    title: "合并汇总 · \(day)",
+                    title: String(localized: "合并汇总 · \(day)"),
                     arguments: ["digest", "--date", day],
                     day: day,
                     step: .digest
                 ))
             case .compile:
                 result.append(PlannedCommand(
-                    title: "编译 Wiki · \(day)",
+                    title: String(localized: "编译 Wiki · \(day)"),
                     arguments: ["compile", "--date", day],
                     day: day,
                     step: .compile

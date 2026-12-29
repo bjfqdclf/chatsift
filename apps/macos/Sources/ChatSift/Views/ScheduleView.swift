@@ -34,7 +34,7 @@ struct ScheduleView: View {
         // 的 SwiftUI 会在 layout ↔ hover/hit-test 间反复重排，主线程打满并卡死。
         .overlay(alignment: .bottom) {
             if model.isRunningSchedule {
-                LogConsole(minHeight: 160, title: "本次执行输出")
+                LogConsole(minHeight: 160, title: String(localized: "本次执行输出"))
                     .frame(maxWidth: DS.Layout.contentMaxWidth, maxHeight: 260)
                     .background {
                         RoundedRectangle(cornerRadius: DS.Radius.well, style: .continuous)
@@ -55,7 +55,7 @@ struct ScheduleView: View {
             Text("将同时移除系统定时调度和本地配置文件（schedule.json），后续需要重新配置。")
         }
         .alert(
-            model.scheduleFreshRetryConfirmation?.alertTitle ?? "强制全新重跑？",
+            model.scheduleFreshRetryConfirmation?.alertTitle ?? String(localized: "强制全新重跑？"),
             isPresented: Binding(
                 get: { model.scheduleFreshRetryConfirmation != nil },
                 set: { presented in
@@ -64,7 +64,7 @@ struct ScheduleView: View {
             )
         ) {
             Button("取消", role: .cancel) { model.cancelScheduleFreshRetry() }
-            Button(model.scheduleFreshRetryConfirmation?.confirmLabel ?? "仍要全新重跑") {
+            Button(model.scheduleFreshRetryConfirmation?.confirmLabel ?? String(localized: "仍要全新重跑")) {
                 model.confirmScheduleFreshRetry()
             }
         } message: {
@@ -179,8 +179,8 @@ struct ScheduleView: View {
         let errors = (last.errors ?? []).filter { !$0.isEmpty }
         let conflicts = (last.conflicts ?? []).filter { !$0.isEmpty }
         let statusText: String = {
-            guard let code else { return "结果未知" }
-            return code == 0 ? "成功" : ExitStatusPresentation.shortTitle(for: Int32(clamping: code))
+            guard let code else { return String(localized: "结果未知") }
+            return code == 0 ? String(localized: "成功") : ExitStatusPresentation.shortTitle(for: Int32(clamping: code))
         }()
         return VStack(alignment: .leading, spacing: DS.Space.xs) {
             HStack(spacing: DS.Space.sm) {
@@ -266,30 +266,30 @@ struct ScheduleView: View {
         if let trigger = last.trigger, !trigger.isEmpty {
             return attemptTriggerLabel(trigger)
         }
-        return "执行"
+        return String(localized: "执行")
     }
 
     private func nextRunStrip(next: String) -> some View {
         HStack(spacing: DS.Space.lg) {
             metricItem(
                 symbol: "calendar.badge.clock",
-                title: "下次执行",
+                title: String(localized: "下次执行"),
                 value: formatNextRun(next),
                 detail: "Asia/Shanghai"
             )
             Divider().frame(height: 30).opacity(0.45)
             metricItem(
                 symbol: "doc.text.magnifyingglass",
-                title: "目标日期",
+                title: String(localized: "目标日期"),
                 value: model.scheduleState.nextTarget ?? "—",
-                detail: model.scheduleState.target == ScheduleCLI.yesterday ? "总结前一天" : "总结当天"
+                detail: model.scheduleState.target == ScheduleCLI.yesterday ? String(localized: "总结前一天") : String(localized: "总结当天")
             )
             Divider().frame(height: 30).opacity(0.45)
             metricItem(
                 symbol: "cpu",
-                title: "系统调度",
+                title: String(localized: "系统调度"),
                 value: platformDisplay(model.scheduleState.platform),
-                detail: "到点后台自动触发"
+                detail: String(localized: "到点后台自动触发")
             )
             Spacer(minLength: 0)
         }
@@ -350,20 +350,27 @@ struct ScheduleView: View {
     private var headerSummary: String {
         let state = model.scheduleState
         if state.error != nil {
-            return "无法读取定时任务状态，请检查下方错误详情或 sift CLI 配置。"
+            return String(localized: "无法读取定时任务状态，请检查下方错误详情或 sift CLI 配置。")
         }
         if !state.configured {
-            return "设定每天固定时间，自动完成对话总结、日报汇总与 Wiki 编译。"
+            return String(localized: "设定每天固定时间，自动完成对话总结、日报汇总与 Wiki 编译。")
         }
         if !state.enabled {
-            return "定时任务已暂停，当前配置已保留，可随时重新启用。"
+            return String(localized: "定时任务已暂停，当前配置已保留，可随时重新启用。")
         }
         if !state.installed {
-            return "配置已保存，但系统调度尚未注册，请点击下方按钮重新注册。"
+            return String(localized: "配置已保存，但系统调度尚未注册，请点击下方按钮重新注册。")
         }
-        let targetText = state.target == ScheduleCLI.yesterday ? "前一天" : "当天"
-        let stepsText = state.pipeline ? "，并汇总编译 Wiki" : "（仅生成总结）"
-        return "每天 \(state.time) 自动总结\(targetText)对话\(stepsText)。"
+        switch (state.target == ScheduleCLI.yesterday, state.pipeline) {
+        case (true, true):
+            return String(localized: "每天 \(state.time) 自动总结前一天对话，并汇总编译 Wiki。")
+        case (true, false):
+            return String(localized: "每天 \(state.time) 自动总结前一天对话（仅生成总结）。")
+        case (false, true):
+            return String(localized: "每天 \(state.time) 自动总结当天对话，并汇总编译 Wiki。")
+        case (false, false):
+            return String(localized: "每天 \(state.time) 自动总结当天对话（仅生成总结）。")
+        }
     }
 
     // MARK: - 启用前预检状态（配置来源 agent 与汇总模型接口）
@@ -472,19 +479,19 @@ struct ScheduleView: View {
         let manual = model.scheduleState.manualRecords
         return VStack(alignment: .leading, spacing: DS.Space.md) {
             CardHeader(
-                "执行记录",
+                String(localized: "执行记录"),
                 symbol: "clock.badge.checkmark"
             )
 
             if records.isEmpty && manual.isEmpty {
                 EmptyState(
-                    title: "还没有执行记录",
-                    detail: "到点自动触发、漏跑补跑、失败重试或点击右上角「立即运行」后，结果会记录在这里。"
+                    title: String(localized: "还没有执行记录"),
+                    detail: String(localized: "到点自动触发、漏跑补跑、失败重试或点击右上角「立即运行」后，结果会记录在这里。")
                 )
             } else {
                 VStack(alignment: .leading, spacing: DS.Space.md) {
                     if !records.isEmpty {
-                        historyGroupHeader("自动执行", count: records.count)
+                        historyGroupHeader(String(localized: "自动执行"), count: records.count)
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
                                 if index > 0 {
@@ -496,7 +503,7 @@ struct ScheduleView: View {
                         }
                     }
                     if !manual.isEmpty {
-                        historyGroupHeader("立即运行", count: manual.count)
+                        historyGroupHeader(String(localized: "立即运行"), count: manual.count)
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(manual.enumerated()), id: \.element.id) { index, record in
                                 if index > 0 {
@@ -541,7 +548,7 @@ struct ScheduleView: View {
                     .padding(.vertical, 2)
                     .background(color.opacity(0.12), in: Capsule())
                 Spacer(minLength: DS.Space.sm)
-                historyLogButton(context: "本次立即运行输出")
+                historyLogButton(context: String(localized: "本次立即运行输出"))
             }
 
             HStack(spacing: DS.Space.md) {
@@ -588,14 +595,14 @@ struct ScheduleView: View {
                 Text(record.target)
                     .font(DS.Typo.rowTitle)
                     .monospacedDigit()
-                Text(record.status_label ?? record.status ?? "未知状态")
+                Text(record.status_label ?? record.status ?? String(localized: "未知状态"))
                     .font(DS.Typo.caption)
                     .foregroundStyle(color)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(color.opacity(0.12), in: Capsule())
                 Spacer(minLength: DS.Space.sm)
-                historyLogButton(context: "本次执行输出")
+                historyLogButton(context: String(localized: "本次执行输出"))
                 if retryable {
                     Button {
                         model.runScheduleRetry(record.target)
@@ -663,8 +670,8 @@ struct ScheduleView: View {
                         let when = formatRecordTime(attempt.started_at, seconds: true)
                         let finish = formatRecordTime(attempt.finished_at, seconds: true)
                         let trigger = attemptTriggerLabel(attempt.trigger)
-                        let outcome = attempt.exit_code == 0 ? "成功" :
-                            ((attempt.errors ?? []).isEmpty ? "失败" : (attempt.errors ?? []).joined(separator: "；"))
+                        let outcome = attempt.exit_code == 0 ? String(localized: "成功") :
+                            ((attempt.errors ?? []).isEmpty ? String(localized: "失败") : (attempt.errors ?? []).joined(separator: "；"))
                         let line = ScheduleRetryUI.attemptRowText(
                             index: index + 1,
                             when: when,
@@ -717,12 +724,12 @@ struct ScheduleView: View {
 
     private func attemptTriggerLabel(_ trigger: String?) -> String {
         switch trigger {
-        case "scheduled": return "到点执行"
-        case "catchup": return "自动补跑"
-        case "retry": return "自动重试"
-        case "manual": return "手动重跑"
-        case "now": return "立即运行"
-        default: return trigger ?? "执行"
+        case "scheduled": return String(localized: "到点执行")
+        case "catchup": return String(localized: "自动补跑")
+        case "retry": return String(localized: "自动重试")
+        case "manual": return String(localized: "手动重跑")
+        case "now": return String(localized: "立即运行")
+        default: return trigger ?? String(localized: "执行")
         }
     }
 
@@ -731,7 +738,7 @@ struct ScheduleView: View {
     private var logSection: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             CardHeader(
-                "运行日志",
+                String(localized: "运行日志"),
                 symbol: "doc.text",
                 trailing: AnyView(
                     HStack(spacing: DS.Space.xs) {
@@ -795,8 +802,8 @@ struct ScheduleView: View {
                 }
             } else {
                 EmptyState(
-                    title: "还没有定时运行记录",
-                    detail: "到点自动触发或点击右上角「立即运行」后，执行记录会保存在这里。"
+                    title: String(localized: "还没有定时运行记录"),
+                    detail: String(localized: "到点自动触发或点击右上角「立即运行」后，执行记录会保存在这里。")
                 )
             }
         }
@@ -811,7 +818,7 @@ struct ScheduleView: View {
         switch raw {
         case "launchd": "macOS launchd"
         case "cron": "Linux cron"
-        default: raw.isEmpty ? "系统调度" : raw
+        default: raw.isEmpty ? String(localized: "系统调度") : raw
         }
     }
 }
@@ -855,7 +862,7 @@ struct ScheduleCard: View {
         .cardSurface()
         .task { model.refreshSchedule() }
         .alert(
-            model.schedulePendingConfirmation?.alertTitle ?? "启用前检查未通过",
+            model.schedulePendingConfirmation?.alertTitle ?? String(localized: "启用前检查未通过"),
             isPresented: Binding(
                 get: { model.schedulePendingConfirmation != nil },
                 set: { presented in
@@ -864,7 +871,7 @@ struct ScheduleCard: View {
             )
         ) {
             Button("取消", role: .cancel) { model.cancelSchedulePendingConfirmation() }
-            Button(model.schedulePendingConfirmation?.confirmLabel ?? "仍要继续") {
+            Button(model.schedulePendingConfirmation?.confirmLabel ?? String(localized: "仍要继续")) {
                 model.confirmSchedulePendingConfirmation()
             }
         } message: {
@@ -876,7 +883,7 @@ struct ScheduleCard: View {
 
     private var cardHeader: some View {
         HStack(spacing: DS.Space.sm) {
-            CardHeader("调度规则", symbol: "slider.horizontal.3")
+            CardHeader(String(localized: "调度规则"), symbol: "slider.horizontal.3")
             if model.scheduleHasUnsavedChanges {
                 HStack(spacing: 5) {
                     StatusDot(color: DS.StatusColor.warn, size: 6.5)
@@ -894,7 +901,7 @@ struct ScheduleCard: View {
     // MARK: - 执行时间（大号时钟选择器 + 常用预设）
 
     private var timeSection: some View {
-        section("执行时间", subtitle: "每天按 Asia/Shanghai 准点触发") {
+        section(String(localized: "执行时间"), subtitle: String(localized: "每天按 Asia/Shanghai 准点触发")) {
             HStack(alignment: .center, spacing: DS.Space.md) {
                 ScheduleTimePicker(time: $model.scheduleTime)
 
@@ -921,19 +928,19 @@ struct ScheduleCard: View {
     // MARK: - 总结日期
 
     private var targetSection: some View {
-        section("总结日期", subtitle: "到点时决定要整理哪一天的对话记录") {
+        section(String(localized: "总结日期"), subtitle: String(localized: "到点时决定要整理哪一天的对话记录")) {
             HStack(spacing: DS.Space.md) {
                 targetOption(
                     tag: ScheduleCLI.today,
                     symbol: "sun.max",
-                    title: "总结当天",
-                    subtitle: "到点总结今天截至目前的对话，适合晚间睡前执行"
+                    title: String(localized: "总结当天"),
+                    subtitle: String(localized: "到点总结今天截至目前的对话，适合晚间睡前执行")
                 )
                 targetOption(
                     tag: ScheduleCLI.yesterday,
                     symbol: "moon.stars",
-                    title: "总结前一天",
-                    subtitle: "到点总结昨天一整天的对话，适合次日上午执行"
+                    title: String(localized: "总结前一天"),
+                    subtitle: String(localized: "到点总结昨天一整天的对话，适合次日上午执行")
                 )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -959,15 +966,15 @@ struct ScheduleCard: View {
                 Text("运行步骤")
                     .font(DS.Typo.rowTitle)
                 HStack(spacing: DS.Space.xs) {
-                    stepPill("总结对话", symbol: "text.bubble", active: true)
+                    stepPill(String(localized: "总结对话"), symbol: "text.bubble", active: true)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.quaternary)
-                    stepPill("汇总日报", symbol: "doc.plaintext", active: model.schedulePipeline)
+                    stepPill(String(localized: "汇总日报"), symbol: "doc.plaintext", active: model.schedulePipeline)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.quaternary)
-                    stepPill("编译 Wiki", symbol: "books.vertical", active: model.schedulePipeline)
+                    stepPill(String(localized: "编译 Wiki"), symbol: "books.vertical", active: model.schedulePipeline)
                 }
                 Text(model.schedulePipeline ? "总结完成后自动汇总日报并更新 Wiki 知识库" : "仅生成各来源总结，跳过汇总与 Wiki 编译")
                     .font(DS.Typo.caption)
@@ -1102,7 +1109,7 @@ struct ScheduleCard: View {
             }
         }
         .alert(
-            model.scheduleSyncConfirmation?.alertTitle ?? "同步为默认来源？",
+            model.scheduleSyncConfirmation?.alertTitle ?? String(localized: "同步为默认来源？"),
             isPresented: Binding(
                 get: { model.scheduleSyncConfirmation != nil },
                 set: { presented in
@@ -1111,7 +1118,7 @@ struct ScheduleCard: View {
             )
         ) {
             Button("取消", role: .cancel) { model.cancelScheduleSourcesSyncToDefaults() }
-            Button(model.scheduleSyncConfirmation?.confirmLabel ?? "同步并保存") {
+            Button(model.scheduleSyncConfirmation?.confirmLabel ?? String(localized: "同步并保存")) {
                 model.confirmScheduleSourcesSyncToDefaults()
             }
         } message: {
@@ -1180,13 +1187,14 @@ struct ScheduleCard: View {
         } else if model.isRunningSchedule {
             HStack(spacing: DS.Space.xs) {
                 ProgressView().controlSize(.small)
-                Text(model.runningTask ?? "正在处理…")
+                Text(model.runningTask ?? String(localized: "正在处理…"))
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
             }
         } else {
-            let targetDesc = model.scheduleTarget == ScheduleCLI.yesterday ? "前一天" : "当天"
-            Text("当前计划：每天 \(normalizedDraftTime) 总结\(targetDesc)对话")
+            Text(model.scheduleTarget == ScheduleCLI.yesterday
+                 ? "当前计划：每天 \(normalizedDraftTime) 总结前一天对话"
+                 : "当前计划：每天 \(normalizedDraftTime) 总结当天对话")
                 .font(DS.Typo.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -1195,12 +1203,12 @@ struct ScheduleCard: View {
 
     private var primaryButtonTitle: String {
         let state = model.scheduleState
-        if !state.configured { return "启用定时任务" }
+        if !state.configured { return String(localized: "启用定时任务") }
         if !state.enabled {
-            return model.scheduleHasUnsavedChanges ? "保存并启用" : "重新启用"
+            return model.scheduleHasUnsavedChanges ? String(localized: "保存并启用") : String(localized: "重新启用")
         }
-        if !state.installed { return "重新注册调度" }
-        return model.scheduleHasUnsavedChanges ? "保存修改" : "已保存"
+        if !state.installed { return String(localized: "重新注册调度") }
+        return model.scheduleHasUnsavedChanges ? String(localized: "保存修改") : String(localized: "已保存")
     }
 
     private var primaryButtonDisabled: Bool {
@@ -1212,11 +1220,11 @@ struct ScheduleCard: View {
 
     private var primaryButtonHelp: String {
         let state = model.scheduleState
-        if !state.configured { return "写入定时任务配置并注册到系统调度" }
-        if !state.enabled && !model.scheduleHasUnsavedChanges { return "重新注册系统定时调度" }
-        if !state.installed { return "把当前配置重新注册到系统调度" }
-        if model.scheduleHasUnsavedChanges { return "保存修改并更新系统定时调度" }
-        return "当前配置已与系统调度同步"
+        if !state.configured { return String(localized: "写入定时任务配置并注册到系统调度") }
+        if !state.enabled && !model.scheduleHasUnsavedChanges { return String(localized: "重新注册系统定时调度") }
+        if !state.installed { return String(localized: "把当前配置重新注册到系统调度") }
+        if model.scheduleHasUnsavedChanges { return String(localized: "保存修改并更新系统定时调度") }
+        return String(localized: "当前配置已与系统调度同步")
     }
 
     private func performPrimaryAction() {
@@ -1267,7 +1275,7 @@ private struct ScheduleTimePicker: View {
         HStack(spacing: DS.Space.xs) {
             stepperColumn(
                 value: String(format: "%02d", parsed.hour),
-                label: "小时",
+                label: String(localized: "小时"),
                 onIncrement: { update(hour: (parsed.hour + 1) % 24, minute: parsed.minute) },
                 onDecrement: { update(hour: (parsed.hour + 23) % 24, minute: parsed.minute) }
             )
@@ -1279,7 +1287,7 @@ private struct ScheduleTimePicker: View {
 
             stepperColumn(
                 value: String(format: "%02d", parsed.minute),
-                label: "分钟",
+                label: String(localized: "分钟"),
                 onIncrement: { stepMinute(by: 5) },
                 onDecrement: { stepMinute(by: -5) }
             )
@@ -1322,8 +1330,8 @@ private struct ScheduleTimePicker: View {
             .accessibilityLabel("定时任务\(label)：\(value)")
 
             VStack(spacing: 2) {
-                stepArrow("chevron.up", help: "增加\(label)", action: onIncrement)
-                stepArrow("chevron.down", help: "减少\(label)", action: onDecrement)
+                stepArrow("chevron.up", help: String(localized: "增加\(label)"), action: onIncrement)
+                stepArrow("chevron.down", help: String(localized: "减少\(label)"), action: onDecrement)
             }
         }
     }
@@ -1518,10 +1526,10 @@ private struct TargetOptionCard: View {
 }
 
 private func scheduleBadgeInfo(state: ScheduleState, dirty: Bool) -> (color: Color, text: String, tintText: Bool) {
-    if state.error != nil { return (DS.StatusColor.fail, "读取失败", true) }
-    if !state.configured { return (DS.StatusColor.idle, "未配置", false) }
-    if !state.enabled { return (DS.StatusColor.idle, "已停用", false) }
-    if !state.installed { return (DS.StatusColor.warn, "调度未注册", true) }
-    if dirty { return (DS.StatusColor.warn, "未保存", true) }
-    return (DS.StatusColor.ok, "已启用", true)
+    if state.error != nil { return (DS.StatusColor.fail, String(localized: "读取失败"), true) }
+    if !state.configured { return (DS.StatusColor.idle, String(localized: "未配置"), false) }
+    if !state.enabled { return (DS.StatusColor.idle, String(localized: "已停用"), false) }
+    if !state.installed { return (DS.StatusColor.warn, String(localized: "调度未注册"), true) }
+    if dirty { return (DS.StatusColor.warn, String(localized: "未保存"), true) }
+    return (DS.StatusColor.ok, String(localized: "已启用"), true)
 }

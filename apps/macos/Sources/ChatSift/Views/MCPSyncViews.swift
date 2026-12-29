@@ -25,10 +25,10 @@ struct MCPSyncBanner: View {
             }
             if model.mcpPathCheckUnsupported {
                 degradedBar(
-                    "当前 sift 不支持 MCP 路径检查，请升级 CLI 或运行 sift mcp install"
+                    String(localized: "当前 sift 不支持 MCP 路径检查，请升级 CLI 或运行 sift mcp install")
                 )
             } else if let error = model.mcpPathCheckError {
-                degradedBar("无法检查 MCP 路径：\(error)")
+                degradedBar(String(localized: "无法检查 MCP 路径：\(error)"))
             }
             if model.mcpPathCheckLoading && model.mcpPathCheck == nil
                 && model.mcpPathCheckError == nil && !model.mcpPathCheckUnsupported {
@@ -211,7 +211,7 @@ struct MCPSyncBanner: View {
         .background(DS.StatusColor.warn.opacity(0.08), in: RoundedRectangle(cornerRadius: DS.Radius.card))
     }
 
-    private func infoRow(_ text: String) -> some View {
+    private func infoRow(_ text: LocalizedStringKey) -> some View {
         HStack(spacing: DS.Space.sm) {
             Image(systemName: "info.circle")
                 .foregroundStyle(.secondary)

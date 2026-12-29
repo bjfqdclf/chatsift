@@ -41,15 +41,15 @@ struct TodoItemRow: View {
 
     private var accessibilityText: String {
         var parts = [item.day]
-        if item.pinned { parts.append("已置顶") }
-        if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
-        if !item.source.isEmpty { parts.append("来源 \(item.source)") }
-        if !item.project.isEmpty { parts.append("项目 \(item.project)") }
-        parts.append("重要度 \(score.value)")
-        if item.mentions > 1 { parts.append("累计出现 \(item.mentions) 天") }
-        if item.isExpiringSoon { parts.append(item.status == "needs_confirm" ? "待确认" : "即将到期") }
+        if item.pinned { parts.append(String(localized: "已置顶")) }
+        if !item.priority.isEmpty { parts.append(String(localized: "优先级 \(item.priority)")) }
+        if !item.source.isEmpty { parts.append(String(localized: "来源 \(item.source)")) }
+        if !item.project.isEmpty { parts.append(String(localized: "项目 \(item.project)")) }
+        parts.append(String(localized: "重要度 \(score.value)"))
+        if item.mentions > 1 { parts.append(String(localized: "累计出现 \(item.mentions) 天")) }
+        if item.isExpiringSoon { parts.append(item.status == "needs_confirm" ? String(localized: "待确认") : String(localized: "即将到期")) }
         parts.append(item.text)
-        if !item.duplicateDays.isEmpty { parts.append("另见 \(item.duplicateDays.joined(separator: "、"))") }
+        if !item.duplicateDays.isEmpty { parts.append(String(localized: "另见 \(item.duplicateDays.joined(separator: "、"))")) }
         return parts.joined(separator: "，")
     }
 
@@ -174,25 +174,25 @@ struct TodoItemRow: View {
                 StatusPill(text: item.priority, tone: priorityTone, symbol: "flag.fill")
                     .accessibilityLabel("优先级 \(item.priority)")
             }
-            StatusPill(text: "重要度 \(score.value)", tone: score.tone, symbol: "gauge.with.dots.needle.67percent")
+            StatusPill(text: String(localized: "重要度 \(score.value)"), tone: score.tone, symbol: "gauge.with.dots.needle.67percent")
                 .accessibilityLabel("重要度评分 \(score.value)")
             if !item.source.isEmpty {
                 metaChip(item.source)
             }
             if !item.project.isEmpty, density == .regular {
-                metaChip("项目：\(item.project)")
+                metaChip(String(localized: "项目：\(item.project)"))
             }
             if item.mentions > 1, density == .regular {
-                metaChip("出现 \(item.mentions) 天")
+                metaChip(String(localized: "出现 \(item.mentions) 天"))
             }
             if item.isExpiringSoon {
                 StatusPill(
-                    text: item.status == "needs_confirm" ? "待确认" : "临期",
+                    text: item.status == "needs_confirm" ? String(localized: "待确认") : String(localized: "临期"),
                     tone: .warn,
                     symbol: "clock.badge.exclamationmark"
                 )
             } else if !item.dueAt.isEmpty {
-                StatusPill(text: "截止 \(item.dueAt)", tone: .neutral, symbol: "calendar")
+                StatusPill(text: String(localized: "截止 \(item.dueAt)"), tone: .neutral, symbol: "calendar")
                     .monospacedDigit()
             }
         }

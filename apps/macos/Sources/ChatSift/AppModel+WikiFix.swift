@@ -219,7 +219,7 @@ extension AppModel {
             )
         } catch {
             setFlow(
-                .failed(WikiFlowFailure(message: WikiFixCLI.clip("无法启动 sift：" + error.localizedDescription))),
+                .failed(WikiFlowFailure(message: WikiFixCLI.clip(String(localized: "无法启动 sift：\(error.localizedDescription)")))),
                 for: mode
             )
             return
