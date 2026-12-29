@@ -180,18 +180,27 @@ GRAPH_HTML = r"""<!doctype html>
   const TYPE_LABEL = { concept: "概念", skill: "技能", other: "其它" };
 
   // ---------------------------------------------------------------- 可调降载参数
-  // 改动任一阈值需同步 tests/test_wiki_view.py 与 docs/devlog/v2.0.6.md。
+  // 改动任一阈值需同步 tests/test_wiki_view.py 与 devlog 记录。
   const SMALL_GRAPH_MAX = 200;        // n <= 此值沿用全量两两斥力计算（小图保真）
-  const GRID_CELL_SIZE = 520;         // 大图均匀空间网格边长，与斥力截断半径一致
+  const GRID_CELL_SIZE = 180;         // 大图均匀空间网格边长（3×3 邻格恰好覆盖同半径近邻；520 大格会漏掉同格近邻）
+  const GRID_CUTOFF_SQ = GRID_CELL_SIZE * GRID_CELL_SIZE;  // 大图斥力截断半径 = 格边长
   const GRID_KEY_SCALE = 2097152;     // 网格数值键倍数（2^21，格坐标 |cy| < 2^21 时 cx*scale+cy 唯一）
   // 3×3 邻格固定遍历顺序：先本格，再上下左右相邻格，最后对角格（确定性，优先近邻）
   const GRID_OFFSETS = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
-  const REPULSION_CUTOFF = 520;       // 斥力截断半径
+  const REPULSION_CUTOFF = 520;       // 小图斥力截断半径
   const REPULSION_CUTOFF_SQ = REPULSION_CUTOFF * REPULSION_CUTOFF;
-  const MAX_NEIGHBORS = 20;           // 单节点候选上限：固定格顺序 + 格内索引升序取前 N 个候选（初值 60，Chrome 实测调为 20，见 devlog）
+  const MAX_NEIGHBORS = 30;           // 大图单节点候选上限：固定格顺序 + 格内索引升序取前 N 个候选（初值 60，Chrome 实测调为 20，2026-12-29 调为 30 并缩小格边长）
   const MAX_ITERATIONS = 300;         // 单次布局最多物理迭代帧数
   const STABLE_FRAMES = 30;           // 连续低能量帧数达到即判定稳定
+  const COOLING_ITERATIONS = MAX_ITERATIONS - STABLE_FRAMES;  // 降温阶段：此前力线性衰减到 0，留出稳定帧收尾
   const ENERGY_EPS = 0.05;            // 稳定阈值：参与布局节点的平均平方速度 (vx^2+vy^2) 均值低于此值
+  // 大密度图稳定性保护（不改变力公式方向，只限制单帧冲量与速度）
+  const MIN_DISTANCE = 16;            // 斥力最小作用距离，避免节点重叠时 1/d² 奇点把节点弹飞
+  const MIN_DISTANCE_SQ = MIN_DISTANCE * MIN_DISTANCE;
+  const MAX_FORCE = 3;                // 单节点每帧合力上限，避免高连接度节点被多条边同时拉扯失控
+  const MAX_SPEED = 5;                // 单节点每帧位移上限，避免任何图规模出现乱蹦 / 瞬移
+  const DAMPING = 0.6;                // 速度阻尼（原 0.86 在稠密图下衰减过慢，持续抖动不收敛）
+  const DEGREE_SCALE_POW = 1;         // 稠密同标签 / 同来源自动边按两端较小连接度衰减，避免团簇被多条边硬拽到一起
 
   const state = {
     nodes: [], edges: [], byId: {}, byStem: {},
@@ -248,7 +257,7 @@ GRAPH_HTML = r"""<!doctype html>
       state.nodes = data.nodes.map((node, i) => Object.assign(node, {
         x: Math.cos((i / n) * Math.PI * 2) * radius + (Math.random() - .5) * 30,
         y: Math.sin((i / n) * Math.PI * 2) * radius + (Math.random() - .5) * 30,
-        vx: 0, vy: 0
+        vx: 0, vy: 0, fx: 0, fy: 0
       }));
       state.edges = data.edges;
       state.byId = {};
@@ -398,6 +407,8 @@ GRAPH_HTML = r"""<!doctype html>
     const activeSet = filtered ? new Set(active) : null;
     state.activeNodes = active.length;
     const repulsion = 5200;
+    // 退火系数：随迭代线性衰减到 0，避免稠密图在迭代末尾仍被大力拉扯而抖动
+    const cooling = Math.max(0, 1 - state.iterations / COOLING_ITERATIONS);
 
     if (!active.length) {
       // 无匹配筛选 / 空图：直接判定稳定，避免物理空转
@@ -406,24 +417,34 @@ GRAPH_HTML = r"""<!doctype html>
       return;
     }
 
+    // 每帧先归零合力并叠加中心引力，所有外力和统一累加到 fx / fy，积分前再统一限幅
+    for (const node of active) {
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) {
+        node.vx = 0; node.vy = 0; node.fx = 0; node.fy = 0;
+        continue;
+      }
+      node.fx = -node.x * 0.0016 * cooling;
+      node.fy = -node.y * 0.0016 * cooling;
+    }
+
     if (!large) {
-      // 小图：保持原有全量两两计算与全部力参数，仅把截断判断提前到 sqrt 之前
+      // 小图：全量两两斥力，接近时按 MIN_DISTANCE 软化为有界斥力
       for (let i = 0; i < active.length; i++) {
         const a = active[i];
-        if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) { a.vx = 0; a.vy = 0; continue; }
+        if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) continue;
         for (let j = i + 1; j < active.length; j++) {
           const b = active[j];
           if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
           const dx = a.x - b.x, dy = a.y - b.y;
-          const d2 = dx * dx + dy * dy || 1;
-          if (d2 > REPULSION_CUTOFF_SQ) continue;
-          const d = Math.sqrt(d2);
-          const force = repulsion / d2;
-          const fx = (dx / d) * force, fy = (dy / d) * force;
-          a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+          const rawD2 = dx * dx + dy * dy;
+          if (rawD2 > REPULSION_CUTOFF_SQ) continue;
+          const dist = Math.sqrt(rawD2);
+          if (dist < 1e-6) continue;
+          const d2 = Math.max(rawD2, MIN_DISTANCE_SQ);
+          const force = repulsion / d2 * cooling;
+          const fx = (dx / dist) * force, fy = (dy / dist) * force;
+          a.fx += fx; a.fy += fy; b.fx -= fx; b.fy -= fy;
         }
-        a.vx -= a.x * 0.0016;
-        a.vy -= a.y * 0.0016;
       }
     } else {
       // 大图：均匀空间网格，只索引本帧参与布局的有效节点；
@@ -469,17 +490,17 @@ GRAPH_HTML = r"""<!doctype html>
             if (visits > MAX_NEIGHBORS) { full = true; break; }
             const b = indexed[bucket[k]];
             const dx = a.x - b.x, dy = a.y - b.y;
-            const d2 = dx * dx + dy * dy || 1;
-            if (d2 > REPULSION_CUTOFF_SQ) continue;
-            const d = Math.sqrt(d2);
-            const force = repulsion / d2;
-            const fx = (dx / d) * force, fy = (dy / d) * force;
-            a.vx += fx; a.vy += fy;
-            b.vx -= fx; b.vy -= fy;
+            const rawD2 = dx * dx + dy * dy;
+            if (rawD2 > GRID_CUTOFF_SQ) continue;
+            const dist = Math.sqrt(rawD2);
+            if (dist < 1e-6) continue;
+            const d2 = Math.max(rawD2, MIN_DISTANCE_SQ);
+            const force = repulsion / d2 * cooling;
+            const fx = (dx / dist) * force, fy = (dy / dist) * force;
+            a.fx += fx; a.fy += fy;
+            b.fx -= fx; b.fy -= fy;
           }
         }
-        a.vx -= a.x * 0.0016;
-        a.vy -= a.y * 0.0016;
       }
       state.grid = grid;
     }
@@ -499,21 +520,43 @@ GRAPH_HTML = r"""<!doctype html>
       if (filtered && (!activeSet.has(a) || !activeSet.has(b))) continue;
       if (!Number.isFinite(a.x) || !Number.isFinite(a.y) || !Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
       const dx = b.x - a.x, dy = b.y - a.y;
-      const d = Math.hypot(dx, dy) || 1;
+      const rawD2 = dx * dx + dy * dy;
+      if (rawD2 < 1e-12) continue;
+      const dist = Math.sqrt(rawD2);
+      const d = Math.max(dist, MIN_DISTANCE);
       const target = edge.kinds.includes("link") ? 120 : 150;
-      const force = (d - target) * 0.0035;
-      const fx = (dx / d) * force, fy = (dy / d) * force;
-      a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+      // 高连接度节点（同标签 / 同来源自动边团簇）按两端较小 degree 衰减边力，避免整团被硬拽到一起
+      const degree = Math.max(1, Math.min(a.degree || 1, b.degree || 1));
+      const degreeScale = Math.pow(degree, -DEGREE_SCALE_POW);
+      const force = (d - target) * 0.0035 * degreeScale * cooling;
+      const fx = (dx / dist) * force, fy = (dy / dist) * force;
+      a.fx += fx; a.fy += fy; b.fx -= fx; b.fy -= fy;
     }
 
     // 只积分本帧参与布局的节点；大图筛选时隐藏节点坐标与速度保持不动
     let totalEnergy = 0;
     let counted = 0;
     for (const node of active) {
-      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) { node.vx = 0; node.vy = 0; continue; }
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) {
+        node.vx = 0; node.vy = 0;
+        continue;
+      }
       if (node === state.drag) { node.vx = 0; node.vy = 0; counted += 1; continue; }
-      node.vx *= 0.86; node.vy *= 0.86;
+      let fx = node.fx || 0, fy = node.fy || 0;
+      if (!Number.isFinite(fx) || !Number.isFinite(fy)) { fx = 0; fy = 0; }
+      const forceMag = Math.hypot(fx, fy);
+      if (forceMag > MAX_FORCE) {
+        const scale = MAX_FORCE / forceMag;
+        fx *= scale; fy *= scale;
+      }
+      node.vx = (node.vx + fx) * DAMPING;
+      node.vy = (node.vy + fy) * DAMPING;
       if (!Number.isFinite(node.vx) || !Number.isFinite(node.vy)) { node.vx = 0; node.vy = 0; }
+      const speed = Math.hypot(node.vx, node.vy);
+      if (speed > MAX_SPEED) {
+        const scale = MAX_SPEED / speed;
+        node.vx *= scale; node.vy *= scale;
+      }
       node.x += node.vx; node.y += node.vy;
       if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) { node.vx = 0; node.vy = 0; continue; }
       totalEnergy += node.vx * node.vx + node.vy * node.vy;
@@ -997,7 +1040,8 @@ GRAPH_HTML = r"""<!doctype html>
         tx: state.tx,
         ty: state.ty,
         thresholds: Object.freeze({
-          SMALL_GRAPH_MAX, GRID_CELL_SIZE, MAX_NEIGHBORS, MAX_ITERATIONS, STABLE_FRAMES, ENERGY_EPS
+          SMALL_GRAPH_MAX, GRID_CELL_SIZE, MAX_NEIGHBORS, MAX_ITERATIONS, STABLE_FRAMES, ENERGY_EPS,
+          MIN_DISTANCE, MAX_FORCE, MAX_SPEED, DAMPING, DEGREE_SCALE_POW
         })
       });
     }

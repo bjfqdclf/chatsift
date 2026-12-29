@@ -211,27 +211,44 @@ def test_graph_html_defines_cap_constants_and_keeps_small_forces():
 
     for declaration in (
         "const SMALL_GRAPH_MAX = 200;",
-        "const GRID_CELL_SIZE = 520;",
+        "const GRID_CELL_SIZE = 180;",
+        "const GRID_CUTOFF_SQ = GRID_CELL_SIZE * GRID_CELL_SIZE;",
         "const REPULSION_CUTOFF = 520;",
         "const REPULSION_CUTOFF_SQ = REPULSION_CUTOFF * REPULSION_CUTOFF;",
-        "const MAX_NEIGHBORS = 20;",
+        "const MAX_NEIGHBORS = 30;",
         "const MAX_ITERATIONS = 300;",
         "const STABLE_FRAMES = 30;",
+        "const COOLING_ITERATIONS = MAX_ITERATIONS - STABLE_FRAMES;",
         "const ENERGY_EPS = 0.05;",
+        "const MIN_DISTANCE = 16;",
+        "const MIN_DISTANCE_SQ = MIN_DISTANCE * MIN_DISTANCE;",
+        "const MAX_FORCE = 3;",
+        "const MAX_SPEED = 5;",
+        "const DAMPING = 0.6;",
+        "const DEGREE_SCALE_POW = 1;",
     ):
         assert declaration in script
 
-    # 小图力参数保持不变
+    # 小图力参数保持原有基准（斥力 / 中心引力 / 弹簧 / 目标长度），并叠加防爆稳定性保护
     assert "const repulsion = 5200;" in script
-    assert "a.vx -= a.x * 0.0016;" in script
-    assert "const force = (d - target) * 0.0035;" in script
-    assert "node.vx *= 0.86; node.vy *= 0.86;" in script
+    assert "node.fx = -node.x * 0.0016 * cooling;" in script
+    assert "const force = (d - target) * 0.0035 * degreeScale * cooling;" in script
+    assert "node.vx = (node.vx + fx) * DAMPING;" in script
     assert 'edge.kinds.includes("link") ? 120 : 150' in script
 
+    # 稠密图防乱蹦：降温退火、最小作用距离、合力 / 速度上限、按连接度衰减自动边
+    assert "const cooling = Math.max(0, 1 - state.iterations / COOLING_ITERATIONS);" in script
+    assert "const d2 = Math.max(rawD2, MIN_DISTANCE_SQ);" in script
+    assert "const degree = Math.max(1, Math.min(a.degree || 1, b.degree || 1));" in script
+    assert "const degreeScale = Math.pow(degree, -DEGREE_SCALE_POW);" in script
+    assert "const forceMag = Math.hypot(fx, fy);" in script
+    assert "if (forceMag > MAX_FORCE)" in script
+    assert "if (speed > MAX_SPEED)" in script
+
     # 小图仍全量两两计算，但先做平方距离截断再 sqrt
-    assert "if (d2 > REPULSION_CUTOFF_SQ) continue;" in script
-    cutoff_pos = script.index("if (d2 > REPULSION_CUTOFF_SQ) continue;")
-    assert script.index("Math.sqrt(d2)", cutoff_pos) > cutoff_pos
+    assert "if (rawD2 > REPULSION_CUTOFF_SQ) continue;" in script
+    cutoff_pos = script.index("if (rawD2 > REPULSION_CUTOFF_SQ) continue;")
+    assert script.index("Math.sqrt(rawD2)", cutoff_pos) > cutoff_pos
 
 
 def test_graph_html_uses_spatial_grid_dedup_and_deterministic_sampling():
@@ -240,6 +257,7 @@ def test_graph_html_uses_spatial_grid_dedup_and_deterministic_sampling():
     assert "const large = all.length > SMALL_GRAPH_MAX;" in script
     assert "Math.floor(node.x / GRID_CELL_SIZE)" in script
     assert "Math.floor(node.y / GRID_CELL_SIZE)" in script
+    assert "if (rawD2 > GRID_CUTOFF_SQ) continue;" in script
     assert "for (let ox = -1; ox <= 1; ox++)" not in script  # 使用集中定义的固定格顺序
     assert "const GRID_OFFSETS = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];" in script
     assert "// bucket 按节点索引升序构建：二分跳过 j <= i 的项" in script
