@@ -138,6 +138,10 @@ enum AppUpdatePhase: Equatable {
 final class AppModel: ObservableObject {
     // 界面状态
     @Published var section: AppSection = .dashboard
+    /// 活动页当前分段：运行记录 / 模型用量。
+    @Published var activityTab: ActivityTab = .runs
+    /// 模型用量加载器（独立只读子进程，不占用主任务队列）。
+    let modelUsageStore = ModelUsageStore()
     /// 新手指引弹窗是否显示；首次启动自动打开一次。
     @Published var showsGuide = false
     @Published private(set) var guideStep: GuideStep = .welcome
@@ -399,6 +403,19 @@ final class AppModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
+
+    // Wiki 两阶段 AI 操作（fix / dedupe）：生成计划只读，应用需再次校验与备份
+    @Published var wikiFixFlow: WikiFlowPhase = .idle
+    @Published var wikiDedupeFlow: WikiFlowPhase = .idle
+    @Published var showsWikiFixSheet = false
+    @Published var showsWikiDedupeSheet = false
+    var wikiFlowGeneration = 0
+    var wikiFlowTimeoutTask: Task<Void, Never>?
+    var wikiFlowStdout = ""
+    var wikiFlowStderr = ""
+    var wikiFlowStdoutBytes = 0
+    var wikiFlowTimeout: TimeInterval = 180
+    var wikiFixRunner: WikiLintProcessRunning = WikiLintRunner()
 
     // 总结表单
     @Published var summarizeDate: Date = Date() {
@@ -1209,7 +1226,7 @@ final class AppModel: ObservableObject {
         progress = nil
         isCancelling = false
         lastExit = code
-        append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
+        append(code == 0 ? "完成" : "结束：\(ExitStatusPresentation.shortTitle(for: code, cancelled: cancelledRun))", kind: code == 0 ? .success : .failure)
         if runCommand == "schedule",
            runArguments.dropFirst().first == "retry",
            runArguments.contains("--fresh"),
@@ -1281,7 +1298,7 @@ final class AppModel: ObservableObject {
         // 串联动作（全部安装 / 全部移除）：成功才继续，失败或中断就停在原地。
         if !pendingRuns.isEmpty {
             if code != 0 {
-                append("后续步骤不再执行（exit \(code)）。", kind: .notice)
+                append("后续步骤不再执行：\(ExitStatusPresentation.shortTitle(for: code))。", kind: .notice)
                 pendingRuns.removeAll()
             } else {
                 let next = pendingRuns.removeFirst()
@@ -1319,7 +1336,7 @@ final class AppModel: ObservableObject {
                 attempts += 1
                 currentCommand = command
                 append(
-                    "\(source.title) 失败（exit \(code)），第 \(attempts)/\(Self.maxAttemptsPerCommand) 次尝试…",
+                    "\(source.title) 失败（\(ExitStatusPresentation.shortTitle(for: code))），第 \(attempts)/\(Self.maxAttemptsPerCommand) 次尝试…",
                     kind: .failure
                 )
                 launch(command)
@@ -1344,10 +1361,11 @@ final class AppModel: ObservableObject {
         } else if code != 0 {
             // 合并 / 编译等步骤失败就停下：后面没有意义了。
             let conflict = TaskOutcomeClassifier.isConflict(exitCode: code, outputLines: outputTail)
+            let statusTitle = ExitStatusPresentation.shortTitle(for: code)
             let errorLine = TaskOutcomeClassifier.firstErrorLine(in: outputTail)
-                ?? "上一步退出码 \(code)"
+                ?? "上一步失败：\(statusTitle)"
             abortQueue(
-                reason: "上一步退出码 \(code)",
+                reason: "上一步失败：\(statusTitle)",
                 outcome: .stepFailed(exitCode: code, conflict: conflict, errorLine: errorLine)
             )
             reload()
@@ -3027,8 +3045,9 @@ final class AppModel: ObservableObject {
         case (_, 0):
             cliNote = CLINote(level: .ok, text: "\(action.title)完成。")
         default:
-            appendCLI("\(action.title)失败（exit \(code)）", kind: .failure)
-            cliNote = CLINote(level: .fail, text: "\(action.title)失败（exit \(code)），看一眼下面的日志。")
+            let statusTitle = ExitStatusPresentation.shortTitle(for: code)
+            appendCLI("\(action.title)失败（\(statusTitle)）", kind: .failure)
+            cliNote = CLINote(level: .fail, text: "\(action.title)失败（\(statusTitle)），看一眼下面的日志。")
         }
         // 装 / 卸 / 更新之后版本会变，这里再查一次是不是最新。
         // `reload()` 只在 sift 路径变化时才重读版本，升级是原地换内容，必须显式再读一次。
@@ -3249,7 +3268,8 @@ final class AppModel: ObservableObject {
                     let label = status?.label ?? agent
                     let path = status?.path ?? ""
                     let detail = tail.suffix(4).joined(separator: " ; ")
-                    let reason = detail.isEmpty ? "exit \(code)" : "exit \(code)：\(detail)"
+                    let statusTitle = ExitStatusPresentation.shortTitle(for: code)
+                    let reason = detail.isEmpty ? statusTitle : "\(statusTitle)：\(detail)"
                     mcpPathSyncFailure = McpPathSyncFailure(
                         agent: agent,
                         label: label,
@@ -4460,8 +4480,9 @@ final class AppModel: ObservableObject {
                 onExit: { [weak self] code in
                     guard let self, self.wikiSession == session else { return }
                     self.wikiPollTask?.cancel()
-                    self.logWiki("图谱服务已退出（exit \(code)）", kind: code == 0 ? .notice : .failure)
-                    self.wikiState = .failed("服务已退出（exit \(code)），请查看服务日志。")
+                    let statusTitle = ExitStatusPresentation.shortTitle(for: code)
+                    self.logWiki("图谱服务已退出：\(statusTitle)", kind: code == 0 ? .notice : .failure)
+                    self.wikiState = .failed("服务已退出（\(statusTitle)），请查看服务日志。")
                 }
             )
         } catch {

@@ -902,12 +902,14 @@ def reconcile(
     responder = chat_fn or api.chat
     result.llm_called = True
     try:
+        extra = {"operation": "todo-reconcile"} if chat_fn is None else {}
         raw_response = responder(
             messages,
             model=model,
             temperature=0.1,
             json_mode=True,
             timeout=timeout,
+            **extra,
         )
     except Exception as exc:  # noqa: BLE001 - 统一转成语义错误
         # 失败也计入调用预算，避免自动链路反复烧钱；不更新证据哈希便于重试

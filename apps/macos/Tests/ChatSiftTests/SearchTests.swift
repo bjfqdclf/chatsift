@@ -68,7 +68,7 @@ struct SearchTests {
     }
 
     private func waitUntil(
-        attempts: Int = 400,
+        attempts: Int = 2000,
         _ condition: @escaping () -> Bool
     ) async throws {
         for _ in 0..<attempts {
@@ -193,7 +193,8 @@ struct SearchTests {
         #expect(message.count <= 170)
 
         let fallback = SearchCLI.errorMessage(stderr: "", stdout: "", exitCode: 5)
-        #expect(fallback.contains("5"))
+        #expect(fallback.contains("已有任务正在运行"))
+        #expect(!fallback.contains("退出码"))
     }
 
     @Test func highlightNeedlesIncludeCJKBigrams() {

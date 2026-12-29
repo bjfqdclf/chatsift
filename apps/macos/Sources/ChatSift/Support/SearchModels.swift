@@ -819,7 +819,7 @@ enum SearchCLI {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty }) ?? ""
         guard !singleLine.isEmpty else {
-            return "搜索失败（退出码 \(exitCode)）"
+            return "搜索失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）"
         }
         let clipped = singleLine.count > maxErrorLength
             ? String(singleLine.prefix(maxErrorLength)) + "…"

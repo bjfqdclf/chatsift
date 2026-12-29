@@ -111,7 +111,7 @@ struct ScheduleConfigTests {
         #expect(failed.id == "now-20261221-080000")
         #expect(failed.resolvedExitCode == 1)
         #expect(failed.isFailed == true)
-        #expect(failed.statusLabel == "失败（退出码 1）")
+        #expect(failed.statusLabel == "执行失败")
         #expect(failed.errors == ["claude: 模型不可用"])
         #expect(failed.conflicts == ["compile: concepts/a.md（已修改）"])
         #expect(failed.started_at == "2026-12-21T08:00:00+08:00")

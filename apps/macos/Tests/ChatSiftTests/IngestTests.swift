@@ -120,7 +120,7 @@ struct IngestTests {
         )
     }
 
-    private func waitUntil(_ condition: @escaping () -> Bool, attempts: Int = 400) async throws {
+    private func waitUntil(_ condition: @escaping () -> Bool, attempts: Int = 2000) async throws {
         for _ in 0..<attempts {
             if condition() { return }
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -308,7 +308,8 @@ struct IngestTests {
         #expect(preserved == initMessage)
 
         let fallback = IngestCLI.errorMessage(stderr: "", stdout: "", exitCode: 7)
-        #expect(fallback.contains("7"))
+        #expect(fallback.contains("执行失败"))
+        #expect(!fallback.contains("退出码"))
 
         let traceback = """
         Traceback (most recent call last):

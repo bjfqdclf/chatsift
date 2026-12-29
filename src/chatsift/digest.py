@@ -556,6 +556,7 @@ def digest(
             model=model,
             timeout=timeout,
             on_progress=on_progress,
+            operation="digest",
         )
     except api.ApiError as exc:
         raise DigestError(f"调用大模型失败：{exc}") from exc

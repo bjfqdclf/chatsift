@@ -30,6 +30,9 @@ from chatsift import (
     summarize,
     todo_ledger,
     todo_reconcile,
+    usage_log,
+    wiki_dedupe,
+    wiki_fix,
     wiki_link,
     wiki_map,
     wiki_view,
@@ -1534,6 +1537,127 @@ def cmd_wiki_lint(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def _print_plan_result(payload: dict, *, json_mode: bool, text: str) -> None:
+    if json_mode:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(style.info(text))
+
+
+def _wiki_plan_failure(exc: Exception, *, json_mode: bool, conflicts: bool = False) -> None:
+    if json_mode:
+        payload: dict[str, object] = {"error": str(exc)}
+        if isinstance(exc, wiki_fix.WikiFixConflictError):
+            payload["conflicts"] = exc.conflicts
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(style.error(str(exc)), file=sys.stderr)
+    if conflicts:
+        raise SystemExit(SUMMARY_CONFLICT_EXIT_CODE)
+    raise SystemExit(1)
+
+
+def _run_wiki_apply(plan: dict, plan_path: Path, *, json_mode: bool) -> None:
+    try:
+        ctx = operation_lock()
+        acquired = ctx.__enter__()
+    except OperationLockError as exc:
+        print(style.error(f"无法获取操作锁：{exc}", stream=sys.stderr), file=sys.stderr)
+        raise SystemExit(1) from exc
+    if not acquired:
+        ctx.__exit__(None, None, None)
+        _exit_operation_busy()
+    try:
+        result = wiki_fix.apply_plan(plan, plan_path=plan_path)
+    except wiki_fix.WikiFixConflictError as exc:
+        ctx.__exit__(type(exc), exc, exc.__traceback__)
+        _wiki_plan_failure(exc, json_mode=json_mode, conflicts=True)
+    except BaseException:
+        ctx.__exit__(*sys.exc_info())
+        raise
+    else:
+        ctx.__exit__(None, None, None)
+    _print_plan_result(
+        result,
+        json_mode=json_mode,
+        text=(
+            f"已应用计划 {result.get('plan_id')}：更新 {len(result.get('updated', []))} 页"
+            + (f"，删除 {len(result.get('deleted', []))} 页" if result.get("deleted") else "")
+            + f"；备份在 {result.get('backups')}"
+        ),
+    )
+
+
+def cmd_wiki_fix(args: argparse.Namespace) -> None:
+    """两阶段 AI 修复：--plan 生成计划，--apply 校验后写盘。"""
+    if args.plan and args.apply is not None:
+        raise SystemExit("--plan 与 --apply 不能同时使用")
+    if not args.plan and args.apply is None:
+        raise SystemExit("请指定 --plan 生成修复计划，或 --apply [计划ID] 应用计划")
+    if args.apply is not None:
+        try:
+            plan, plan_path = wiki_fix.load_plan(args.apply, operation="fix")
+        except wiki_fix.WikiFixError as exc:
+            _wiki_plan_failure(exc, json_mode=args.json)
+        _run_wiki_apply(plan, plan_path, json_mode=args.json)
+        return
+    try:
+        plan = wiki_fix.plan_fix(
+            pages=args.page,
+            model=args.model,
+            timeout=args.timeout,
+        )
+    except wiki_fix.WikiFixError as exc:
+        _wiki_plan_failure(exc, json_mode=args.json)
+    except api.ApiError as exc:
+        _wiki_plan_failure(wiki_fix.WikiFixError(f"调用模型失败：{exc}"), json_mode=args.json)
+    payload = wiki_fix.plan_as_dict(plan)
+    payload["plan_path"] = str(wiki_fix.plans_dir() / f"{plan['id']}.json")
+    _print_plan_result(
+        payload,
+        json_mode=args.json,
+        text=(
+            f"已生成修复计划 {plan['id']}：{len(plan.get('updates') or [])} 页待修复；"
+            f"确认后运行 sift wiki fix --apply {plan['id']}"
+        ),
+    )
+
+
+def cmd_wiki_dedupe(args: argparse.Namespace) -> None:
+    """两阶段 AI 合并近义重复页：--plan 生成计划，--apply 校验后写盘。"""
+    if args.plan and args.apply is not None:
+        raise SystemExit("--plan 与 --apply 不能同时使用")
+    if not args.plan and args.apply is None:
+        raise SystemExit("请指定 --plan 生成合并计划，或 --apply [计划ID] 应用计划")
+    if args.apply is not None:
+        try:
+            plan, plan_path = wiki_fix.load_plan(args.apply, operation="dedupe")
+        except wiki_fix.WikiFixError as exc:
+            _wiki_plan_failure(exc, json_mode=args.json)
+        _run_wiki_apply(plan, plan_path, json_mode=args.json)
+        return
+    try:
+        plan = wiki_dedupe.plan_dedupe(
+            left=args.left,
+            right=args.right,
+            model=args.model,
+            timeout=args.timeout,
+        )
+    except wiki_fix.WikiFixError as exc:
+        _wiki_plan_failure(exc, json_mode=args.json)
+    except api.ApiError as exc:
+        _wiki_plan_failure(wiki_fix.WikiFixError(f"调用模型失败：{exc}"), json_mode=args.json)
+    payload = wiki_fix.plan_as_dict(plan)
+    payload["plan_path"] = str(wiki_fix.plans_dir() / f"{plan['id']}.json")
+    _print_plan_result(
+        payload,
+        json_mode=args.json,
+        text=(
+            f"已生成合并计划 {plan['id']}：合并 {len(plan.get('deletes') or [])} 对、"
+            f"更新 {len(plan.get('updates') or [])} 页；确认后运行 sift wiki dedupe --apply {plan['id']}"
+        ),
+    )
+
+
 def cmd_wiki_serve(args: argparse.Namespace) -> None:
     """启动本地交互式图谱。"""
     port = args.port if args.port is not None else web_port()
@@ -2924,6 +3048,42 @@ def cmd_model_clear(args: argparse.Namespace) -> None:
     print(style.ok(f"已清除大模型接口配置：{config_file}"))
 
 
+def cmd_usage(args: argparse.Namespace) -> None:
+    """查看本地模型用量账本（只读，不调模型、不写盘）。"""
+    days = getattr(args, "days", 30)
+    operation = getattr(args, "operation", None) or None
+    model = getattr(args, "model", None) or None
+    limit = getattr(args, "limit", 20)
+    entries = usage_log.records(days=days, operation=operation, model=model)
+    if args.json:
+        summary = usage_log.summarize(entries)
+        recent = list(reversed(entries))[: max(int(limit), 0)]
+        payload = {
+            "days": days,
+            "operation": operation,
+            "model": model,
+            "totals": summary["totals"],
+            "by_operation": summary["by_operation"],
+            "by_model": summary["by_model"],
+            "by_date": summary["by_date"],
+            "records": recent,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    print(usage_log.render(entries, days=days))
+    if limit and entries:
+        print("\n最近调用：")
+        for entry in list(reversed(entries))[: int(limit)]:
+            total = entry.get("total_tokens")
+            token_text = f"{total:,} tokens" if isinstance(total, int) else "用量未知"
+            status = entry.get("status") or usage_log.STATUS_OK
+            stamp = str(entry.get("timestamp") or "").replace("T", " ")[:19]
+            print(
+                f"  {stamp} · {entry.get('operation') or 'unknown'} · "
+                f"{entry.get('model') or '（未记录）'} · {status} · {token_text}"
+            )
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     """打印体检结果；有 fail 时以非零退出码结束，便于脚本判断。"""
     checks = status.collect()
@@ -3634,6 +3794,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiki_map.add_argument("--dry-run", action="store_true", help="只打印内容，不写盘")
     p_wiki_map.set_defaults(func=cmd_wiki_map)
 
+    p_wiki_fix = wiki_sub.add_parser(
+        "fix", help="两阶段 AI 修复页面检查问题（--plan 生成计划，--apply 应用）"
+    )
+    p_wiki_fix.add_argument("--plan", action="store_true", help="只读生成修复计划")
+    p_wiki_fix.add_argument(
+        "--apply", nargs="?", const="latest", default=None, metavar="PLAN_ID",
+        help="应用已生成的计划（缺省最新一份）",
+    )
+    p_wiki_fix.add_argument(
+        "--page", action="append", help="只修复指定页面（相对 wiki 的路径，可重复）"
+    )
+    p_wiki_fix.add_argument("--model", help="临时覆盖模型名")
+    p_wiki_fix.add_argument(
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="模型调用超时（秒）"
+    )
+    p_wiki_fix.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_wiki_fix.set_defaults(func=cmd_wiki_fix)
+
+    p_wiki_dedupe = wiki_sub.add_parser(
+        "dedupe", help="两阶段 AI 合并近义重复页（--plan 生成计划，--apply 应用）"
+    )
+    p_wiki_dedupe.add_argument("--plan", action="store_true", help="只读生成合并计划")
+    p_wiki_dedupe.add_argument(
+        "--apply", nargs="?", const="latest", default=None, metavar="PLAN_ID",
+        help="应用已生成的计划（缺省最新一份）",
+    )
+    p_wiki_dedupe.add_argument("--left", help="指定左页（相对 wiki 的路径）")
+    p_wiki_dedupe.add_argument("--right", help="指定右页（相对 wiki 的路径）")
+    p_wiki_dedupe.add_argument("--model", help="临时覆盖模型名")
+    p_wiki_dedupe.add_argument(
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="模型调用超时（秒）"
+    )
+    p_wiki_dedupe.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_wiki_dedupe.set_defaults(func=cmd_wiki_dedupe)
+
     p_wiki_lint = wiki_sub.add_parser(
         "lint", help="静态检查知识库，报告写到 outputs/lint.md"
     )
@@ -4000,6 +4195,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mcp_status.set_defaults(func=cmd_mcp_status)
 
+    p_usage = subparsers.add_parser(
+        "usage", help="查看本地模型调用与 token 用量（只读）"
+    )
+    p_usage.add_argument(
+        "--days", type=int, default=30, help="查看最近多少天（默认 30，0 表示全部）"
+    )
+    p_usage.add_argument("--operation", help="只看某个操作，如 digest / compile / ingest")
+    p_usage.add_argument("--model", help="只看某个模型")
+    p_usage.add_argument("--limit", type=int, default=20, help="文本模式列出的最近调用条数（默认 20，0 不列出）")
+    p_usage.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_usage.set_defaults(func=cmd_usage)
+
     p_doctor = subparsers.add_parser("doctor", help="体检：检查库路径、hook 与 skill 的配置状态")
     p_doctor.set_defaults(func=cmd_doctor)
 
@@ -4059,7 +4266,7 @@ def _log_failure(
     # gaps 是实验性本地试点命令：失败时也不得写知识库（未配置 / 旧布局 / 非候选）。
     # wiki lint --dry-run 承诺不写盘（客户端结构化检查也依赖它），失败摘要只走 stderr，
     # 否则存在 error 时退出码 1 会顺带落一份 outputs/logs 日志，破坏只读语义。
-    if args.command in ("search", "gaps"):
+    if args.command in ("search", "gaps", "usage"):
         return
     if (
         args.command == "wiki"

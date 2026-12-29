@@ -5,34 +5,18 @@ struct DashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var todoExpanded = false
     @State private var handledExpanded = false
+    @State private var sourceFilter: TodaySourceFilter = .all
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.xl) {
                 if model.binaryURL == nil { cliBanner }
                 overview
-                VStack(spacing: DS.Space.sm) {
-                    CardHeader("今日来源", symbol: "square.stack.3d.up", trailing: AnyView(
-                        Button { model.openTodayFolder() } label: {
-                            Label("今日目录", systemImage: "folder")
-                        }
-                        .buttonStyle(.pressable)
-                        .disabled(model.snapshot.dailyRoot == nil)
-                        .help("今天还没有笔记时，打开上级目录")
-                    ))
-                    VStack(spacing: 0) {
-                        ForEach(AgentSource.allCases) { source in
-                            SourceRow(source: source)
-                            if source != AgentSource.allCases.last {
-                                Divider().padding(.leading, 54)
-                            }
-                        }
-                    }
-                    .cardSurface(padding: DS.Space.sm)
-                }
+                todaySourcesSection
                 if let todo = model.snapshot.todoOverview {
                     todoSection(todo)
                 }
+                usageEntry
                 knowledge
             }
             .padding(DS.Space.xl)
@@ -105,6 +89,113 @@ struct DashboardView: View {
             RoundedRectangle(cornerRadius: DS.Radius.card)
                 .strokeBorder(DS.StatusColor.warn.opacity(0.28))
         }
+    }
+
+    private var filteredTodaySources: [AgentSource] {
+        TodaySourceFilter.filtered(
+            AgentSource.allCases,
+            defaults: model.defaultSources,
+            isDone: { model.snapshot.todayNote($0) != nil },
+            filter: sourceFilter
+        )
+    }
+
+    private var todaySourcesSection: some View {
+        let visible = filteredTodaySources
+        let doneCount = AgentSource.allCases.filter { model.snapshot.todayNote($0) != nil }.count
+        return VStack(spacing: DS.Space.sm) {
+            CardHeader("今日来源", symbol: "square.stack.3d.up", trailing: AnyView(
+                HStack(spacing: DS.Space.sm) {
+                    Text("已总结 \(doneCount)/\(AgentSource.allCases.count)")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Button { model.openTodayFolder() } label: {
+                        Label("今日目录", systemImage: "folder")
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(model.snapshot.dailyRoot == nil)
+                    .help("今天还没有笔记时，打开上级目录")
+                }
+            ))
+            VStack(spacing: DS.Space.sm) {
+                HStack(spacing: DS.Space.xs) {
+                    ForEach(TodaySourceFilter.allCases) { filter in
+                        sourceFilterButton(filter)
+                    }
+                    Spacer(minLength: 0)
+                    if sourceFilter != .all {
+                        Button("清除") { sourceFilter = .all }
+                            .buttonStyle(.pressable)
+                            .help("显示全部来源")
+                    }
+                }
+                .padding(.horizontal, DS.Space.xs)
+                if visible.isEmpty {
+                    EmptyState(
+                        title: "当前筛选下没有来源",
+                        detail: "试试切换到「全部」，或为今天补充对应来源的总结。"
+                    )
+                    .padding(.horizontal, DS.Space.sm)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(visible) { source in
+                            SourceRow(source: source)
+                            if source != visible.last {
+                                Divider().padding(.leading, 54)
+                            }
+                        }
+                    }
+                }
+            }
+            .cardSurface(padding: DS.Space.sm)
+        }
+    }
+
+    private func sourceFilterButton(_ filter: TodaySourceFilter) -> some View {
+        let count = TodaySourceFilter.filtered(
+            AgentSource.allCases,
+            defaults: model.defaultSources,
+            isDone: { model.snapshot.todayNote($0) != nil },
+            filter: filter
+        ).count
+        let selected = sourceFilter == filter
+        return Button {
+            if reduceMotion {
+                sourceFilter = filter
+            } else {
+                withAnimation(DS.Motion.state(reduceMotion)) { sourceFilter = filter }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: filter.symbol)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    .accessibilityHidden(true)
+                Text(filter.title)
+                    .font(DS.Typo.caption)
+                Text("\(count)")
+                    .font(DS.Typo.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.04),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(
+                    selected ? Color.accentColor.opacity(0.3) : Color.primary.opacity(0.06)
+                )
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(filter.title)，\(count) 个来源")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help("按「\(filter.title)」筛选今日来源")
     }
 
     private var overview: some View {
@@ -202,11 +293,15 @@ struct DashboardView: View {
             ))
             if !todo.needsConfirmItems.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("疑似已完成 · 待确认 \(todo.needsConfirmItems.count) 条")
-                        .font(DS.Typo.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, DS.Space.sm)
-                        .padding(.vertical, DS.Space.xs)
+                    HStack(spacing: DS.Space.sm) {
+                        StatusPill(text: "待确认", tone: .warn, symbol: "questionmark.circle.fill")
+                        Text("疑似已完成 \(todo.needsConfirmItems.count) 条")
+                            .font(DS.Typo.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, DS.Space.sm)
+                    .padding(.vertical, DS.Space.xs)
                     ForEach(Array(todo.needsConfirmItems.enumerated()), id: \.element.id) { index, item in
                         HStack(alignment: .center, spacing: DS.Space.sm) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -259,8 +354,9 @@ struct DashboardView: View {
                 } else {
                     if todo.config.groupBy == .day {
                         ForEach(Array(shown.enumerated()), id: \.element.id) { index, item in
-                            TodoRow(
+                            TodoItemRow(
                                 item: item,
+                                density: .regular,
                                 onOpen: { model.openTodoItem(item) },
                                 onComplete: { model.completeTodo(item, from: .dashboard) },
                                 onPin: { model.toggleTodoPin(item, from: .dashboard) },
@@ -290,8 +386,9 @@ struct DashboardView: View {
                                 .padding(.top, DS.Space.sm)
                                 .padding(.bottom, DS.Space.xs)
                             ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
-                                TodoRow(
+                                TodoItemRow(
                                     item: item,
+                                    density: .regular,
                                     onOpen: { model.openTodoItem(item) },
                                     onComplete: { model.completeTodo(item, from: .dashboard) },
                                     onPin: { model.toggleTodoPin(item, from: .dashboard) },
@@ -490,6 +587,34 @@ struct DashboardView: View {
         .accessibilityLabel("待办视图选项")
     }
 
+    private var usageEntry: some View {
+        HStack(spacing: DS.Space.md) {
+            Image(systemName: "chart.bar.xaxis")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 34, height: 34)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("模型用量")
+                    .font(DS.Typo.rowTitle)
+                Text("查看每次模型调用的操作、模型与 token 消耗")
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: DS.Space.sm)
+            Button {
+                model.openModelUsage()
+            } label: {
+                Label("查看用量", systemImage: "arrow.right")
+            }
+            .buttonStyle(.pressable)
+            .disabled(model.binaryURL == nil)
+            .help(model.binaryURL == nil ? "先在设置中指定 sift 路径" : "打开活动页的模型用量分段")
+        }
+        .cardSurface(padding: DS.Space.md)
+    }
+
     private var knowledge: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
             CardHeader("知识库", symbol: "externaldrive")
@@ -511,224 +636,6 @@ struct DashboardView: View {
                 }
             }
             .cardSurface()
-        }
-    }
-}
-
-private struct TodoRow: View {
-    let item: TodoOverviewItem
-    let onOpen: () -> Void
-    let onComplete: () -> Void
-    let onPin: () -> Void
-    let onSnooze: () -> Void
-
-    @State private var detailsExpanded = false
-    @State private var hovering = false
-
-    private var priorityColor: Color {
-        switch item.priority {
-        case "高": DS.StatusColor.fail
-        case "中": DS.StatusColor.warn
-        case "低": DS.StatusColor.ok
-        default: DS.StatusColor.idle
-        }
-    }
-
-    private var hasDetails: Bool {
-        !item.detail.isEmpty || !item.duplicateDays.isEmpty || !item.dueAt.isEmpty
-            || !item.expiresAt.isEmpty || item.mentions > 1 || !item.resolutionEvidence.isEmpty
-    }
-
-    private var accessibilityText: String {
-        var parts = [item.day]
-        if item.pinned { parts.append("已置顶") }
-        if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
-        if !item.source.isEmpty { parts.append("来源 \(item.source)") }
-        if !item.project.isEmpty { parts.append("项目 \(item.project)") }
-        if item.isExpiringSoon { parts.append("即将到期") }
-        parts.append(item.text)
-        if !item.duplicateDays.isEmpty { parts.append("另见 \(item.duplicateDays.joined(separator: "、"))") }
-        return parts.joined(separator: "，")
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: DS.Space.xs) {
-                Button(action: onComplete) {
-                    Image(systemName: "circle")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("标记为完成（点击即完成，5 秒内可撤销；写前备份）")
-                .accessibilityLabel("标记完成：\(item.text)")
-                .accessibilityHint("立即标记完成并显示 5 秒撤销提示")
-
-                Button(action: onOpen) {
-                    HStack(alignment: .top, spacing: DS.Space.sm) {
-                        VStack(alignment: .leading, spacing: DS.Space.xs) {
-                            HStack(spacing: DS.Space.sm) {
-                                if item.pinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 9))
-                                        .foregroundStyle(DS.StatusColor.warn)
-                                        .accessibilityHidden(true)
-                                }
-                                Text(item.day)
-                                    .font(DS.Typo.caption)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                                if !item.priority.isEmpty {
-                                    HStack(spacing: 4) {
-                                        StatusDot(color: priorityColor, size: 6)
-                                        Text(item.priority)
-                                            .font(DS.Typo.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                if !item.source.isEmpty {
-                                    Text(item.source)
-                                        .font(DS.Typo.caption)
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                }
-                                if !item.project.isEmpty {
-                                    Text("项目：\(item.project)")
-                                        .font(DS.Typo.caption)
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                }
-                                if item.isExpiringSoon {
-                                    Text(item.status == "needs_confirm" ? "待确认" : "临期")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(DS.StatusColor.warn)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(DS.StatusColor.warn.opacity(0.12), in: Capsule())
-                                } else if !item.dueAt.isEmpty {
-                                    Text("截止 \(item.dueAt)")
-                                        .font(DS.Typo.caption)
-                                        .foregroundStyle(.tertiary)
-                                        .monospacedDigit()
-                                }
-                            }
-                            Text(item.displayText)
-                                .font(DS.Typo.body)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .multilineTextAlignment(.leading)
-                        }
-                        Spacer(minLength: DS.Space.sm)
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .padding(.top, 4)
-                            .accessibilityHidden(true)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .hoverRow()
-                .help("\(item.text)\n原待办：\(item.url.path)")
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(accessibilityText)
-                .accessibilityHint("打开 \(item.day) 的待办笔记")
-
-                if item.isLedgerItem {
-                    Button(action: onSnooze) {
-                        Text("+7天")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(hovering ? 1 : 0.55)
-                    .help("延期 7 天并恢复未完成")
-                    .accessibilityLabel("延期 7 天：\(item.text)")
-                }
-
-                Button(action: onPin) {
-                    Image(systemName: item.pinned ? "pin.fill" : "pin")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(item.pinned ? DS.StatusColor.warn : .secondary)
-                        .frame(width: 24, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .opacity(hovering || item.pinned ? 1 : 0.55)
-                .help(item.pinned ? "取消置顶" : "置顶这条待办")
-                .accessibilityLabel(item.pinned ? "取消置顶：\(item.text)" : "置顶：\(item.text)")
-
-                if hasDetails {
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) { detailsExpanded.toggle() }
-                    } label: {
-                        Image(systemName: detailsExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 26)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(detailsExpanded ? "收起详情" : "展开详情")
-                    .accessibilityLabel(detailsExpanded ? "收起待办详情" : "展开待办详情")
-                }
-            }
-            if detailsExpanded {
-                VStack(alignment: .leading, spacing: DS.Space.xs) {
-                    if !item.detail.isEmpty {
-                        Text(item.detail)
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if !item.dueAt.isEmpty || !item.expiresAt.isEmpty {
-                        HStack(spacing: DS.Space.sm) {
-                            if !item.dueAt.isEmpty { Text("截止：\(item.dueAt)") }
-                            if !item.expiresAt.isEmpty { Text("有效期至：\(item.expiresAt)") }
-                            if let days = item.daysUntilExpiry {
-                                Text(days < 0 ? "已超期 \(-days) 天" : "剩余 \(days) 天")
-                            }
-                        }
-                        .font(DS.Typo.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    }
-                    if !item.duplicateDays.isEmpty {
-                        Text("另见：\(item.duplicateDays.joined(separator: "、"))")
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if item.mentions > 1 {
-                        Text("累计出现 \(item.mentions) 天")
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !item.resolutionEvidence.isEmpty {
-                        Text("自动判定：\(item.resolutionEvidence)")
-                            .font(DS.Typo.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.leading, 34)
-                .padding(.trailing, DS.Space.sm)
-                .padding(.bottom, 6)
-            }
-        }
-        .padding(.trailing, DS.Space.xs)
-        .onHover { hovering = $0 }
-        .contextMenu {
-            Button(item.pinned ? "取消置顶" : "置顶这条待办") { onPin() }
-            if item.isLedgerItem {
-                Button("延期 7 天") { onSnooze() }
-            }
-            Button("标记为完成") { onComplete() }
-            Button("打开原待办") { onOpen() }
         }
     }
 }
@@ -799,15 +706,23 @@ private struct SourceRow: View {
                 .accessibilityHidden(true)
             Text(source.title).font(DS.Typo.rowTitle).frame(width: 106, alignment: .leading)
             HStack(spacing: DS.Space.sm) {
-                StatusDot(color: today == nil ? DS.StatusColor.idle : DS.StatusColor.ok)
-                Text(today == nil ? "未总结" : "已总结")
+                StatusPill(
+                    text: today == nil ? "未总结" : "已总结",
+                    tone: today == nil ? .neutral : .ok,
+                    symbol: today == nil ? "circle.dashed" : "checkmark.circle.fill"
+                )
                 if let today {
-                    Text(SiftDate.displayFormatter.string(from: today.modified)).monospacedDigit()
+                    Text(SiftDate.displayFormatter.string(from: today.modified))
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 } else if let note {
-                    Text("最近 \(note.day)").monospacedDigit()
+                    Text("最近 \(note.day)")
+                        .font(DS.Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             }
-            .font(DS.Typo.body).foregroundStyle(.secondary)
             Spacer(minLength: 0)
             if let note {
                 Button(today == nil ? "打开上次" : "打开笔记") { model.openNote(note) }

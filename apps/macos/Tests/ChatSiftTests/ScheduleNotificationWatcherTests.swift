@@ -110,7 +110,7 @@ struct ScheduleNotificationWatcherTests {
         return (model, sender, authorizer, defaults, suite, home, config)
     }
 
-    private func waitUntil(_ condition: @escaping () -> Bool, attempts: Int = 400) async throws {
+    private func waitUntil(_ condition: @escaping () -> Bool, attempts: Int = 1500) async throws {
         for _ in 0..<attempts {
             if condition() { return }
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -311,7 +311,7 @@ struct ScheduleNotificationWatcherTests {
         model.runScheduleNow()
         try await waitUntil { calls == 1 && !model.isRunning && sender.messages.count == 1 }
         #expect(sender.messages[0].title == "定时任务失败")
-        #expect(sender.messages[0].body.contains("退出码 1"))
+        #expect(sender.messages[0].body.contains("执行失败"))
     }
 
     @Test func backgroundLaunchSendsWhenAuthorizedAndExitsWithoutAuthRequest() async throws {

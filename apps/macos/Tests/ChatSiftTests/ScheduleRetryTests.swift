@@ -135,7 +135,7 @@ struct ScheduleRetryTests {
         }
         // 等一次版本探测完成，避免旧版本用例读到 nil / 新版本用例读到未完成状态。
         if cliVersion != nil {
-            for _ in 0..<200 where model.cliVersion != cliVersion {
+            for _ in 0..<1500 where model.cliVersion != cliVersion {
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
         }

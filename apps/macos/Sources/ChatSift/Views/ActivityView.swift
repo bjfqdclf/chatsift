@@ -1,6 +1,28 @@
 import SwiftUI
 
-/// 活动页：当前任务的进度与中断、完整日志、最近运行记录。
+/// 活动页分段：运行记录 / 模型用量。
+enum ActivityTab: String, CaseIterable, Identifiable {
+    case runs
+    case usage
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .runs: "运行记录"
+        case .usage: "模型用量"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .runs: "waveform.path.ecg"
+        case .usage: "chart.bar.xaxis"
+        }
+    }
+}
+
+/// 活动页：当前任务的进度与中断、完整日志、最近运行记录与模型用量。
 struct ActivityView: View {
     @EnvironmentObject private var model: AppModel
     @State private var selectedRun: RunRecord.ID?
@@ -8,16 +30,23 @@ struct ActivityView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
-                if let progress = model.progress {
-                    currentTask(progress)
-                } else {
-                    idleHeader
+                Picker("内容", selection: $model.activityTab) {
+                    ForEach(ActivityTab.allCases) { tab in
+                        Label(tab.title, systemImage: tab.symbol).tag(tab)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                .accessibilityLabel("活动页内容")
 
-                LogConsole(minHeight: 280, showsProgress: false)
-                    .frame(minHeight: 280, maxHeight: 380)
-
-                historySection
+                switch model.activityTab {
+                case .runs:
+                    runsContent
+                case .usage:
+                    ModelUsageView(store: model.modelUsageStore)
+                        .environmentObject(model)
+                }
             }
             .padding(.horizontal, DS.Space.xl)
             .padding(.vertical, DS.Space.xl)
@@ -25,6 +54,18 @@ struct ActivityView: View {
             .frame(maxWidth: DS.Layout.contentMaxWidth)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    @ViewBuilder
+    private var runsContent: some View {
+        if let progress = model.progress {
+            currentTask(progress)
+        } else {
+            idleHeader
+        }
+        LogConsole(minHeight: 280, showsProgress: false)
+            .frame(minHeight: 280, maxHeight: 380)
+        historySection
     }
 
     private var idleHeader: some View {
@@ -82,7 +123,7 @@ struct ActivityView: View {
             ))
 
             if model.history.isEmpty {
-                EmptyState(title: "还没有运行记录", detail: "跑一次总结或体检，这里会留下耗时和退出码。")
+                EmptyState(title: "还没有运行记录", detail: "跑一次总结或体检，这里会留下耗时和结果。")
                     .cardSurface()
             } else {
                 VStack(spacing: 0) {
@@ -126,7 +167,8 @@ struct ActivityView: View {
             selectedRun = expanded ? nil : record.id
         } label: {
             HStack(spacing: DS.Space.md) {
-                StatusDot(color: record.succeeded ? DS.StatusColor.ok : DS.StatusColor.fail, size: 6)
+                let status = ExitStatusPresentation.describe(code: record.exitCode, cancelled: record.cancelled)
+                StatusDot(color: StatusTone(status.tone).color, size: 6)
                     .frame(width: 12)
                 Text(record.title)
                     .font(DS.Typo.rowTitle)
@@ -140,10 +182,8 @@ struct ActivityView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                     .frame(width: 46, alignment: .trailing)
-                Text(record.statusText)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 62, alignment: .trailing)
+                StatusPill(text: record.statusText, tone: StatusTone(ExitStatusPresentation.describe(code: record.exitCode, cancelled: record.cancelled).tone))
+                    .frame(width: 104, alignment: .trailing)
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)

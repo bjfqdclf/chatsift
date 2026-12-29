@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 
+from chatsift import usage_log
 from chatsift.config import API_BASE_URL_ENV, API_KEY_ENV, API_MODEL_ENV
 
 DEFAULT_TIMEOUT = 20.0
@@ -301,6 +302,38 @@ def _delta_text(delta: object, key: str) -> str:
     return ""
 
 
+def _extract_usage(payload: object) -> dict | None:
+    """从响应帧里取 usage（兼容 prompt/completion 与 input/output 命名）。"""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("usage")
+    if not isinstance(raw, dict):
+        return None
+    prompt = completion = total = None
+
+    def number(*keys: str) -> int | None:
+        for key in keys:
+            value = raw.get(key)
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)) and value >= 0:
+                return int(value)
+        return None
+
+    prompt = number("prompt_tokens", "input_tokens")
+    completion = number("completion_tokens", "output_tokens")
+    total = number("total_tokens")
+    if prompt is None and completion is None and total is None:
+        return None
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }
+
+
 def _sse_error(payload: object) -> ApiError | None:
     """流里夹带的错误帧，例如 ``data: {"error": {...}}``。"""
     if isinstance(payload, dict) and payload.get("error"):
@@ -308,7 +341,13 @@ def _sse_error(payload: object) -> ApiError | None:
     return None
 
 
-def _read_completion(response, url: str, on_progress: ProgressFn | None = None) -> str:  # noqa: ARG001
+def _read_completion(
+    response,
+    url: str,
+    on_progress: ProgressFn | None = None,
+    *,
+    usage_sink: dict | None = None,
+) -> str:  # noqa: ARG001
     """读一次对话响应，返回正文。
 
     默认按 SSE 流式读：边收边拼，服务端一直有数据回来，就不会出现「整段生成
@@ -316,6 +355,7 @@ def _read_completion(response, url: str, on_progress: ProgressFn | None = None) 
     JSON，这种也照收（攒完整体再解析）。
 
     ``on_progress(正文, 思考)`` 每收到一帧报一次已收字数，给界面显示进度用。
+    ``usage_sink`` 收到 usage 帧时原地更新（最后一帧的 usage 生效）。
     """
     streamed = False
     parts: list[str] = []
@@ -355,6 +395,12 @@ def _read_completion(response, url: str, on_progress: ProgressFn | None = None) 
         if error:
             raise error
 
+        # usage 帧可能没有 choices（OpenAI 的最后一帧就是 choices: []），先收再判空
+        found = _extract_usage(payload)
+        if found is not None and usage_sink is not None:
+            usage_sink.clear()
+            usage_sink.update(found)
+
         choices = payload.get("choices") if isinstance(payload, dict) else None
         if not isinstance(choices, list) or not choices:
             continue
@@ -378,7 +424,12 @@ def _read_completion(response, url: str, on_progress: ProgressFn | None = None) 
         # finish_reason 之后可能还有带 usage 的一帧，不提前 break
 
     if not streamed:
-        return _extract_content(_parse_json("\n".join(plain).encode("utf-8")))
+        payload = _parse_json("\n".join(plain).encode("utf-8"))
+        found = _extract_usage(payload)
+        if found is not None and usage_sink is not None:
+            usage_sink.clear()
+            usage_sink.update(found)
+        return _extract_content(payload)
 
     content = "".join(parts).strip()
     if content:
@@ -399,17 +450,21 @@ def chat(
     json_mode: bool = False,
     timeout: float = DEFAULT_CHAT_TIMEOUT,
     on_progress: ProgressFn | None = None,
+    operation: str | None = None,
 ) -> str:
     """调用 OpenAI 兼容的对话接口，返回助手正文。
 
     配置项缺省从 ``current()`` 读取（即 ``sift model`` 保存的那三项）。
     出错统一抛 ``ApiError``，信息里不会带出 Key。
     ``on_progress(正文, 思考)`` 可选，流式收帧时报已收字数，供界面显示进度。
+    ``operation`` 可选，传入时把本次调用的模型与 token 用量写入本地账本
+    （只记元数据，不记正文与 Key）。
 
     请求默认走流式（``stream: true``）：``timeout`` 因此变成本意上的「多久没
     收到新数据算卡死」，而不是整段生成的总额度。推理模型一次要想三五分钟时，
     非流式会把整段时间压在单次读等待里，到点必超时。服务端不认 ``stream`` 时
-    自动退回非流式（旧的整段 JSON）重试一次。
+    自动退回非流式（旧的整段 JSON）重试一次；不认 ``stream_options`` 时去掉该
+    参数重试，不把这种兼容重试当成失败记录。
     """
     info = current()
     base = _base_or_error(base_url or info["base_url"])
@@ -435,12 +490,19 @@ def chat(
         body["response_format"] = {"type": "json_object"}
 
     stream = True
+    include_stream_usage = True
+    usage: dict = {}
+    started = time.monotonic()
 
     def send(payload: dict) -> str:
-        nonlocal stream
+        nonlocal stream, include_stream_usage
         while True:
             body_to_send = dict(payload)
             body_to_send["stream"] = stream
+            if stream and include_stream_usage:
+                body_to_send["stream_options"] = {"include_usage": True}
+            else:
+                body_to_send.pop("stream_options", None)
             request = urllib.request.Request(
                 url,
                 data=json.dumps(body_to_send).encode("utf-8"),
@@ -453,7 +515,9 @@ def chat(
             )
             try:
                 with urllib.request.urlopen(request, timeout=timeout) as response:
-                    return _read_completion(response, url, on_progress)
+                    return _read_completion(
+                        response, url, on_progress, usage_sink=usage
+                    )
             except urllib.error.HTTPError as exc:
                 error = _http_error(url, exc)
             except urllib.error.URLError as exc:
@@ -463,35 +527,73 @@ def chat(
             except ValueError as exc:
                 raise ApiError(f"接口地址无效：{url}") from exc
 
+            lower = str(error).lower()
+            # 服务端不认 stream_options（含 include_usage）：去掉参数重试，不算失败
+            if (
+                stream
+                and error.status in (400, 422)
+                and include_stream_usage
+                and ("stream_options" in lower or "include_usage" in lower)
+            ):
+                include_stream_usage = False
+                continue
             # 服务端不认 stream 参数：退回非流式再来一次
-            if stream and error.status in (400, 422) and "stream" in str(error).lower():
+            if stream and error.status in (400, 422) and "stream" in lower:
                 stream = False
                 continue
             raise error
 
+    def finish(outcome: str, exc: BaseException | None = None) -> None:
+        if not operation:
+            return
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if outcome == "ok":
+            usage_log.record(
+                operation,
+                chosen,
+                status=usage_log.STATUS_OK,
+                usage=usage or None,
+                duration_ms=elapsed_ms,
+            )
+        else:
+            usage_log.record(
+                operation,
+                chosen,
+                status=usage_log.STATUS_ERROR,
+                usage=usage or None,
+                duration_ms=elapsed_ms,
+            )
+
     try:
-        return send(body)
+        text = send(body)
     except ApiError as exc:
         if not exc.reasoning_only:
+            finish("error", exc)
             raise
         # 推理模型偶发只想不答：关闭思考模式重试一次，仍失败才报错。
         retry_body = dict(body)
         retry_body["enable_thinking"] = False
         try:
-            return send(retry_body)
+            text = send(retry_body)
         except ApiError as retry_exc:
             if retry_exc.status in (400, 422):
                 # 不是所有兼容接口都认 enable_thinking：原样再试一次偶发失败。
                 try:
-                    return send(body)
-                except ApiError:
+                    text = send(body)
+                except ApiError as plain_exc:
+                    finish("error", plain_exc)
                     raise exc from retry_exc
-            if retry_exc.reasoning_only:
+            elif retry_exc.reasoning_only:
+                finish("error", retry_exc)
                 raise ApiError(
                     f"{exc}；关闭思考模式重试后仍未返回正文",
                     reasoning_only=True,
                 ) from retry_exc
-            raise
+            else:
+                finish("error", retry_exc)
+                raise
+    finish("ok")
+    return text
 
 
 def test_connection(
@@ -525,14 +627,39 @@ def test_connection(
             # 推理模型不认 max_tokens：换 max_completion_tokens 再来一次
             if token_key == "max_tokens" and exc.status in (400, 422) and "max_tokens" in str(exc):
                 continue
+            usage_log.record(
+                "test-connection",
+                model,
+                status=usage_log.STATUS_ERROR,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
             raise
 
-    if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
-        detail = payload.get("error") if isinstance(payload, dict) else None
-        suffix = f"：{detail}" if detail else ""
-        raise ApiError(f"返回里没有 choices{suffix}，确认地址指向 OpenAI 兼容的对话接口")
-    if not payload["choices"]:
-        detail = payload.get("error")
-        suffix = f"：{detail}" if detail else ""
-        raise ApiError(f"接口没有返回任何回复{suffix}")
-    return time.monotonic() - started
+    elapsed = time.monotonic() - started
+    usage = _extract_usage(payload)
+    try:
+        if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
+            detail = payload.get("error") if isinstance(payload, dict) else None
+            suffix = f"：{detail}" if detail else ""
+            raise ApiError(f"返回里没有 choices{suffix}，确认地址指向 OpenAI 兼容的对话接口")
+        if not payload["choices"]:
+            detail = payload.get("error")
+            suffix = f"：{detail}" if detail else ""
+            raise ApiError(f"接口没有返回任何回复{suffix}")
+    except ApiError:
+        usage_log.record(
+            "test-connection",
+            model,
+            status=usage_log.STATUS_ERROR,
+            usage=usage,
+            duration_ms=int(elapsed * 1000),
+        )
+        raise
+    usage_log.record(
+        "test-connection",
+        model,
+        status=usage_log.STATUS_OK,
+        usage=usage,
+        duration_ms=int(elapsed * 1000),
+    )
+    return elapsed

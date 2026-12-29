@@ -710,6 +710,7 @@ def ingest(
                 model=model,
                 timeout=timeout,
                 json_mode=True,
+                operation="ingest",
             )
         except api.ApiError as exc:
             item.status = STATUS_FAILED

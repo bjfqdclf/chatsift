@@ -353,7 +353,7 @@ enum IngestCLI {
     static func errorMessage(stderr: String, stdout: String = "", exitCode: Int32) -> String {
         let line = firstMeaningfulLine(in: stderr) ?? firstMeaningfulLine(in: stdout)
         guard let line, !line.isEmpty else {
-            return "摄入失败（退出码 \(exitCode)）"
+            return "摄入失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）"
         }
         let lower = line.lowercased()
         let looksLikeIngestError = line.hasPrefix("sift ")

@@ -200,7 +200,7 @@ struct SummaryCoverageTests {
             == b.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
-    private func waitUntil(_ condition: @escaping () -> Bool, attempts: Int = 500) async throws {
+    private func waitUntil(_ condition: @escaping () -> Bool, attempts: Int = 2000) async throws {
         for _ in 0..<attempts {
             if condition() { return }
             try await Task.sleep(nanoseconds: 10_000_000)

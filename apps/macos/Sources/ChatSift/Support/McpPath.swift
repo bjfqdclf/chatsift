@@ -280,7 +280,7 @@ enum McpPathStatusLoader {
             if McpPathCheck.looksUnsupported(text) {
                 return .failure(.unsupportedStatus)
             }
-            let reason = text.isEmpty ? "exit \(process.terminationStatus)" : text
+            let reason = text.isEmpty ? ExitStatusPresentation.shortTitle(for: process.terminationStatus) : text
             return .failure(.unavailable(reason))
         }
         guard let check = McpPathCheck.parse(text) else {

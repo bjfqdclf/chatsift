@@ -316,7 +316,7 @@ enum NotificationMessageBuilder {
             if !error.isEmpty {
                 parts.append(error)
             } else if let code = summary.exitCode, code != 0 {
-                parts.append("退出码 \(code)")
+                parts.append(ExitStatusPresentation.fallbackReason(for: Int32(code)))
             } else {
                 parts.append(NotificationSanitizer.genericFailureBody)
             }
@@ -406,7 +406,7 @@ enum NotificationMessageBuilder {
             if !safeError.isEmpty {
                 parts.append(safeError)
             } else if let code, code != 0 {
-                parts.append("退出码 \(code)")
+                parts.append(ExitStatusPresentation.fallbackReason(for: Int32(code)))
             } else {
                 parts.append(NotificationSanitizer.genericFailureBody)
             }

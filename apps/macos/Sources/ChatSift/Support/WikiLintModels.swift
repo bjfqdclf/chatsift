@@ -580,7 +580,7 @@ enum WikiLintCLI {
     /// 单行裁剪摘要（≤160 字符），过滤日志落盘提示 / traceback 框架，并抹去绝对路径与 JSON 片段。
     static func failureMessage(stderr: String, stdout: String = "", exitCode: Int32) -> String {
         let line = firstMeaningfulLine(in: stderr) ?? firstMeaningfulLine(in: stdout)
-        let raw = line ?? "检查失败（退出码 \(exitCode)）"
+        let raw = line ?? "检查失败（\(ExitStatusPresentation.shortTitle(for: exitCode))）"
         return clipSingleLine(redactAbsolutePaths(raw), limit: maxMessageLength)
     }
 

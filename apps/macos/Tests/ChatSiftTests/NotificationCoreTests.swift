@@ -221,7 +221,7 @@ struct NotificationCoreTests {
             fingerprint: "fp5"
         ))
         #expect(fallbackFailure?.title == "定时任务失败")
-        #expect(fallbackFailure?.body.contains("退出码 2") == true)
+        #expect(fallbackFailure?.body.contains("参数或用法有误") == true)
 
         let corrupt = NotificationMessageBuilder.schedule(ScheduleNotificationInput(
             lastRun: nil,

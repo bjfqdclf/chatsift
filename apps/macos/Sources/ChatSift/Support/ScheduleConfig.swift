@@ -347,7 +347,7 @@ struct ScheduleManualRecord: Codable, Equatable, Identifiable {
     var resolvedExitCode: Int { exit_code ?? 1 }
     var isFailed: Bool { resolvedExitCode != 0 }
     var statusLabel: String {
-        isFailed ? "失败（退出码 \(resolvedExitCode)）" : "成功"
+        isFailed ? ExitStatusPresentation.shortTitle(for: Int32(clamping: resolvedExitCode)) : "成功"
     }
 }
 
@@ -537,7 +537,7 @@ enum ScheduleCLI {
             let text = String(decoding: errData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let message = text.isEmpty
-                ? "启用前检查失败（exit \(process.terminationStatus)）"
+                ? "启用前检查失败（\(ExitStatusPresentation.shortTitle(for: process.terminationStatus))）"
                 : text
             return .failure(SchedulePreflightFailure(message: message))
         }
@@ -664,7 +664,7 @@ enum ScheduleCLI {
         guard process.terminationStatus == 0 else {
             var state = ScheduleState()
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            state.error = text.isEmpty ? "读取定时任务失败（exit \(process.terminationStatus)）" : text
+            state.error = text.isEmpty ? "读取定时任务失败（\(ExitStatusPresentation.shortTitle(for: process.terminationStatus))）" : text
             return state
         }
         return parseStatus(data) ?? {

@@ -42,7 +42,7 @@ enum DS {
         }
     }
 
-    /// 状态色只用于状态点，不用于整块文字。
+    /// 状态色只用于状态点、图标与极浅底色，不用于整块正文。
     enum StatusColor {
         static let ok = Color.green
         static let warn = Color.orange
@@ -169,6 +169,91 @@ struct StatusDot: View {
             .overlay {
                 Circle().strokeBorder(Color.black.opacity(0.08))
             }
+    }
+}
+
+
+/// 语义色调：图标 / 状态点 / 浅底色使用颜色，文字保持可读性对比。
+enum StatusTone {
+    case ok
+    case warn
+    case fail
+    case info
+    case neutral
+
+    var color: Color {
+        switch self {
+        case .ok: DS.StatusColor.ok
+        case .warn: DS.StatusColor.warn
+        case .fail: DS.StatusColor.fail
+        case .info: Color.accentColor
+        case .neutral: Color.secondary
+        }
+    }
+
+    init(_ tone: ExitStatusTone) {
+        switch tone {
+        case .ok: self = .ok
+        case .warn: self = .warn
+        case .fail: self = .fail
+        case .neutral: self = .neutral
+        }
+    }
+}
+
+/// 彩色状态标签：小圆点 / 图标 + 中性文字 + 浅色胶囊底。
+struct StatusPill: View {
+    let text: String
+    var tone: StatusTone = .neutral
+    var symbol: String?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tone.color)
+                    .accessibilityHidden(true)
+            } else {
+                StatusDot(color: tone.color, size: 6)
+                    .accessibilityHidden(true)
+            }
+            Text(text)
+                .font(DS.Typo.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(tone.color.opacity(0.12), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(tone.color.opacity(0.22))
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 行内状态说明：用于日志、列表行与表单摘要。
+struct StatusInlineLabel: View {
+    let text: String
+    var tone: StatusTone = .neutral
+    var symbol: String?
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tone.color)
+                    .accessibilityHidden(true)
+            } else {
+                StatusDot(color: tone.color, size: 6)
+                    .accessibilityHidden(true)
+            }
+            Text(text)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

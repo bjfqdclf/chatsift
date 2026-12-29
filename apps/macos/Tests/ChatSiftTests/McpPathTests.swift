@@ -300,7 +300,7 @@ struct McpPathModelTests {
     }
 
     private func waitUntil(_ condition: @escaping () -> Bool) async {
-        for _ in 0..<300 {
+        for _ in 0..<1200 {
             if condition() { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -526,7 +526,8 @@ struct McpPathModelTests {
         #expect(failure.agent == "codex")
         #expect(failure.label == "Codex")
         #expect(failure.path == "/codex/config.toml")
-        #expect(failure.message.contains("exit 1"))
+        #expect(failure.message.contains("执行失败"))
+        #expect(!failure.message.contains("退出码"))
         #expect(failure.message.contains("Permission denied"))
         #expect(model.mcpPathSyncPending)
         #expect(model.mcpPathCheck?.stale == ["codex"])

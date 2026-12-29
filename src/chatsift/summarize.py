@@ -648,12 +648,32 @@ def summarize(
         else None
     )
 
-    result = run(
-        source,
-        prompt,
-        model=model,
-        on_progress=on_progress,
-        timeout=timeout,
+    started = time.monotonic()
+    try:
+        result = run(
+            source,
+            prompt,
+            model=model,
+            on_progress=on_progress,
+            timeout=timeout,
+        )
+    except Exception:
+        from chatsift import usage_log
+
+        usage_log.record(
+            "summarize",
+            chosen or agent.executable,
+            status=usage_log.STATUS_ERROR,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        raise
+    from chatsift import usage_log
+
+    usage_log.record(
+        "summarize",
+        chosen or agent.executable,
+        status=usage_log.STATUS_UNAVAILABLE,
+        duration_ms=int((time.monotonic() - started) * 1000),
     )
 
     text = clean_output(result.text, day, source)

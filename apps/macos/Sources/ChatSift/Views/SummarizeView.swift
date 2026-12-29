@@ -1033,9 +1033,10 @@ struct SummarizeView: View {
                             .foregroundStyle(Color.accentColor)
                     }
                     if let exit = model.lastExit {
+                        let status = ExitStatusPresentation.describe(code: exit)
                         StatusDot(color: exit == 0 ? DS.StatusColor.ok : DS.StatusColor.fail, size: 6)
                             .accessibilityHidden(true)
-                        Text(exit == 0 ? "上次成功" : "退出码 \(exit)")
+                        Text(exit == 0 ? "上次成功" : "上次\(status.title)")
                     }
                 }
                 .monospacedDigit()

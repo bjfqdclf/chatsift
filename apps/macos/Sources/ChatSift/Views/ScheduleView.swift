@@ -180,7 +180,7 @@ struct ScheduleView: View {
         let conflicts = (last.conflicts ?? []).filter { !$0.isEmpty }
         let statusText: String = {
             guard let code else { return "结果未知" }
-            return code == 0 ? "成功" : "失败（退出码 \(code)）"
+            return code == 0 ? "成功" : ExitStatusPresentation.shortTitle(for: Int32(clamping: code))
         }()
         return VStack(alignment: .leading, spacing: DS.Space.xs) {
             HStack(spacing: DS.Space.sm) {

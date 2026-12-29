@@ -1,7 +1,30 @@
 import SwiftUI
 
+/// 体检页两个分页：环境体检 / Wiki 体检。
+enum DoctorTab: String, CaseIterable, Identifiable {
+    case checks
+    case wiki
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .checks: "环境体检"
+        case .wiki: "Wiki 体检"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .checks: "stethoscope"
+        case .wiki: "checklist"
+        }
+    }
+}
+
 struct DoctorView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var tab: DoctorTab = .checks
     @State private var filter: DoctorCheck.Level?
     @State private var showLogs = false
     @State private var lintFilter: LintLevel?
@@ -17,27 +40,29 @@ struct DoctorView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
-                header
-                DisclosureGroup(isExpanded: $showLogs) {
-                    LogConsole(minHeight: 220, showsProgress: false)
-                        .frame(height: 240)
-                        .padding(.top, DS.Space.md)
-                } label: {
-                    HStack {
-                        Label("运行日志", systemImage: "text.alignleft")
-                            .font(DS.Typo.sectionTitle)
-                        Spacer()
+                Picker("体检内容", selection: $tab) {
+                    ForEach(DoctorTab.allCases) { item in
+                        Label(item.title, systemImage: item.symbol).tag(item)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture { showLogs.toggle() }
                 }
-                .cardSurface()
-                if model.doctorChecks.isEmpty {
-                    emptyResults
-                } else {
-                    results
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                .accessibilityLabel("体检内容")
+
+                switch tab {
+                case .checks:
+                    header
+                    logDrawer
+                    if model.doctorChecks.isEmpty {
+                        emptyResults
+                    } else {
+                        results
+                    }
+                case .wiki:
+                    logDrawer
+                    wikiLintSection
                 }
-                wikiLintSection
             }
             .padding(DS.Space.xl)
             .frame(maxWidth: DS.Layout.contentMaxWidth)
@@ -77,6 +102,30 @@ struct DoctorView: View {
         } message: {
             Text("将运行 sift wiki lint，把完整检查报告写入 outputs/lint.md；如存在错误会按 CLI 行为记录失败日志。成功完成后自动打开报告，全程不调用模型。")
         }
+        .sheet(isPresented: $model.showsWikiFixSheet) {
+            WikiFixPlanSheet().environmentObject(model)
+        }
+        .sheet(isPresented: $model.showsWikiDedupeSheet) {
+            WikiDedupePlanSheet().environmentObject(model)
+        }
+    }
+
+    /// 底部日志抽屉：默认折叠，展开后显示完整运行日志。
+    private var logDrawer: some View {
+        DisclosureGroup(isExpanded: $showLogs) {
+            LogConsole(minHeight: 220, showsProgress: false)
+                .frame(height: 240)
+                .padding(.top, DS.Space.md)
+        } label: {
+            HStack {
+                Label("运行日志", systemImage: "text.alignleft")
+                    .font(DS.Typo.sectionTitle)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { showLogs.toggle() }
+        }
+        .cardSurface()
     }
 
     private var header: some View {
@@ -121,6 +170,7 @@ struct DoctorView: View {
     private var toolsMenu: some View {
         Menu {
             Button("Wiki 体检") {
+                tab = .wiki
                 showLogs = true
                 model.wikiLint()
             }
@@ -272,6 +322,17 @@ struct DoctorView: View {
                         .accessibilityLabel("生成完整报告并打开")
                 }
                 lintHeaderActions
+                Button("AI 修复…") {
+                    model.startWikiFixPlan()
+                }
+                .buttonStyle(.pressable)
+                .disabled(model.binaryURL == nil || model.wikiFlowBusy)
+                .help(model.binaryURL == nil
+                    ? "先在设置中指定 sift 路径"
+                    : model.wikiFlowBusy
+                        ? "已有 Wiki 模型操作进行中"
+                        : "先生成只读修复计划，确认后写入并自动备份")
+                .accessibilityLabel("AI 修复 Wiki")
             }
             if let notice = model.wikiLintOpenNotice {
                 Label(notice, systemImage: "info.circle")
@@ -507,6 +568,15 @@ struct DoctorView: View {
                 Label("近义重复候选", systemImage: "doc.on.doc")
                     .font(DS.Typo.sectionTitle)
                 Spacer(minLength: DS.Space.sm)
+                Button("AI 合并…") {
+                    model.startWikiDedupePlan()
+                }
+                .buttonStyle(.pressable)
+                .disabled(model.binaryURL == nil || model.wikiFlowBusy)
+                .help(model.binaryURL == nil
+                    ? "先在设置中指定 sift 路径"
+                    : "生成只读合并计划，确认后才写入、改链、删除并备份")
+                .accessibilityLabel("AI 合并重复页面")
                 Toggle("查找近义重复", isOn: Binding(
                     get: { model.wikiLintNearDuplicatesState.isActive },
                     set: { enabled in
@@ -616,6 +686,13 @@ struct DoctorView: View {
                     .padding(.vertical, 3)
                     .background(Color.primary.opacity(0.05), in: Capsule())
             }
+            Button("合并这对…") {
+                model.startWikiDedupePlan(left: item.left, right: item.right)
+            }
+            .buttonStyle(.pressable)
+            .disabled(model.binaryURL == nil || model.wikiFlowBusy)
+            .help("为这一对近义页面生成只读合并计划")
+            .accessibilityLabel("合并 \(item.leftTitle.isEmpty ? item.left : item.leftTitle) 与 \(item.rightTitle.isEmpty ? item.right : item.rightTitle)")
             Text("依据：\(item.signals.summary)")
                 .font(DS.Typo.caption)
                 .foregroundStyle(.secondary)

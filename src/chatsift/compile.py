@@ -667,6 +667,7 @@ def compile_wiki(
             timeout=timeout,
             json_mode=True,
             on_progress=on_progress,
+            operation="compile",
         )
     except api.ApiError as exc:
         raise CompileError(f"调用大模型失败：{exc}") from exc
