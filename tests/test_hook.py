@@ -717,3 +717,319 @@ def test_cmd_hook_old_opencode_payload_only_source_rule(tmp_path, monkeypatch, c
     assert "会话排除规则命中" in capsys.readouterr().err
     assert calls == []
     assert not (tmp_path / "vault").exists()
+
+
+# ---------------------------------------------------------------- 运行记录
+
+
+def _hook_status_setup(tmp_path, monkeypatch):
+    """把运行记录目录隔离到临时 XDG，返回读取函数。"""
+    from chatsift import hook_status
+
+    xdg = tmp_path / "status-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    target = xdg / "chatsift" / "hook-status.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    def entries():
+        return hook_status.read(target)["entries"]
+
+    return target, entries
+
+
+def _run_hook(monkeypatch, payload, argv):
+    import io
+
+    from chatsift import cli
+
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(argv)
+    args.func(args)
+    return args
+
+
+def test_cmd_hook_records_written_without_leaking_body_or_cwd(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli
+
+    target, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+    cwd = tmp_path / "SecretProject_0052"
+    cwd.mkdir()
+    summary = SUMMARY.replace("- 问题一", "- 问题一 SECRET_BODY_0052")
+    payload = {"cwd": str(cwd), "last_assistant_message": summary}
+    _run_hook(monkeypatch, payload, ["hook", "--source", "claude"])
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "已写入" in captured.err
+    records = entries()
+    assert len(records) == 1
+    entry = records[0]
+    assert entry["result"] == "written"
+    assert entry["source"] == "claude"
+    assert entry["day"] == "2026-11-30"
+    assert len(entry["project"]) == 8
+    int(entry["project"], 16)
+    assert entry["project"] != str(cwd)
+    text = target.read_text(encoding="utf-8")
+    assert "SECRET_BODY_0052" not in text
+    assert str(cwd) not in text
+    assert "SecretProject_0052" not in text
+
+
+def test_cmd_hook_records_not_summary_and_no_text(tmp_path, monkeypatch, capsys):
+
+    _target, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    payload = {
+        "source": "codex",
+        "cwd": str(tmp_path / "proj"),
+        "last_assistant_message": "普通回复 SECRET_REPLY_0052",
+    }
+    _run_hook(monkeypatch, payload, ["hook"])
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+    _run_hook(monkeypatch, {"source": "codex"}, ["hook"])
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+    records = entries()
+    assert [item["result"] for item in records] == [
+        "skipped_not_summary",
+        "skipped_no_text",
+    ]
+    assert records[0]["source"] == "codex"
+    assert "day" not in records[0]
+    assert records[1]["source"] == "codex"
+    assert "day" not in records[1]
+    text = _target.read_text(encoding="utf-8")
+    assert "SECRET_REPLY_0052" not in text
+    assert str(tmp_path / "proj") not in text
+
+
+def test_cmd_hook_records_internal_and_antigravity_stdout(tmp_path, monkeypatch, capsys):
+    from chatsift.collect import ANTIGRAVITY_INTERNAL_MARKER
+
+    _target, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "cwd": "/Users/me/project",
+        "workspacePaths": ["/Users/me/project"],
+        "lastUserInput": f"素材\n\n{ANTIGRAVITY_INTERNAL_MARKER}",
+        "last_assistant_message": SUMMARY,
+    }
+    _run_hook(monkeypatch, payload, ["hook", "--source", "antigravity"])
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "{}"
+    assert captured.err == ""
+    records = entries()
+    assert len(records) == 1
+    assert records[0]["result"] == "skipped_internal"
+    assert records[0]["source"] == "antigravity"
+    assert "day" not in records[0]
+    assert len(records[0]["project"]) == 8
+
+
+def test_cmd_hook_records_excluded_and_keeps_exclusions_state(
+    tmp_path, monkeypatch, capsys
+):
+
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    _rules_file(
+        tmp_path,
+        monkeypatch,
+        [{"source": "claude", "kind": "project", "value": str(secret)}],
+    )
+    xdg = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    target = xdg / "chatsift" / "hook-status.json"
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    payload = {"cwd": str(secret), "last_assistant_message": SUMMARY}
+    _run_hook(monkeypatch, payload, ["hook", "--source", "claude"])
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "会话排除规则命中" in captured.err
+
+    from chatsift import hook_status
+
+    records = hook_status.read(target)["entries"]
+    assert len(records) == 1
+    assert records[0]["result"] == "skipped_excluded"
+    assert records[0]["source"] == "claude"
+    assert records[0]["project"] == hook_status.project_hash(str(secret.resolve()))
+    state = json.loads(
+        (xdg / "chatsift" / "exclusions-state.json").read_text(encoding="utf-8")
+    )
+    assert state["last_hook"]["source"] == "claude"
+
+
+def test_cmd_hook_records_invalid_config(tmp_path, monkeypatch, capsys):
+    from chatsift import hook_status
+
+    xdg = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    cfg = xdg / "chatsift" / "exclusions.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("{broken", encoding="utf-8")
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "last_assistant_message": SUMMARY,
+    }
+    _run_hook(monkeypatch, payload, ["hook", "--source", "antigravity"])
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "{}"
+    assert "会话排除配置无效" in captured.err
+    records = hook_status.read(xdg / "chatsift" / "hook-status.json")["entries"]
+    assert len(records) == 1
+    assert records[0]["result"] == "skipped_invalid_config"
+    assert records[0]["source"] == "antigravity"
+
+
+def test_cmd_hook_records_failed_write_and_keeps_exit_code(
+    tmp_path, monkeypatch, capsys
+):
+    import pytest
+
+    from chatsift import hook_status, vault
+
+    _target, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    target = tmp_path / "vault" / "Daily" / "2026-11-30" / "claude.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("原笔记\n", encoding="utf-8")
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("磁盘满")
+
+    monkeypatch.setattr(vault.shutil, "copy2", fail_copy)
+    payload = {"cwd": str(tmp_path / "p"), "last_assistant_message": SUMMARY}
+    with pytest.raises(SystemExit) as excinfo:
+        _run_hook(monkeypatch, payload, ["hook", "--source", "claude"])
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "备份旧每日笔记失败" in captured.err
+    records = entries()
+    assert len(records) == 1
+    assert records[0]["result"] == "failed_write"
+    assert records[0]["source"] == "claude"
+    assert records[0]["day"] == "2026-11-30"
+    assert hook_status.project_hash(str(tmp_path / "p")) == records[0]["project"]
+
+
+def test_cmd_hook_records_error_and_reraises(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, hook_status
+
+    xdg = tmp_path / "status-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    target = xdg / "chatsift" / "hook-status.json"
+    target.parent.mkdir(parents=True)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("意外错误")
+
+    monkeypatch.setattr(cli, "write_daily_summary", explode)
+    payload = {"source": "opencode", "last_assistant_message": SUMMARY}
+    with pytest.raises(RuntimeError, match="意外错误"):
+        _run_hook(monkeypatch, payload, ["hook"])
+    records = hook_status.read(target)["entries"]
+    assert len(records) == 1
+    assert records[0]["result"] == "error"
+    assert records[0]["source"] == "opencode"
+    assert "day" not in records[0]
+
+
+def test_cmd_hook_source_priority_args_payload_frontmatter_unknown(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, hook_status
+
+    xdg = tmp_path / "status-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    target = xdg / "chatsift" / "hook-status.json"
+    target.parent.mkdir(parents=True)
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+
+    # args.source 优先于载荷与 frontmatter
+    _run_hook(
+        monkeypatch,
+        {"source": "codex", "last_assistant_message": SUMMARY},
+        ["hook", "--source", "gemini"],
+    )
+    # 没有 args 时取载荷来源
+    _run_hook(
+        monkeypatch,
+        {"source": "opencode", "last_assistant_message": SUMMARY},
+        ["hook"],
+    )
+    # 没有 args / 载荷来源时取 frontmatter 来源
+    _run_hook(
+        monkeypatch,
+        {"last_assistant_message": SUMMARY},
+        ["hook"],
+    )
+    # 都没有时归为 unknown
+    _run_hook(
+        monkeypatch,
+        {"last_assistant_message": SUMMARY.replace("source: claude", "")},
+        ["hook"],
+    )
+    capsys.readouterr()
+    sources = [item["source"] for item in hook_status.read(target)["entries"]]
+    assert sources == ["gemini", "opencode", "claude", "unknown"]
+
+
+def test_cmd_hook_record_exception_never_changes_protocol(
+    tmp_path, monkeypatch, capsys
+):
+    from chatsift import cli, hook_status
+
+    _target, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+    monkeypatch.setattr(
+        hook_status, "record", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x"))
+    )
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "last_assistant_message": SUMMARY,
+    }
+    _run_hook(monkeypatch, payload, ["hook", "--source", "antigravity"])
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "{}"
+    assert "已写入" in captured.err
+    assert entries() == []
+    target = tmp_path / "vault" / "Daily" / "2026-11-30" / "antigravity.md"
+    assert target.is_file()
+
+
+def test_cmd_hook_disabled_does_not_create_status_file(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    target, entries = _hook_status_setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("SIFT_HOOK_STATUS", "off")
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: None)
+    payload = {"last_assistant_message": SUMMARY}
+    _run_hook(monkeypatch, payload, ["hook", "--source", "claude"])
+    capsys.readouterr()
+    assert not target.exists()
+    target_note = tmp_path / "vault" / "Daily" / "2026-11-30" / "claude.md"
+    assert target_note.is_file()

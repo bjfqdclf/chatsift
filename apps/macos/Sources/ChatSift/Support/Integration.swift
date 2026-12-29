@@ -144,6 +144,8 @@ struct AgentIntegration: Identifiable, Equatable {
     var hook: IntegrationItem
     var skills: SkillStatus
     var mcp: IntegrationItem
+    /// 最近一条 hook 触发摘要（只读，缺失为 nil）。
+    var hookActivity: HookActivity? = nil
 
     var id: String { source.rawValue }
 
@@ -183,15 +185,43 @@ struct AgentIntegration: Identifiable, Equatable {
 enum IntegrationScanner {
     static let mcpServerName = "chatsift-wiki"
 
-    static func scan(expectedSkills: [SkillSpec]) -> [AgentIntegration] {
-        AgentSource.allCases.map { source in
+    static func scan(
+        expectedSkills: [SkillSpec],
+        configDirectory: SiftConfigDirectory = .current,
+        hookStatus: HookStatus? = nil,
+        now: Date = Date()
+    ) -> [AgentIntegration] {
+        let status = hookStatus ?? HookStatusStore.load(url: configDirectory.hookStatusURL)
+        return AgentSource.allCases.map { source in
             AgentIntegration(
                 source: source,
                 hook: hookItem(for: source),
                 skills: skillStatus(for: source, expected: expectedSkills),
-                mcp: mcpItem(for: source)
+                mcp: mcpItem(for: source),
+                hookActivity: hookActivity(for: source, in: status, now: now)
             )
         }
+    }
+
+    /// 只匹配已知来源，取最近一条并统计近 90 天条数；没有记录返回 nil。
+    static func hookActivity(
+        for source: AgentSource,
+        in status: HookStatus,
+        now: Date = Date()
+    ) -> HookActivity? {
+        let matching = status.entries.filter { $0.source == source.rawValue }
+        guard let last = matching.last else { return nil }
+        let cutoff = now.addingTimeInterval(-90 * 24 * 60 * 60)
+        let recentCount = matching.filter { entry in
+            guard let date = HookStatus.parseDate(entry.at) else { return false }
+            return date >= cutoff
+        }.count
+        return HookActivity(
+            at: last.at,
+            result: last.result,
+            resultLabel: last.resultLabel,
+            recentCount: recentCount
+        )
     }
 
     // MARK: Hook

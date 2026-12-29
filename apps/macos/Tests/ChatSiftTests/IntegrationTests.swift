@@ -262,4 +262,65 @@ struct IntegrationTests {
         let binary = URL(fileURLWithPath: "/Users/me/My Apps/sift")
         #expect(IntegrationScanner.hookCommand(for: binary) == "'/Users/me/My Apps/sift' hook")
     }
+
+    @Test func hookActivityMatchesSourceAndRereadsOnScan() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chatsift-hook-activity-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let xdg = root.appendingPathComponent("xdg", isDirectory: true)
+        let directory = SiftConfigDirectory(environment: ["XDG_CONFIG_HOME": xdg.path], homeDirectory: home)
+        try FileManager.default.createDirectory(at: directory.chatsiftDirectory, withIntermediateDirectories: true)
+
+        let now = try #require(HookStatus.parseDate("2026-12-29T16:40:12+08:00"))
+        let oldAt = ISO8601DateFormatter().string(from: now.addingTimeInterval(-100 * 86400))
+        let firstJSON = """
+        {"version": 1, "entries": [
+          {"at": "\(oldAt)", "source": "claude", "result": "written", "day": "2026-09-20"},
+          {"at": "2026-12-29T16:39:00+08:00", "source": "claude", "result": "failed_write", "day": "2026-12-29"},
+          {"at": "2026-12-29T16:40:00+08:00", "source": "codex", "result": "skipped_not_summary"},
+          {"at": "2026-12-29T16:40:00+08:00", "source": "unknown", "result": "error"}
+        ]}
+        """
+        try firstJSON.write(to: directory.hookStatusURL, atomically: true, encoding: .utf8)
+
+        let scanned = IntegrationScanner.scan(expectedSkills: [], configDirectory: directory, now: now)
+        let claude = try #require(scanned.first { $0.source == .claude })
+        #expect(claude.hookActivity?.result == "failed_write")
+        #expect(claude.hookActivity?.resultLabel == "写入失败")
+        #expect(claude.hookActivity?.recentCount == 1)
+        #expect(claude.hookActivity?.isFailure == true)
+
+        let codex = try #require(scanned.first { $0.source == .codex })
+        #expect(codex.hookActivity?.result == "skipped_not_summary")
+        #expect(codex.hookActivity?.recentCount == 1)
+
+        for source in [AgentSource.opencode, .gemini, .antigravity] {
+            let item = try #require(scanned.first { $0.source == source })
+            #expect(item.hookActivity == nil)
+        }
+
+        // 刷新（再次 scan）重新读取文件，而不是缓存旧结果
+        let secondJSON = """
+        {"version": 1, "entries": [
+          {"at": "2026-12-29T16:40:10+08:00", "source": "codex", "result": "written", "day": "2026-12-29"}
+        ]}
+        """
+        try secondJSON.write(to: directory.hookStatusURL, atomically: true, encoding: .utf8)
+        let rescanned = IntegrationScanner.scan(expectedSkills: [], configDirectory: directory, now: now)
+        let claudeAfter = try #require(rescanned.first { $0.source == .claude })
+        #expect(claudeAfter.hookActivity == nil)
+        let codexAfter = try #require(rescanned.first { $0.source == .codex })
+        #expect(codexAfter.hookActivity?.result == "written")
+        #expect(codexAfter.hookActivity?.resultLabel == "已写入")
+
+        // 直接注入记录也按来源归属
+        let injected = HookStatus(entries: [
+            HookEntry(at: "2026-12-29T16:40:00+08:00", source: "gemini", result: "skipped_no_text", day: nil, project: nil)
+        ])
+        let injectedScan = IntegrationScanner.scan(expectedSkills: [], hookStatus: injected, now: now)
+        let gemini = try #require(injectedScan.first { $0.source == .gemini })
+        #expect(gemini.hookActivity?.result == "skipped_no_text")
+        #expect(gemini.hookActivity?.recentCount == 1)
+    }
 }

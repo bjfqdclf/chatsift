@@ -216,24 +216,36 @@ struct IntegrationView: View {
 
     private func hookRow(_ item: AgentIntegration) -> some View {
         let source = item.source
-        return row(
-            "Hook",
-            state: item.hook.state,
-            text: hookText(item),
-            detail: item.hook.detail,
-            help: item.hook.detail
-        ) {
-            if item.hook.isConfigured {
-                Button("重新写入") { model.installHook(source) }
-                    .buttonStyle(.pressable)
-                    .help("按当前 sift 路径重写 hook 命令")
-                Button("移除") { removal = .hook(source) }
-                    .buttonStyle(.pressable)
-            } else {
-                Button { model.installHook(source) } label: {
-                    Label("写入", systemImage: "plus")
+        let caption = HookActivityPresentation.caption(for: item.hookActivity)
+        let failure = HookActivityPresentation.isFailure(item.hookActivity)
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            row(
+                "Hook",
+                state: item.hook.state,
+                text: hookText(item),
+                detail: item.hook.detail,
+                help: item.hook.detail
+            ) {
+                if item.hook.isConfigured {
+                    Button("重新写入") { model.installHook(source) }
+                        .buttonStyle(.pressable)
+                        .help("按当前 sift 路径重写 hook 命令")
+                    Button("移除") { removal = .hook(source) }
+                        .buttonStyle(.pressable)
+                } else {
+                    Button { model.installHook(source) } label: {
+                        Label("写入", systemImage: "plus")
+                    }
+                    .buttonStyle(.pressableProminent)
                 }
-                .buttonStyle(.pressableProminent)
+            }
+            if item.hook.isConfigured {
+                Text(caption)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(failure ? DS.StatusColor.warn : .secondary)
+                    .padding(.leading, 52)
+                    .help(caption)
+                    .accessibilityLabel(caption)
             }
         }
     }

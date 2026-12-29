@@ -407,7 +407,7 @@ def test_recent_notes_orders_newest_first(tmp_path):
 
 def test_collect_returns_all_checks():
     checks = status.collect()
-    assert len(checks) == 22
+    assert len(checks) == 23
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -1484,3 +1484,124 @@ def test_check_exclusions_corrupt_state_still_ok(tmp_path, monkeypatch):
 def test_collect_includes_exclusions_check():
     checks = status.collect()
     assert any(c.title.startswith("会话排除") for c in checks)
+
+
+def _write_hook_entries(xdg, entries):
+    path = xdg / "chatsift" / "hook-status.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return path
+
+
+HOOK_ENTRIES = [
+    {
+        "at": "2026-12-29T10:00:00+08:00",
+        "source": "claude",
+        "result": "written",
+        "day": "2026-12-29",
+        "project": "3f9a1c2e",
+    },
+    {
+        "at": "2026-12-29T11:00:00+08:00",
+        "source": "codex",
+        "result": "skipped_not_summary",
+    },
+]
+
+
+def test_check_hook_activity_missing_is_ok_and_readonly(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    path = tmp_path / "chatsift" / "hook-status.json"
+    check = status.check_hook_activity()
+    assert check.level == status.OK
+    assert check.title == "hook 运行记录：暂无触发记录"
+    assert "sift hook-status" in check.detail
+    assert not path.exists()
+
+
+def test_check_hook_activity_disabled_is_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("SIFT_HOOK_STATUS", "0")
+    check = status.check_hook_activity()
+    assert check.level == status.OK
+    assert check.title == "hook 运行记录：已关闭（SIFT_HOOK_STATUS=0）"
+    assert str(tmp_path / "chatsift" / "hook-status.json") in check.detail
+    assert "重新开启" in check.detail
+
+
+def test_check_hook_activity_corrupt_warns_without_modifying(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    path = _write_hook_entries(tmp_path, [])
+    path.write_text("{bad", encoding="utf-8")
+    check = status.check_hook_activity()
+    assert check.level == status.WARN
+    assert check.title == "hook 运行记录文件损坏（不影响 hook 运行）"
+    assert "sift hook-status --clear" in check.detail
+    assert path.read_text(encoding="utf-8") == "{bad"
+
+
+@pytest.mark.parametrize("result", ["failed_write", "error"])
+def test_check_hook_activity_recent_failure_warns(tmp_path, monkeypatch, result):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    _write_hook_entries(
+        tmp_path,
+        [
+            *HOOK_ENTRIES,
+            {
+                "at": "2026-12-29T12:00:00+08:00",
+                "source": "claude",
+                "result": result,
+                "day": "2026-12-29",
+            },
+        ],
+    )
+    check = status.check_hook_activity()
+    assert check.level == status.WARN
+    assert check.title.startswith("最近一次 hook 触发失败（claude ")
+    assert "2026-12-29 12:00:00" in check.detail
+    assert "共 3 条" in check.detail
+    assert "sift doctor" in check.detail
+    assert str(tmp_path / "chatsift" / "hook-status.json") not in check.detail
+
+
+def test_check_hook_activity_skipped_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    path = _write_hook_entries(tmp_path, HOOK_ENTRIES)
+    check = status.check_hook_activity()
+    assert check.level == status.OK
+    assert check.title == "hook 运行记录：最近 2026-12-29 11:00:00 · codex · 非总结"
+    assert "共 2 条" in check.detail
+    assert "写入 1" in check.detail
+    assert "非总结 1" in check.detail
+    assert "异常 0" not in check.detail
+    assert str(path) in check.detail
+
+
+def test_check_hook_activity_written_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    _write_hook_entries(tmp_path, HOOK_ENTRIES[:1])
+    check = status.check_hook_activity()
+    assert check.level == status.OK
+    assert check.title == "hook 运行记录：最近写入 2026-12-29 10:00:00（claude）"
+    assert "共 1 条" in check.detail
+    assert "写入 1" in check.detail
+
+
+def test_collect_includes_hook_activity_and_tolerates_corrupt(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    path = _write_hook_entries(tmp_path, [])
+    path.write_text("{broken", encoding="utf-8")
+    checks = status.collect()
+    assert len(checks) == 23
+    matching = [c for c in checks if "hook 运行记录" in c.title]
+    assert len(matching) == 1
+    assert matching[0].level == status.WARN

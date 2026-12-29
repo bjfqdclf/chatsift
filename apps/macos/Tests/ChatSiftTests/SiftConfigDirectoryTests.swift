@@ -56,6 +56,7 @@ struct SiftConfigDirectoryTests {
         #expect(defaultDir.scheduleLastRunURL.path == home.path + "/.config/chatsift/schedule-last-run.json")
         #expect(defaultDir.exclusionsFileURL.path == home.path + "/.config/chatsift/exclusions.json")
         #expect(defaultDir.exclusionsStateURL.path == home.path + "/.config/chatsift/exclusions-state.json")
+        #expect(defaultDir.hookStatusURL.path == home.path + "/.config/chatsift/hook-status.json")
 
         let xdgDir = SiftConfigDirectory(
             environment: ["XDG_CONFIG_HOME": xdg.path + "/"],
@@ -67,6 +68,7 @@ struct SiftConfigDirectoryTests {
         #expect(xdgDir.scheduleLastRunURL.path == xdg.path + "/chatsift/schedule-last-run.json")
         #expect(xdgDir.exclusionsFileURL.path == xdg.path + "/chatsift/exclusions.json")
         #expect(xdgDir.exclusionsStateURL.path == xdg.path + "/chatsift/exclusions-state.json")
+        #expect(xdgDir.hookStatusURL.path == xdg.path + "/chatsift/hook-status.json")
         #expect(xdgDir.logDirectoryURL.path == xdg.path + "/chatsift/logs")
         #expect(!FileManager.default.fileExists(atPath: xdgDir.chatsiftDirectory.path))
     }

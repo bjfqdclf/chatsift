@@ -130,6 +130,8 @@ sift search "配置" --scope wiki --json  # 只搜编译页，JSON 输出
 
   规则只看来源、项目路径与会话路径（不扫描会话正文、不做内容级脱敏）；命中规则的会话不会进入总结提示词、不会发送给模型，也不会被 hook 自动写入每日笔记。配置文件写坏或含非法规则时会安全失败：总结报错停止，hook 拒绝写盘并在 stderr 提示，`sift doctor` 显示 WARN。OpenCode 需要重新运行 `sift setup-hooks --opencode` 以让插件传递 `cwd`，旧插件仍支持来源级规则；Antigravity 在 collect 侧没有项目元数据，只能按来源级或会话路径规则排除。删除规则文件或把 `rules` 清空即可恢复。完整字段与匹配语义见 [命令参考](docs/cli.md#会话排除规则)。
 
+- **本地 hook 运行记录（诊断用）**：每次 `sift hook` 触发都会在同目录 `hook-status.json`（默认 `~/.config/chatsift/hook-status.json`，遵循 `XDG_CONFIG_HOME`，权限 `0600`、原子写、仅本机不同步）追加一条短记录，保存时间、来源与结果（已写入 / 内部跳过 / 无文本 / 非总结 / 排除跳过 / 配置无效 / 写入失败 / 异常）以及可选的写入日期与项目路径 8 位 SHA-256 短哈希；不保存回复正文、提示词、会话 ID、原始路径或项目名。最多保留最近 50 条（单来源 20 条、30 天内），记录失败完全静默，不影响 hook 输出与退出码。用 `sift hook-status [--json]` 查看，`sift hook-status --clear` 清空；在环境变量或 `~/.config/chatsift/.env` 里设 `SIFT_HOOK_STATUS=0` 可关闭。`sift doctor` 也会汇总最近一次 hook 结果（最近为写入失败 / 异常时提示 WARN），macOS 集成页只读显示各来源最近一次触发。
+
 ## 更多文档
 
 - [官网 sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · 特性总览、双端协同说明与完整文档中心

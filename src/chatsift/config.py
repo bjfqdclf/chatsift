@@ -392,6 +392,11 @@ def exclusions_state_path() -> Path:
     return user_config_path().parent / "exclusions-state.json"
 
 
+def hook_status_path() -> Path:
+    """hook 最近触发与跳过原因记录：与用户级 .env 同目录的 hook-status.json。"""
+    return user_config_path().parent / "hook-status.json"
+
+
 def schedule_log_path() -> Path:
     """定时任务运行日志：launchd / cron 都往这里追加。"""
     return user_config_path().parent / "logs" / "schedule.log"

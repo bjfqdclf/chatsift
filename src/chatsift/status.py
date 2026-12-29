@@ -12,7 +12,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from chatsift import exclusions
+from chatsift import config, exclusions, hook_status
 from chatsift.config import home_path, user_config_path, vault_path
 from chatsift.hook_setup import (
     ANTIGRAVITY_HOOKS,
@@ -830,6 +830,91 @@ def check_exclusions() -> Check:
     return Check(OK, f"会话排除规则：{len(rules.rules)} 条生效", detail)
 
 
+def _hook_activity_time(value: object) -> str:
+    text = str(value or "").replace("T", " ")
+    return text[:19] if len(text) >= 19 else text
+
+
+def _hook_activity_distribution(counts: dict) -> str:
+    order = (
+        "written",
+        "skipped_not_summary",
+        "skipped_no_text",
+        "skipped_internal",
+        "skipped_excluded",
+        "skipped_invalid_config",
+        "failed_write",
+        "error",
+    )
+    parts = [
+        f"{hook_status.result_label(name)} {counts.get(name, 0)}"
+        for name in order
+        if counts.get(name, 0)
+    ]
+    return " · ".join(parts) if parts else "无"
+
+
+def check_hook_activity() -> Check:
+    """hook 最近触发与跳过原因（只读，不创建 / 修复 / 清空记录文件）。"""
+    path = config.hook_status_path()
+    if not hook_status.is_enabled():
+        return Check(
+            OK,
+            "hook 运行记录：已关闭（SIFT_HOOK_STATUS=0）",
+            f"记录文件：{path}；删除 .env 里的 SIFT_HOOK_STATUS 或设为 1 可重新开启",
+        )
+    if not path.exists():
+        return Check(
+            OK,
+            "hook 运行记录：暂无触发记录",
+            "触发 agent hook 后自动记录；可用 sift hook-status 查看",
+        )
+    data = hook_status.read(path)
+    if data["corrupt"]:
+        return Check(
+            WARN,
+            "hook 运行记录文件损坏（不影响 hook 运行）",
+            f"{path}；运行 sift hook-status --clear 重建",
+        )
+    entries = data["entries"]
+    if not entries:
+        return Check(
+            OK,
+            "hook 运行记录：暂无触发记录",
+            f"触发 agent hook 后自动记录；可用 sift hook-status 查看（{path}）",
+        )
+
+    summary = hook_status.summarize(entries)
+    last = summary["last"]
+    total = summary["total"]
+    distribution = _hook_activity_distribution(summary["counts"])
+    when = _hook_activity_time(last["at"])
+    if last["result"] in ("failed_write", "error"):
+        detail = (
+            f"{when} · 共 {total} 条 · {distribution} · "
+            "运行 sift doctor 排查；sift hook-status 查看最近记录"
+        )
+        return Check(
+            WARN,
+            f"最近一次 hook 触发失败（{last['source']} "
+            f"{hook_status.result_label(last['result'])}）",
+            detail,
+        )
+    detail = f"共 {total} 条 · {distribution} · {path}"
+    if last["result"] == "written":
+        return Check(
+            OK,
+            f"hook 运行记录：最近写入 {when}（{last['source']}）",
+            detail,
+        )
+    return Check(
+        OK,
+        f"hook 运行记录：最近 {when} · {last['source']} · "
+        f"{hook_status.result_label(last['result'])}",
+        detail,
+    )
+
+
 def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
@@ -843,6 +928,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_opencode_hook(),
         check_hook("gemini", GEMINI_SETTINGS, event="AfterAgent"),
         check_antigravity_hook(),
+        check_hook_activity(),
         check_skill("claude", CLAUDE_SKILLS),
         check_skill("codex", CODEX_SKILLS),
         check_skill("opencode", OPENCODE_SKILLS),

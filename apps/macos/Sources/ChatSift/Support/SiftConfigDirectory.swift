@@ -73,6 +73,8 @@ struct SiftConfigDirectory {
     var exclusionsFileURL: URL { url(appending: "exclusions.json") }
     /// 最近跳过统计（由 CLI 原子写入，客户端只读）。
     var exclusionsStateURL: URL { url(appending: "exclusions-state.json") }
+    /// hook 最近触发与跳过原因（由 CLI 原子写入，客户端只读）。
+    var hookStatusURL: URL { url(appending: "hook-status.json") }
     var logDirectoryURL: URL { url(appending: "logs") }
 
     /// 定时摘要路径：优先使用 CLI JSON 返回的 `state.lastRunPath`，为空才回退默认路径。

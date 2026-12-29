@@ -2292,3 +2292,182 @@ def test_cmd_summarize_all_excluded_message_and_exit_3(monkeypatch, capsys):
     assert excinfo.value.code == 3
     err = capsys.readouterr().err
     assert "全部命中本地排除规则" in err
+
+
+def _hook_status_fixture(tmp_path, monkeypatch, entries=None):
+    from chatsift import hook_status
+
+    xdg = tmp_path / "hook-status-xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.delenv("SIFT_HOOK_STATUS", raising=False)
+    path = xdg / "chatsift" / "hook-status.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if entries is not None:
+        path.write_text(
+            json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    return path, hook_status
+
+
+def _sample_entries():
+    return [
+        {
+            "at": "2026-12-29T10:00:00+08:00",
+            "source": "claude",
+            "result": "written",
+            "day": "2026-12-29",
+            "project": "3f9a1c2e",
+        },
+        {
+            "at": "2026-12-29T11:00:00+08:00",
+            "source": "codex",
+            "result": "skipped_not_summary",
+        },
+    ]
+
+
+def test_hook_status_text_output(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    path, _ = _hook_status_fixture(tmp_path, monkeypatch, _sample_entries())
+    args = cli.build_parser().parse_args(["hook-status"])
+    assert args.func.__name__ == "cmd_hook_status"
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "hook 运行记录：开启" in out
+    assert str(path) in out
+    assert "最近触发：2026-12-29 11:00:00 · codex · 非总结" in out
+    assert "最近 2 条：写入 1 · 非总结 1 · 无文本 0 · 内部跳过 0 · 排除跳过 0 · 配置无效 0 · 写入失败 0 · 异常 0" in out
+    assert "按来源最近：" in out and "claude 2026-12-29 10:00 已写入" in out
+    assert "最近记录：" in out
+    assert "2026-12-29 10:00:00 · claude · 已写入（2026-12-29）" in out
+
+
+def test_hook_status_json_schema_and_recent_20(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    entries = [
+        {
+            "at": f"2026-12-29T10:{index:02d}:00+08:00",
+            "source": "claude",
+            "result": "skipped_not_summary",
+            "secret": "NOT_ALLOWED",
+        }
+        for index in range(25)
+    ]
+    path, _ = _hook_status_fixture(tmp_path, monkeypatch, entries)
+    args = cli.build_parser().parse_args(["hook-status", "--json"])
+    args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload) == {
+        "enabled",
+        "path",
+        "version",
+        "corrupt",
+        "counts",
+        "sources",
+        "last",
+        "entries",
+    }
+    assert payload["enabled"] is True
+    assert payload["path"] == str(path)
+    assert payload["version"] == 1
+    assert payload["corrupt"] is False
+    assert len(payload["entries"]) == 20
+    assert all(set(entry) == {"at", "source", "result"} for entry in payload["entries"])
+    assert "secret" not in json.dumps(payload)
+    assert "NOT_ALLOWED" not in json.dumps(payload)
+    assert set(payload["counts"]) == {
+        "written",
+        "skipped_internal",
+        "skipped_no_text",
+        "skipped_not_summary",
+        "skipped_excluded",
+        "skipped_invalid_config",
+        "failed_write",
+        "error",
+    }
+    assert payload["counts"]["skipped_not_summary"] == 25
+    assert payload["last"]["at"] == "2026-12-29T10:24:00+08:00"
+    assert set(payload["sources"]["claude"]) == {"at", "source", "result"}
+
+
+def test_hook_status_empty_corrupt_and_disabled(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    path, _ = _hook_status_fixture(tmp_path, monkeypatch)
+    args = cli.build_parser().parse_args(["hook-status"])
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "暂无 hook 触发记录（下次 agent 触发 hook 后会出现）" in out
+
+    path.write_text("{broken", encoding="utf-8")
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "hook 运行记录文件无法解析，可用 sift hook-status --clear 重建" in out
+
+    args_json = cli.build_parser().parse_args(["hook-status", "--json"])
+    args_json.func(args_json)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["corrupt"] is True
+    assert payload["entries"] == []
+
+    path.write_text(
+        json.dumps({"version": 1, "entries": _sample_entries()}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SIFT_HOOK_STATUS", "0")
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "已关闭（SIFT_HOOK_STATUS=0）" in out
+    args_json.func(args_json)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["enabled"] is False
+    assert len(payload["entries"]) == 2
+
+
+def test_hook_status_clear_success_and_missing(tmp_path, monkeypatch, capsys):
+    from chatsift import cli
+
+    path, _ = _hook_status_fixture(tmp_path, monkeypatch, _sample_entries())
+    args = cli.build_parser().parse_args(["hook-status", "--clear"])
+    args.func(args)
+    assert "已清空 hook 运行记录" in capsys.readouterr().out
+    assert not path.exists()
+
+    args.func(args)
+    assert "暂无记录可清空" in capsys.readouterr().out
+
+    # 关闭状态下依然可以清空
+    monkeypatch.setenv("SIFT_HOOK_STATUS", "0")
+    path.write_text(json.dumps({"version": 1, "entries": []}), encoding="utf-8")
+    args.func(args)
+    assert "已清空 hook 运行记录" in capsys.readouterr().out
+    assert not path.exists()
+
+
+def test_hook_status_clear_failure_exits_nonzero(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli
+
+    path, hook_status = _hook_status_fixture(tmp_path, monkeypatch, _sample_entries())
+    monkeypatch.setattr(hook_status, "clear", lambda *a, **k: False)
+    args = cli.build_parser().parse_args(["hook-status", "--clear"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code != 0
+    captured = capsys.readouterr()
+    assert "清空 hook 运行记录失败" in captured.err
+    assert path.exists()
+
+
+def test_hook_status_json_and_clear_mutually_exclusive():
+    import pytest
+
+    from chatsift import cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.build_parser().parse_args(["hook-status", "--json", "--clear"])
+    assert excinfo.value.code == 2

@@ -14,9 +14,11 @@ from zoneinfo import ZoneInfo
 from chatsift import (
     api,
     compile as wiki_compile,
+    config,
     digest,
     exclusions,
     gap_pilot,
+    hook_status,
     ingest as wiki_ingest,
     kb,
     lint as wiki_lint,
@@ -54,6 +56,7 @@ from chatsift.hook import (
     is_summary,
     normalize_summary,
     parse_frontmatter,
+    payload_project_paths,
     payload_source,
     reconcile_after_summary,
     today,
@@ -1354,11 +1357,27 @@ def _hook_reconcile_todos(anchor: date | None = None) -> None:
         )
 
 
+def _hook_project_path(payload: object) -> str | None:
+    """取载荷里首个绝对项目路径候选用作短哈希；没有或不合法返回 None。"""
+    try:
+        paths = payload_project_paths(payload)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - 记录辅助不得影响 hook
+        return None
+    for candidate in paths:
+        try:
+            if os.path.isabs(os.path.expanduser(candidate)):
+                return candidate
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def cmd_hook(args: argparse.Namespace) -> None:
     """作为 agent 的 Stop hook 被调用：从 stdin 的 JSON 里提取当日总结并写入 Obsidian。
 
     stdout 保持空（Claude Code 会把 stdout 当 JSON 解析），日志走 stderr。
     每次 Stop 都会触发本命令，但绝大多数回复不是总结，此时静默跳过。
+    每次调用都会在 finally 里记录一条本地诊断（关闭或失败时静默忽略）。
     """
     raw = sys.stdin.read()
 
@@ -1371,13 +1390,21 @@ def cmd_hook(args: argparse.Namespace) -> None:
             payload = {"last_assistant_message": raw}
 
     source = (args.source or "").strip().lower()
+    cli_source = source
     # Antigravity 的 Stop hook 要求 stdout 是 JSON 对象（空输出会被当作执行失败记日志）
     antigravity = source == "antigravity" or (
         payload.get("hookEventName") == "Stop" and bool(payload.get("conversationId"))
     )
+    outcome = "error"
+    log_day: object = None
+    payload_src: str | None = None
+    frontmatter_source: str | None = None
+    project_path = _hook_project_path(payload)
     try:
+        payload_src = payload_source(payload) if isinstance(payload, dict) else None
         if is_internal_process() or is_internal_run(payload):
             # sift 自己跑的 summarize（Claude Code Stop hook / Gemini AfterAgent / Antigravity 等），跳过不写盘
+            outcome = "skipped_internal"
             return
 
         rules = exclusions.load_rules()
@@ -1388,9 +1415,9 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 ),
                 file=sys.stderr,
             )
+            outcome = "skipped_invalid_config"
             return
 
-        payload_src = payload_source(payload)
         effective_source = (
             source if source in exclusions.SOURCES else payload_src
         )
@@ -1400,17 +1427,21 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 style.info("会话排除规则命中，已跳过写盘", stream=sys.stderr),
                 file=sys.stderr,
             )
+            outcome = "skipped_excluded"
             return
 
         text = extract_summary(payload)
         if not text:
+            outcome = "skipped_no_text"
             return
 
         if not is_summary(text):
             # 普通回复，不是总结，跳过
+            outcome = "skipped_not_summary"
             return
 
         meta_date, meta_source = parse_frontmatter(text)
+        frontmatter_source = meta_source
         target = meta_date or today()
         if not source and payload_src is None and meta_source:
             normalized_meta = meta_source.strip().lower()
@@ -1422,6 +1453,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
                     style.info("会话排除规则命中，已跳过写盘", stream=sys.stderr),
                     file=sys.stderr,
                 )
+                outcome = "skipped_excluded"
                 return
         source = (source or meta_source or "unknown").strip().lower()
 
@@ -1429,13 +1461,122 @@ def cmd_hook(args: argparse.Namespace) -> None:
         try:
             path = write_daily_summary(target, source, normalize_summary(text))
         except OSError as exc:
+            outcome = "failed_write"
+            log_day = target
             print(style.error(str(exc), stream=sys.stderr), file=sys.stderr)
             raise SystemExit(1) from exc
+        outcome = "written"
+        log_day = target
         print(style.ok(f"已写入 {path}", stream=sys.stderr), file=sys.stderr)
         _hook_reconcile_todos(target)
+    except Exception:
+        outcome = "error"
+        raise
     finally:
+        log_source = (
+            cli_source
+            or payload_src
+            or (
+                frontmatter_source.strip().lower()
+                if isinstance(frontmatter_source, str)
+                else ""
+            )
+            or "unknown"
+        )
+        try:
+            hook_status.record(
+                outcome,
+                source=log_source,
+                day=log_day,
+                project_path=project_path,
+            )
+        except Exception:  # noqa: BLE001 - 诊断记录不得改变 hook 协议
+            pass
         if antigravity:
             print("{}")
+
+
+def _hook_status_time(value: object) -> str:
+    """把 ISO 时间格式化为可读时间；无法解析时原样返回。"""
+    text = str(value or "").replace("T", " ")
+    return text[:19] if len(text) >= 19 else text
+
+
+def cmd_hook_status(args: argparse.Namespace) -> None:
+    """查看或清空 hook 最近触发与跳过原因记录（只读展示，--clear 删除文件）。"""
+    path = config.hook_status_path()
+    if args.clear:
+        if not path.exists():
+            print("暂无记录可清空")
+            return
+        if hook_status.clear(path):
+            print("已清空 hook 运行记录")
+            return
+        print(style.error(f"清空 hook 运行记录失败：{path}"), file=sys.stderr)
+        raise SystemExit(1)
+
+    data = hook_status.read(path)
+    summary = hook_status.summarize(data["entries"])
+    enabled = hook_status.is_enabled()
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "enabled": enabled,
+                    "path": str(path),
+                    "version": data["version"],
+                    "corrupt": data["corrupt"],
+                    "counts": summary["counts"],
+                    "sources": summary["sources"],
+                    "last": summary["last"],
+                    "entries": data["entries"][-20:],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    state = "开启" if enabled else "已关闭（SIFT_HOOK_STATUS=0）"
+    print(f"hook 运行记录：{state} · {path}")
+    if data["corrupt"]:
+        print("hook 运行记录文件无法解析，可用 sift hook-status --clear 重建")
+        if not data["entries"]:
+            return
+    entries = data["entries"]
+    if not entries:
+        print("暂无 hook 触发记录（下次 agent 触发 hook 后会出现）")
+        return
+
+    last = summary["last"]
+    day_text = f"（日期：{last['day']}）" if last.get("day") else ""
+    print(
+        f"最近触发：{_hook_status_time(last['at'])} · {last['source']} · "
+        f"{hook_status.result_label(last['result'])}{day_text}"
+    )
+    counts = summary["counts"]
+    print(
+        f"最近 {summary['total']} 条："
+        f"写入 {counts['written']} · 非总结 {counts['skipped_not_summary']} · "
+        f"无文本 {counts['skipped_no_text']} · 内部跳过 {counts['skipped_internal']} · "
+        f"排除跳过 {counts['skipped_excluded']} · 配置无效 {counts['skipped_invalid_config']} · "
+        f"写入失败 {counts['failed_write']} · 异常 {counts['error']}"
+    )
+    source_parts = []
+    for name, entry in summary["sources"].items():
+        source_parts.append(
+            f"{name} {_hook_status_time(entry['at'])[:16]} "
+            f"{hook_status.result_label(entry['result'])}"
+        )
+    if source_parts:
+        print("按来源最近：" + " · ".join(source_parts))
+    print("最近记录：")
+    for entry in reversed(entries[-10:]):
+        day = f"（{entry['day']}）" if entry.get("day") else ""
+        print(
+            f"  {_hook_status_time(entry['at'])} · {entry['source']} · "
+            f"{hook_status.result_label(entry['result'])}{day}"
+        )
 
 
 def _selected_agents(args: argparse.Namespace) -> set[str]:
@@ -3965,6 +4106,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="来源名覆盖；缺省时从总结 frontmatter 的 source 取",
     )
     p_hook.set_defaults(func=cmd_hook)
+
+    p_hook_status = subparsers.add_parser(
+        "hook-status", help="查看 / 清空 hook 最近触发与跳过原因记录"
+    )
+    hook_status_group = p_hook_status.add_mutually_exclusive_group()
+    hook_status_group.add_argument(
+        "--json", action="store_true", help="输出结构化 JSON"
+    )
+    hook_status_group.add_argument(
+        "--clear", action="store_true", help="删除 hook 运行记录文件"
+    )
+    p_hook_status.set_defaults(func=cmd_hook_status)
 
     p_setup = subparsers.add_parser(
         "setup-hooks", help="把 sift hook 一键配置到 Claude Code / Codex / OpenCode / Gemini CLI / Antigravity"
