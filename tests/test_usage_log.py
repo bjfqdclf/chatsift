@@ -100,7 +100,7 @@ def test_records_filters_and_skips_corrupt_lines(monkeypatch, tmp_path):
 
 
 def test_summarize_and_render_aggregate(monkeypatch, tmp_path):
-    vault = _setup_vault(monkeypatch, tmp_path)
+    _setup_vault(monkeypatch, tmp_path)
     now = datetime(2026, 12, 29, 12, 0, tzinfo=TZ)
     usage_log.record("digest", "m1", usage={"prompt_tokens": 10, "completion_tokens": 5}, now=now)
     usage_log.record("digest", "m1", status="error", now=now)

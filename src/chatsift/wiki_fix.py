@@ -21,9 +21,8 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from chatsift import api, compile as wiki_compile, usage_log, wiki_link
+from chatsift import api, compile as wiki_compile, wiki_link
 from chatsift.config import user_config_path
-from chatsift.parse import parse_frontmatter
 from chatsift.vault import (
     append_compiled_log,
     outputs_dir,
@@ -35,7 +34,6 @@ from chatsift.wiki_index import (
     WikiIndex,
     _clean_ref,
     wiki_root,
-    wikilinks,
 )
 
 TZ = ZoneInfo("Asia/Shanghai")
