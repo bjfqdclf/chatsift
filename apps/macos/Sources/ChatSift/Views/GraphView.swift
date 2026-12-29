@@ -26,7 +26,7 @@ struct GraphView: View {
                         Label("停止", systemImage: "stop.fill")
                     }
                 } else {
-                    CardHeader("知识图谱", symbol: "point.3.connected.trianglepath.dotted")
+                    CardHeader(String(localized: "知识图谱"), symbol: "point.3.connected.trianglepath.dotted")
                 }
                 Button { showLogs.toggle() } label: {
                     Label(showLogs ? "收起日志" : "服务日志", systemImage: "terminal")
@@ -43,7 +43,7 @@ struct GraphView: View {
             }
 
             if showLogs {
-                LogConsole(minHeight: 130, title: "图谱服务日志", showsProgress: false, source: .wiki)
+                LogConsole(minHeight: 130, title: String(localized: "图谱服务日志"), showsProgress: false, source: .wiki)
                     .frame(height: 154)
             }
         }

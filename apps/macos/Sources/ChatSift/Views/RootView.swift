@@ -205,7 +205,7 @@ struct RootView: View {
                 ForEach(AppSection.workspace, id: \.self) { section in
                     row(for: section)
                 }
-                groupHeader("维护")
+                groupHeader("维护", dividerWhenCompact: true)
                     .selectionDisabled(true)
                 ForEach(AppSection.maintenance, id: \.self) { section in
                     row(for: section)
@@ -246,8 +246,8 @@ struct RootView: View {
 
     /// 分组标题；收起时「工作区」淡出，「维护」换成一条横线分隔两组图标。
     @ViewBuilder
-    private func groupHeader(_ title: String) -> some View {
-        if isSidebarCompact && title == "维护" {
+    private func groupHeader(_ title: LocalizedStringKey, dividerWhenCompact: Bool = false) -> some View {
+        if isSidebarCompact && dividerWhenCompact {
             Rectangle()
                 .fill(Color.primary.opacity(0.14))
                 .frame(height: 1)
@@ -270,8 +270,8 @@ struct RootView: View {
     }
 
     private var cliVersionHint: String {
-        guard let cli = model.cliVersion else { return "客户端 \(BuildInfo.display) · 未检测到 sift 版本" }
-        return "客户端 \(BuildInfo.display) · sift \(cli)"
+        guard let cli = model.cliVersion else { return String(localized: "客户端 \(BuildInfo.display) · 未检测到 sift 版本") }
+        return String(localized: "客户端 \(BuildInfo.display) · sift \(cli)")
     }
 
     private func row(for section: AppSection) -> some View {

@@ -48,7 +48,7 @@ struct RunRecord: Identifiable, Equatable {
     var succeeded: Bool { exitCode == 0 && !cancelled }
 
     var statusText: String {
-        if cancelled { return "已中断" }
-        return exitCode == 0 ? "成功" : "退出码 \(exitCode)"
+        if cancelled { return String(localized: "已中断") }
+        return exitCode == 0 ? String(localized: "成功") : String(localized: "退出码 \(exitCode)")
     }
 }

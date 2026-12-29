@@ -72,7 +72,7 @@ struct ActivityView: View {
 
     private var historySection: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("最近运行", symbol: "clock.arrow.circlepath", trailing: selectedRun == nil ? nil : AnyView(
+            CardHeader(String(localized: "最近运行"), symbol: "clock.arrow.circlepath", trailing: selectedRun == nil ? nil : AnyView(
                 Button {
                     selectedRun = nil
                 } label: {
@@ -82,7 +82,7 @@ struct ActivityView: View {
             ))
 
             if model.history.isEmpty {
-                EmptyState(title: "还没有运行记录", detail: "跑一次总结或体检，这里会留下耗时和退出码。")
+                EmptyState(title: String(localized: "还没有运行记录"), detail: String(localized: "跑一次总结或体检，这里会留下耗时和退出码。"))
                     .cardSurface()
             } else {
                 VStack(spacing: 0) {

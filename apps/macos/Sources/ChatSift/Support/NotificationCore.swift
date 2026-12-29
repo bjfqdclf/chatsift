@@ -73,7 +73,7 @@ final class NoopNotificationAuthorizer: NotificationAuthorizationProviding {
 
 enum NotificationSanitizer {
     static let maxSummaryLength = 120
-    static let genericFailureBody = "任务未完成，打开查看详情"
+    static let genericFailureBody = String(localized: "任务未完成，打开查看详情")
 
     private static let pathPattern = try! NSRegularExpression(
         // 绝对路径允许包含空格（如 "Secret Notes"），一直吃到换行 / 引号 / 常见句读，避免残留敏感文件名。
@@ -109,17 +109,20 @@ enum NotificationSanitizer {
             }
             return scalar
         }))
-        text = replace(pathPattern, in: text, with: "本地文件")
-        text = replace(skPattern, in: text, with: "[已隐藏]")
-        text = replace(bearerPattern, in: text, with: "Bearer [已隐藏]")
-        text = replace(urlUserInfoPattern, in: text, with: "$1[已隐藏]@")
-        text = replace(assignmentPattern, in: text, with: "$1=[已隐藏]")
-        text = replace(querySecretPattern, in: text, with: "$1[已隐藏]")
+        let localFile = String(localized: "本地文件")
+        let redacted = String(localized: "[已隐藏]")
+        text = replace(pathPattern, in: text, with: localFile)
+        text = replace(skPattern, in: text, with: redacted)
+        text = replace(bearerPattern, in: text, with: "Bearer \(redacted)")
+        text = replace(urlUserInfoPattern, in: text, with: "$1\(redacted)@")
+        text = replace(assignmentPattern, in: text, with: "$1=\(redacted)")
+        text = replace(querySecretPattern, in: text, with: "$1\(redacted)")
         text = replace(multiSpacePattern, in: text, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // 去掉因路径替换留下的重复占位符
-        while text.contains("本地文件 本地文件") {
-            text = text.replacingOccurrences(of: "本地文件 本地文件", with: "本地文件")
+        let duplicatedLocalFile = "\(localFile) \(localFile)"
+        while text.contains(duplicatedLocalFile) {
+            text = text.replacingOccurrences(of: duplicatedLocalFile, with: localFile)
         }
         guard !text.isEmpty else { return "" }
         if text.count > maxLength {
@@ -280,52 +283,52 @@ struct ScheduleNotificationInput: Equatable {
 }
 
 enum NotificationMessageBuilder {
-    static let activityHint = "点击查看活动页"
-    static let scheduleHint = "点击查看定时任务"
+    static let activityHint = String(localized: "点击查看活动页")
+    static let scheduleHint = String(localized: "点击查看定时任务")
 
     static func longTask(_ summary: TaskNotificationSummary) -> NotificationMessage? {
         guard !summary.status.suppressesNotification else { return nil }
         let name = NotificationSanitizer.sanitize(summary.title, maxLength: 40)
-        let safeName = name.isEmpty ? "任务" : name
-        let statusWord: String
+        let safeName = name.isEmpty ? String(localized: "任务") : name
+        let title: String
         switch summary.status {
-        case .success: statusWord = "成功"
-        case .partialFailure: statusWord = "部分失败"
-        case .failure: statusWord = "失败"
-        case .conflict: statusWord = "冲突"
-        case .allEmpty: statusWord = "已跳过"
+        case .success: title = String(localized: "\(safeName)成功")
+        case .partialFailure: title = String(localized: "\(safeName)部分失败")
+        case .failure: title = String(localized: "\(safeName)失败")
+        case .conflict: title = String(localized: "\(safeName)冲突")
+        case .allEmpty: title = String(localized: "\(safeName)已跳过")
         case .cancelled, .busy: return nil
         }
         var parts: [String] = []
         if let day = summary.day, !day.isEmpty {
             let safeDay = NotificationSanitizer.sanitize(day, maxLength: 20)
-            if !safeDay.isEmpty { parts.append("目标 \(safeDay)") }
+            if !safeDay.isEmpty { parts.append(String(localized: "目标 \(safeDay)")) }
         }
         switch summary.status {
         case .success:
             if !summary.emptySources.isEmpty {
-                parts.append("完成（\(summary.emptySources.count) 个来源为空已跳过）")
+                parts.append(String(localized: "完成（\(summary.emptySources.count) 个来源为空已跳过）"))
             } else {
-                parts.append("全部完成")
+                parts.append(String(localized: "全部完成"))
             }
         case .partialFailure:
             let failed = summary.failedSources.joined(separator: "、")
-            parts.append(failed.isEmpty ? "部分来源失败" : "部分来源失败（\(failed)）")
+            parts.append(failed.isEmpty ? String(localized: "部分来源失败") : String(localized: "部分来源失败（\(failed)）"))
         case .failure:
             let error = NotificationSanitizer.sanitize(summary.errorLine, maxLength: 80)
             if !error.isEmpty {
                 parts.append(error)
             } else if let code = summary.exitCode, code != 0 {
-                parts.append("退出码 \(code)")
+                parts.append(String(localized: "退出码 \(code)"))
             } else {
                 parts.append(NotificationSanitizer.genericFailureBody)
             }
         case .conflict:
             let count = max(1, summary.conflictCount)
             let error = NotificationSanitizer.sanitize(summary.errorLine, maxLength: 80)
-            parts.append(error.isEmpty ? "发现 \(count) 个冲突" : "冲突 \(count) 个：\(error)")
+            parts.append(error.isEmpty ? String(localized: "发现 \(count) 个冲突") : String(localized: "冲突 \(count) 个：\(error)"))
         case .allEmpty:
-            parts.append("所有来源均为空，已跳过后续步骤")
+            parts.append(String(localized: "所有来源均为空，已跳过后续步骤"))
         case .cancelled, .busy:
             return nil
         }
@@ -335,7 +338,7 @@ enum NotificationMessageBuilder {
         guard !safeBody.isEmpty else { return nil }
         return NotificationMessage(
             identifier: "longtask-\(summary.batchID.uuidString)-\(summary.status.rawValue)",
-            title: "\(safeName)\(statusWord)",
+            title: title,
             body: safeBody,
             destination: .activity
         )
@@ -345,11 +348,11 @@ enum NotificationMessageBuilder {
     static func todoReminder(day: String, openCount: Int, highCount: Int) -> NotificationMessage? {
         guard openCount > 0 else { return nil }
         let safeDay = NotificationSanitizer.sanitize(day, maxLength: 20)
-        let title = NotificationSanitizer.sanitize("未完成待办 \(openCount) 条", maxLength: 60)
+        let title = NotificationSanitizer.sanitize(String(localized: "未完成待办 \(openCount) 条"), maxLength: 60)
         var parts: [String] = []
         if !safeDay.isEmpty { parts.append(safeDay) }
-        if highCount > 0 { parts.append("高优先级 \(highCount) 条") }
-        parts.append("点击查看总览")
+        if highCount > 0 { parts.append(String(localized: "高优先级 \(highCount) 条")) }
+        parts.append(String(localized: "点击查看总览"))
         let body = NotificationSanitizer.sanitize(
             parts.joined(separator: " · "),
             maxLength: 140
@@ -364,6 +367,7 @@ enum NotificationMessageBuilder {
     }
 
     static func schedule(_ input: ScheduleNotificationInput) -> NotificationMessage? {
+        enum Outcome { case success, conflict, failure, finished }
         let lastRun = input.lastRun
         let code = lastRun?.exit_code ?? input.exitCode
         let conflicts = (lastRun?.conflicts ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -371,46 +375,46 @@ enum NotificationMessageBuilder {
         let conflictText = !conflicts.isEmpty
             || code == 4
             || TaskOutcomeClassifier.containsConflictText(errors)
-        let statusWord: String
+        let outcome: Outcome
         if conflictText {
-            statusWord = "冲突"
+            outcome = .conflict
         } else if let code {
-            statusWord = code == 0 ? "成功" : "失败"
+            outcome = code == 0 ? .success : .failure
         } else if !errors.isEmpty {
-            statusWord = "失败"
+            outcome = .failure
         } else {
-            statusWord = "已结束"
+            outcome = .finished
         }
         var parts: [String] = []
         let date = lastRun?.date ?? input.fallbackDate
         if let date, !date.isEmpty {
             let safeDate = NotificationSanitizer.sanitize(date, maxLength: 20)
-            if !safeDate.isEmpty { parts.append("目标 \(safeDate)") }
+            if !safeDate.isEmpty { parts.append(String(localized: "目标 \(safeDate)")) }
         }
         let trigger = scheduleTriggerLabel(lastRun: lastRun, fallback: input.fallbackTriggerLabel)
         if !trigger.isEmpty { parts.append(trigger) }
-        switch statusWord {
-        case "成功":
-            parts.append("执行成功")
-        case "冲突":
+        switch outcome {
+        case .success:
+            parts.append(String(localized: "执行成功"))
+        case .conflict:
             let conflictSample = conflicts.first ?? errors.first
             let safeConflict = NotificationSanitizer.sanitize(conflictSample, maxLength: 80)
             let count = max(1, conflicts.count)
             if safeConflict.isEmpty {
-                parts.append("发现 \(count) 个冲突")
+                parts.append(String(localized: "发现 \(count) 个冲突"))
             } else {
-                parts.append("冲突 \(count) 个：\(safeConflict)")
+                parts.append(String(localized: "冲突 \(count) 个：\(safeConflict)"))
             }
-        case "失败":
+        case .failure:
             let safeError = NotificationSanitizer.sanitize(errors.first, maxLength: 80)
             if !safeError.isEmpty {
                 parts.append(safeError)
             } else if let code, code != 0 {
-                parts.append("退出码 \(code)")
+                parts.append(String(localized: "退出码 \(code)"))
             } else {
                 parts.append(NotificationSanitizer.genericFailureBody)
             }
-        default:
+        case .finished:
             let safeError = NotificationSanitizer.sanitize(errors.first, maxLength: 80)
             if !safeError.isEmpty {
                 parts.append(safeError)
@@ -418,16 +422,23 @@ enum NotificationMessageBuilder {
                 parts.append(NotificationSanitizer.genericFailureBody)
             }
         }
-        if statusWord == "失败" || statusWord == "冲突" {
-            parts.append("可点击打开并重跑")
+        if outcome == .failure || outcome == .conflict {
+            parts.append(String(localized: "可点击打开并重跑"))
         }
         parts.append(scheduleHint)
         let body = NotificationSanitizer.sanitize(parts.joined(separator: " · "), maxLength: 140)
         guard !body.isEmpty else { return nil }
         let identifierPart = input.fingerprint ?? "unknown"
+        let title: String
+        switch outcome {
+        case .success: title = String(localized: "定时任务成功")
+        case .conflict: title = String(localized: "定时任务冲突")
+        case .failure: title = String(localized: "定时任务失败")
+        case .finished: title = String(localized: "定时任务已结束")
+        }
         return NotificationMessage(
             identifier: "schedule-\(identifierPart)",
-            title: "定时任务\(statusWord)",
+            title: title,
             body: body,
             destination: .schedule
         )
@@ -438,11 +449,11 @@ enum NotificationMessageBuilder {
         if let fallback, !fallback.isEmpty { return fallback }
         guard let trigger = lastRun?.trigger, !trigger.isEmpty else { return "" }
         switch trigger {
-        case "scheduled": return "到点执行"
-        case "catchup": return "自动补跑"
-        case "retry": return "自动重试"
-        case "manual": return "手动重跑"
-        case "now": return "立即运行"
+        case "scheduled": return String(localized: "到点执行")
+        case "catchup": return String(localized: "自动补跑")
+        case "retry": return String(localized: "自动重试")
+        case "manual": return String(localized: "手动重跑")
+        case "now": return String(localized: "立即运行")
         default: return trigger
         }
     }

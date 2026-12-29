@@ -12,7 +12,7 @@ struct DashboardView: View {
                 if model.binaryURL == nil { cliBanner }
                 overview
                 VStack(spacing: DS.Space.sm) {
-                    CardHeader("今日来源", symbol: "square.stack.3d.up", trailing: AnyView(
+                    CardHeader(String(localized: "今日来源"), symbol: "square.stack.3d.up", trailing: AnyView(
                         Button { model.openTodayFolder() } label: {
                             Label("今日目录", systemImage: "folder")
                         }
@@ -79,7 +79,7 @@ struct DashboardView: View {
             Spacer(minLength: DS.Space.sm)
             if model.isCLIRunning {
                 ProgressView().controlSize(.small)
-                Text(model.cliAction.map { "正在\($0.title)…" } ?? "")
+                Text(model.cliAction.map { String(localized: "正在\($0.title)…") } ?? "")
                     .font(DS.Typo.caption)
                     .foregroundStyle(.secondary)
             } else if model.uvURL != nil {
@@ -165,7 +165,7 @@ struct DashboardView: View {
         let shown = todoExpanded ? todo.items : todo.recentItems(limit: todoDefaultLimit)
         let filtered = !todo.config.priority.isEmpty || todo.config.highOnly
         return VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("未完成待办", symbol: "checklist", trailing: AnyView(
+            CardHeader(String(localized: "未完成待办"), symbol: "checklist", trailing: AnyView(
                 HStack(spacing: DS.Space.sm) {
                     if todo.unfilteredCount > todo.openCount {
                         Text("已筛选 · 共 \(todo.unfilteredCount) 条")
@@ -492,7 +492,7 @@ struct DashboardView: View {
 
     private var knowledge: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            CardHeader("知识库", symbol: "externaldrive")
+            CardHeader(String(localized: "知识库"), symbol: "externaldrive")
             HStack(spacing: DS.Space.md) {
                 if let root = model.snapshot.knowledgeRoot {
                     Image(systemName: "folder.fill").font(.title2).foregroundStyle(.tint)
@@ -506,7 +506,7 @@ struct DashboardView: View {
                     Button("配置文件") { model.openConfigFile() }.buttonStyle(.pressable)
                     Button("打开目录") { model.openKnowledgeRoot() }.buttonStyle(.pressable)
                 } else {
-                    EmptyState(title: "还未连接知识库", detail: "在设置中填写 SIFT_HOME，指定 Obsidian 库的位置。")
+                    EmptyState(title: String(localized: "还未连接知识库"), detail: String(localized: "在设置中填写 SIFT_HOME，指定 Obsidian 库的位置。"))
                     Button("去设置") { model.section = .settings }.buttonStyle(.pressable)
                 }
             }
@@ -541,13 +541,13 @@ private struct TodoRow: View {
 
     private var accessibilityText: String {
         var parts = [item.day]
-        if item.pinned { parts.append("已置顶") }
-        if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
-        if !item.source.isEmpty { parts.append("来源 \(item.source)") }
-        if !item.project.isEmpty { parts.append("项目 \(item.project)") }
-        if item.isExpiringSoon { parts.append("即将到期") }
+        if item.pinned { parts.append(String(localized: "已置顶")) }
+        if !item.priority.isEmpty { parts.append(String(localized: "优先级 \(item.priority)")) }
+        if !item.source.isEmpty { parts.append(String(localized: "来源 \(item.source)")) }
+        if !item.project.isEmpty { parts.append(String(localized: "项目 \(item.project)")) }
+        if item.isExpiringSoon { parts.append(String(localized: "即将到期")) }
         parts.append(item.text)
-        if !item.duplicateDays.isEmpty { parts.append("另见 \(item.duplicateDays.joined(separator: "、"))") }
+        if !item.duplicateDays.isEmpty { parts.append(String(localized: "另见 \(item.duplicateDays.joined(separator: "、"))")) }
         return parts.joined(separator: "，")
     }
 

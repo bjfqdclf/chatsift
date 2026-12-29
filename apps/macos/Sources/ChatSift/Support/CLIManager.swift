@@ -10,9 +10,9 @@ enum CLIAction: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .install: "安装"
-        case .update: "更新"
-        case .uninstall: "卸载"
+        case .install: String(localized: "安装")
+        case .update: String(localized: "更新")
+        case .uninstall: String(localized: "卸载")
         }
     }
 
@@ -43,8 +43,8 @@ enum CLIInstallSource: Equatable {
 
     var title: String {
         switch self {
-        case .github: "GitHub 仓库"
-        case .local: "本地目录"
+        case .github: String(localized: "GitHub 仓库")
+        case .local: String(localized: "本地目录")
         }
     }
 }
@@ -253,7 +253,7 @@ enum CLIManager {
                 return .success(release)
             case let .failure(webReason):
                 // 两条原因各占一行：弹窗里一段话塞两条信息，读起来像报错串。
-                return .failure("接口：\(tidy(reason))\n网页：\(tidy(webReason))")
+                return .failure(String(localized: "接口：\(tidy(reason))\n网页：\(tidy(webReason))"))
             }
         }
     }
@@ -275,7 +275,7 @@ enum CLIManager {
                 return .failure(describe(http.statusCode))
             }
             guard let release = parseLatestRelease(data) else {
-                return .failure("没解析出版本号")
+                return .failure(String(localized: "没解析出版本号"))
             }
             return .success(release)
         } catch {
@@ -296,7 +296,7 @@ enum CLIManager {
                 return .failure(describe(http.statusCode))
             }
             guard let url = response.url, let version = parseVersion(fromReleaseURL: url) else {
-                return .failure("网页地址里没读到 tag")
+                return .failure(String(localized: "网页地址里没读到 tag"))
             }
             return .success(LatestRelease(
                 version: version,
@@ -327,9 +327,9 @@ enum CLIManager {
     /// 状态码翻成人话：403/429 基本是匿名接口限流，值得说清楚。
     private static func describe(_ status: Int) -> String {
         switch status {
-        case 403, 429: "GitHub 返回 \(status)（匿名接口限流，稍后再试）"
-        case 404: "GitHub 返回 404（仓库或发布不存在）"
-        default: "GitHub 返回 \(status)"
+        case 403, 429: String(localized: "GitHub 返回 \(status)（匿名接口限流，稍后再试）")
+        case 404: String(localized: "GitHub 返回 404（仓库或发布不存在）")
+        default: String(localized: "GitHub 返回 \(status)")
         }
     }
 
@@ -363,9 +363,9 @@ enum CLIManager {
 
     /// 拿「已安装版本」和「最新版本」算一次检查结果。
     static func updateState(installed: String?, latest: String) -> VersionCheck {
-        guard let installed else { return .failed("没读到已安装的版本") }
+        guard let installed else { return .failed(String(localized: "没读到已安装的版本")) }
         guard let order = compareVersions(installed, latest) else {
-            return .failed("版本号无法比较（\(installed) vs \(latest)）")
+            return .failed(String(localized: "版本号无法比较（\(installed) vs \(latest)）"))
         }
         return order < 0 ? .outdated(latest) : .upToDate(latest)
     }

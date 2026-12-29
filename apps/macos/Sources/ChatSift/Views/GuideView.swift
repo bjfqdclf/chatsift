@@ -85,7 +85,7 @@ struct GuideView: View {
     /// 安装动作在指引里跑，进度也留在指引里：标题 + 最后一行输出。
     private var activity: (title: String, line: String)? {
         if let action = model.cliAction {
-            return ("正在\(action.title)…", model.cliLogs.last?.text ?? "")
+            return (String(localized: "正在\(action.title)…"), model.cliLogs.last?.text ?? "")
         }
         if let task = model.runningTask {
             return (task, model.logs.last?.text ?? "")
@@ -217,34 +217,34 @@ struct GuideView: View {
     private var note: String {
         switch step {
         case .welcome:
-            "左侧栏切换页面，⌘1–⌘7 是快捷键；这份指引随时能在「帮助 → 新手指引」重新打开。"
+            String(localized: "左侧栏切换页面，⌘1–⌘7 是快捷键；这份指引随时能在「帮助 → 新手指引」重新打开。")
         case .cli:
-            "装好之后 CLI 页还能检查是不是最新版，也能一键更新或卸载。"
+            String(localized: "装好之后 CLI 页还能检查是不是最新版，也能一键更新或卸载。")
         case .model:
-            "Key 只通过子进程环境变量传给 sift，不写在命令行里；保存后写入 .env（0600），想换模型随时回来改。"
+            String(localized: "Key 只通过子进程环境变量传给 sift，不写在命令行里；保存后写入 .env（0600），想换模型随时回来改。")
         case .agents:
-            "五个 agent 可以分开装；Codex 的 hook 要重启 codex 后在 /hooks 里信任，否则不会执行。"
+            String(localized: "五个 agent 可以分开装；Codex 的 hook 要重启 codex 后在 /hooks 里信任，否则不会执行。")
         case .vault:
-            "只影响本 App，不改 sift 自己的配置；之后在设置页还能再换。"
+            String(localized: "只影响本 App，不改 sift 自己的配置；之后在设置页还能再换。")
         case .firstRun:
-            "第一次跑会慢一些：总结要等 agent 回话，编译要逐篇写 wiki 页。"
+            String(localized: "第一次跑会慢一些：总结要等 agent 回话，编译要逐篇写 wiki 页。")
         }
     }
 
     private var blurb: String {
         switch step {
         case .welcome:
-            "ChatSift 把 Claude Code、Codex、OpenCode、Gemini CLI、Antigravity 里的对话整理成 Obsidian 笔记。"
+            String(localized: "ChatSift 把 Claude Code、Codex、OpenCode、Gemini CLI、Antigravity 里的对话整理成 Obsidian 笔记。")
         case .cli:
-            "客户端只是外壳，总结、体检、图谱都交给 sift 子进程跑。装好之后总览里的来源状态才会动起来。"
+            String(localized: "客户端只是外壳，总结、体检、图谱都交给 sift 子进程跑。装好之后总览里的来源状态才会动起来。")
         case .model:
-            "合并汇总与编译 Wiki 走 OpenAI 兼容接口：填地址、Key 和模型名，保存前会真调一次对话接口。"
+            String(localized: "合并汇总与编译 Wiki 走 OpenAI 兼容接口：填地址、Key 和模型名，保存前会真调一次对话接口。")
         case .agents:
-            "让各个 agent 主动配合：每轮结束自动交回总结，也能用触发词手动召唤。"
+            String(localized: "让各个 agent 主动配合：每轮结束自动交回总结，也能用触发词手动召唤。")
         case .vault:
-            "所有笔记写进 Obsidian 的一个目录。换库后需确认同步各 Agent 的 MCP 路径，写前会备份到 .codex-backups/；只影响本 App 的库设置，不改全局配置。"
+            String(localized: "所有笔记写进 Obsidian 的一个目录。换库后需确认同步各 Agent 的 MCP 路径，写前会备份到 .codex-backups/；只影响本 App 的库设置，不改全局配置。")
         case .firstRun:
-            "在总结页选好来源，点「运行全部」，剩下三步会依次执行。"
+            String(localized: "在总结页选好来源，点「运行全部」，剩下三步会依次执行。")
         }
     }
 
@@ -268,7 +268,7 @@ struct GuideView: View {
         }
     }
 
-    private func flowCard(_ title: String, symbol: String, note: String) -> some View {
+    private func flowCard(_ title: LocalizedStringKey, symbol: String, note: LocalizedStringKey) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
             HStack(spacing: DS.Space.xs) {
                 Image(systemName: symbol)
@@ -294,11 +294,11 @@ struct GuideView: View {
             statusBox {
                 if let binary = model.binaryURL {
                     let version = model.cliVersion.map { " \($0)" } ?? ""
-                    statusRow(.ok, title: "已安装 sift\(version)", detail: binary.path)
+                    statusRow(.ok, title: String(localized: "已安装 sift\(version)"), detail: binary.path)
                 } else if model.uvURL != nil {
-                    statusRow(.warn, title: "还没装 sift", detail: "点右侧按钮直接装，装完这一步会自动变成「已安装」。")
+                    statusRow(.warn, title: String(localized: "还没装 sift"), detail: String(localized: "点右侧按钮直接装，装完这一步会自动变成「已安装」。"))
                 } else {
-                    statusRow(.warn, title: "还没装 uv", detail: "sift 用 uv 安装。复制下面的命令到终端跑一遍，回来点「重新检测」。")
+                    statusRow(.warn, title: String(localized: "还没装 uv"), detail: String(localized: "sift 用 uv 安装。复制下面的命令到终端跑一遍，回来点「重新检测」。"))
                 }
             } action: {
                 if model.binaryURL == nil, model.uvURL != nil {
@@ -428,7 +428,7 @@ struct GuideView: View {
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.card))
     }
 
-    private func fieldRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func fieldRow<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: DS.Space.sm) {
             Text(title)
                 .font(DS.Typo.rowTitle)
@@ -471,9 +471,9 @@ struct GuideView: View {
         let allReady = total > 0 && hooks == total && skills == total && mcp == total
         return statusBox {
             if model.binaryURL == nil {
-                statusRow(.idle, title: "先装好 sift CLI", detail: "上一步装完，这里才能读写各 agent 的配置。")
+                statusRow(.idle, title: String(localized: "先装好 sift CLI"), detail: String(localized: "上一步装完，这里才能读写各 agent 的配置。"))
             } else if total == 0 {
-                statusRow(.idle, title: "正在读取各 agent 的配置…", detail: "读完会显示每一项在几台 agent 上就绪。")
+                statusRow(.idle, title: String(localized: "正在读取各 agent 的配置…"), detail: String(localized: "读完会显示每一项在几台 agent 上就绪。"))
             } else {
                 VStack(spacing: DS.Space.sm) {
                     agentLine("Hook", ready: hooks, total: total,
@@ -495,7 +495,7 @@ struct GuideView: View {
         }
     }
 
-    private func agentLine(_ title: String, ready: Int, total: Int, note: String) -> some View {
+    private func agentLine(_ title: String, ready: Int, total: Int, note: LocalizedStringKey) -> some View {
         HStack(spacing: DS.Space.sm) {
             Text(title)
                 .font(DS.Typo.rowTitle)
@@ -514,9 +514,9 @@ struct GuideView: View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
             statusBox {
                 if let root = model.knowledgeRoot {
-                    statusRow(.ok, title: "知识库已就绪", detail: root.path)
+                    statusRow(.ok, title: String(localized: "知识库已就绪"), detail: root.path)
                 } else {
-                    statusRow(.warn, title: "还没有指定知识库", detail: "选一个父目录，笔记会写到它下面的 chatsift-knowledge。")
+                    statusRow(.warn, title: String(localized: "还没有指定知识库"), detail: String(localized: "选一个父目录，笔记会写到它下面的 chatsift-knowledge。"))
                 }
             } action: {
                 Button(model.knowledgeRoot == nil ? "选择目录…" : "更换目录…") {
@@ -540,7 +540,7 @@ struct GuideView: View {
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: DS.Radius.card))
     }
 
-    private func runbookLine(_ index: Int, _ text: String) -> some View {
+    private func runbookLine(_ index: Int, _ text: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: DS.Space.sm) {
             Text("\(index)")
                 .font(.system(size: 10, weight: .semibold, design: .rounded))

@@ -10,9 +10,9 @@ enum SearchScope: String, CaseIterable, Identifiable, Equatable {
 
     var title: String {
         switch self {
-        case .all: "全部"
+        case .all: String(localized: "全部")
         case .wiki: "Wiki"
-        case .daily: "每日笔记"
+        case .daily: String(localized: "每日笔记")
         }
     }
 }
@@ -174,14 +174,14 @@ enum SearchState: Equatable {
 enum SearchKind {
     static func label(for kind: String) -> String {
         switch kind {
-        case "concept": "概念"
-        case "entity": "实体"
-        case "skill": "技能"
-        case "synthesis": "合成"
-        case "session": "每日笔记"
-        case "todo": "待办"
-        case "daily-source": "日汇总"
-        default: "其他"
+        case "concept": String(localized: "概念")
+        case "entity": String(localized: "实体")
+        case "skill": String(localized: "技能")
+        case "synthesis": String(localized: "合成")
+        case "session": String(localized: "每日笔记")
+        case "todo": String(localized: "待办")
+        case "daily-source": String(localized: "日汇总")
+        default: String(localized: "其他")
         }
     }
 }
@@ -197,10 +197,10 @@ enum SearchDateRange: String, CaseIterable, Identifiable, Equatable, Codable {
 
     var title: String {
         switch self {
-        case .all: "全部时间"
-        case .last7Days: "最近 7 天"
-        case .last30Days: "最近 30 天"
-        case .custom: "自定义日期"
+        case .all: String(localized: "全部时间")
+        case .last7Days: String(localized: "最近 7 天")
+        case .last30Days: String(localized: "最近 30 天")
+        case .custom: String(localized: "自定义日期")
         }
     }
 
@@ -293,9 +293,9 @@ enum SearchDateInput {
 
         var title: String {
             switch self {
-            case .today: "今天"
-            case .thisWeek: "本周"
-            case .thisMonth: "本月"
+            case .today: String(localized: "今天")
+            case .thisWeek: String(localized: "本周")
+            case .thisMonth: String(localized: "本月")
             }
         }
     }
@@ -420,16 +420,16 @@ struct SearchFilters: Equatable, Codable {
         let from = normalizedCustomFrom
         let to = normalizedCustomTo
         if from == nil && to == nil {
-            return "自定义日期需填写起始或结束日期（YYYY-MM-DD）"
+            return String(localized: "自定义日期需填写起始或结束日期（YYYY-MM-DD）")
         }
         if let from, !SearchDateInput.isValid(from, calendar: calendar) {
-            return "起始日期格式应为 YYYY-MM-DD 且为有效日期"
+            return String(localized: "起始日期格式应为 YYYY-MM-DD 且为有效日期")
         }
         if let to, !SearchDateInput.isValid(to, calendar: calendar) {
-            return "结束日期格式应为 YYYY-MM-DD 且为有效日期"
+            return String(localized: "结束日期格式应为 YYYY-MM-DD 且为有效日期")
         }
         if let from, let to, from > to {
-            return "起始日期不能晚于结束日期"
+            return String(localized: "起始日期不能晚于结束日期")
         }
         return nil
     }
@@ -619,16 +619,16 @@ enum SearchFilterOptions {
         let sourceFacets = orderedSourceFacets(from: hits)
         var parts: [String] = []
         if !kindFacets.isEmpty {
-            parts.append(
-                "类型 "
-                    + kindFacets.map { "\(SearchKind.label(for: $0.key)) \($0.count)" }
-                    .joined(separator: " / ")
-            )
+            let summary = kindFacets
+                .map { "\(SearchKind.label(for: $0.key)) \($0.count)" }
+                .joined(separator: " / ")
+            parts.append(String(localized: "类型 \(summary)"))
         }
         if !sourceFacets.isEmpty {
-            parts.append(
-                "来源 " + sourceFacets.map { "\($0.key) \($0.count)" }.joined(separator: " / ")
-            )
+            let summary = sourceFacets
+                .map { "\($0.key) \($0.count)" }
+                .joined(separator: " / ")
+            parts.append(String(localized: "来源 \(summary)"))
         }
         return parts.joined(separator: " · ")
     }
@@ -652,9 +652,9 @@ enum SearchFilterOptions {
                 break
             case .last7Days, .last30Days:
                 if let bounds = filters.dateRange.bounds(today: today, calendar: calendar) {
-                    parts.append("时间：\(filters.dateRange.title)（\(bounds.from) ~ \(bounds.to)）")
+                    parts.append(String(localized: "时间：\(filters.dateRange.title)（\(bounds.from) ~ \(bounds.to)）"))
                 } else {
-                    parts.append("时间：\(filters.dateRange.title)")
+                    parts.append(String(localized: "时间：\(filters.dateRange.title)"))
                 }
             case .custom:
                 let from = filters.normalizedCustomFrom
@@ -667,27 +667,27 @@ enum SearchFilterOptions {
                 } else if let to {
                     rangeText = "≤ \(to)"
                 } else {
-                    rangeText = "未填写日期"
+                    rangeText = String(localized: "未填写日期")
                 }
-                parts.append("时间：自定义（\(rangeText)）")
+                parts.append(String(localized: "时间：自定义（\(rangeText)）"))
             }
         }
         let sources = filters.normalizedSources
         if !sources.isEmpty {
-            parts.append("来源：\(sources.joined(separator: "、"))（仅每日会话）")
+            parts.append(String(localized: "来源：\(sources.joined(separator: "、"))（仅每日会话）"))
         }
         let excludedSources = filters.normalizedExcludeSources
         if !excludedSources.isEmpty {
-            parts.append("排除来源：\(excludedSources.joined(separator: "、"))")
+            parts.append(String(localized: "排除来源：\(excludedSources.joined(separator: "、"))"))
         }
         let kinds = filters.normalizedKinds
         if !kinds.isEmpty {
-            parts.append("类型：\(kinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))")
+            parts.append(String(localized: "类型：\(kinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))"))
         }
         let excludedKinds = filters.normalizedExcludeKinds
         if !excludedKinds.isEmpty {
             parts.append(
-                "排除类型：\(excludedKinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))"
+                String(localized: "排除类型：\(excludedKinds.map { SearchKind.label(for: $0) }.joined(separator: "、"))")
             )
         }
         return parts
@@ -819,12 +819,12 @@ enum SearchCLI {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty }) ?? ""
         guard !singleLine.isEmpty else {
-            return "搜索失败（退出码 \(exitCode)）"
+            return String(localized: "搜索失败（退出码 \(exitCode)）")
         }
         let clipped = singleLine.count > maxErrorLength
             ? String(singleLine.prefix(maxErrorLength)) + "…"
             : singleLine
-        return "搜索失败：\(clipped)"
+        return String(localized: "搜索失败：\(clipped)")
     }
 }
 

@@ -114,7 +114,7 @@ struct MenuBarContent: View {
                 .controlSize(.small)
                 .scaleEffect(0.85)
             VStack(alignment: .leading, spacing: 1) {
-                Text(model.runningTask ?? "正在运行…")
+                Text(model.runningTask ?? String(localized: "正在运行…"))
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                 if let detail = model.progress?.detail, !detail.isEmpty {
@@ -230,7 +230,7 @@ struct MenuBarContent: View {
                                     .background(.white.opacity(0.18), in: Capsule())
                             }
                         }
-                        Text(sourcesText.isEmpty ? "尚未选择默认来源" : sourcesText)
+                        Text(sourcesText.isEmpty ? String(localized: "尚未选择默认来源") : sourcesText)
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.84))
                             .lineLimit(1)
@@ -338,13 +338,13 @@ struct MenuBarContent: View {
             ? DS.StatusColor.ok
             : (state.configured && state.enabled ? DS.StatusColor.warn : DS.StatusColor.idle)
         let detail: String = if state.isActive {
-            "每天 \(state.time)"
+            String(localized: "每天 \(state.time)")
         } else if state.configured && !state.enabled {
-            "已停用"
+            String(localized: "已停用")
         } else if state.configured {
-            "调度未注册"
+            String(localized: "调度未注册")
         } else {
-            "未配置"
+            String(localized: "未配置")
         }
 
         return Button {
@@ -434,7 +434,7 @@ struct MenuBarContent: View {
                         MenuBarRow(
                             symbol: "doc.text",
                             title: item.source.title,
-                            trailingText: "打开笔记",
+                            trailingText: String(localized: "打开笔记"),
                             trailingSymbol: "arrow.up.right"
                         ) {
                             model.openNote(item.note)
@@ -592,8 +592,8 @@ struct MenuBarContent: View {
         VStack(spacing: 2) {
             MenuBarRow(
                 symbol: "stethoscope",
-                title: "环境体检",
-                trailingText: model.binaryURL == nil ? "需安装 CLI" : nil,
+                title: String(localized: "环境体检"),
+                trailingText: model.binaryURL == nil ? String(localized: "需安装 CLI") : nil,
                 disabled: model.binaryURL == nil || model.isRunning
             ) {
                 openMain(.doctor)
@@ -610,7 +610,7 @@ struct MenuBarContent: View {
 
             MenuBarRow(
                 symbol: "gearshape",
-                title: "设置…",
+                title: String(localized: "设置…"),
                 shortcut: "⌘,"
             ) {
                 openMain(.settings)
@@ -749,10 +749,10 @@ private struct TodoMenuBarRow: View {
 
     private var accessibilityText: String {
         var parts = [item.day]
-        if item.pinned { parts.append("已置顶") }
-        if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
-        if !item.source.isEmpty { parts.append("来源 \(item.source)") }
-        if !item.project.isEmpty { parts.append("项目 \(item.project)") }
+        if item.pinned { parts.append(String(localized: "已置顶")) }
+        if !item.priority.isEmpty { parts.append(String(localized: "优先级 \(item.priority)")) }
+        if !item.source.isEmpty { parts.append(String(localized: "来源 \(item.source)")) }
+        if !item.project.isEmpty { parts.append(String(localized: "项目 \(item.project)")) }
         parts.append(item.text)
         return parts.joined(separator: "，")
     }

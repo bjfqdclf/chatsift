@@ -66,15 +66,15 @@ struct SchedulePreflightConfirmation: Equatable {
 
         var runTitle: String {
             switch self {
-            case .save: "设置定时任务"
-            case .enable: "启用定时任务"
+            case .save: String(localized: "设置定时任务")
+            case .enable: String(localized: "启用定时任务")
             }
         }
 
         var confirmLabel: String {
             switch self {
-            case .save: "仍要保存"
-            case .enable: "仍要启用"
+            case .save: String(localized: "仍要保存")
+            case .enable: String(localized: "仍要启用")
             }
         }
     }
@@ -83,7 +83,7 @@ struct SchedulePreflightConfirmation: Equatable {
     var issues: [SchedulePreflightIssue]
     var baseArguments: [String]
 
-    var alertTitle: String { "启用前检查发现 \(issues.count) 个问题" }
+    var alertTitle: String { String(localized: "启用前检查发现 \(issues.count) 个问题") }
     var confirmLabel: String { action.confirmLabel }
     var runTitle: String { action.runTitle }
 
@@ -104,18 +104,18 @@ struct ScheduleSyncConfirmation: Equatable {
     var currentSources: [AgentSource]
     var defaultSources: [AgentSource]
 
-    var alertTitle: String { "同步为默认来源？" }
-    var confirmLabel: String { "同步并保存" }
+    var alertTitle: String { String(localized: "同步为默认来源？") }
+    var confirmLabel: String { String(localized: "同步并保存") }
 
     var message: String {
-        let current = currentSources.isEmpty ? "（空）" : currentSources.map(\.title).joined(separator: "、")
+        let current = currentSources.isEmpty ? String(localized: "（空）") : currentSources.map(\.title).joined(separator: "、")
         let defaults = defaultSources.map(\.title).joined(separator: "、")
-        return """
+        return String(localized: """
         定时任务当前来源：\(current)
         常用设置默认来源：\(defaults)
 
         同步后会把定时任务来源更新为默认来源，并立即保存、更新系统调度。
-        """
+        """)
     }
 }
 
@@ -810,8 +810,8 @@ final class AppModel: ObservableObject {
             reload()
         } catch {
             todoErrorSurface = surface
-            todoCompletionError = "保存待办配置失败：\(error.localizedDescription)"
-            append("保存待办配置失败：\(error.localizedDescription)", kind: .failure)
+            todoCompletionError = String(localized: "保存待办配置失败：\(error.localizedDescription)")
+            append(String(localized: "保存待办配置失败：\(error.localizedDescription)"), kind: .failure)
         }
     }
 
@@ -834,13 +834,13 @@ final class AppModel: ObservableObject {
             }
             try config.save(todoRoot: root)
             todoCompletionError = nil
-            append(item.pinned ? "已取消置顶：\(item.text)" : "已置顶：\(item.text)", kind: .notice)
+            append(item.pinned ? String(localized: "已取消置顶：\(item.text)") : String(localized: "已置顶：\(item.text)"), kind: .notice)
             reload()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             todoErrorSurface = surface
             todoCompletionError = message
-            append("更新待办置顶失败：\(message)", kind: .failure)
+            append(String(localized: "更新待办置顶失败：\(message)"), kind: .failure)
         }
     }
 
@@ -864,15 +864,15 @@ final class AppModel: ObservableObject {
             presentTodoUndo(
                 item: item,
                 surface: surface,
-                message: "已完成：\(item.text)"
+                message: String(localized: "已完成：\(item.text)")
             )
-            append("已标记待办完成：\(item.day) · \(item.text)", kind: .notice)
+            append(String(localized: "已标记待办完成：\(item.day) · \(item.text)"), kind: .notice)
             reload()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             todoErrorSurface = surface
             todoCompletionError = message
-            append("标记待办完成失败：\(message)", kind: .failure)
+            append(String(localized: "标记待办完成失败：\(message)"), kind: .failure)
         }
     }
 
@@ -903,13 +903,13 @@ final class AppModel: ObservableObject {
                 try TodoCompleter.reopen(item: undo.item, todoRoot: root)
             }
             todoCompletionError = nil
-            append("已撤销完成：\(undo.item.text)", kind: .notice)
+            append(String(localized: "已撤销完成：\(undo.item.text)"), kind: .notice)
             reload()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             todoErrorSurface = undo.surface
             todoCompletionError = message
-            append("撤销待办完成失败：\(message)", kind: .failure)
+            append(String(localized: "撤销待办完成失败：\(message)"), kind: .failure)
         }
     }
 
@@ -960,13 +960,13 @@ final class AppModel: ObservableObject {
                 today: today
             )
             todoCompletionError = nil
-            append("已恢复为未完成：\(item.text)", kind: .notice)
+            append(String(localized: "已恢复为未完成：\(item.text)"), kind: .notice)
             reload()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             todoErrorSurface = surface
             todoCompletionError = message
-            append("恢复待办失败：\(message)", kind: .failure)
+            append(String(localized: "恢复待办失败：\(message)"), kind: .failure)
         }
     }
 
@@ -985,19 +985,19 @@ final class AppModel: ObservableObject {
                 today: today
             )
             todoCompletionError = nil
-            append("已延期 \(days) 天：\(item.text)", kind: .notice)
+            append(String(localized: "已延期 \(days) 天：\(item.text)"), kind: .notice)
             reload()
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             todoErrorSurface = surface
             todoCompletionError = message
-            append("延期待办失败：\(message)", kind: .failure)
+            append(String(localized: "延期待办失败：\(message)"), kind: .failure)
         }
     }
 
     /// 立即核对：跑 `sift todo reconcile`，完成后自动重扫快照。
     func runTodoReconcileNow() {
-        run("核对待办", arguments: ["todo", "reconcile"])
+        run(String(localized: "核对待办"), arguments: ["todo", "reconcile"])
     }
 
     /// 浏览器 / 菜单栏勾选后重新扫描当前快照，保持界面即时更新。
@@ -1089,11 +1089,11 @@ final class AppModel: ObservableObject {
         envOverrides: [String: String] = [:]
     ) {
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard let binary = binaryURL else {
-            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            append(String(localized: "找不到 sift 可执行文件，先去「设置」里指定路径。"), kind: .failure)
             return
         }
         lineBuffer.removeAll()
@@ -1147,14 +1147,14 @@ final class AppModel: ObservableObject {
             }
         } catch {
             runningTask = nil
-            append("启动失败：\(error.localizedDescription)", kind: .failure)
+            append(String(localized: "启动失败：\(error.localizedDescription)"), kind: .failure)
             if taskBatch != nil {
                 abortQueue(
-                    reason: "启动失败",
+                    reason: String(localized: "启动失败"),
                     outcome: .stepFailed(
                         exitCode: 1,
                         conflict: false,
-                        errorLine: "启动失败：\(error.localizedDescription)"
+                        errorLine: String(localized: "启动失败：\(error.localizedDescription)")
                     )
                 )
             }
@@ -1163,12 +1163,12 @@ final class AppModel: ObservableObject {
 
     private static func implicitTaskBatch(arguments: [String]) -> TaskNotificationBatch? {
         let command = arguments.first ?? ""
-        let titles = [
-            "summarize": "总结来源",
-            "digest": "合并汇总",
-            "compile": "编译 Wiki",
-            "ingest": "摄入原文",
-            "pipeline": "流水线",
+        let titles: [String: String] = [
+            "summarize": String(localized: "总结来源"),
+            "digest": String(localized: "合并汇总"),
+            "compile": String(localized: "编译 Wiki"),
+            "ingest": String(localized: "摄入原文"),
+            "pipeline": String(localized: "流水线"),
         ]
         guard let title = titles[command] else { return nil }
         let rest = Array(arguments.dropFirst())
@@ -1209,7 +1209,7 @@ final class AppModel: ObservableObject {
         progress = nil
         isCancelling = false
         lastExit = code
-        append(code == 0 ? "完成（exit 0）" : "结束（exit \(code)）", kind: code == 0 ? .success : .failure)
+        append(code == 0 ? String(localized: "完成（exit 0）") : String(localized: "结束（exit \(code)）"), kind: code == 0 ? .success : .failure)
         if runCommand == "schedule",
            runArguments.dropFirst().first == "retry",
            runArguments.contains("--fresh"),
@@ -1224,7 +1224,7 @@ final class AppModel: ObservableObject {
         if code != 0, code != PipelineExit.emptySource, !operationBusy, !cancelledRun,
            let log = VaultScanner.runLogPath(env: envForChild) {
             // 内存日志重启就没了，把 sift 落盘的完整报错指出来；忙碌不是故障，不提示日志
-            append("完整报错：\(log.path)", kind: .notice)
+            append(String(localized: "完整报错：\(log.path)"), kind: .notice)
         }
         if runCommand == "model" { finishModel(code: code) }
         if runCommand == "schedule" {
@@ -1256,7 +1256,7 @@ final class AppModel: ObservableObject {
         }
 
         if wasCancelled {
-            abortQueue(reason: "已中断", outcome: .cancelled)
+            abortQueue(reason: String(localized: "已中断"), outcome: .cancelled)
             reload()
             if wasIngestJSON { refreshIngestPreview(preserveResult: true) }
             return
@@ -1264,9 +1264,9 @@ final class AppModel: ObservableObject {
 
         // 公共操作锁被占用：不自动重试、不继续队列，也不当成故障留完整报错提示。
         if operationBusy {
-            append("已有任务正在运行，请稍后再试", kind: .notice)
+            append(String(localized: "已有任务正在运行，请稍后再试"), kind: .notice)
             pendingRuns.removeAll()
-            abortQueue(reason: "已有任务正在运行，请稍后再试", outcome: .busy)
+            abortQueue(reason: String(localized: "已有任务正在运行，请稍后再试"), outcome: .busy)
             reload()
             if wasIngestJSON { refreshIngestPreview(preserveResult: true) }
             return
@@ -1281,11 +1281,11 @@ final class AppModel: ObservableObject {
         // 串联动作（全部安装 / 全部移除）：成功才继续，失败或中断就停在原地。
         if !pendingRuns.isEmpty {
             if code != 0 {
-                append("后续步骤不再执行（exit \(code)）。", kind: .notice)
+                append(String(localized: "后续步骤不再执行（exit \(code)）。"), kind: .notice)
                 pendingRuns.removeAll()
             } else {
                 let next = pendingRuns.removeFirst()
-                append("继续：\(next.title)", kind: .notice)
+                append(String(localized: "继续：\(next.title)"), kind: .notice)
                 run(next.title, arguments: next.arguments)
                 return
             }
@@ -1297,7 +1297,7 @@ final class AppModel: ObservableObject {
                 summarizeOutcomes[source] = .ok
             } else if code == PipelineExit.emptySource {
                 summarizeOutcomes[source] = .empty
-                append("\(source.title)：当天没有对话记录，标记为空并继续。", kind: .notice)
+                append(String(localized: "\(source.title)：当天没有对话记录，标记为空并继续。"), kind: .notice)
                 reload()
                 startNextInQueue()
                 return
@@ -1307,11 +1307,11 @@ final class AppModel: ObservableObject {
                     batch.conflictDetected = true
                     batch.conflictCount += 1
                     if batch.errorLine == nil {
-                        batch.errorLine = "\(source.title)：生成期间笔记被修改，已暂停写入"
+                        batch.errorLine = String(localized: "\(source.title)：生成期间笔记被修改，已暂停写入")
                     }
                     taskBatch = batch
                 }
-                append("\(source.title)：生成期间笔记被修改，已暂停写入，未自动重试。", kind: .failure)
+                append(String(localized: "\(source.title)：生成期间笔记被修改，已暂停写入，未自动重试。"), kind: .failure)
                 reload()
                 startNextInQueue()
                 return
@@ -1319,7 +1319,7 @@ final class AppModel: ObservableObject {
                 attempts += 1
                 currentCommand = command
                 append(
-                    "\(source.title) 失败（exit \(code)），第 \(attempts)/\(Self.maxAttemptsPerCommand) 次尝试…",
+                    String(localized: "\(source.title) 失败（exit \(code)），第 \(attempts)/\(Self.maxAttemptsPerCommand) 次尝试…"),
                     kind: .failure
                 )
                 launch(command)
@@ -1329,12 +1329,12 @@ final class AppModel: ObservableObject {
                 if var batch = taskBatch {
                     if batch.errorLine == nil {
                         batch.errorLine = TaskOutcomeClassifier.firstErrorLine(in: outputTail)
-                            ?? "\(source.title) 已尝试 \(attempts) 次仍失败"
+                            ?? String(localized: "\(source.title) 已尝试 \(attempts) 次仍失败")
                     }
                     taskBatch = batch
                 }
                 append(
-                    "\(source.title) 已尝试 \(attempts) 次仍失败，标记为错误并继续后续步骤。",
+                    String(localized: "\(source.title) 已尝试 \(attempts) 次仍失败，标记为错误并继续后续步骤。"),
                     kind: .failure
                 )
                 reload()
@@ -1345,9 +1345,9 @@ final class AppModel: ObservableObject {
             // 合并 / 编译等步骤失败就停下：后面没有意义了。
             let conflict = TaskOutcomeClassifier.isConflict(exitCode: code, outputLines: outputTail)
             let errorLine = TaskOutcomeClassifier.firstErrorLine(in: outputTail)
-                ?? "上一步退出码 \(code)"
+                ?? String(localized: "上一步退出码 \(code)")
             abortQueue(
-                reason: "上一步退出码 \(code)",
+                reason: String(localized: "上一步退出码 \(code)"),
                 outcome: .stepFailed(exitCode: code, conflict: conflict, errorLine: errorLine)
             )
             reload()
@@ -1371,7 +1371,7 @@ final class AppModel: ObservableObject {
         isCancelling = true
         cancelledRun = true
         pendingRuns.removeAll()
-        append("正在中断：整棵进程树 SIGINT，2.5 秒不退出就升级 SIGTERM / SIGKILL…", kind: .notice)
+        append(String(localized: "正在中断：整棵进程树 SIGINT，2.5 秒不退出就升级 SIGTERM / SIGKILL…"), kind: .notice)
         runner.interrupt()
     }
 
@@ -1390,13 +1390,13 @@ final class AppModel: ObservableObject {
            let response = IngestCLI.parseResponse(json) {
             ingestResult = response
             for line in IngestCLI.summaryLines(for: response) {
-                let kind: LogEntry.Kind = line.hasPrefix("失败：") ? .failure : .output
+                let kind: LogEntry.Kind = (line.hasPrefix("失败：") || line.hasPrefix("Failed:")) ? .failure : .output
                 append(line, kind: kind)
                 recordTail(line)
             }
             let failures = response.failureCount
             if failures > 0 {
-                let line = "\(failures) 篇失败"
+                let line = String(localized: "\(failures) 篇失败")
                 append(line, kind: .failure)
                 recordTail(line)
             }
@@ -1463,30 +1463,35 @@ final class AppModel: ObservableObject {
         return overrides
     }
 
+    /// 当前是否正在运行 `sift model ...` 系列任务（不依赖界面语言文案）。
+    var isRunningModelTask: Bool {
+        isRunning && runCommand == "model"
+    }
+
     /// 交给 `sift model set`：它先测一次最小对话，通过后再备份并写入 `.env`（0600）。
     func saveModelConfig() {
         guard modelConfigFilled else {
-            modelStatus = ModelStatusNote(level: .warn, text: "接口地址、API Key、模型名都要填才能保存")
+            modelStatus = ModelStatusNote(level: .warn, text: String(localized: "接口地址、API Key、模型名都要填才能保存"))
             return
         }
         let name = modelName.trimmingCharacters(in: .whitespaces)
         run(
-            "保存模型配置",
+            String(localized: "保存模型配置"),
             arguments: ["model", "set", "--model", name],
             envOverrides: modelOverrides()
         )
     }
 
     func testModelConfig() {
-        run("测试模型连接", arguments: ["model", "test"], envOverrides: modelOverrides())
+        run(String(localized: "测试模型连接"), arguments: ["model", "test"], envOverrides: modelOverrides())
     }
 
     func listModels() {
-        run("拉取模型列表", arguments: ["model", "list"], envOverrides: modelOverrides())
+        run(String(localized: "拉取模型列表"), arguments: ["model", "list"], envOverrides: modelOverrides())
     }
 
     func clearModelConfig() {
-        run("清除模型配置", arguments: ["model", "clear"])
+        run(String(localized: "清除模型配置"), arguments: ["model", "clear"])
     }
 
     private func ingestModel(_ line: String) {
@@ -1504,7 +1509,7 @@ final class AppModel: ObservableObject {
         switch (sub, code) {
         case ("list", 0):
             modelList = modelListBuffer
-            modelStatus = ModelStatusNote(level: .ok, text: "拉到 \(modelList.count) 个模型")
+            modelStatus = ModelStatusNote(level: .ok, text: String(localized: "拉到 \(modelList.count) 个模型"))
         case ("set", 0):
             let result = modelStatus
             reloadModelConfig()
@@ -1515,12 +1520,12 @@ final class AppModel: ObservableObject {
             if modelStatus?.level != .fail {
                 modelStatus = ModelStatusNote(
                     level: .fail,
-                    text: "保存失败，原配置仍生效；请检查地址 / Key / 模型名后重试，或查看日志"
+                    text: String(localized: "保存失败，原配置仍生效；请检查地址 / Key / 模型名后重试，或查看日志")
                 )
             }
         case ("list", _):
             if modelList.isEmpty {
-                modelStatus = ModelStatusNote(level: .fail, text: "拉取失败，看一眼日志里的接口报错")
+                modelStatus = ModelStatusNote(level: .fail, text: String(localized: "拉取失败，看一眼日志里的接口报错"))
             }
         default:
             break
@@ -1576,7 +1581,7 @@ final class AppModel: ObservableObject {
         let binary = binaryURL
         let provider = scheduleStatusProvider
         guard provider != nil || binary != nil else {
-            scheduleState = ScheduleState(error: "找不到 sift 可执行文件")
+            scheduleState = ScheduleState(error: String(localized: "找不到 sift 可执行文件"))
             scheduleLogPreview = nil
             return
         }
@@ -1678,7 +1683,7 @@ final class AppModel: ObservableObject {
     func saveSchedule() {
         notifications.prepareForegroundAuthorizationIfNeeded()
         guard let normalized = ScheduleCLI.normalizeTime(scheduleTime) else {
-            append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
+            append(String(localized: "定时任务时间格式应为 HH:MM（00:00–23:59）"), kind: .notice)
             return
         }
         beginScheduleSave(sources: scheduleEffectiveSources, time: normalized)
@@ -1687,7 +1692,7 @@ final class AppModel: ObservableObject {
     private func beginScheduleSave(sources: [AgentSource], time: String) {
         let ordered = ScheduleCLI.orderedSources(sources)
         guard !ordered.isEmpty else {
-            append("定时任务至少要保留一个默认总结来源", kind: .notice)
+            append(String(localized: "定时任务至少要保留一个默认总结来源"), kind: .notice)
             return
         }
         let arguments = ScheduleCLI.setArguments(
@@ -1709,13 +1714,13 @@ final class AppModel: ObservableObject {
     func syncScheduleSourcesToDefaults() {
         guard scheduleState.configured else { return }
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard !isCheckingSchedulePreflight else { return }
         let defaults = orderedDefaults
         guard !defaults.isEmpty else {
-            append("常用设置尚未选择默认来源，请先在「设置 → 常用设置」选择至少一个来源。", kind: .notice)
+            append(String(localized: "常用设置尚未选择默认来源，请先在「设置 → 常用设置」选择至少一个来源。"), kind: .notice)
             return
         }
         let current = scheduleSavedSources
@@ -1731,7 +1736,7 @@ final class AppModel: ObservableObject {
         guard let pending = scheduleSyncConfirmation else { return }
         scheduleSyncConfirmation = nil
         guard let normalized = ScheduleCLI.normalizeTime(scheduleTime) else {
-            append("定时任务时间格式应为 HH:MM（00:00–23:59）", kind: .notice)
+            append(String(localized: "定时任务时间格式应为 HH:MM（00:00–23:59）"), kind: .notice)
             return
         }
         beginScheduleSave(sources: pending.defaultSources, time: normalized)
@@ -1741,7 +1746,7 @@ final class AppModel: ObservableObject {
     func cancelScheduleSourcesSyncToDefaults() {
         guard scheduleSyncConfirmation != nil else { return }
         scheduleSyncConfirmation = nil
-        append("已取消同步，定时任务来源保持不变。", kind: .notice)
+        append(String(localized: "已取消同步，定时任务来源保持不变。"), kind: .notice)
     }
 
     /// 重新启用已保存的定时任务（注册系统调度）；同样先做启用前预检。
@@ -1764,13 +1769,13 @@ final class AppModel: ObservableObject {
         pipeline: Bool
     ) {
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard !isCheckingSchedulePreflight else { return }
         let binary = binaryURL
         if schedulePreflightProvider == nil, binary == nil {
-            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            append(String(localized: "找不到 sift 可执行文件，先去「设置」里指定路径。"), kind: .failure)
             return
         }
         isCheckingSchedulePreflight = true
@@ -1812,7 +1817,7 @@ final class AppModel: ObservableObject {
             }
         case let .failure(failure):
             append(
-                "启用前检查失败：\(failure.message)；请更新 sift CLI，或改在终端加 --yes 继续。",
+                String(localized: "启用前检查失败：\(failure.message)；请更新 sift CLI，或改在终端加 --yes 继续。"),
                 kind: .failure
             )
         }
@@ -1829,7 +1834,7 @@ final class AppModel: ObservableObject {
     func cancelSchedulePendingConfirmation() {
         guard schedulePendingConfirmation != nil else { return }
         schedulePendingConfirmation = nil
-        append("已取消，未修改配置或系统调度。", kind: .notice)
+        append(String(localized: "已取消，未修改配置或系统调度。"), kind: .notice)
     }
 
     private func launchScheduleCommand(title: String, arguments: [String]) {
@@ -1841,11 +1846,11 @@ final class AppModel: ObservableObject {
     }
 
     func disableSchedule() {
-        run("停用定时任务", arguments: ["schedule", "disable"])
+        run(String(localized: "停用定时任务"), arguments: ["schedule", "disable"])
     }
 
     func removeSchedule() {
-        run("移除定时任务", arguments: ["schedule", "remove"])
+        run(String(localized: "移除定时任务"), arguments: ["schedule", "remove"])
     }
 
     /// 按当前已保存的定时任务规则立即执行一次（不等待到点，不写自动执行记录）。
@@ -1853,7 +1858,7 @@ final class AppModel: ObservableObject {
         notifications.prepareForegroundAuthorizationIfNeeded()
         scheduleTriggeredByApp = true
         scheduleBaselineFingerprint = currentScheduleBaselineFingerprint()
-        run("立即运行定时任务", arguments: ["schedule", "run", "--now"])
+        run(String(localized: "立即运行定时任务"), arguments: ["schedule", "run", "--now"])
     }
 
     /// 已知 CLI 版本支持强制全新重跑；未知 / 无法解析版本按允许尝试处理。
@@ -1903,7 +1908,7 @@ final class AppModel: ObservableObject {
         guard let pending = scheduleFreshRetryConfirmation else { return }
         scheduleFreshRetryConfirmation = nil
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         runScheduleRetry(pending.target, fresh: true)
@@ -1920,7 +1925,7 @@ final class AppModel: ObservableObject {
         scheduleTriggeredByApp = true
         scheduleBaselineFingerprint = currentScheduleBaselineFingerprint()
         run(
-            "重跑定时任务 \(target)",
+            String(localized: "重跑定时任务 \(target)"),
             arguments: ScheduleCLI.retryArguments(target: target, fresh: fresh)
         )
     }
@@ -2009,13 +2014,15 @@ final class AppModel: ObservableObject {
     var ingestPrimaryHelp: String {
         guard canRunIngest else { return ingestPrimaryTitle }
         guard supportsIngestSelection else {
-            return "确认后通过任务队列执行 sift ingest --json"
+            return String(localized: "确认后通过任务队列执行 sift ingest --json")
         }
         if ingestSelectsAllPending {
-            let hidden = ingestHiddenItemCount > 0 ? "（含未显示的 \(ingestHiddenItemCount) 篇）" : ""
-            return "确认后通过任务队列执行 sift ingest --json，摄入全部待摄入\(hidden)"
+            if ingestHiddenItemCount > 0 {
+                return String(localized: "确认后通过任务队列执行 sift ingest --json，摄入全部待摄入（含未显示的 \(ingestHiddenItemCount) 篇）")
+            }
+            return String(localized: "确认后通过任务队列执行 sift ingest --json，摄入全部待摄入")
         }
-        return "确认后只摄入已选 \(ingestSelectedCount) 篇：sift ingest --json <已选绝对路径>"
+        return String(localized: "确认后只摄入已选 \(ingestSelectedCount) 篇：sift ingest --json <已选绝对路径>")
     }
     var ingestConfirmationCount: Int {
         supportsIngestSelection ? ingestSelectedCount : ingestPendingCount
@@ -2153,7 +2160,7 @@ final class AppModel: ObservableObject {
             )
         } catch {
             ingestPreviewState = .failed(
-                "无法启动预览：\(IngestCLI.clipSingleLine(error.localizedDescription))"
+                String(localized: "无法启动预览：\(IngestCLI.clipSingleLine(error.localizedDescription))")
             )
             return
         }
@@ -2206,7 +2213,7 @@ final class AppModel: ObservableObject {
         guard let response = IngestCLI.parseResponse(stdout) else {
             ingestPreview = nil
             resetIngestSelection()
-            ingestPreviewState = .failed("无法解析预览结果")
+            ingestPreviewState = .failed(String(localized: "无法解析预览结果"))
             return
         }
         if response.items.isEmpty {
@@ -2251,22 +2258,22 @@ final class AppModel: ObservableObject {
         guard ingestConfirmationPending else { return }
         ingestConfirmationPending = false
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard binaryURL != nil else {
-            append("未找到 sift，先去「设置」里指定路径。", kind: .failure)
+            append(String(localized: "未找到 sift，先去「设置」里指定路径。"), kind: .failure)
             return
         }
         guard ingestPendingCount > 0 else {
-            append("没有待摄入的原文。", kind: .notice)
+            append(String(localized: "没有待摄入的原文。"), kind: .notice)
             return
         }
         let arguments: [String]
         if supportsIngestSelection {
             let paths = ingestSelectedPathsInPreviewOrder
             guard !paths.isEmpty else {
-                append("未选择要摄入的原文。", kind: .notice)
+                append(String(localized: "未选择要摄入的原文。"), kind: .notice)
                 return
             }
             if paths.count >= ingestPendingCount {
@@ -2284,7 +2291,7 @@ final class AppModel: ObservableObject {
         notifications.prepareForegroundAuthorizationIfNeeded()
         enqueue([
             PlannedCommand(
-                title: "摄入原文",
+                title: String(localized: "摄入原文"),
                 arguments: arguments,
                 step: nil
             )
@@ -2463,7 +2470,7 @@ final class AppModel: ObservableObject {
     /// 开启「运行全部时包含原文摄入」时，仅在运行全部（三步齐全）末尾追加 ingest。
     func runPipeline(_ steps: [PipelineStep]) {
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         var commands = PipelinePlan.commands(
@@ -2474,13 +2481,13 @@ final class AppModel: ObservableObject {
         )
         if includeIngestInPipeline && steps == PipelineStep.allCases && !commands.isEmpty {
             commands.append(PlannedCommand(
-                title: "摄入原文",
+                title: String(localized: "摄入原文"),
                 arguments: IngestCLI.runArguments,
                 step: nil
             ))
         }
         guard !commands.isEmpty else {
-            append("先选至少一个来源，再跑这一步。", kind: .notice)
+            append(String(localized: "先选至少一个来源，再跑这一步。"), kind: .notice)
             return
         }
         notifications.prepareForegroundAuthorizationIfNeeded()
@@ -2500,7 +2507,7 @@ final class AppModel: ObservableObject {
         if includeIngestInPipeline, !lines.isEmpty {
             lines.append("sift " + IngestCLI.runArguments.joined(separator: " "))
         }
-        return lines.isEmpty ? "（先选来源）" : lines.joined(separator: "\n")
+        return lines.isEmpty ? String(localized: "（先选来源）") : lines.joined(separator: "\n")
     }
 
     private func enqueue(_ commands: [PlannedCommand]) {
@@ -2515,18 +2522,18 @@ final class AppModel: ObservableObject {
         let steps = Set(commands.compactMap(\.step))
         let batchTitle: String
         if steps.count > 1 {
-            batchTitle = "运行全部"
+            batchTitle = String(localized: "运行全部")
         } else if let step = steps.first {
             batchTitle = step.title
         } else {
-            batchTitle = commands.first?.title ?? "长任务"
+            batchTitle = commands.first?.title ?? String(localized: "长任务")
         }
         taskBatch = TaskNotificationBatch(
             id: UUID(),
             displayTitle: batchTitle,
             day: commands.first?.day
         )
-        append("排入 \(commands.count) 个步骤：\(commands.map(\.title).joined(separator: " → "))", kind: .notice)
+        append(String(localized: "排入 \(commands.count) 个步骤：\(commands.map(\.title).joined(separator: " → "))"), kind: .notice)
         startNextInQueue()
     }
 
@@ -2551,9 +2558,11 @@ final class AppModel: ObservableObject {
     }
 
     private func launch(_ command: PlannedCommand) {
-        let prefix = queueTotal > 1 ? "第 \(queueDone)/\(queueTotal) 步 · " : ""
-        append(prefix + command.title, kind: .notice)
-        run(prefix + command.title, arguments: command.arguments)
+        let label = queueTotal > 1
+            ? String(localized: "第 \(queueDone)/\(queueTotal) 步 · \(command.title)")
+            : command.title
+        append(label, kind: .notice)
+        run(label, arguments: command.arguments)
     }
 
     /// 合并与编译只在「当天没有任何可用来源总结」时才跳过。
@@ -2563,23 +2572,23 @@ final class AppModel: ObservableObject {
         guard let next = queue.first, next.step != .summarize else { return false }
         guard !summarizeOutcomes.values.contains(.ok) else { return false }
         if let day = queueDay, !VaultScanner.summaryNotes(day: day, env: envForChild).isEmpty {
-            append("当天已有其他来源的总结，继续合并与编译。", kind: .notice)
+            append(String(localized: "当天已有其他来源的总结，继续合并与编译。"), kind: .notice)
             return false
         }
         let allEmpty = summarizeOutcomes.values.contains(.empty)
             && !summarizeOutcomes.values.contains(.failed)
             && !summarizeOutcomes.values.contains(.conflict)
         let reason = allEmpty
-            ? "当天没有任何可用的来源总结"
-            : "所有来源都执行失败且当天没有可用总结"
-        abortQueue(reason: "\(reason)，跳过合并与编译", outcome: allEmpty ? .allEmpty : .allFailed)
+            ? String(localized: "当天没有任何可用的来源总结，跳过合并与编译")
+            : String(localized: "所有来源都执行失败且当天没有可用总结，跳过合并与编译")
+        abortQueue(reason: reason, outcome: allEmpty ? .allEmpty : .allFailed)
         return true
     }
 
     private func abortQueue(reason: String, outcome: TaskBatchAbortOutcome = .allFailed) {
         guard !queue.isEmpty || queueStatus != nil || taskBatch != nil else { return }
         if !queue.isEmpty {
-            append("跳过剩余 \(queue.count) 个步骤：\(reason)", kind: .notice)
+            append(String(localized: "跳过剩余 \(queue.count) 个步骤：\(reason)"), kind: .notice)
         }
         queue.removeAll()
         currentCommand = nil
@@ -2681,7 +2690,7 @@ final class AppModel: ObservableObject {
 
     func cancelCLI() {
         guard isCLIRunning else { return }
-        appendCLI("正在中断 uv…", kind: .notice)
+        appendCLI(String(localized: "正在中断 uv…"), kind: .notice)
         cliRunner.interrupt()
     }
 
@@ -2711,9 +2720,9 @@ final class AppModel: ObservableObject {
     /// 菜单栏与设置页共用的入口标题：客户端或 CLI 任一新版都要提示。
     var updateMenuTitle: String {
         if let version = appUpdateCheck.availableVersion ?? updateCheck.availableVersion {
-            return "有新版 \(version) · 查看更新…"
+            return String(localized: "有新版 \(version) · 查看更新…")
         }
-        return "检查更新…"
+        return String(localized: "检查更新…")
     }
 
     /// 查一次最新 Release，同时给客户端和 CLI 各算一次结果。
@@ -2759,12 +2768,12 @@ final class AppModel: ObservableObject {
         guard appVersion != nil || cliVersion != nil else {
             if manual {
                 if case let .failed(reason) = appUpdateCheck {
-                    presentUpdateNotice("无法判断客户端版本", informative: reason)
+                    presentUpdateNotice(String(localized: "无法判断客户端版本"), informative: reason)
                 } else if case let .failed(reason) = updateCheck {
-                    presentUpdateNotice("无法判断 CLI 版本", informative: reason)
+                    presentUpdateNotice(String(localized: "无法判断 CLI 版本"), informative: reason)
                 } else {
                     let cli = installedCLIVersionText()
-                    presentUpdateNotice("已是最新版本", informative: "最新 Release 是 \(release.version)\(cli)")
+                    presentUpdateNotice(String(localized: "已是最新版本"), informative: String(localized: "最新 Release 是 \(release.version)\(cli)"))
                 }
             }
             return
@@ -2783,8 +2792,8 @@ final class AppModel: ObservableObject {
 
     /// 弹窗里的第二、三行。前面用换行而不是分号：一句话里塞两条信息，读起来像报错串。
     private func installedCLIVersionText() -> String {
-        guard let cli = cliVersion else { return "\n未检测到 sift 版本" }
-        return "\n本机 sift 是 \(cli)"
+        guard let cli = cliVersion else { return "\n" + String(localized: "未检测到 sift 版本") }
+        return "\n" + String(localized: "本机 sift 是 \(cli)")
     }
 
     /// 启动后 8 秒查一次（避开新手指引），之后每 30 分钟醒一次、间隔够了才真查。
@@ -2818,7 +2827,7 @@ final class AppModel: ObservableObject {
     func updateApp() {
         guard !appUpdatePhase.isBusy else { return }
         guard !isRunning, !isCLIRunning else {
-            appUpdatePhase = .failed("还有任务在跑，等它结束再更新。")
+            appUpdatePhase = .failed(String(localized: "还有任务在跑，等它结束再更新。"))
             return
         }
         // 从设置页 / 菜单栏直接点「一键更新」时没有弹窗，这里把进度窗口补上。
@@ -2826,13 +2835,13 @@ final class AppModel: ObservableObject {
         guard let release = updatePrompt?.release ?? latestRelease else { return }
         let incoming = updatePrompt?.appVersion ?? appUpdateCheck.availableVersion ?? release.version
         guard let dmgURL = release.dmgURL else {
-            appUpdatePhase = .failed("这条 Release 没挂 DMG 安装包，已打开下载页手动安装。")
+            appUpdatePhase = .failed(String(localized: "这条 Release 没挂 DMG 安装包，已打开下载页手动安装。"))
             openDownloadPage()
             return
         }
         let target = AppUpdater.installTarget()
         guard AppUpdater.canReplaceInPlace(target: target) else {
-            appUpdatePhase = .failed("\(target.deletingLastPathComponent().path) 没有写权限，已打开下载页，请手动替换。")
+            appUpdatePhase = .failed(String(localized: "\(target.deletingLastPathComponent().path) 没有写权限，已打开下载页，请手动替换。"))
             openDownloadPage()
             return
         }
@@ -2856,7 +2865,7 @@ final class AppModel: ObservableObject {
                     self.appUpdatePhase = .failed(error.localizedDescription)
                     return
                 }
-                self.append("更新包已就绪，将退出并替换为 \(incoming)。", kind: .notice)
+                self.append(String(localized: "更新包已就绪，将退出并替换为 \(incoming)。"), kind: .notice)
                 // 留一点时间把「正在准备替换」画出来，再走正常退出（顺带收掉子进程）。
                 try? await Task.sleep(for: .milliseconds(700))
                 self.quit()
@@ -2917,10 +2926,10 @@ final class AppModel: ObservableObject {
     private func presentUpdateFailure(_ reason: String) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "检查更新失败"
-        alert.informativeText = "\(reason)\n\n可以直接打开官网下载页，装最新版本。"
-        alert.addButton(withTitle: "打开下载页")
-        alert.addButton(withTitle: "好")
+        alert.messageText = String(localized: "检查更新失败")
+        alert.informativeText = String(localized: "\(reason)\n\n可以直接打开官网下载页，装最新版本。")
+        alert.addButton(withTitle: String(localized: "打开下载页"))
+        alert.addButton(withTitle: String(localized: "好"))
         if alert.runModal() == .alertFirstButtonReturn { openDownloadPage() }
     }
 
@@ -2979,11 +2988,11 @@ final class AppModel: ObservableObject {
 
     private func runCLI(_ action: CLIAction) {
         guard cliAction == nil else {
-            appendCLI("还有一个 CLI 动作在跑：\(cliAction?.title ?? "未知")", kind: .notice)
+            appendCLI(String(localized: "还有一个 CLI 动作在跑：\(cliAction?.title ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard let uv = uvURL else {
-            cliNote = CLINote(level: .fail, text: "没有找到 uv。安装 sift 需要 uv，先按上面的提示装好 uv。")
+            cliNote = CLINote(level: .fail, text: String(localized: "没有找到 uv。安装 sift 需要 uv，先按上面的提示装好 uv。"))
             return
         }
         let arguments = CLIManager.arguments(for: action, source: cliSource)
@@ -3005,8 +3014,8 @@ final class AppModel: ObservableObject {
             )
         } catch {
             cliAction = nil
-            cliNote = CLINote(level: .fail, text: "启动 uv 失败：\(error.localizedDescription)")
-            appendCLI("启动失败：\(error.localizedDescription)", kind: .failure)
+            cliNote = CLINote(level: .fail, text: String(localized: "启动 uv 失败：\(error.localizedDescription)"))
+            appendCLI(String(localized: "启动失败：\(error.localizedDescription)"), kind: .failure)
         }
     }
 
@@ -3019,16 +3028,16 @@ final class AppModel: ObservableObject {
         cliVersionBeforeAction = nil
         switch (action, code) {
         case (.install, 0):
-            cliNote = CLINote(level: .ok, text: "已安装 sift CLI。")
+            cliNote = CLINote(level: .ok, text: String(localized: "已安装 sift CLI。"))
         case (.update, 0):
-            cliNote = CLINote(level: .ok, text: "uv 更新完成，正在重新读取版本…")
+            cliNote = CLINote(level: .ok, text: String(localized: "uv 更新完成，正在重新读取版本…"))
         case (.uninstall, 0):
-            cliNote = CLINote(level: .warn, text: "已卸载 sift CLI。")
+            cliNote = CLINote(level: .warn, text: String(localized: "已卸载 sift CLI。"))
         case (_, 0):
-            cliNote = CLINote(level: .ok, text: "\(action.title)完成。")
+            cliNote = CLINote(level: .ok, text: String(localized: "\(action.title)完成。"))
         default:
-            appendCLI("\(action.title)失败（exit \(code)）", kind: .failure)
-            cliNote = CLINote(level: .fail, text: "\(action.title)失败（exit \(code)），看一眼下面的日志。")
+            appendCLI(String(localized: "\(action.title)失败（exit \(code)）"), kind: .failure)
+            cliNote = CLINote(level: .fail, text: String(localized: "\(action.title)失败（exit \(code)），看一眼下面的日志。"))
         }
         // 装 / 卸 / 更新之后版本会变，这里再查一次是不是最新。
         // `reload()` 只在 sift 路径变化时才重读版本，升级是原地换内容，必须显式再读一次。
@@ -3038,11 +3047,11 @@ final class AppModel: ObservableObject {
         refreshCliVersion { [weak self] version in
             guard let self, action == .update, code == 0 else { return }
             if version != before {
-                self.cliNote = CLINote(level: .ok, text: "已更新到 \(version ?? "新版本")。")
+                self.cliNote = CLINote(level: .ok, text: String(localized: "已更新到 \(version ?? String(localized: "新版本"))。"))
             } else {
                 // uv 说 updated 但版本没动：多半是安装来源（git / 目录）里本来就没有更新的内容。
-                let current = version ?? before ?? "未知"
-                self.cliNote = CLINote(level: .warn, text: "没有可更新的内容，仍是 \(current)。uv 只认安装来源里的版本，来源本身没更新就不会变。")
+                let current = version ?? before ?? String(localized: "未知")
+                self.cliNote = CLINote(level: .warn, text: String(localized: "没有可更新的内容，仍是 \(current)。uv 只认安装来源里的版本，来源本身没更新就不会变。"))
             }
         }
         refreshIntegrations()
@@ -3189,7 +3198,7 @@ final class AppModel: ObservableObject {
     /// 用户点击「立即同步 / 重试」：生成确认框内容，不直接写盘。
     func requestMCPSync() {
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard let check = mcpPathCheck else { return }
@@ -3213,7 +3222,7 @@ final class AppModel: ObservableObject {
     func confirmMCPSync() {
         guard let confirmation = mcpPathSyncConfirmation else { return }
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         mcpPathSyncConfirmation = nil
@@ -3224,7 +3233,7 @@ final class AppModel: ObservableObject {
         mcpSyncQueueAgents = targets.map(\.agent)
         mcpSyncActive = true
         let items = targets.map { target in
-            (title: "同步 \(target.label) MCP",
+            (title: String(localized: "同步 \(target.label) MCP"),
              arguments: ["mcp", "install", "--agent", target.agent])
         }
         let env = envForChild
@@ -3279,49 +3288,49 @@ final class AppModel: ObservableObject {
     }
 
     func installHook(_ source: AgentSource) {
-        run("写入 \(source.title) Hook", arguments: hookArguments(source, remove: false))
+        run(String(localized: "写入 \(source.title) Hook"), arguments: hookArguments(source, remove: false))
     }
 
     func removeHook(_ source: AgentSource) {
-        run("移除 \(source.title) Hook", arguments: hookArguments(source, remove: true))
+        run(String(localized: "移除 \(source.title) Hook"), arguments: hookArguments(source, remove: true))
     }
 
     func installSkills(_ source: AgentSource) {
-        run("安装 \(source.title) Skill", arguments: ["setup-skills", source.cliFlag])
+        run(String(localized: "安装 \(source.title) Skill"), arguments: ["setup-skills", source.cliFlag])
     }
 
     func removeSkills(_ source: AgentSource) {
-        run("移除 \(source.title) Skill", arguments: ["setup-skills", source.cliFlag, "--remove"])
+        run(String(localized: "移除 \(source.title) Skill"), arguments: ["setup-skills", source.cliFlag, "--remove"])
     }
 
     func installMCP(_ source: AgentSource) {
-        run("注册 \(source.title) MCP", arguments: ["mcp", "install", "--agent", source.rawValue])
+        run(String(localized: "注册 \(source.title) MCP"), arguments: ["mcp", "install", "--agent", source.rawValue])
     }
 
     func removeMCP(_ source: AgentSource) {
-        run("移除 \(source.title) MCP", arguments: ["mcp", "install", "--agent", source.rawValue, "--remove"])
+        run(String(localized: "移除 \(source.title) MCP"), arguments: ["mcp", "install", "--agent", source.rawValue, "--remove"])
     }
 
     /// 一键装到全部 agent：Hook → Skill → MCP，前一条成功才继续。
     func installAllIntegrations() {
         runSequence([
-            ("写入全部 Hook", hookArguments(nil, remove: false)),
-            ("安装全部 Skill", ["setup-skills"]),
-            ("注册 MCP", ["mcp", "install"]),
+            (String(localized: "写入全部 Hook"), hookArguments(nil, remove: false)),
+            (String(localized: "安装全部 Skill"), ["setup-skills"]),
+            (String(localized: "注册 MCP"), ["mcp", "install"]),
         ])
     }
 
     func removeAllIntegrations() {
         runSequence([
-            ("移除全部 Hook", hookArguments(nil, remove: true)),
-            ("移除全部 Skill", ["setup-skills", "--remove"]),
-            ("移除 MCP", ["mcp", "install", "--remove"]),
+            (String(localized: "移除全部 Hook"), hookArguments(nil, remove: true)),
+            (String(localized: "移除全部 Skill"), ["setup-skills", "--remove"]),
+            (String(localized: "移除 MCP"), ["mcp", "install", "--remove"]),
         ])
     }
 
     private func runSequence(_ items: [(title: String, arguments: [String])]) {
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard let first = items.first else { return }
@@ -3546,21 +3555,21 @@ final class AppModel: ObservableObject {
     }
 
     func doctor() {
-        run("体检", arguments: ["doctor"])
+        run(String(localized: "体检"), arguments: ["doctor"])
     }
 
     func digestToday() {
         notifications.prepareForegroundAuthorizationIfNeeded()
-        run("合并今日汇总", arguments: ["digest", "--date", SiftDate.today])
+        run(String(localized: "合并今日汇总"), arguments: ["digest", "--date", SiftDate.today])
     }
 
     func compileWiki() {
         notifications.prepareForegroundAuthorizationIfNeeded()
-        run("编译 Wiki", arguments: ["compile"])
+        run(String(localized: "编译 Wiki"), arguments: ["compile"])
     }
 
     func wikiLint() {
-        run("Wiki 体检", arguments: ["wiki", "lint"])
+        run(String(localized: "Wiki 体检"), arguments: ["wiki", "lint"])
     }
 
     // MARK: - Wiki 检查（只读结构化）
@@ -3864,11 +3873,11 @@ final class AppModel: ObservableObject {
     /// 复用原 `sift wiki lint` 主任务队列写入 outputs/lint.md，成功结束后自动打开。
     func generateWikiLintReport() {
         guard !isRunning else {
-            append("还有一条命令在跑：\(runningTask ?? "未知")", kind: .notice)
+            append(String(localized: "还有一条命令在跑：\(runningTask ?? String(localized: "未知"))"), kind: .notice)
             return
         }
         guard binaryURL != nil else {
-            append("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            append(String(localized: "找不到 sift 可执行文件，先去「设置」里指定路径。"), kind: .failure)
             return
         }
         guard currentWikiKnowledgeRoot != nil else {
@@ -3876,7 +3885,7 @@ final class AppModel: ObservableObject {
             return
         }
         wikiLintOpenReportAfterGenerate = true
-        run("Wiki 体检", arguments: WikiLintCLI.reportArguments)
+        run(String(localized: "Wiki 体检"), arguments: WikiLintCLI.reportArguments)
         if !isRunning {
             wikiLintOpenReportAfterGenerate = false
         }
@@ -3910,7 +3919,7 @@ final class AppModel: ObservableObject {
 
     func openKnowledgeRoot() {
         guard let root = snapshot.knowledgeRoot else {
-            append("还没找到知识库目录，请先在「设置」里指定项目地址。", kind: .notice)
+            append(String(localized: "还没找到知识库目录，请先在「设置」里指定项目地址。"), kind: .notice)
             return
         }
         NSWorkspace.shared.open(root)
@@ -3929,8 +3938,8 @@ final class AppModel: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "选择知识库所在的父目录"
-        panel.message = "笔记会写到这个目录下的 chatsift-knowledge 里；只影响本 App。"
+        panel.prompt = String(localized: "选择知识库所在的父目录")
+        panel.message = String(localized: "笔记会写到这个目录下的 chatsift-knowledge 里；只影响本 App。")
         if panel.runModal() == .OK, let url = panel.url {
             applyHomeOverride(url.path)
         }
@@ -4337,7 +4346,7 @@ final class AppModel: ObservableObject {
                 }
             )
         } catch {
-            searchState = .failed("无法启动搜索：\(error.localizedDescription)")
+            searchState = .failed(String(localized: "无法启动搜索：\(error.localizedDescription)"))
             return
         }
         let timeout = max(0.01, searchTimeout)
@@ -4353,7 +4362,7 @@ final class AppModel: ObservableObject {
         searchGeneration += 1
         searchTimeoutTask = nil
         searchRunner.terminateAll()
-        searchState = .failed("搜索超时，请稍后重试")
+        searchState = .failed(String(localized: "搜索超时，请稍后重试"))
     }
 
     private func finishSearch(generation: Int, exitCode: Int32) {
@@ -4368,12 +4377,12 @@ final class AppModel: ObservableObject {
             )
             if parseFailure, currentSearchFilters.hasFacetFilters {
                 searchState = .failed(
-                    "当前 sift CLI 不支持日期、来源或类型筛选，请更新 CLI 或清除筛选"
+                    String(localized: "当前 sift CLI 不支持日期、来源或类型筛选，请更新 CLI 或清除筛选")
                 )
                 return
             }
             if parseFailure, trimmedSearchProject != nil {
-                searchState = .failed("当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选")
+                searchState = .failed(String(localized: "当前 sift CLI 不支持按项目筛选，请更新 CLI 或清除项目筛选"))
                 return
             }
             searchState = .failed(
@@ -4383,7 +4392,7 @@ final class AppModel: ObservableObject {
         }
         guard let data = searchStdout.data(using: .utf8),
               let response = SearchCLI.parseResponse(data) else {
-            searchState = .failed("无法解析搜索结果")
+            searchState = .failed(String(localized: "无法解析搜索结果"))
             return
         }
         let hitProjects = SearchProjectFilter.options(from: response.hits)
@@ -4439,7 +4448,7 @@ final class AppModel: ObservableObject {
 
     func startWiki() {
         guard let binary = binaryURL else {
-            logWiki("找不到 sift 可执行文件，先去「设置」里指定路径。", kind: .failure)
+            logWiki(String(localized: "找不到 sift 可执行文件，先去「设置」里指定路径。"), kind: .failure)
             return
         }
         stopWiki()
@@ -4460,13 +4469,13 @@ final class AppModel: ObservableObject {
                 onExit: { [weak self] code in
                     guard let self, self.wikiSession == session else { return }
                     self.wikiPollTask?.cancel()
-                    self.logWiki("图谱服务已退出（exit \(code)）", kind: code == 0 ? .notice : .failure)
-                    self.wikiState = .failed("服务已退出（exit \(code)），请查看服务日志。")
+                    self.logWiki(String(localized: "图谱服务已退出（exit \(code)）"), kind: code == 0 ? .notice : .failure)
+                    self.wikiState = .failed(String(localized: "服务已退出（exit \(code)），请查看服务日志。"))
                 }
             )
         } catch {
             wikiState = .failed(error.localizedDescription)
-            logWiki("启动图谱失败：\(error.localizedDescription)", kind: .failure)
+            logWiki(String(localized: "启动图谱失败：\(error.localizedDescription)"), kind: .failure)
             return
         }
         waitForWiki()
@@ -4479,14 +4488,14 @@ final class AppModel: ObservableObject {
                 if let url = self?.wikiEndpoint, await Self.ping(url) == true {
                     guard let self, !Task.isCancelled, self.wikiState.isBusy else { return }
                     self.wikiState = .running(url)
-                    self.logWiki("图谱就绪：\(url.absoluteString)", kind: .success)
+                    self.logWiki(String(localized: "图谱就绪：\(url.absoluteString)"), kind: .success)
                     return
                 }
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
             guard let self, !Task.isCancelled, self.wikiState.isBusy else { return }
             self.stopWiki()
-            self.wikiState = .failed("等待服务超时，请查看服务日志。")
+            self.wikiState = .failed(String(localized: "等待服务超时，请查看服务日志。"))
         }
     }
 
@@ -4510,7 +4519,7 @@ final class AppModel: ObservableObject {
         wikiPollTask = nil
         if wikiRunner.isRunning {
             wikiRunner.terminateAll()
-            logWiki("图谱服务已停止", kind: .notice)
+            logWiki(String(localized: "图谱服务已停止"), kind: .notice)
         }
         if wikiState != .stopped { wikiState = .stopped }
     }

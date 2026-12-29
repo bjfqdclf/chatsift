@@ -13,12 +13,12 @@ enum GuideStep: Int, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .welcome: "欢迎使用 ChatSift"
-        case .cli: "装好 sift CLI"
-        case .model: "接入大模型"
-        case .agents: "接入 Agent"
-        case .vault: "指定知识库"
-        case .firstRun: "开始第一次总结"
+        case .welcome: String(localized: "欢迎使用 ChatSift")
+        case .cli: String(localized: "装好 sift CLI")
+        case .model: String(localized: "接入大模型")
+        case .agents: String(localized: "接入 Agent")
+        case .vault: String(localized: "指定知识库")
+        case .firstRun: String(localized: "开始第一次总结")
         }
     }
 
@@ -57,12 +57,12 @@ enum GuideStep: Int, CaseIterable, Identifiable {
     /// 顶部步骤条上的短名，太长会挤。
     var shortTitle: String {
         switch self {
-        case .welcome: "欢迎"
+        case .welcome: String(localized: "欢迎")
         case .cli: "CLI"
-        case .model: "模型"
+        case .model: String(localized: "模型")
         case .agents: "Agent"
-        case .vault: "知识库"
-        case .firstRun: "开始"
+        case .vault: String(localized: "知识库")
+        case .firstRun: String(localized: "开始")
         }
     }
 }

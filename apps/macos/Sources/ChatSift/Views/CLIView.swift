@@ -125,7 +125,7 @@ struct CLIView: View {
                 Text(verbatim: "$ " + CLIManager.homebrewCommand)
                     .font(DS.Typo.mono)
                     .textSelection(.enabled)
-                CopyButton(help: "复制 brew 命令") {
+                CopyButton(help: String(localized: "复制 brew 命令")) {
                     model.copyToPasteboard(CLIManager.homebrewCommand)
                 }
                 Spacer()
@@ -145,7 +145,7 @@ struct CLIView: View {
     private var status: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             HStack(spacing: DS.Space.sm) {
-                CardHeader("当前状态", symbol: "info.circle")
+                CardHeader(String(localized: "当前状态"), symbol: "info.circle")
                 StatusDot(color: model.cliInstalled ? DS.StatusColor.ok : DS.StatusColor.warn)
                 Text(model.cliInstalled ? "已安装" : "未安装")
                     .font(DS.Typo.caption)
@@ -155,7 +155,7 @@ struct CLIView: View {
             VStack(spacing: DS.Space.sm) {
                 row("可执行文件") {
                     StatusDot(color: model.binaryURL == nil ? DS.StatusColor.fail : DS.StatusColor.ok)
-                    path(model.binaryURL?.path ?? "未找到 sift")
+                    path(model.binaryURL?.path ?? String(localized: "未找到 sift"))
                     if model.binaryURL != nil {
                         Button("显示") { model.revealInFinder(model.binaryURL) }
                             .buttonStyle(.pressable)
@@ -163,7 +163,7 @@ struct CLIView: View {
                     }
                 }
                 row("CLI 版本") {
-                    Text(model.cliVersion ?? (model.binaryURL == nil ? "—" : "读取中…"))
+                    Text(model.cliVersion ?? (model.binaryURL == nil ? "—" : String(localized: "读取中…")))
                         .font(DS.Typo.mono)
                         .foregroundStyle(model.cliVersion == nil ? .secondary : .primary)
                         .textSelection(.enabled)
@@ -246,7 +246,7 @@ struct CLIView: View {
     private var actions: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
             HStack(spacing: DS.Space.sm) {
-                CardHeader("安装与更新", symbol: "shippingbox")
+                CardHeader(String(localized: "安装与更新"), symbol: "shippingbox")
                 if let action = model.cliAction {
                     Text("正在\(action.title)…")
                         .font(DS.Typo.caption)
@@ -328,7 +328,7 @@ struct CLIView: View {
 
     private var source: some View {
         VStack(alignment: .leading, spacing: DS.Space.md) {
-            CardHeader("安装来源", symbol: "link")
+            CardHeader(String(localized: "安装来源"), symbol: "link")
             Picker("安装来源", selection: Binding(
                 get: { model.cliLocalPath.trimmingCharacters(in: .whitespaces).isEmpty ? 0 : 1 },
                 set: { choice in
@@ -381,7 +381,7 @@ struct CLIView: View {
 
     private var console: some View {
         VStack(alignment: .leading, spacing: DS.Space.sm) {
-            LogConsole(minHeight: 180, title: "uv 日志", showsProgress: false, source: .cli)
+            LogConsole(minHeight: 180, title: String(localized: "uv 日志"), showsProgress: false, source: .cli)
                 .frame(height: 200)
         }
     }
@@ -428,7 +428,7 @@ struct CLIView: View {
 
     // MARK: - 小工具
 
-    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func row<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: DS.Space.md) {
             Text(title).font(DS.Typo.rowTitle).frame(width: 96, alignment: .leading)
             content()
@@ -455,7 +455,7 @@ struct CLIView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "选择 sift"
+        panel.prompt = String(localized: "选择 sift")
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin")
         if panel.runModal() == .OK, let url = panel.url {
             model.binaryPathSetting = url.path
@@ -468,7 +468,7 @@ struct CLIView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "选择 uv"
+        panel.prompt = String(localized: "选择 uv")
         panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
         if panel.runModal() == .OK, let url = panel.url {
             model.uvPathSetting = url.path
@@ -481,7 +481,7 @@ struct CLIView: View {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "选择仓库目录"
+        panel.prompt = String(localized: "选择仓库目录")
         if panel.runModal() == .OK, let url = panel.url {
             model.cliLocalPath = url.path
         }

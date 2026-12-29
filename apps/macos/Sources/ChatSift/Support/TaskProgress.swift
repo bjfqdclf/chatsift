@@ -20,12 +20,43 @@ enum ProgressPlan {
     static func steps(for arguments: [String]) -> [String] {
         guard let command = arguments.first else { return [] }
         switch command {
-        case "summarize": return ["读素材", "拼提示词", "跑 agent", "写笔记"]
-        case "digest": return ["读笔记", "合并", "写盘"]
-        case "compile": return ["读条目", "编译", "写盘"]
-        case "ingest": return ["读原文", "判断", "写页面"]
-        case "pipeline": return ["汇总", "编译", "收尾"]
-        case "setup", "init": return ["检查环境", "建库", "接 hook / skill"]
+        case "summarize":
+            return [
+                String(localized: "读素材"),
+                String(localized: "拼提示词"),
+                String(localized: "跑 agent"),
+                String(localized: "写笔记"),
+            ]
+        case "digest":
+            return [
+                String(localized: "读笔记"),
+                String(localized: "合并"),
+                String(localized: "写盘"),
+            ]
+        case "compile":
+            return [
+                String(localized: "读条目"),
+                String(localized: "编译"),
+                String(localized: "写盘"),
+            ]
+        case "ingest":
+            return [
+                String(localized: "读原文"),
+                String(localized: "判断"),
+                String(localized: "写页面"),
+            ]
+        case "pipeline":
+            return [
+                String(localized: "汇总"),
+                String(localized: "编译"),
+                String(localized: "收尾"),
+            ]
+        case "setup", "init":
+            return [
+                String(localized: "检查环境"),
+                String(localized: "建库"),
+                String(localized: "接 hook / skill"),
+            ]
         default: return []
         }
     }
