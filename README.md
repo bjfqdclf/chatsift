@@ -139,6 +139,6 @@ To automate summarize, digest, and compile at a fixed time every day, configure 
 - [Official Website — sift.bjfqdclf.cn/en/](https://sift.bjfqdclf.cn/en/) · Feature overview, desktop + CLI workflow, and full documentation hub
 - [Documentation](https://sift.bjfqdclf.cn/en/docs/) · [Setup & Configuration](https://sift.bjfqdclf.cn/en/docs/setup.html) · [Knowledge Base & Wiki](https://sift.bjfqdclf.cn/en/docs/wiki.html) · [CLI Reference](https://sift.bjfqdclf.cn/en/docs/cli.html) · [macOS App](https://sift.bjfqdclf.cn/en/docs/macos.html)
 - [macOS App Source & Architecture](apps/macos/README.md) · Native SwiftUI window + menu bar app wrapping `sift` with built-in CLI manager, Hook / Skill / MCP integrations, and onboarding guide (macOS 14+)
-- [Download macOS App](https://sift.bjfqdclf.cn/dmg) · Current release `ChatSift-2.1.3.dmg` (drag to Applications); previous builds on [Releases](https://github.com/bjfqdclf/chatsift/releases)
+- [Download macOS App](https://sift.bjfqdclf.cn/dmg) · Current release `ChatSift-2.1.4.dmg` (drag to Applications); previous builds on [Releases](https://github.com/bjfqdclf/chatsift/releases)
 
 [MIT](LICENSE) © 2026 Leianhua

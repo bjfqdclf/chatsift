@@ -4,7 +4,7 @@
 
 A native SwiftUI desktop and menu bar app for macOS. All business logic (summarizing, digesting, compiling, linting, and environment checks) is delegated to the local `sift` CLI so behavior never diverges from the terminal.
 
-Download installer: [ChatSift-2.1.3.dmg](https://sift.bjfqdclf.cn/dmg) (~2.3 MB, ad-hoc signed; on first launch, right-click → **Open** or run `xattr -dr com.apple.quarantine /Applications/ChatSift.app`). Website & online docs: [sift.bjfqdclf.cn/en/](https://sift.bjfqdclf.cn/en/) · [macOS App Guide](https://sift.bjfqdclf.cn/en/docs/macos.html).
+Download installer: [ChatSift-2.1.4.dmg](https://sift.bjfqdclf.cn/dmg) (~2.3 MB, ad-hoc signed; on first launch, right-click → **Open** or run `xattr -dr com.apple.quarantine /Applications/ChatSift.app`). Website & online docs: [sift.bjfqdclf.cn/en/](https://sift.bjfqdclf.cn/en/) · [macOS App Guide](https://sift.bjfqdclf.cn/en/docs/macos.html).
 
 ## Features & Workspaces
 
