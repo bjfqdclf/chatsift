@@ -9,6 +9,9 @@ enum TodaySourceFilter: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// 总览页今日来源的默认筛选：默认来源。
+    static let `default`: TodaySourceFilter = .defaults
+
     var title: String {
         switch self {
         case .all: "全部"

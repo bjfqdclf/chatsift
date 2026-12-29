@@ -5,7 +5,7 @@ struct DashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var todoExpanded = false
     @State private var handledExpanded = false
-    @State private var sourceFilter: TodaySourceFilter = .all
+    @State private var sourceFilter: TodaySourceFilter = .default
 
     var body: some View {
         ScrollView {
@@ -124,10 +124,10 @@ struct DashboardView: View {
                         sourceFilterButton(filter)
                     }
                     Spacer(minLength: 0)
-                    if sourceFilter != .all {
-                        Button("清除") { sourceFilter = .all }
+                    if sourceFilter != .default {
+                        Button("恢复默认") { sourceFilter = .default }
                             .buttonStyle(.pressable)
-                            .help("显示全部来源")
+                            .help("恢复为默认来源筛选")
                     }
                 }
                 .padding(.horizontal, DS.Space.xs)

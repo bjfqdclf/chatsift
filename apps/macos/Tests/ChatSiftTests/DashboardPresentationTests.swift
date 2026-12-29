@@ -4,6 +4,11 @@ import Testing
 
 @Suite("总览来源筛选")
 struct DashboardPresentationTests {
+    @Test func defaultFilterIsDefaultSources() {
+        #expect(TodaySourceFilter.default == .defaults)
+        #expect(TodaySourceFilter.default.title == "默认来源")
+    }
+
     @Test func filterKeepsSourceOrderAndClassifiesDonePendingDefaults() {
         let sources = AgentSource.allCases
         let defaults: Set<AgentSource> = [.claude, .codex]
