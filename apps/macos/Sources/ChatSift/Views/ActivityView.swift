@@ -30,15 +30,16 @@ struct ActivityView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
-                Picker("内容", selection: $model.activityTab) {
-                    ForEach(ActivityTab.allCases) { tab in
-                        Label(tab.title, systemImage: tab.symbol).tag(tab)
+                CapsuleTabPicker(
+                    selection: $model.activityTab,
+                    options: ActivityTab.allCases,
+                    accessibilityLabel: "活动页内容",
+                    title: \.title,
+                    symbol: \.symbol,
+                    dotColor: { tab in
+                        tab == .runs && model.isRunning && model.activityTab != .runs ? Color.accentColor : nil
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 320)
-                .accessibilityLabel("活动页内容")
+                )
 
                 switch model.activityTab {
                 case .runs:

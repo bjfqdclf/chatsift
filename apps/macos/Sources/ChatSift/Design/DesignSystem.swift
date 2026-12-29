@@ -333,3 +333,181 @@ struct CopyButton: View {
         .onDisappear { resetTask?.cancel() }
     }
 }
+
+/// 页面顶部胶囊分段切换：统一替代原生 segmented Picker，展示图标、对称等宽与顺滑滑动高亮。
+struct CapsuleTabPicker<Selection: Hashable & Identifiable>: View {
+    @Binding var selection: Selection
+    let options: [Selection]
+    let accessibilityLabel: String
+    let title: (Selection) -> String
+    let symbol: (Selection) -> String
+    var dotColor: (Selection) -> Color? = { _ in nil }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var indicatorNamespace
+    @State private var hoveredOption: Selection?
+
+    private var switchAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)
+    }
+
+    var body: some View {
+        EqualWidthHStack(spacing: 2, minItemWidth: 108) {
+            ForEach(options) { option in
+                segment(for: option)
+            }
+        }
+        .padding(3)
+        .background {
+            Capsule()
+                .fill(colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.05))
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055),
+                    lineWidth: 1
+                )
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .animation(switchAnimation, value: selection)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private func segment(for option: Selection) -> some View {
+        let isSelected = selection == option
+        let isHovered = hoveredOption == option && !isSelected
+        let labelTitle = title(option)
+        let statusDot = dotColor(option)
+
+        return Button {
+            guard selection != option else { return }
+            withAnimation(switchAnimation) {
+                selection = option
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol(option))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(
+                        isSelected
+                            ? Color.accentColor
+                            : (isHovered ? Color.primary.opacity(0.82) : Color.secondary)
+                    )
+                    .accessibilityHidden(true)
+
+                ZStack {
+                    Text(labelTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                        .hidden()
+                    Text(labelTitle)
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(
+                            isSelected
+                                ? Color.primary
+                                : (isHovered ? Color.primary.opacity(0.86) : Color.secondary)
+                        )
+                        .lineLimit(1)
+                }
+
+                if let statusDot {
+                    StatusDot(color: statusDot, size: 5.5)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6.5)
+            .frame(maxWidth: .infinity)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(
+                            colorScheme == .dark
+                                ? Color.white.opacity(0.13)
+                                : Color(nsColor: .controlBackgroundColor)
+                        )
+                        .overlay {
+                            Capsule().strokeBorder(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(0.12)
+                                    : Color.black.opacity(0.06),
+                                lineWidth: 0.75
+                            )
+                        }
+                        .shadow(
+                            color: .black.opacity(colorScheme == .dark ? 0.28 : 0.08),
+                            radius: colorScheme == .dark ? 3 : 3,
+                            y: 1
+                        )
+                        .shadow(
+                            color: .black.opacity(colorScheme == .dark ? 0 : 0.03),
+                            radius: 0.5,
+                            y: 0.5
+                        )
+                        .matchedGeometryEffect(id: "capsule-tab-indicator", in: indicatorNamespace)
+                } else if isHovered {
+                    Capsule()
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.04))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(CapsuleSegmentButtonStyle())
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                if hovering {
+                    hoveredOption = option
+                } else if hoveredOption == option {
+                    hoveredOption = nil
+                }
+            }
+        }
+        .accessibilityLabel(labelTitle)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct CapsuleSegmentButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.975 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: configuration.isPressed)
+    }
+}
+
+/// 让所有子项共享最大自然宽度的水平布局，适合分段胶囊等对称控件。
+private struct EqualWidthHStack: Layout {
+    var spacing: CGFloat = 2
+    var minItemWidth: CGFloat = 108
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let maxWidth = max(minItemWidth, sizes.map(\.width).max() ?? 0)
+        let maxHeight = sizes.map(\.height).max() ?? 0
+        let totalWidth = maxWidth * CGFloat(subviews.count) + spacing * CGFloat(max(0, subviews.count - 1))
+        let fittedWidth = proposal.width.map { min(totalWidth, $0) } ?? totalWidth
+        return CGSize(width: fittedWidth, height: maxHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let totalSpacing = spacing * CGFloat(max(0, subviews.count - 1))
+        let itemWidth = max(0, bounds.width - totalSpacing) / CGFloat(subviews.count)
+        let itemProposal = ProposedViewSize(width: itemWidth, height: bounds.height)
+        var x = bounds.minX
+        for subview in subviews {
+            subview.place(
+                at: CGPoint(x: x + itemWidth / 2, y: bounds.midY),
+                anchor: .center,
+                proposal: itemProposal
+            )
+            x += itemWidth + spacing
+        }
+    }
+}

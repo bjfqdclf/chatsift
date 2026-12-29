@@ -40,15 +40,18 @@ struct DoctorView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.lg) {
-                Picker("体检内容", selection: $tab) {
-                    ForEach(DoctorTab.allCases) { item in
-                        Label(item.title, systemImage: item.symbol).tag(item)
+                CapsuleTabPicker(
+                    selection: $tab,
+                    options: DoctorTab.allCases,
+                    accessibilityLabel: "体检内容",
+                    title: \.title,
+                    symbol: \.symbol,
+                    dotColor: { item in
+                        if item == .checks && checking && tab != .checks { return Color.accentColor }
+                        if item == .wiki && model.wikiLintState.isLoading && tab != .wiki { return Color.accentColor }
+                        return nil
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 320)
-                .accessibilityLabel("体检内容")
+                )
 
                 switch tab {
                 case .checks:
