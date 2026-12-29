@@ -204,6 +204,12 @@ struct WikiFlowFailure: Equatable {
     }
 }
 
+/// 用户指定的近义页面配对；nil 表示自动查找候选。
+struct WikiDedupePair: Equatable {
+    var left: String?
+    var right: String?
+}
+
 /// 两阶段流程状态：生成计划 → 预览 → 应用。
 enum WikiFlowPhase: Equatable {
     case idle

@@ -40,25 +40,34 @@ extension AppModel {
     func startWikiFixPlan(pages: [String] = []) {
         showsWikiFixSheet = true
         if wikiFixFlow.isBusy { return }
+        wikiFixPendingPages = pages
         wikiFixFlow = .idle
         beginWikiFixPlan(pages: pages)
     }
 
-    /// 重新生成修复计划。
+    /// 重新生成修复计划；不传页面时沿用首次指定的页面范围。
     func regenerateWikiFixPlan(pages: [String] = []) {
-        beginWikiFixPlan(pages: pages)
+        let target = pages.isEmpty ? wikiFixPendingPages : pages
+        wikiFixPendingPages = target
+        beginWikiFixPlan(pages: target)
     }
 
     /// 打开「AI 合并重复」计划：可指定一对页面，缺省自动查找近义重复候选。
     func startWikiDedupePlan(left: String? = nil, right: String? = nil) {
         showsWikiDedupeSheet = true
         if wikiDedupeFlow.isBusy { return }
+        wikiDedupePendingPair = WikiDedupePair(left: left, right: right)
         wikiDedupeFlow = .idle
         beginWikiDedupePlan(left: left, right: right)
     }
 
+    /// 重新生成合并计划；不指定新配对时沿用首次指定的页面配对。
     func regenerateWikiDedupePlan(left: String? = nil, right: String? = nil) {
-        beginWikiDedupePlan(left: left, right: right)
+        if left != nil || right != nil {
+            wikiDedupePendingPair = WikiDedupePair(left: left, right: right)
+        }
+        let pair = wikiDedupePendingPair
+        beginWikiDedupePlan(left: pair.left, right: pair.right)
     }
 
     private func beginWikiFixPlan(pages: [String]) {

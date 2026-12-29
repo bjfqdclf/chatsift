@@ -23,6 +23,8 @@ struct TodoItemRow: View {
     @State private var detailsExpanded = false
     @State private var hovering = false
 
+    private var score: TodoScorePresentation { TodoScorePresentation.score(for: item) }
+
     private var priorityTone: StatusTone {
         switch item.priority {
         case "高": .fail
@@ -43,6 +45,8 @@ struct TodoItemRow: View {
         if !item.priority.isEmpty { parts.append("优先级 \(item.priority)") }
         if !item.source.isEmpty { parts.append("来源 \(item.source)") }
         if !item.project.isEmpty { parts.append("项目 \(item.project)") }
+        parts.append("重要度 \(score.value)")
+        if item.mentions > 1 { parts.append("累计出现 \(item.mentions) 天") }
         if item.isExpiringSoon { parts.append(item.status == "needs_confirm" ? "待确认" : "即将到期") }
         parts.append(item.text)
         if !item.duplicateDays.isEmpty { parts.append("另见 \(item.duplicateDays.joined(separator: "、"))") }
@@ -75,6 +79,12 @@ struct TodoItemRow: View {
             }
         }
         .padding(.trailing, DS.Space.xs)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(score.tone.color.opacity(0.85))
+                .frame(width: 3)
+                .padding(.vertical, 3)
+        }
         .background {
             if hovering {
                 RoundedRectangle(cornerRadius: DS.Radius.control, style: .continuous)
@@ -92,6 +102,16 @@ struct TodoItemRow: View {
             Button("标记为完成") { onComplete() }
             Button("打开原待办") { onOpen() }
         }
+    }
+
+    private func metaChip(_ text: String) -> some View {
+        Text(text)
+            .font(DS.Typo.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
 
     private var completeButton: some View {
@@ -154,17 +174,16 @@ struct TodoItemRow: View {
                 StatusPill(text: item.priority, tone: priorityTone, symbol: "flag.fill")
                     .accessibilityLabel("优先级 \(item.priority)")
             }
+            StatusPill(text: "重要度 \(score.value)", tone: score.tone, symbol: "gauge.with.dots.needle.67percent")
+                .accessibilityLabel("重要度评分 \(score.value)")
             if !item.source.isEmpty {
-                Text(item.source)
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+                metaChip(item.source)
             }
             if !item.project.isEmpty, density == .regular {
-                Text("项目：\(item.project)")
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+                metaChip("项目：\(item.project)")
+            }
+            if item.mentions > 1, density == .regular {
+                metaChip("出现 \(item.mentions) 天")
             }
             if item.isExpiringSoon {
                 StatusPill(
@@ -173,9 +192,7 @@ struct TodoItemRow: View {
                     symbol: "clock.badge.exclamationmark"
                 )
             } else if !item.dueAt.isEmpty {
-                Text("截止 \(item.dueAt)")
-                    .font(DS.Typo.caption)
-                    .foregroundStyle(.tertiary)
+                StatusPill(text: "截止 \(item.dueAt)", tone: .neutral, symbol: "calendar")
                     .monospacedDigit()
             }
         }

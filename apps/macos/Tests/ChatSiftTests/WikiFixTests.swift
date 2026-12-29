@@ -295,6 +295,7 @@ struct WikiFixFlowTests {
 
         model.regenerateWikiDedupePlan()
         let retryStart = try #require(harness.runner.starts.last)
+        #expect(retryStart.arguments == ["wiki", "dedupe", "--plan", "--json", "--left", "a.md", "--right", "b.md"])
         retryStart.onExit(5)
         guard case let .failed(busy) = model.wikiDedupeFlow else {
             Issue.record("应进入 failed")
@@ -302,6 +303,44 @@ struct WikiFixFlowTests {
         }
         #expect(busy.kind == .busy)
         #expect(!busy.message.contains("退出码"))
+    }
+
+    @Test func regenerateKeepsExplicitFixPagesAndDedupePair() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+
+        model.startWikiFixPlan(pages: ["concepts/a.md", "concepts/b.md"])
+        let firstFix = try #require(harness.runner.starts.first)
+        #expect(firstFix.arguments == ["wiki", "fix", "--plan", "--json", "--page", "concepts/a.md", "--page", "concepts/b.md"])
+        firstFix.onExit(1)
+        model.regenerateWikiFixPlan()
+        let retryFix = try #require(harness.runner.starts.last)
+        #expect(retryFix.arguments == ["wiki", "fix", "--plan", "--json", "--page", "concepts/a.md", "--page", "concepts/b.md"])
+        model.dismissWikiFixSheet()
+
+        model.startWikiDedupePlan(left: "concepts/x.md", right: "concepts/y.md")
+        let firstDedupe = try #require(harness.runner.starts.last)
+        #expect(firstDedupe.arguments == ["wiki", "dedupe", "--plan", "--json", "--left", "concepts/x.md", "--right", "concepts/y.md"])
+        firstDedupe.onExit(1)
+        model.regenerateWikiDedupePlan()
+        let retryDedupe = try #require(harness.runner.starts.last)
+        #expect(retryDedupe.arguments == ["wiki", "dedupe", "--plan", "--json", "--left", "concepts/x.md", "--right", "concepts/y.md"])
+        // 显式传入新配对时覆盖旧配对。
+        retryDedupe.onExit(1)
+        model.regenerateWikiDedupePlan(left: "concepts/m.md", right: "concepts/n.md")
+        let replaced = try #require(harness.runner.starts.last)
+        #expect(replaced.arguments == ["wiki", "dedupe", "--plan", "--json", "--left", "concepts/m.md", "--right", "concepts/n.md"])
+        model.dismissWikiDedupeSheet()
+
+        // 自动查找模式重生成仍不带配对参数。
+        model.startWikiDedupePlan()
+        let auto = try #require(harness.runner.starts.last)
+        #expect(auto.arguments == ["wiki", "dedupe", "--plan", "--json"])
+        auto.onExit(1)
+        model.regenerateWikiDedupePlan()
+        let autoRetry = try #require(harness.runner.starts.last)
+        #expect(autoRetry.arguments == ["wiki", "dedupe", "--plan", "--json"])
     }
 
     @Test func missingBinaryOrWikiRootFailsWithoutStarting() throws {

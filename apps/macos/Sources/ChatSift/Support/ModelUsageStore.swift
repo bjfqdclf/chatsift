@@ -367,6 +367,9 @@ final class ModelUsageStore: ObservableObject {
     @Published var days: Int = ModelUsageCLI.defaultDays
     @Published var operation: String?
     @Published var model: String?
+    /// 已知筛选选项；首次全量响应后填充，后续被筛掉也保留，避免筛选栏抖动。
+    @Published private(set) var operationOptions: [String] = []
+    @Published private(set) var modelOptions: [String] = []
 
     private var generation = 0
     private var timeoutTask: Task<Void, Never>?
@@ -450,6 +453,19 @@ final class ModelUsageStore: ObservableObject {
         if state.isLoading { state = .idle }
     }
 
+    private func applyOptions(from response: ModelUsageResponse) {
+        if operation == nil && model == nil {
+            operationOptions = response.byOperation.map(\.key).filter { !$0.isEmpty }.sorted()
+            modelOptions = response.byModel.map(\.key).filter { !$0.isEmpty }.sorted()
+        }
+        if let operation, !operation.isEmpty, !operationOptions.contains(operation) {
+            operationOptions = (operationOptions + [operation]).sorted()
+        }
+        if let model, !model.isEmpty, !modelOptions.contains(model) {
+            modelOptions = (modelOptions + [model]).sorted()
+        }
+    }
+
     private func append(_ chunk: String, generation: Int) {
         guard self.generation == generation, state.isLoading else { return }
         stdout += chunk
@@ -490,6 +506,7 @@ final class ModelUsageStore: ObservableObject {
         switch exitCode {
         case 0:
             if let response = ModelUsageCLI.parse(out) {
+                applyOptions(from: response)
                 state = .loaded(response)
             } else {
                 state = .failed(ModelUsageCLI.parseFailureMessage)
@@ -498,6 +515,7 @@ final class ModelUsageStore: ObservableObject {
             state = .failed(ModelUsageCLI.unsupportedMessage)
         default:
             if let response = ModelUsageCLI.parse(out) {
+                applyOptions(from: response)
                 state = .loaded(response)
             } else {
                 state = .failed(

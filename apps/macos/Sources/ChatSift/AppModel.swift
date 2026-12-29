@@ -418,6 +418,9 @@ final class AppModel: ObservableObject {
     @Published var wikiFlowProgress = ""
     var wikiFlowTimeout: TimeInterval = 180
     var wikiFixRunner: WikiLintProcessRunning = WikiLintRunner()
+    /// 重新生成计划时保留的页面范围 / 配对页面。
+    var wikiFixPendingPages: [String] = []
+    var wikiDedupePendingPair = WikiDedupePair()
 
     // 总结表单
     @Published var summarizeDate: Date = Date() {

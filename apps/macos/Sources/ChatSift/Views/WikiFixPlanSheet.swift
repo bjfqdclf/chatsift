@@ -370,13 +370,12 @@ struct WikiPlanSheetContent: View {
 /// AI 修复计划 Sheet：读取 AppModel.wikiFixFlow。
 struct WikiFixPlanSheet: View {
     @EnvironmentObject private var model: AppModel
-    @State private var pendingPages: [String] = []
 
     var body: some View {
         WikiPlanSheetContent(
             operation: .fix,
             phase: model.wikiFixFlow,
-            onRegenerate: { model.regenerateWikiFixPlan(pages: pendingPages) },
+            onRegenerate: { model.regenerateWikiFixPlan() },
             onDismiss: { model.dismissWikiFixSheet() }
         )
     }

@@ -155,7 +155,6 @@ struct ModelUsageStoreTests {
         let fake = FakeUsageRunner()
         store.runner = fake
         store.days = 7
-        store.operation = "digest"
         let binary = URL(fileURLWithPath: "/usr/bin/true")
         store.load(binary: binary, environment: ["SIFT_HOME": "/tmp/kb"])
 
@@ -165,7 +164,7 @@ struct ModelUsageStoreTests {
         #expect(start.arguments.contains("usage"))
         #expect(start.arguments.contains("--json"))
         #expect(start.arguments.contains("7"))
-        #expect(start.arguments.contains("digest"))
+        #expect(!start.arguments.contains("--operation"))
         #expect(start.environment == ["SIFT_HOME": "/tmp/kb"])
 
         start.onStdout(sampleUsageJSON)
@@ -176,6 +175,37 @@ struct ModelUsageStoreTests {
         }
         #expect(response.totals.totalTokens == 1500)
         #expect(response.records.count == 2)
+        #expect(store.operationOptions == ["compile", "digest"])
+        #expect(store.modelOptions == ["gpt-test"])
+
+        // 切换筛选后只返回匹配项，但已有选项不丢失，且当前筛选项始终在列。
+        store.operation = "digest"
+        store.load(binary: binary, environment: [:])
+        let filteredStart = try #require(fake.starts.last)
+        #expect(filteredStart.arguments.contains("--operation"))
+        #expect(filteredStart.arguments.contains("digest"))
+        filteredStart.onStdout("""
+        {
+          "days": 7,
+          "operation": "digest",
+          "model": null,
+          "totals": {"calls": 1, "ok": 1, "error": 0, "unavailable": 0, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+          "by_operation": {"digest": {"calls": 1, "ok": 1, "error": 0, "unavailable": 0, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+          "by_model": {"other-model": {"calls": 1, "ok": 1, "error": 0, "unavailable": 0, "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+          "by_date": {},
+          "records": []
+        }
+        """)
+        filteredStart.onExit(0)
+        #expect(store.operationOptions == ["compile", "digest"])
+        #expect(store.modelOptions == ["gpt-test"])
+        store.operation = nil
+        store.load(binary: binary, environment: [:])
+        let fullAgainStart = try #require(fake.starts.last)
+        fullAgainStart.onStdout(sampleUsageJSON)
+        fullAgainStart.onExit(0)
+        #expect(store.operationOptions == ["compile", "digest"])
+        #expect(store.modelOptions == ["gpt-test"])
     }
 
     @Test func mapsFailuresWithoutRawExitLabels() throws {

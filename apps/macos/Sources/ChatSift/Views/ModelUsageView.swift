@@ -9,6 +9,7 @@ struct ModelUsageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.lg) {
             toolbar
+            filterControls
             content
         }
         .onAppear { model.reloadModelUsageIfNeeded() }
@@ -51,6 +52,76 @@ struct ModelUsageView: View {
                 .help("切换到\(ModelUsageCLI.windowTitle(days: days))")
             }
             refreshButton
+        }
+    }
+
+    private var filterControls: some View {
+        HStack(spacing: DS.Space.sm) {
+            Menu {
+                Button("全部操作") { store.operation = nil }
+                Divider()
+                ForEach(store.operationOptions, id: \.self) { option in
+                    Button {
+                        store.operation = option
+                    } label: {
+                        if store.operation == option {
+                            Label(option, systemImage: "checkmark")
+                        } else {
+                            Text(option)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "funnel")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(store.operation ?? "全部操作")
+                        .lineLimit(1)
+                }
+                .font(DS.Typo.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(store.operationOptions.isEmpty && store.operation == nil)
+            .help("按操作筛选用量")
+            .accessibilityLabel("按操作筛选，当前：\(store.operation ?? "全部操作")")
+
+            Menu {
+                Button("全部模型") { store.model = nil }
+                Divider()
+                ForEach(store.modelOptions, id: \.self) { option in
+                    Button {
+                        store.model = option
+                    } label: {
+                        if store.model == option {
+                            Label(option, systemImage: "checkmark")
+                        } else {
+                            Text(option)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(store.model ?? "全部模型")
+                        .lineLimit(1)
+                }
+                .font(DS.Typo.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(store.modelOptions.isEmpty && store.model == nil)
+            .help("按模型筛选用量")
+            .accessibilityLabel("按模型筛选，当前：\(store.model ?? "全部模型")")
+
+            if store.operation != nil || store.model != nil {
+                Button("清除筛选") {
+                    store.operation = nil
+                    store.model = nil
+                }
+                .buttonStyle(.pressable)
+            }
         }
     }
 
