@@ -26,10 +26,12 @@ fi
 PROJECT_FILE="$REPO_ROOT/pyproject.toml"
 PLIST_FILE="$REPO_ROOT/apps/macos/Resources/Info.plist"
 README_MAIN="$REPO_ROOT/README.md"
+README_MAIN_ZH="$REPO_ROOT/README.zh-CN.md"
 README_MACOS="$REPO_ROOT/apps/macos/README.md"
+README_MACOS_ZH="$REPO_ROOT/apps/macos/README.zh-CN.md"
 LOCK_FILE="$REPO_ROOT/uv.lock"
 
-for required in "$PROJECT_FILE" "$PLIST_FILE" "$README_MAIN" "$README_MACOS" "$LOCK_FILE"; do
+for required in "$PROJECT_FILE" "$PLIST_FILE" "$README_MAIN" "$README_MAIN_ZH" "$README_MACOS" "$README_MACOS_ZH" "$LOCK_FILE"; do
     if [ ! -f "$required" ]; then
         echo "找不到文件：$required" >&2
         exit 1
@@ -154,7 +156,9 @@ update_readme() {
 }
 
 update_readme "$README_MAIN"
+update_readme "$README_MAIN_ZH"
 update_readme "$README_MACOS"
+update_readme "$README_MACOS_ZH"
 
 SKILL_COUNT=0
 for skill in "$REPO_ROOT"/src/chatsift/skills/*/SKILL.md; do
@@ -221,4 +225,4 @@ if [ "$LOCK_NEW" != "$NEW_VERSION" ]; then
     exit 1
 fi
 
-echo "版本号已更新：${OLD_VERSION} -> ${NEW_VERSION}（pyproject.toml、Info.plist、README.md、apps/macos/README.md、内置 skill、uv.lock）"
+echo "版本号已更新：${OLD_VERSION} -> ${NEW_VERSION}（pyproject.toml、Info.plist、README.md、README.zh-CN.md、apps/macos/README.md、apps/macos/README.zh-CN.md、内置 skill、uv.lock）"

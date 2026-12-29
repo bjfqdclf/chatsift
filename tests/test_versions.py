@@ -17,7 +17,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_FILE = "pyproject.toml"
 PLIST_FILE = "apps/macos/Resources/Info.plist"
 LOCK_FILE = "uv.lock"
-README_FILES = ("README.md", "apps/macos/README.md")
+README_FILES = (
+    "README.md",
+    "README.zh-CN.md",
+    "apps/macos/README.md",
+    "apps/macos/README.zh-CN.md",
+)
 LOCK_PACKAGE_NAME = "chatsift"
 VERSION_RE = re.compile(
     r"^\d+\.\d+\.\d+"
@@ -225,7 +230,9 @@ def _make_repo(
     plist_version: object = "2.1.1",
     plist_data: bytes | None = None,
     readme_text: str | None = None,
+    readme_zh_text: str | None = None,
     macos_readme_text: str | None = None,
+    macos_readme_zh_text: str | None = None,
     lock_version: object | None = None,
     lock_text: str | None = None,
     write_project: bool = True,
@@ -258,13 +265,19 @@ def _make_repo(
         (root / LOCK_FILE).write_text(lock_text, encoding="utf-8")
 
     if readme_text is None:
-        readme_text = f"下载 ChatSift-{project_version}.dmg\n"
+        readme_text = f"Download ChatSift-{project_version}.dmg\n"
+    if readme_zh_text is None:
+        readme_zh_text = f"下载 ChatSift-{project_version}.dmg\n"
     if macos_readme_text is None:
-        macos_readme_text = f"下载 ChatSift-{project_version}.dmg\n"
+        macos_readme_text = f"Download ChatSift-{project_version}.dmg\n"
+    if macos_readme_zh_text is None:
+        macos_readme_zh_text = f"下载 ChatSift-{project_version}.dmg\n"
     (root / "README.md").write_text(readme_text, encoding="utf-8")
+    (root / "README.zh-CN.md").write_text(readme_zh_text, encoding="utf-8")
     macos_readme = root / "apps/macos/README.md"
     macos_readme.parent.mkdir(parents=True, exist_ok=True)
     macos_readme.write_text(macos_readme_text, encoding="utf-8")
+    (root / "apps/macos/README.zh-CN.md").write_text(macos_readme_zh_text, encoding="utf-8")
     return project_path, plist_path
 
 
@@ -277,8 +290,8 @@ def test_real_repo_versions_and_readmes_are_consistent():
     assert isinstance(version, str)
     assert VERSION_RE.fullmatch(version)
     found = check_readmes(REPO_ROOT, version)
-    assert version in found["README.md"]
-    assert version in found["apps/macos/README.md"]
+    for rel in README_FILES:
+        assert version in found[rel]
 
 
 def test_extract_readme_versions_ignores_placeholder_and_examples():
@@ -301,7 +314,7 @@ def test_check_versions_accepts_prerelease_and_build_metadata(tmp_path, version)
     _make_repo(root, project_version=version, plist_version=version)
     assert check_versions(root) == version
     found = check_readmes(root)
-    assert found == {"README.md": [version], "apps/macos/README.md": [version]}
+    assert found == {rel: [version] for rel in README_FILES}
 
 
 def test_check_versions_and_readmes_pass_on_fixture(tmp_path):
@@ -316,7 +329,7 @@ def test_check_versions_and_readmes_pass_on_fixture(tmp_path):
     )
     assert check_versions(root) == "2.1.1"
     found = check_readmes(root)
-    assert found == {"README.md": ["2.1.1"], "apps/macos/README.md": ["2.1.1"]}
+    assert found == {rel: ["2.1.1"] for rel in README_FILES}
 
 
 def test_check_versions_reports_mismatch_with_paths_and_values(tmp_path):
@@ -429,10 +442,13 @@ def test_check_readmes_rejects_mismatch_and_lists_file_and_versions(tmp_path):
 @pytest.mark.parametrize("target", README_FILES)
 def test_check_readmes_requires_at_least_one_dmg_reference(tmp_path, target):
     root = tmp_path / "repo"
-    readme_kwargs = {"readme_text": "ChatSift-<版本>.dmg\n"} if target == "README.md" else {
-        "macos_readme_text": "ChatSift-<版本>.dmg\n"
+    key_map = {
+        "README.md": "readme_text",
+        "README.zh-CN.md": "readme_zh_text",
+        "apps/macos/README.md": "macos_readme_text",
+        "apps/macos/README.zh-CN.md": "macos_readme_zh_text",
     }
-    _make_repo(root, **readme_kwargs)
+    _make_repo(root, **{key_map[target]: "ChatSift-<版本>.dmg\n"})
     with pytest.raises(VersionCheckError) as excinfo:
         check_readmes(root)
     message = str(excinfo.value)
@@ -481,8 +497,7 @@ def test_shell_check_version_passes_and_is_readonly_in_path_with_spaces(tmp_path
         root / PROJECT_FILE,
         root / PLIST_FILE,
         root / LOCK_FILE,
-        root / "README.md",
-        root / "apps/macos/README.md",
+        *(root / rel for rel in README_FILES),
     ]
     before = _snapshot(*paths)
     result = _run_check_version(root)
@@ -754,16 +769,19 @@ def test_bump_version_updates_all_files_and_refreshes_lock(tmp_path):
     assert "ChatSift-<版本>.dmg" in main_readme
     assert "v2.1.0 → 2.1.0" in main_readme
     assert f"ChatSift-{new_version}.dmg" in (
+        root / "README.zh-CN.md"
+    ).read_text(encoding="utf-8")
+    assert f"ChatSift-{new_version}.dmg" in (
         root / "apps/macos/README.md"
+    ).read_text(encoding="utf-8")
+    assert f"ChatSift-{new_version}.dmg" in (
+        root / "apps/macos/README.zh-CN.md"
     ).read_text(encoding="utf-8")
     skill = (root / "src/chatsift/skills/sift-test/SKILL.md").read_text(encoding="utf-8")
     assert f'version: "{new_version}"' in skill
     assert log_path.read_text(encoding="utf-8") == f"{root}|lock\n"
     assert check_versions(root) == new_version
-    assert check_readmes(root) == {
-        "README.md": [new_version],
-        "apps/macos/README.md": [new_version],
-    }
+    assert check_readmes(root) == {rel: [new_version] for rel in README_FILES}
     assert (root / ".codex-backups").is_dir()
     assert list((root / ".codex-backups").iterdir())
 
@@ -777,8 +795,7 @@ def test_bump_version_rejects_invalid_version_without_writing(tmp_path):
         root / PROJECT_FILE,
         root / PLIST_FILE,
         root / LOCK_FILE,
-        root / "README.md",
-        root / "apps/macos/README.md",
+        *(root / rel for rel in README_FILES),
         root / "src/chatsift/skills/sift-test/SKILL.md",
     ]
     before = _snapshot(*paths)

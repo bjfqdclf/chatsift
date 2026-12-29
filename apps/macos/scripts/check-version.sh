@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 校验仓库内 CLI 与 macOS 客户端版本号、uv.lock 项目包版本与两份 README 下载文件名一致。
+# 校验仓库内 CLI 与 macOS 客户端版本号、uv.lock 项目包版本与中英文 README 下载文件名一致。
 # 用法：bash apps/macos/scripts/check-version.sh [仓库根路径]
 set -euo pipefail
 
@@ -135,6 +135,8 @@ EOF
 }
 
 check_readme "README.md"
+check_readme "README.zh-CN.md"
 check_readme "apps/macos/README.md"
+check_readme "apps/macos/README.zh-CN.md"
 
 echo "版本号校验通过：${PROJECT_VERSION}（pyproject.toml、Info.plist、uv.lock 与 README 一致）"
