@@ -311,13 +311,32 @@ enum WikiFixCLI {
         return result
     }
 
+    static let progressPrefixes = ["[修复", "[合并", "[模型输出"]
+
+    /// CLI 进度行（`--progress` / `SIFT_WIKI_PROGRESS` 打到 stderr）：更新界面进度，不算失败原因。
+    static func progressText(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              progressPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return nil }
+        return trimmed
+    }
+
+    static func isProgressLine(_ line: String) -> Bool {
+        progressText(from: line) != nil
+    }
+
     static func failureMessage(stderr: String, stdout: String = "", exitCode: Int32) -> String {
         if let payload = parseFailurePayload(stdout), let message = payload.error, !message.isEmpty {
             return clip(redactPaths(message))
         }
         let lines = [stderr, stdout]
             .flatMap { $0.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } }
-            .filter { !$0.isEmpty && !$0.hasPrefix("报错原文已写入 ") && !$0.hasPrefix("{\"") }
+            .filter {
+                !$0.isEmpty
+                    && !$0.hasPrefix("报错原文已写入 ")
+                    && !$0.hasPrefix("{\"")
+                    && !isProgressLine($0)
+            }
         if let first = lines.first {
             return clip(redactPaths(first))
         }

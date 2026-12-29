@@ -14,7 +14,9 @@ import hashlib
 import json
 import re
 import shutil
+import time
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -39,7 +41,49 @@ from chatsift.wiki_index import (
 TZ = ZoneInfo("Asia/Shanghai")
 PLAN_DIRNAME = ".wiki-plans"
 MAX_BACKUPS = 20
+STREAM_PROGRESS_INTERVAL = 1.0
 _LINK_RE = re.compile(r"\[\[([^\]|#]+)(#[^\]|]*)?(\|[^\]]*)?\]\]")
+
+ProgressFn = Callable[[dict[str, object]], None]
+
+
+def _emit_progress(progress: ProgressFn | None, event: dict[str, object]) -> None:
+    if progress is not None:
+        progress(event)
+
+
+def _stream_progress_callback(
+    progress: ProgressFn | None,
+    *,
+    operation: str,
+    index: int,
+    total: int,
+    page: str,
+) -> Callable[[int, int], None] | None:
+    """把模型流式已收字数节流转成进度事件，避免每个 token 都打一行。"""
+    if progress is None:
+        return None
+    state = {"last": 0.0}
+
+    def report(content_chars: int, thinking_chars: int) -> None:
+        now = time.monotonic()
+        if now - state["last"] < STREAM_PROGRESS_INTERVAL:
+            return
+        state["last"] = now
+        _emit_progress(
+            progress,
+            {
+                "event": "stream",
+                "operation": operation,
+                "index": index,
+                "total": total,
+                "page": page,
+                "content_chars": content_chars,
+                "thinking_chars": thinking_chars,
+            },
+        )
+
+    return report
 
 
 class WikiFixError(RuntimeError):
@@ -250,6 +294,7 @@ def plan_fix(
     model: str | None = None,
     timeout: float = api.DEFAULT_CHAT_TIMEOUT,
     today: date | None = None,
+    progress: ProgressFn | None = None,
 ) -> dict:
     """生成修复计划（只读页面 + 写计划文件，不改 Wiki）。"""
     from chatsift import lint as wiki_lint
@@ -277,12 +322,23 @@ def plan_fix(
         raise WikiFixError("没有需要修复的页面（可指定 --page <相对路径>）")
 
     updates: list[dict] = []
-    for relative in selected:
+    total = len(selected)
+    for position, relative in enumerate(selected, 1):
         page = by_relative.get(relative)
         if page is None:
             raise WikiFixError(f"页面不存在：{relative}")
         issues = issues_by_page.get(relative, [])
         prompt = _fix_prompt(relative, page.text, issues)
+        _emit_progress(
+            progress,
+            {
+                "event": "page_start",
+                "operation": "fix",
+                "index": position,
+                "total": total,
+                "page": relative,
+            },
+        )
         try:
             output = api.chat(
                 [{"role": "user", "content": prompt}],
@@ -290,10 +346,57 @@ def plan_fix(
                 timeout=timeout,
                 json_mode=True,
                 operation="wiki-fix",
+                on_progress=_stream_progress_callback(
+                    progress,
+                    operation="fix",
+                    index=position,
+                    total=total,
+                    page=relative,
+                ),
             )
         except api.ApiError as exc:
-            raise WikiFixError(f"调用模型修复 {relative} 失败：{exc}") from exc
-        content, summary = _extract_content(_parse_json_object(output), relative)
+            message = f"调用模型修复 {relative} 失败：{exc}"
+            _emit_progress(
+                progress,
+                {
+                    "event": "page_done",
+                    "operation": "fix",
+                    "index": position,
+                    "total": total,
+                    "page": relative,
+                    "ok": False,
+                    "error": message,
+                },
+            )
+            raise WikiFixError(message) from exc
+        try:
+            content, summary = _extract_content(_parse_json_object(output), relative)
+        except WikiFixError as exc:
+            _emit_progress(
+                progress,
+                {
+                    "event": "page_done",
+                    "operation": "fix",
+                    "index": position,
+                    "total": total,
+                    "page": relative,
+                    "ok": False,
+                    "error": str(exc),
+                },
+            )
+            raise
+        _emit_progress(
+            progress,
+            {
+                "event": "page_done",
+                "operation": "fix",
+                "index": position,
+                "total": total,
+                "page": relative,
+                "ok": True,
+                "error": "",
+            },
+        )
         updates.append(
             {
                 "path": relative,
@@ -527,6 +630,7 @@ def plan_dedupe(
     right: str | None = None,
     model: str | None = None,
     timeout: float = api.DEFAULT_CHAT_TIMEOUT,
+    progress: ProgressFn | None = None,
 ) -> dict:
     """生成近义重复合并计划（只读页面 + 写计划文件，不改 Wiki）。"""
     from chatsift import wiki_similarity
@@ -556,13 +660,15 @@ def plan_dedupe(
     used: set[str] = set()
     touched_text: dict[str, str] = {}
 
-    for left_rel, right_rel in pairs:
+    total = len(pairs)
+    for position, (left_rel, right_rel) in enumerate(pairs, 1):
         if left_rel in used or right_rel in used:
             continue
         left_page = by_relative.get(left_rel)
         right_page = by_relative.get(right_rel)
         if left_page is None or right_page is None:
             continue
+        page_label = f"{left_rel} ↔ {right_rel}"
         prompt = (
             "你在合并 SiftWiki 中的两篇近义重复页面。\n"
             f"左页：{left_rel}（标题：{left_page.title}）\n"
@@ -575,6 +681,16 @@ def plan_dedupe(
             "只返回一个 JSON 对象，格式："
             '{"keep":"left"或"right","content":"合并后的完整页面 Markdown（含 frontmatter）","summary":"一句话说明"}'
         )
+        _emit_progress(
+            progress,
+            {
+                "event": "page_start",
+                "operation": "dedupe",
+                "index": position,
+                "total": total,
+                "page": page_label,
+            },
+        )
         try:
             output = api.chat(
                 [{"role": "user", "content": prompt}],
@@ -582,74 +698,121 @@ def plan_dedupe(
                 timeout=timeout,
                 json_mode=True,
                 operation="wiki-dedupe",
+                on_progress=_stream_progress_callback(
+                    progress,
+                    operation="dedupe",
+                    index=position,
+                    total=total,
+                    page=page_label,
+                ),
             )
         except api.ApiError as exc:
-            raise WikiFixError(f"调用模型合并 {left_rel} / {right_rel} 失败：{exc}") from exc
-        payload = _parse_json_object(output)
-        keep_side = str(payload.get("keep") or "left").strip().lower()
-        if keep_side == "right":
-            kept_rel, kept_page = right_rel, right_page
-            deleted_rel, deleted_page = left_rel, left_page
-        else:
-            kept_rel, kept_page = left_rel, left_page
-            deleted_rel, deleted_page = right_rel, right_page
-        content, summary = _extract_content(payload, kept_rel)
-        content = rewrite_links(
-            content,
-            deleted_relative=deleted_rel,
-            deleted_title=deleted_page.title,
-            kept_relative=kept_rel,
-            kept_title=kept_page.title,
-        )
-        # 合并后的页面里可能还残留指向被删页面的链接，重写后重新校验一次
-        content = _validate_content(kept_rel, content)
-        updates.append(
-            {
-                "path": kept_rel,
-                "action": "merge",
-                "before_sha256": sha256_text(kept_page.text),
-                "after_content": content,
-                "summary": summary,
-            }
-        )
-        deletes.append(
-            {"path": deleted_rel, "before_sha256": sha256_text(deleted_page.text)}
-        )
-        used.update({left_rel, right_rel})
-        touched_text[kept_rel] = content
-
-        # 改写全库指向被删页面的入链
-        for page in links_to(index, deleted_rel, deleted_page.title):
-            if page.relative == deleted_rel:
-                continue
-            base_text = touched_text.get(page.relative, page.text)
-            rewritten = rewrite_links(
-                base_text,
+            message = f"调用模型合并 {left_rel} / {right_rel} 失败：{exc}"
+            _emit_progress(
+                progress,
+                {
+                    "event": "page_done",
+                    "operation": "dedupe",
+                    "index": position,
+                    "total": total,
+                    "page": page_label,
+                    "ok": False,
+                    "error": message,
+                },
+            )
+            raise WikiFixError(message) from exc
+        try:
+            payload = _parse_json_object(output)
+            keep_side = str(payload.get("keep") or "left").strip().lower()
+            if keep_side == "right":
+                kept_rel, kept_page = right_rel, right_page
+                deleted_rel, deleted_page = left_rel, left_page
+            else:
+                kept_rel, kept_page = left_rel, left_page
+                deleted_rel, deleted_page = right_rel, right_page
+            content, summary = _extract_content(payload, kept_rel)
+            content = rewrite_links(
+                content,
                 deleted_relative=deleted_rel,
                 deleted_title=deleted_page.title,
                 kept_relative=kept_rel,
                 kept_title=kept_page.title,
             )
-            if rewritten == base_text:
-                continue
-            touched_text[page.relative] = rewritten
-            # 已作为 merge 更新的页面不重复加入
-            existing = next(
-                (item for item in updates if item["path"] == page.relative), None
+            # 合并后的页面里可能还残留指向被删页面的链接，重写后重新校验一次
+            content = _validate_content(kept_rel, content)
+            updates.append(
+                {
+                    "path": kept_rel,
+                    "action": "merge",
+                    "before_sha256": sha256_text(kept_page.text),
+                    "after_content": content,
+                    "summary": summary,
+                }
             )
-            if existing is not None:
-                existing["after_content"] = rewritten
-                existing["before_sha256"] = sha256_text(page.text)
-            else:
-                updates.append(
-                    {
-                        "path": page.relative,
-                        "action": "link",
-                        "before_sha256": sha256_text(page.text),
-                        "after_content": rewritten,
-                        "summary": f"入链改写：{deleted_rel} → {kept_rel}",
-                    }
+            deletes.append(
+                {"path": deleted_rel, "before_sha256": sha256_text(deleted_page.text)}
+            )
+            used.update({left_rel, right_rel})
+            touched_text[kept_rel] = content
+
+            # 改写全库指向被删页面的入链
+            for page in links_to(index, deleted_rel, deleted_page.title):
+                if page.relative == deleted_rel:
+                    continue
+                base_text = touched_text.get(page.relative, page.text)
+                rewritten = rewrite_links(
+                    base_text,
+                    deleted_relative=deleted_rel,
+                    deleted_title=deleted_page.title,
+                    kept_relative=kept_rel,
+                    kept_title=kept_page.title,
                 )
+                if rewritten == base_text:
+                    continue
+                touched_text[page.relative] = rewritten
+                # 已作为 merge 更新的页面不重复加入
+                existing = next(
+                    (item for item in updates if item["path"] == page.relative), None
+                )
+                if existing is not None:
+                    existing["after_content"] = rewritten
+                    existing["before_sha256"] = sha256_text(page.text)
+                else:
+                    updates.append(
+                        {
+                            "path": page.relative,
+                            "action": "link",
+                            "before_sha256": sha256_text(page.text),
+                            "after_content": rewritten,
+                            "summary": f"入链改写：{deleted_rel} → {kept_rel}",
+                        }
+                    )
+        except WikiFixError as exc:
+            _emit_progress(
+                progress,
+                {
+                    "event": "page_done",
+                    "operation": "dedupe",
+                    "index": position,
+                    "total": total,
+                    "page": page_label,
+                    "ok": False,
+                    "error": str(exc),
+                },
+            )
+            raise
+        _emit_progress(
+            progress,
+            {
+                "event": "page_done",
+                "operation": "dedupe",
+                "index": position,
+                "total": total,
+                "page": page_label,
+                "ok": True,
+                "error": "",
+            },
+        )
 
     if not updates or not deletes:
         raise WikiFixError("没有可合并的页面")

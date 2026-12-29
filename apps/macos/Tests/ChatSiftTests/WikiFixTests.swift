@@ -95,6 +95,18 @@ struct WikiFixCLITests {
         #expect(WikiFixCLI.dedupeApplyArguments(planID: "p2") == ["wiki", "dedupe", "--apply", "p2", "--json"])
     }
 
+    @Test func parsesProgressLinesAndExcludesThemFromFailures() {
+        #expect(WikiFixCLI.progressText(from: "  [修复 1/2] concepts/a.md  \n") == "[修复 1/2] concepts/a.md")
+        #expect(WikiFixCLI.progressText(from: "[模型输出 1/2] concepts/a.md · 已收 12 字") != nil)
+        #expect(WikiFixCLI.progressText(from: "[合并完成 1/1] a.md ↔ b.md") != nil)
+        #expect(WikiFixCLI.progressText(from: "普通日志") == nil)
+        let message = WikiFixCLI.failureMessage(
+            stderr: "[修复 1/1] concepts/a.md\n[模型输出 1/1] concepts/a.md · 已收 12 字\n真实错误\n",
+            exitCode: 1
+        )
+        #expect(message == "真实错误")
+    }
+
     @Test func parsesPlanAndRejectsWrongOperationOrMissingID() throws {
         let noisy = "log\n" + fixPlanJSON + "\ntail"
         let plan = try #require(WikiFixCLI.parsePlan(noisy, expectedOperation: .fix))
@@ -218,6 +230,7 @@ struct WikiFixFlowTests {
         let planStart = try #require(harness.runner.starts.first)
         #expect(planStart.arguments == ["wiki", "fix", "--plan", "--json"])
         #expect(!planStart.environment.isEmpty)
+        #expect(planStart.environment["SIFT_WIKI_PROGRESS"] == "1")
 
         // 生成中不重复启动。
         model.startWikiFixPlan()
@@ -329,6 +342,7 @@ struct WikiFixFlowTests {
             Issue.record("超时应 failed")
             return
         }
+        #expect(failure.kind == .timeout)
         #expect(failure.message == WikiFixCLI.timeoutMessage)
         #expect(harness.runner.terminateCount > 0)
 
@@ -344,5 +358,34 @@ struct WikiFixFlowTests {
         // 取消后的旧回调不改变状态。
         harness.runner.starts.last?.onExit(0)
         #expect(model.wikiDedupeFlow == .idle)
+    }
+
+    @Test func progressUpdatesAndIdleTimeoutResetsOnOutput() async throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let model = harness.model
+        model.wikiFlowTimeout = 0.4
+        model.startWikiFixPlan()
+        let start = try #require(harness.runner.starts.first)
+
+        start.onStderr("[修复 1/2] concepts/")
+        #expect(model.wikiFlowProgress.isEmpty)
+        start.onStderr("a.md\n")
+        #expect(model.wikiFlowProgress == "[修复 1/2] concepts/a.md")
+
+        // 按原固定 0.4 秒总超时早该失败；进度输出会重置空闲计时。
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        start.onStderr("[模型输出 1/2] concepts/a.md · 已收 12 字\n")
+        #expect(model.wikiFlowProgress == "[模型输出 1/2] concepts/a.md · 已收 12 字")
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        #expect(model.wikiFixFlow == .planning)
+
+        start.onStdout(fixPlanJSON)
+        start.onExit(0)
+        guard case .ready = model.wikiFixFlow else {
+            Issue.record("应进入 ready")
+            return
+        }
+        #expect(model.wikiFlowProgress.isEmpty)
     }
 }

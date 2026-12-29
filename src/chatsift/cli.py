@@ -1587,6 +1587,51 @@ def _run_wiki_apply(plan: dict, plan_path: Path, *, json_mode: bool) -> None:
     )
 
 
+def _wiki_plan_progress_enabled(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "progress", False)) or os.environ.get(
+        "SIFT_WIKI_PROGRESS"
+    ) == "1"
+
+
+def _wiki_plan_progress_printer():
+    """把 Wiki 两阶段计划的逐页 / 模型流式进度打到 stderr，避免污染 --json 的 stdout。"""
+
+    def report(event: dict[str, object]) -> None:
+        kind = event.get("event")
+        label = "合并" if event.get("operation") == "dedupe" else "修复"
+        index = event.get("index")
+        total = event.get("total")
+        page = event.get("page") or ""
+        if kind == "page_start":
+            print(f"[{label} {index}/{total}] {page}", file=sys.stderr, flush=True)
+        elif kind == "stream":
+            content = event.get("content_chars") or 0
+            thinking = event.get("thinking_chars") or 0
+            extra = f"已收 {content} 字"
+            if thinking:
+                extra += f"（思考 {thinking} 字）"
+            print(
+                f"[模型输出 {index}/{total}] {page} · {extra}",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif kind == "page_done":
+            if event.get("ok"):
+                print(
+                    f"[{label}完成 {index}/{total}] {page}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[{label}失败 {index}/{total}] {page} — {event.get('error')}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    return report
+
+
 def cmd_wiki_fix(args: argparse.Namespace) -> None:
     """两阶段 AI 修复：--plan 生成计划，--apply 校验后写盘。"""
     if args.plan and args.apply is not None:
@@ -1605,6 +1650,11 @@ def cmd_wiki_fix(args: argparse.Namespace) -> None:
             pages=args.page,
             model=args.model,
             timeout=args.timeout,
+            progress=(
+                _wiki_plan_progress_printer()
+                if _wiki_plan_progress_enabled(args)
+                else None
+            ),
         )
     except wiki_fix.WikiFixError as exc:
         _wiki_plan_failure(exc, json_mode=args.json)
@@ -1641,6 +1691,11 @@ def cmd_wiki_dedupe(args: argparse.Namespace) -> None:
             right=args.right,
             model=args.model,
             timeout=args.timeout,
+            progress=(
+                _wiki_plan_progress_printer()
+                if _wiki_plan_progress_enabled(args)
+                else None
+            ),
         )
     except wiki_fix.WikiFixError as exc:
         _wiki_plan_failure(exc, json_mode=args.json)
@@ -3807,7 +3862,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wiki_fix.add_argument("--model", help="临时覆盖模型名")
     p_wiki_fix.add_argument(
-        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="模型调用超时（秒）"
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT,
+        help="模型空闲超时秒数（流式请求下指多久没收到新数据）",
+    )
+    p_wiki_fix.add_argument(
+        "--progress",
+        action="store_true",
+        help="把逐页进度与模型流式已收字数输出到 stderr",
     )
     p_wiki_fix.add_argument("--json", action="store_true", help="输出结构化 JSON")
     p_wiki_fix.set_defaults(func=cmd_wiki_fix)
@@ -3824,7 +3885,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiki_dedupe.add_argument("--right", help="指定右页（相对 wiki 的路径）")
     p_wiki_dedupe.add_argument("--model", help="临时覆盖模型名")
     p_wiki_dedupe.add_argument(
-        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT, help="模型调用超时（秒）"
+        "--timeout", type=float, default=api.DEFAULT_CHAT_TIMEOUT,
+        help="模型空闲超时秒数（流式请求下指多久没收到新数据）",
+    )
+    p_wiki_dedupe.add_argument(
+        "--progress",
+        action="store_true",
+        help="把逐页进度与模型流式已收字数输出到 stderr",
     )
     p_wiki_dedupe.add_argument("--json", action="store_true", help="输出结构化 JSON")
     p_wiki_dedupe.set_defaults(func=cmd_wiki_dedupe)

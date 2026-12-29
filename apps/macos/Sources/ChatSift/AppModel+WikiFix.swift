@@ -23,6 +23,10 @@ extension AppModel {
         case fixApply
         case dedupePlan
         case dedupeApply
+
+        var isApply: Bool {
+            self == .fixApply || self == .dedupeApply
+        }
     }
 
     private struct WikiFlowContext {
@@ -159,7 +163,9 @@ extension AppModel {
         wikiFixRunner.terminateAll()
         wikiFlowStdout = ""
         wikiFlowStderr = ""
+        wikiFlowStderrPending = ""
         wikiFlowStdoutBytes = 0
+        wikiFlowProgress = ""
     }
 
     private func setFlow(_ phase: WikiFlowPhase, for mode: WikiFlowMode) {
@@ -177,23 +183,26 @@ extension AppModel {
         wikiFixRunner.terminateAll()
         wikiFlowStdout = ""
         wikiFlowStderr = ""
+        wikiFlowStderrPending = ""
         wikiFlowStdoutBytes = 0
+        wikiFlowProgress = ""
         let context = WikiFlowContext(mode: mode, generation: generation)
         setFlow(.planning, for: mode)
+        var environment = envForChild
+        if !mode.isApply {
+            // 用环境变量开启进度（旧 CLI 会忽略未知环境变量，不会因新参数直接失败）。
+            environment["SIFT_WIKI_PROGRESS"] = "1"
+        }
         do {
             try wikiFixRunner.start(
                 binary: binary,
                 arguments: arguments,
-                environment: envForChild,
+                environment: environment,
                 onStdout: { [weak self] chunk in
                     self?.appendWikiFlowStdout(chunk, context: context)
                 },
                 onStderr: { [weak self] chunk in
-                    guard let self, self.wikiFlowGeneration == context.generation else { return }
-                    self.wikiFlowStderr += chunk
-                    if self.wikiFlowStderr.count > 8_192 {
-                        self.wikiFlowStderr = String(self.wikiFlowStderr.suffix(8_192))
-                    }
+                    self?.appendWikiFlowStderr(chunk, context: context)
                 },
                 onExit: { [weak self] code in
                     self?.finishWikiFlow(context: context, exitCode: code)
@@ -206,12 +215,47 @@ extension AppModel {
             )
             return
         }
-        let timeout = max(0.01, mode == .fixApply || mode == .dedupeApply ? min(wikiFlowTimeout, 60) : wikiFlowTimeout)
+        armWikiFlowTimeout(context: context)
+    }
+
+    /// 计划阶段按空闲超时计时：只要子进程持续输出（逐页 / 流式进度）就重置；
+    /// 应用阶段只做本地校验与写盘，保持短的固定总超时。
+    private func armWikiFlowTimeout(context: WikiFlowContext) {
+        wikiFlowTimeoutTask?.cancel()
+        let isApply = context.mode.isApply
+        let timeout = max(0.01, isApply ? min(wikiFlowTimeout, 60) : wikiFlowTimeout)
         wikiFlowTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.timeoutWikiFlow(context: context)
         }
+    }
+
+    private func resetWikiFlowIdleTimeoutIfNeeded(context: WikiFlowContext) {
+        guard !context.mode.isApply else { return }
+        guard wikiFlowGeneration == context.generation else { return }
+        armWikiFlowTimeout(context: context)
+    }
+
+    private func appendWikiFlowStderr(_ chunk: String, context: WikiFlowContext) {
+        guard wikiFlowGeneration == context.generation else { return }
+        guard wikiFixFlow.isBusy || wikiDedupeFlow.isBusy else { return }
+        wikiFlowStderr += chunk
+        if wikiFlowStderr.count > 8_192 {
+            wikiFlowStderr = String(wikiFlowStderr.suffix(8_192))
+        }
+        wikiFlowStderrPending += chunk
+        while let newline = wikiFlowStderrPending.firstIndex(of: "\n") {
+            let line = String(wikiFlowStderrPending[..<newline])
+            wikiFlowStderrPending = String(wikiFlowStderrPending[wikiFlowStderrPending.index(after: newline)...])
+            if let progress = WikiFixCLI.progressText(from: line) {
+                wikiFlowProgress = progress
+            }
+        }
+        if wikiFlowStderrPending.count > 4_096 {
+            wikiFlowStderrPending = String(wikiFlowStderrPending.suffix(4_096))
+        }
+        resetWikiFlowIdleTimeoutIfNeeded(context: context)
     }
 
     private func appendWikiFlowStdout(_ chunk: String, context: WikiFlowContext) {
@@ -226,24 +270,31 @@ extension AppModel {
             wikiFixRunner.terminateAll()
             wikiFlowStdout = ""
             wikiFlowStderr = ""
+            wikiFlowStderrPending = ""
             wikiFlowStdoutBytes = 0
+            wikiFlowProgress = ""
             setFlow(.failed(WikiFlowFailure(message: WikiFixCLI.oversizedMessage)), for: context.mode)
+            return
         }
+        resetWikiFlowIdleTimeoutIfNeeded(context: context)
     }
 
     private func timeoutWikiFlow(context: WikiFlowContext) {
         guard wikiFlowGeneration == context.generation else { return }
-        let wasApply = context.mode == .fixApply || context.mode == .dedupeApply
+        let wasApply = context.mode.isApply
         guard wikiFixFlow.isBusy || wikiDedupeFlow.isBusy else { return }
         wikiFlowGeneration += 1
         wikiFlowTimeoutTask = nil
         wikiFixRunner.terminateAll()
         wikiFlowStdout = ""
         wikiFlowStderr = ""
+        wikiFlowStderrPending = ""
         wikiFlowStdoutBytes = 0
+        wikiFlowProgress = ""
         setFlow(
             .failed(WikiFlowFailure(
-                message: wasApply ? WikiFixCLI.applyTimeoutMessage : WikiFixCLI.timeoutMessage
+                message: wasApply ? WikiFixCLI.applyTimeoutMessage : WikiFixCLI.timeoutMessage,
+                kind: .timeout
             )),
             for: context.mode
         )
@@ -257,7 +308,9 @@ extension AppModel {
         let err = wikiFlowStderr
         wikiFlowStdout = ""
         wikiFlowStderr = ""
+        wikiFlowStderrPending = ""
         wikiFlowStdoutBytes = 0
+        wikiFlowProgress = ""
         let expectedOperation: WikiFixOperation = (context.mode == .fixPlan || context.mode == .fixApply) ? .fix : .dedupe
         let isApply = context.mode == .fixApply || context.mode == .dedupeApply
         if exitCode == 0 {

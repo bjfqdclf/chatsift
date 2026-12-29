@@ -78,6 +78,15 @@ struct WikiPlanSheetContent: View {
                         .font(DS.Typo.body)
                         .foregroundStyle(.secondary)
                 }
+                if !model.wikiFlowProgress.isEmpty {
+                    Text(model.wikiFlowProgress)
+                        .font(DS.Typo.mono)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .accessibilityLabel("当前进度：\(model.wikiFlowProgress)")
+                }
                 Button("取消生成") { cancelCurrent() }
                     .buttonStyle(.pressable)
             }

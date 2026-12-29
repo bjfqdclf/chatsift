@@ -413,7 +413,9 @@ final class AppModel: ObservableObject {
     var wikiFlowTimeoutTask: Task<Void, Never>?
     var wikiFlowStdout = ""
     var wikiFlowStderr = ""
+    var wikiFlowStderrPending = ""
     var wikiFlowStdoutBytes = 0
+    @Published var wikiFlowProgress = ""
     var wikiFlowTimeout: TimeInterval = 180
     var wikiFixRunner: WikiLintProcessRunning = WikiLintRunner()
 

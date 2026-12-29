@@ -190,6 +190,106 @@ def test_cli_fix_plan_json_and_conflict_exit_code(wiki, monkeypatch, capsys):
     assert err_payload["conflicts"]
 
 
+def test_fix_plan_emits_page_and_stream_progress(wiki, monkeypatch, capsys):
+    _, root = wiki
+    for relative, title in (("concepts/a.md", "A"), ("concepts/b.md", "B")):
+        _write(
+            root,
+            relative,
+            f"---\ntitle: {title}\ntype: concept\nupdated: 2026-12-01\n---\n\n正文。\n",
+        )
+    fixed = _page("A", "修复后的正文")
+
+    def fake_chat(messages, **kwargs):
+        on_progress = kwargs.get("on_progress")
+        if on_progress:
+            on_progress(12, 3)
+            on_progress(48, 3)
+        return json.dumps({"content": fixed, "summary": "修好了"}, ensure_ascii=False)
+
+    monkeypatch.setattr(api, "chat", fake_chat)
+    events = []
+    plan = wiki_fix.plan_fix(progress=events.append)
+    assert [item["path"] for item in plan["updates"]] == [
+        "concepts/a.md",
+        "concepts/b.md",
+    ]
+    starts = [event for event in events if event["event"] == "page_start"]
+    assert [event["index"] for event in starts] == [1, 2]
+    assert [event["total"] for event in starts] == [2, 2]
+    done = [event for event in events if event["event"] == "page_done"]
+    assert [event["ok"] for event in done] == [True, True]
+    stream = [event for event in events if event["event"] == "stream"]
+    assert stream and stream[0]["page"] == "concepts/a.md"
+    assert stream[0]["content_chars"] == 12
+    assert stream[0]["thinking_chars"] == 3
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["wiki", "fix", "--plan", "--json", "--progress"])
+    args.func(args)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["updates"]
+    assert "\n[修复 1/2] concepts/a.md" in "\n" + captured.err
+    assert "[模型输出 1/2] concepts/a.md · 已收 12 字（思考 3 字）" in captured.err
+    assert "[修复完成 2/2] concepts/b.md" in captured.err
+
+    # 桌面端通过环境变量开启进度，旧 CLI 会忽略该变量。
+    monkeypatch.setenv("SIFT_WIKI_PROGRESS", "1")
+    args = parser.parse_args(["wiki", "fix", "--plan", "--json"])
+    args.func(args)
+    env_captured = capsys.readouterr()
+    assert json.loads(env_captured.out)["updates"]
+    assert "[修复 1/2] concepts/a.md" in env_captured.err
+
+
+def test_dedupe_plan_emits_progress_and_cli_prints_to_stderr(wiki, monkeypatch, capsys):
+    _, root = wiki
+    _write(
+        root,
+        "concepts/git-worktree.md",
+        _page("Git worktree", "git worktree 管理多个工作树，共享仓库历史。", tags="[git]"),
+    )
+    _write(
+        root,
+        "concepts/worktree.md",
+        _page("Worktree", "git worktree 是多个工作树，共享历史，可并行开发。", tags="[git]"),
+    )
+    merged = _page("Git worktree", "合并后的工作树说明。", tags="[git]")
+
+    def fake_chat(messages, **kwargs):
+        on_progress = kwargs.get("on_progress")
+        if on_progress:
+            on_progress(100, 0)
+        return json.dumps(
+            {"keep": "left", "content": merged, "summary": "合并重复页"},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(api, "chat", fake_chat)
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "wiki",
+            "dedupe",
+            "--plan",
+            "--json",
+            "--progress",
+            "--left",
+            "concepts/git-worktree.md",
+            "--right",
+            "concepts/worktree.md",
+        ]
+    )
+    args.func(args)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["deletes"]
+    assert "[合并 1/1] concepts/git-worktree.md ↔ concepts/worktree.md" in captured.err
+    assert "已收 100 字" in captured.err
+    assert "[合并完成 1/1] concepts/git-worktree.md ↔ concepts/worktree.md" in captured.err
+
+
 def test_cli_requires_plan_or_apply():
     parser = cli.build_parser()
     args = parser.parse_args(["wiki", "dedupe"])
