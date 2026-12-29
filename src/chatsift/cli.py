@@ -15,6 +15,7 @@ from chatsift import (
     api,
     compile as wiki_compile,
     digest,
+    exclusions,
     gap_pilot,
     ingest as wiki_ingest,
     kb,
@@ -47,11 +48,13 @@ from chatsift.config import (
 )
 from chatsift.hook import (
     extract_summary,
+    hook_excluded,
     is_internal_process,
     is_internal_run,
     is_summary,
     normalize_summary,
     parse_frontmatter,
+    payload_source,
     reconcile_after_summary,
     today,
 )
@@ -1377,6 +1380,28 @@ def cmd_hook(args: argparse.Namespace) -> None:
             # sift 自己跑的 summarize（Claude Code Stop hook / Gemini AfterAgent / Antigravity 等），跳过不写盘
             return
 
+        rules = exclusions.load_rules()
+        if rules.invalid:
+            print(
+                style.warn(
+                    f"会话排除配置无效，已跳过写盘：{rules.config_path}", stream=sys.stderr
+                ),
+                file=sys.stderr,
+            )
+            return
+
+        payload_src = payload_source(payload)
+        effective_source = (
+            source if source in exclusions.SOURCES else payload_src
+        )
+        if hook_excluded(rules, effective_source, payload):
+            exclusions.record_hook(effective_source)
+            print(
+                style.info("会话排除规则命中，已跳过写盘", stream=sys.stderr),
+                file=sys.stderr,
+            )
+            return
+
         text = extract_summary(payload)
         if not text:
             return
@@ -1387,6 +1412,17 @@ def cmd_hook(args: argparse.Namespace) -> None:
 
         meta_date, meta_source = parse_frontmatter(text)
         target = meta_date or today()
+        if not source and payload_src is None and meta_source:
+            normalized_meta = meta_source.strip().lower()
+            if normalized_meta in exclusions.SOURCES and hook_excluded(
+                rules, normalized_meta, payload
+            ):
+                exclusions.record_hook(normalized_meta)
+                print(
+                    style.info("会话排除规则命中，已跳过写盘", stream=sys.stderr),
+                    file=sys.stderr,
+                )
+                return
         source = (source or meta_source or "unknown").strip().lower()
 
         path = ""
@@ -1827,6 +1863,9 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     print(style.info(f"耗时：{result.elapsed:.1f} 秒 · 输出 {result.output_chars:,} 字符"))
     if result.counts:
         print(style.info("条目：" + "  ".join(f"{key}={value}" for key, value in result.counts.items())))
+    excluded_sessions = getattr(getattr(result, "materials", None), "excluded_sessions", 0)
+    if excluded_sessions > 0:
+        print(style.info(f"排除：{excluded_sessions} 个会话（命中本地排除规则）"))
 
 
 def _run_staged(run, *, label: str, quiet: bool):

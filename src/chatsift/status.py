@@ -12,6 +12,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from chatsift import exclusions
 from chatsift.config import home_path, user_config_path, vault_path
 from chatsift.hook_setup import (
     ANTIGRAVITY_HOOKS,
@@ -786,6 +787,49 @@ def check_schedule() -> Check:
     return Check(OK, f"定时任务：{summary}", detail)
 
 
+def _exclusion_skip_summary() -> str:
+    """最近跳过摘要：只有计数 / 来源 / 日期，不含路径或正文。"""
+    state = exclusions.read_state()
+    summarize = state.get("last_summarize")
+    hook = state.get("last_hook")
+    parts: list[str] = []
+    if isinstance(summarize, dict):
+        parts.append(
+            f"{summarize.get('day')} {summarize.get('source')} "
+            f"总结 {summarize.get('excluded')} 个会话"
+        )
+    if isinstance(hook, dict):
+        if parts:
+            parts.append(f"hook 1 次（{hook.get('source')}）")
+        else:
+            parts.append(f"hook 1 次（{hook.get('source')}）")
+    return " / ".join(parts) if parts else "暂无跳过记录"
+
+
+def check_exclusions() -> Check:
+    """本地会话排除规则与最近跳过统计（只读，不创建 / 修复文件）。"""
+    rules = exclusions.load_rules()
+    if rules.invalid:
+        first_error = rules.errors[0] if rules.errors else "配置无效"
+        return Check(
+            WARN,
+            "会话排除配置无效（已阻止总结与 hook 写盘）",
+            f"{rules.config_path}：{first_error}；修复或删除该文件后恢复",
+        )
+    if not rules.exists:
+        return Check(
+            OK,
+            "会话排除规则：未配置（默认不生效）",
+            f"可选：创建 {rules.config_path} 按项目或会话路径排除敏感来源",
+        )
+    summary = rules.summary() or "无"
+    detail = (
+        f"配置：{rules.config_path} · 规则：{summary} · "
+        f"最近跳过：{_exclusion_skip_summary()}"
+    )
+    return Check(OK, f"会话排除规则：{len(rules.rules)} 条生效", detail)
+
+
 def collect(root: Path | None = None) -> list[Check]:
     """跑一遍全部检查。"""
     return [
@@ -793,6 +837,7 @@ def collect(root: Path | None = None) -> list[Check]:
         check_paths(),
         check_agents(),
         check_api(),
+        check_exclusions(),
         check_hook("claude", CLAUDE_SETTINGS),
         check_codex_trust(),
         check_opencode_hook(),

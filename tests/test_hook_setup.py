@@ -406,3 +406,33 @@ def test_configure_routes_antigravity_with_source_flag(tmp_path, monkeypatch):
     assert command == f"{CMD} --source antigravity"
     assert any("已追加" in line for line in lines)
     assert not (tmp_path / "claude_settings").exists()
+
+
+# ---------------------------------------------------------------- OpenCode cwd
+
+
+def test_opencode_template_passes_cwd_and_updates_with_backup(tmp_path, monkeypatch):
+    from chatsift import hook_setup
+
+    plugin = tmp_path / "plugins" / "chatsift-hook.js"
+    monkeypatch.setattr(hook_setup, "OPENCODE_PLUGIN", plugin)
+    plugin.parent.mkdir(parents=True)
+    plugin.write_text("// old plugin without cwd\n", encoding="utf-8")
+
+    changed, msg = hook_setup._configure_opencode(CMD, remove=False, dry_run=False)
+
+    assert changed
+    assert "已写入" in msg
+    text = plugin.read_text(encoding="utf-8")
+    assert "session?.data?.directory" in text
+    assert "cwd" in text
+    assert "runHook(text" in text
+    backups = list(plugin.parent.glob(".codex-backups/*")) + list(
+        (tmp_path / hook_setup.BACKUP_DIR_NAME).glob("*")
+    )
+    assert backups
+    assert any(path.read_text(encoding="utf-8") == "// old plugin without cwd\n" for path in backups)
+
+    changed_again, msg_again = hook_setup._configure_opencode(CMD, remove=False, dry_run=False)
+    assert not changed_again
+    assert "无变更" in msg_again

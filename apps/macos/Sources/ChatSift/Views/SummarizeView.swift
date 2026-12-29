@@ -396,6 +396,22 @@ struct SummarizeView: View {
             if case let .loaded(coverage) = model.summaryCoverage, !coverage.customNotes.isEmpty {
                 customSourcesRow(coverage)
             }
+
+            if let exclusionCaption = SummaryExclusionNotice.caption(
+                counts: model.summarizeExcludedCounts,
+                excludedAll: model.summarizeExcludedAll
+            ) {
+                Text(exclusionCaption)
+                    .font(DS.Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(
+                        SummaryExclusionNotice.accessibilityLabel(
+                            counts: model.summarizeExcludedCounts,
+                            excludedAll: model.summarizeExcludedAll
+                        ) ?? exclusionCaption
+                    )
+            }
         }
     }
 

@@ -118,6 +118,22 @@ To automate summarize, digest, and compile at a fixed time every day, configure 
 - **Digest, compile, and ingest** send structured notes or `raw/` documents to your configured OpenAI-compatible LLM endpoint, which may incur API usage costs.
 - **Using `/sift-daily-summary` inside an AI session** triggers the ChatSift hook only when a response matches the structured summary format. It never scans historical sessions and silently ignores ordinary replies.
 
+- **Local session exclusion rules (optional)**: Inactive by default; when `exclusions.json` does not exist, summarization and hook behavior remain unchanged. To exclude sensitive sessions by source, project path, or session path, manually create `~/.config/chatsift/exclusions.json` (respecting `XDG_CONFIG_HOME`), for example:
+
+  ```json
+  {
+    "version": 1,
+    "rules": [
+      {"source": "claude", "kind": "project", "value": "~/dev/client-a"},
+      {"source": "codex", "kind": "project", "value": "/Users/me/work/**"},
+      {"kind": "session", "value": "~/.claude/projects/-Users-me-client-a/*.jsonl"},
+      {"source": "antigravity"}
+    ]
+  }
+  ```
+
+  Rules evaluate only source, project path, and session path (no transcript body scanning or content redaction). Matched sessions are excluded from summary prompts, never sent to models, and ignored by hooks. Malformed configs or invalid rules fail closed: summarization aborts with an error, hooks refuse to write with a stderr warning, and `sift doctor` reports `WARN`. OpenCode requires re-running `sift setup-hooks --opencode` so the plugin passes `cwd` (older plugins still support source-level rules); Antigravity lacks project metadata during collection and supports source-level or session-path rules. Remove the file or clear `rules` to disable.
+
 ## More Documentation
 
 - [Official Website — sift.bjfqdclf.cn/en/](https://sift.bjfqdclf.cn/en/) · Feature overview, desktop + CLI workflow, and full documentation hub

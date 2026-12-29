@@ -69,6 +69,10 @@ struct SiftConfigDirectory {
     var envFileURL: URL { url(appending: ".env") }
     var notificationsFileURL: URL { url(appending: "notifications.json") }
     var scheduleLastRunURL: URL { url(appending: "schedule-last-run.json") }
+    /// 本地会话排除规则（由用户手工创建 / 编辑，客户端只读打开）。
+    var exclusionsFileURL: URL { url(appending: "exclusions.json") }
+    /// 最近跳过统计（由 CLI 原子写入，客户端只读）。
+    var exclusionsStateURL: URL { url(appending: "exclusions-state.json") }
     var logDirectoryURL: URL { url(appending: "logs") }
 
     /// 定时摘要路径：优先使用 CLI JSON 返回的 `state.lastRunPath`，为空才回退默认路径。
@@ -82,8 +86,31 @@ struct SiftConfigDirectory {
     func openTarget(
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> URL? {
-        let envURL = envFileURL
-        if fileExists(envURL.path) { return envURL }
+        Self.openTarget(
+            preferredFile: envFileURL,
+            chatsiftDirectory: chatsiftDirectory,
+            fileExists: fileExists
+        )
+    }
+
+    /// 打开会话排除规则：`exclusions.json` 存在则打开文件；否则打开最近的已存在目录
+    /// （chatsift → 基目录 → 上级）；不创建任何文件或目录。
+    func openExclusionsTarget(
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> URL? {
+        Self.openTarget(
+            preferredFile: exclusionsFileURL,
+            chatsiftDirectory: chatsiftDirectory,
+            fileExists: fileExists
+        )
+    }
+
+    private static func openTarget(
+        preferredFile: URL,
+        chatsiftDirectory: URL,
+        fileExists: (String) -> Bool
+    ) -> URL? {
+        if fileExists(preferredFile.path) { return preferredFile }
 
         var current = chatsiftDirectory.path
         while true {

@@ -513,3 +513,346 @@ def test_extract_antigravity_reads_all_surface_roots_and_dedupes(tmp_path, monke
 
 def test_antigravity_user_text_accepts_unwrapped_content():
     assert collect._antigravity_user_text("直接提问\n<ADDITIONAL_METADATA>\n时间") == "直接提问\n"
+
+
+# ---------------------------------------------------------------- 排除规则
+
+
+def _load_rules(tmp_path, rules):
+    import json as _json
+
+    from chatsift import exclusions
+
+    path = tmp_path / "rules" / "exclusions.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_json.dumps({"version": 1, "rules": rules}), encoding="utf-8")
+    return exclusions.load_rules(path)
+
+
+def test_session_project_paths_claude_and_codex(tmp_path):
+    claude = tmp_path / "c.jsonl"
+    claude.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "summary", "cwd": 123}),
+                json.dumps({"type": "user", "cwd": "/Users/me/client-a"}),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert collect.session_project_paths("claude", claude) == ["/Users/me/client-a"]
+
+    codex = tmp_path / "x.jsonl"
+    codex.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "session_meta",
+                        "payload": {
+                            "cwd": "/Users/me/work",
+                            "runtime_workspace_roots": ["/Users/me/extra", 1],
+                        },
+                    }
+                )
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert collect.session_project_paths("codex", codex) == [
+        "/Users/me/work",
+        "/Users/me/extra",
+    ]
+
+    fallback = tmp_path / "y.jsonl"
+    fallback.write_text(
+        json.dumps({"type": "other", "payload": {"cwd": "/Users/me/fallback"}}),
+        encoding="utf-8",
+    )
+    assert collect.session_project_paths("codex", fallback) == ["/Users/me/fallback"]
+
+
+def test_session_project_paths_gemini_and_antigravity(tmp_path):
+    root = tmp_path / "gemini"
+    chats = root / "tmp" / "hash1" / "chats"
+    chats.mkdir(parents=True)
+    session = chats / "session-1.json"
+    session.write_text("{}", encoding="utf-8")
+    assert collect.session_project_paths("gemini", session) == []
+    (root / "tmp" / "hash1" / ".project_root").write_text(
+        "\n/Users/me/gemini-project\n", encoding="utf-8"
+    )
+    assert collect.session_project_paths("gemini", session) == ["/Users/me/gemini-project"]
+    (root / "tmp" / "hash1" / ".project_root").write_text("relative/path\n", encoding="utf-8")
+    assert collect.session_project_paths("gemini", session) == []
+
+    antigravity = tmp_path / "transcript.jsonl"
+    antigravity.write_text("{}", encoding="utf-8")
+    assert collect.session_project_paths("antigravity", antigravity) == []
+    assert collect.session_project_paths("claude", tmp_path / "missing.jsonl") == []
+
+
+def test_extract_claude_project_exclusion_hides_sentinel(tmp_path):
+    project = tmp_path / "client-a"
+    project.mkdir()
+    normal = tmp_path / "normal"
+    normal.mkdir()
+    sensitive_line = json.dumps(
+        {
+            "type": "user",
+            "timestamp": "2026-11-30T10:00:00Z",
+            "cwd": str(project),
+            "message": {"id": "s1", "content": [{"type": "text", "text": "SECRET_SENTINEL_CLAUDE"}]},
+        },
+        ensure_ascii=False,
+    )
+    _write(tmp_path, "sensitive.jsonl", [sensitive_line])
+    _write(
+        tmp_path,
+        "normal.jsonl",
+        [
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2026-11-30T11:00:00Z",
+                    "cwd": str(normal),
+                    "message": {"id": "n1", "content": [{"type": "text", "text": "普通会话内容"}]},
+                },
+                ensure_ascii=False,
+            )
+        ],
+    )
+    rules = _load_rules(tmp_path, [{"source": "claude", "kind": "project", "value": str(project)}])
+
+    materials = collect.extract("claude", DAY, root=tmp_path, rules=rules)
+
+    assert "SECRET_SENTINEL_CLAUDE" not in materials.text
+    assert "普通会话内容" in materials.text
+    assert materials.files == 1
+    assert materials.excluded_sessions == 1
+    assert "排除 1 个会话" in materials.describe()
+
+
+def test_extract_codex_project_exclusion(tmp_path):
+    project = tmp_path / "secret-codex"
+    project.mkdir()
+    meta = json.dumps({"type": "session_meta", "payload": {"cwd": str(project)}})
+    line = _codex_line("user", "2026-11-30T10:00:00Z", "SECRET_SENTINEL_CODEX")
+    _write(tmp_path, "a.jsonl", [meta, line])
+    rules = _load_rules(tmp_path, [{"source": "codex", "kind": "project", "value": str(project)}])
+    materials = collect.extract("codex", DAY, root=tmp_path, rules=rules)
+    assert materials.text == ""
+    assert materials.excluded_sessions == 1
+    assert materials.files == 0
+
+
+def test_extract_gemini_project_exclusion(tmp_path):
+    import json
+    import os
+    from datetime import datetime
+
+    from chatsift.collect import TZ
+
+    chats = tmp_path / "tmp" / "hash" / "chats"
+    chats.mkdir(parents=True)
+    session = chats / "session-2026-11-30T10-00-a.json"
+    session.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "id": "m1",
+                        "timestamp": "2026-11-30T02:00:00.000Z",
+                        "type": "user",
+                        "content": [{"text": "SECRET_SENTINEL_GEMINI"}],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    stamp = datetime(DAY.year, DAY.month, DAY.day, 12, tzinfo=TZ).timestamp()
+    os.utime(session, (stamp, stamp))
+    (tmp_path / "tmp" / "hash" / ".project_root").write_text(
+        "/Users/me/gemini-secret\n", encoding="utf-8"
+    )
+    rules = _load_rules(tmp_path, [{"kind": "project", "value": "/Users/me/gemini-secret"}])
+    materials = collect.extract("gemini", DAY, root=tmp_path, rules=rules)
+    assert materials.text == ""
+    assert materials.excluded_sessions == 1
+
+
+def test_extract_antigravity_source_and_session_rules(tmp_path):
+    root = tmp_path / "antigravity"
+    _antigravity_transcript(root, "conv1", _antigravity_day())
+    rules = _load_rules(tmp_path, [{"kind": "project", "value": "/Users/me/work"}])
+    # Antigravity collect 无项目元数据，项目规则不命中
+    assert collect.extract("antigravity", DAY, root=root, rules=rules).excluded_sessions == 0
+
+    source_rules = _load_rules(tmp_path, [{"source": "antigravity"}])
+    materials = collect.extract("antigravity", DAY, root=root, rules=source_rules)
+    assert materials.empty
+    assert materials.excluded_sessions == 1
+
+    session_path = (
+        root / "brain" / "conv1" / ".system_generated" / "logs" / "transcript.jsonl"
+    )
+    session_rules = _load_rules(tmp_path, [{"kind": "session", "value": str(session_path)}])
+    assert collect.extract("antigravity", DAY, root=root, rules=session_rules).excluded_sessions == 1
+
+
+def test_describe_without_exclusions_matches_legacy_format():
+    materials = collect.Materials(source="claude", day=DAY, text="x", files=1, user_messages=2, assistant_messages=3)
+    assert materials.describe() == "claude · 2026-11-30 · 1 个会话文件 · 用户 2 条 / 助手 3 条 · 1 字符"
+
+
+def _opencode_new_db(root, day):
+    import json
+    import sqlite3
+
+    root.mkdir(parents=True, exist_ok=True)
+    db = root / "opencode.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, title TEXT, directory TEXT, project_id TEXT
+        );
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+            time_created INTEGER, data TEXT
+        );
+        CREATE TABLE session_part (
+            message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+            time_created INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal)
+        );
+        """
+    )
+    conn.execute("INSERT INTO project VALUES (?, ?, ?)", ("proj_s", "/Users/me/secret-oc", "secret"))
+    conn.execute("INSERT INTO project VALUES (?, ?, ?)", ("proj_n", "/Users/me/normal-oc", "normal"))
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+        ("ses_s", "敏感", "/Users/me/secret-oc", "proj_s"),
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+        ("ses_n", "普通", "/Users/me/normal-oc", "proj_n"),
+    )
+    conn.execute(
+        "INSERT INTO session_v2 VALUES (?, ?, ?, ?)",
+        ("ses_sift", "sift-summarize", "/Users/me/secret-oc", "proj_s"),
+    )
+    ts = _epoch_ms(day)
+    for mid, sid, text in (
+        ("m_s", "ses_s", "SECRET_SENTINEL_OPENCODE"),
+        ("m_n", "ses_n", "普通开放代码内容"),
+        ("m_i", "ses_sift", "内部总结素材"),
+    ):
+        conn.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+            (mid, sid, "user", ts, json.dumps({"text": text}, ensure_ascii=False)),
+        )
+    conn.execute(
+        "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?)",
+        ("m_n_a", "ses_n", 0, "text", ts + 1000, json.dumps({"type": "text", "text": "普通回答"}, ensure_ascii=False)),
+    )
+    conn.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+        ("m_n_a", "ses_n", "assistant", ts + 1000, json.dumps({})),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_extract_opencode_project_exclusion(tmp_path):
+    _opencode_new_db(tmp_path, DAY)
+    rules = _load_rules(tmp_path, [{"source": "opencode", "kind": "project", "value": "/Users/me/secret-oc"}])
+
+    materials = collect.extract("opencode", DAY, root=tmp_path, rules=rules)
+
+    assert "SECRET_SENTINEL_OPENCODE" not in materials.text
+    assert "普通开放代码内容" in materials.text
+    assert materials.files == 1
+    assert materials.excluded_sessions == 1
+
+
+def test_extract_opencode_worktree_candidate(tmp_path):
+    _opencode_new_db(tmp_path, DAY)
+    rules = _load_rules(tmp_path, [{"source": "opencode", "kind": "project", "value": "/Users/me/secret-oc"}])
+    # directory 命中已覆盖；再验证只有 worktree 命中也可排除
+    rules_worktree = _load_rules(tmp_path, [{"source": "opencode", "kind": "project", "value": "/Users/me/normal-oc/sub"}])
+    assert collect.extract("opencode", DAY, root=tmp_path, rules=rules_worktree).excluded_sessions == 0
+    assert collect.extract("opencode", DAY, root=tmp_path, rules=rules).excluded_sessions == 1
+
+
+def test_extract_opencode_source_rule_excludes_all_but_not_internal(tmp_path):
+    _opencode_new_db(tmp_path, DAY)
+    rules = _load_rules(tmp_path, [{"source": "opencode"}])
+    materials = collect.extract("opencode", DAY, root=tmp_path, rules=rules)
+    assert materials.text == ""
+    assert materials.files == 0
+    # 两个非内部会话（敏感 + 普通），不含 sift-summarize 内部会话
+    assert materials.excluded_sessions == 2
+
+
+def test_extract_opencode_old_schema_degrades_project_rule_but_source_rule_works(tmp_path):
+    _opencode_db(tmp_path, DAY)
+    project_rules = _load_rules(tmp_path, [{"source": "opencode", "kind": "project", "value": "/Users/me/any"}])
+    materials = collect.extract("opencode", DAY, root=tmp_path, rules=project_rules)
+    assert "今天的提问" in materials.text
+    assert materials.excluded_sessions == 0
+
+    source_rules = _load_rules(tmp_path, [{"source": "opencode"}])
+    materials = collect.extract("opencode", DAY, root=tmp_path, rules=source_rules)
+    assert materials.text == ""
+    assert materials.excluded_sessions == 1
+
+
+def test_extract_opencode_many_excluded_sessions_parameterized(tmp_path):
+    import json
+    import sqlite3
+
+    root = tmp_path / "many"
+    root.mkdir()
+    conn = sqlite3.connect(root / "opencode.db")
+    conn.executescript(
+        """
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, title TEXT, directory TEXT, project_id TEXT
+        );
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+            time_created INTEGER, data TEXT
+        );
+        CREATE TABLE session_part (
+            message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+            time_created INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal)
+        );
+        """
+    )
+    conn.execute("INSERT INTO project VALUES (?, ?, ?)", ("p_s", "/secret", "s"))
+    conn.execute("INSERT INTO project VALUES (?, ?, ?)", ("p_n", "/normal", "n"))
+    ts = _epoch_ms(DAY)
+    for index in range(520):
+        sid = f"secret-{index}"
+        conn.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?)", (sid, "s", "/secret", "p_s"))
+        conn.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+            (f"sm{index}", sid, "user", ts, json.dumps({"text": f"secret-body-{index}"})),
+        )
+    conn.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?)", ("normal-1", "n", "/normal", "p_n"))
+    conn.execute(
+        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+        ("nm1", "normal-1", "user", ts, json.dumps({"text": "KNOW_NORMAL_BODY"}, ensure_ascii=False)),
+    )
+    conn.commit()
+    conn.close()
+
+    rules = _load_rules(tmp_path, [{"source": "opencode", "kind": "project", "value": "/secret"}])
+    materials = collect.extract("opencode", DAY, root=root, rules=rules)
+    assert materials.excluded_sessions == 520
+    assert "KNOW_NORMAL_BODY" in materials.text
+    assert "secret-body" not in materials.text

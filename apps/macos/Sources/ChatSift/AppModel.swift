@@ -426,6 +426,7 @@ final class AppModel: ObservableObject {
     @Published var summarizeDate: Date = Date() {
         didSet {
             guard SiftDate.day(for: summarizeDate) != SiftDate.day(for: oldValue) else { return }
+            clearSummarizeExclusions()
             refreshSummaryCoverage()
         }
     }
@@ -553,6 +554,10 @@ final class AppModel: ObservableObject {
     private var queueDay: String?
     /// 每个来源本轮总结的结局：成功 / 空 / 失败。
     private var summarizeOutcomes: [AgentSource: SummarizeOutcome] = [:]
+    /// 本轮总结各来源被本地排除规则跳过的会话数（仅内存，不写入磁盘或 UserDefaults）。
+    @Published private(set) var summarizeExcludedCounts: [AgentSource: Int] = [:]
+    /// 本轮总结中整来源全部会话命中排除规则并被跳过的来源。
+    @Published private(set) var summarizeExcludedAll: Set<AgentSource> = []
     /// 单条总结命令最多尝试 4 次：首次 + 3 次重试。
     private static let maxAttemptsPerCommand = 4
     private var runArguments: [String] = []
@@ -1314,12 +1319,29 @@ final class AppModel: ObservableObject {
         }
 
         if let source = command?.source {
+            let exclusionNotice = SummaryExclusionNotice.parse(
+                lines: outputTail,
+                defaultSource: source
+            )
+            if let exclusionNotice {
+                let owner = exclusionNotice.source ?? source
+                if let count = exclusionNotice.count {
+                    summarizeExcludedCounts[owner] = count
+                }
+                if exclusionNotice.excludedAll {
+                    summarizeExcludedAll.insert(owner)
+                }
+            }
             // 总结来源这一步：空 = 跳过继续；普通异常 = 重试，仍失败才标记错误并继续。
             if code == 0 {
                 summarizeOutcomes[source] = .ok
             } else if code == PipelineExit.emptySource {
                 summarizeOutcomes[source] = .empty
-                append("\(source.title)：当天没有对话记录，标记为空并继续。", kind: .notice)
+                if exclusionNotice?.excludedAll == true {
+                    append("\(source.title)：全部会话命中本地排除规则，已跳过", kind: .notice)
+                } else {
+                    append("\(source.title)：当天没有对话记录，标记为空并继续。", kind: .notice)
+                }
                 reload()
                 startNextInQueue()
                 return
@@ -2535,6 +2557,7 @@ final class AppModel: ObservableObject {
         queueHasSummarize = commands.contains { $0.step == .summarize }
         queueDay = commands.first?.day
         summarizeOutcomes.removeAll()
+        clearSummarizeExclusions()
         let steps = Set(commands.compactMap(\.step))
         let batchTitle: String
         if steps.count > 1 {
@@ -2562,6 +2585,7 @@ final class AppModel: ObservableObject {
             queueDay = nil
             settleTaskBatch(outcome: .completed)
             summarizeOutcomes.removeAll()
+            clearSummarizeExclusions()
             return
         }
         if skipDownstreamIfNothingSummarized() { return }
@@ -2613,6 +2637,13 @@ final class AppModel: ObservableObject {
         queueDay = nil
         settleTaskBatch(outcome: outcome)
         summarizeOutcomes.removeAll()
+        clearSummarizeExclusions()
+    }
+
+    /// 清空本轮总结的本地排除提示（重新运行 / 切换任务 / 切换日期时）。
+    private func clearSummarizeExclusions() {
+        summarizeExcludedCounts.removeAll()
+        summarizeExcludedAll.removeAll()
     }
 
     private func settleTaskBatch(outcome: TaskBatchAbortOutcome) {
@@ -3997,6 +4028,13 @@ final class AppModel: ObservableObject {
     /// 打开配置目标：`.env` → 解析后的 chatsift 目录 → 最近已存在上级；只读探测、不自动建目录。
     func openConfigFile() {
         guard let target = configDirectoryProvider().openTarget() else { return }
+        configTargetOpener(target)
+    }
+
+    /// 打开会话排除规则：文件存在打开 `exclusions.json`，否则打开配置目录 / 最近存在上级；
+    /// 只读探测，不创建任何文件或目录。复用同一组配置目录与打开动作注入点。
+    func openExclusionsFile() {
+        guard let target = configDirectoryProvider().openExclusionsTarget() else { return }
         configTargetOpener(target)
     }
 

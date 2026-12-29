@@ -382,6 +382,16 @@ def schedule_config_path() -> Path:
     return user_config_path().parent / "schedule.json"
 
 
+def exclusions_config_path() -> Path:
+    """本地会话排除规则路径：与用户级 .env 同目录的 exclusions.json。"""
+    return user_config_path().parent / "exclusions.json"
+
+
+def exclusions_state_path() -> Path:
+    """本地会话排除最近跳过统计：与用户级 .env 同目录的 exclusions-state.json。"""
+    return user_config_path().parent / "exclusions-state.json"
+
+
 def schedule_log_path() -> Path:
     """定时任务运行日志：launchd / cron 都往这里追加。"""
     return user_config_path().parent / "logs" / "schedule.log"

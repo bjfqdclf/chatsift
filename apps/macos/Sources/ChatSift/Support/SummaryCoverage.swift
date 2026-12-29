@@ -51,6 +51,156 @@ struct SummaryCustomNote: Identifiable, Equatable {
     var id: String { name }
 }
 
+/// 从 `sift summarize` 输出行提取的本地会话排除提示。
+struct SummaryExclusionNotice: Equatable {
+    /// 该来源被排除的会话数（命令行 / 阶段行 / 全部跳过文案提供时）。
+    var count: Int?
+    /// 是否提示整来源全部会话命中本地排除规则（CLI 退出码 3）。
+    var excludedAll: Bool
+    /// 输出行里可解析出的来源；命令行无来源时由调用方按当前命令来源归属。
+    var source: AgentSource?
+
+    init(count: Int? = nil, excludedAll: Bool = false, source: AgentSource? = nil) {
+        self.count = count
+        self.excludedAll = excludedAll
+        self.source = source
+    }
+
+    /// 解析单行输出；不匹配返回 nil。忽略 ANSI 样式、兼容 `NO_COLOR` / 非终端输出。
+    static func parse(line rawLine: String) -> SummaryExclusionNotice? {
+        let line = stripANSI(rawLine)
+            .replacingOccurrences(of: "\r", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return nil }
+
+        let excludedAll = line.contains("全部命中本地排除规则")
+        var count = explicitCount(in: line)
+        if excludedAll,
+           let value = firstCapture(
+               line,
+               pattern: "全部命中本地排除规则\\s*[（(]\\s*(\\d+)\\s*个",
+               caseInsensitive: false
+           ),
+           let parsed = Int(value) {
+            count = parsed
+        }
+        guard count != nil || excludedAll else { return nil }
+        return SummaryExclusionNotice(
+            count: count,
+            excludedAll: excludedAll,
+            source: source(in: line)
+        )
+    }
+
+    /// 汇总一段命令输出（按行解析：取最后一个计数，任一行提示全部跳过即标记）。
+    static func parse(lines: [String], defaultSource: AgentSource? = nil) -> SummaryExclusionNotice? {
+        var result: SummaryExclusionNotice?
+        for line in lines {
+            guard let notice = parse(line: line) else { continue }
+            var merged = result ?? SummaryExclusionNotice()
+            if let value = notice.count { merged.count = value }
+            if notice.excludedAll { merged.excludedAll = true }
+            if let value = notice.source { merged.source = value }
+            result = merged
+        }
+        guard var final = result else { return nil }
+        if final.source == nil { final.source = defaultSource }
+        return final
+    }
+
+    /// 总结页来源网格下方的只读提示文案；无命中返回 nil（不占位）。
+    static func caption(counts: [AgentSource: Int], excludedAll: Set<AgentSource>) -> String? {
+        var pieces: [String] = []
+        for source in AgentSource.allCases {
+            let count = counts[source] ?? 0
+            let all = excludedAll.contains(source)
+            if all {
+                if count > 0 {
+                    pieces.append("\(source.rawValue) \(count) 个会话（来源已按排除规则跳过）")
+                } else {
+                    pieces.append("\(source.rawValue) 来源已按排除规则跳过")
+                }
+            } else if count > 0 {
+                pieces.append("\(source.rawValue) \(count) 个会话")
+            }
+        }
+        guard !pieces.isEmpty else { return nil }
+        return "本次运行已按排除规则跳过：" + pieces.joined(separator: "、")
+    }
+
+    /// 给 VoiceOver 的完整可访问性文案；无命中返回 nil。
+    static func accessibilityLabel(
+        counts: [AgentSource: Int],
+        excludedAll: Set<AgentSource>
+    ) -> String? {
+        guard let caption = caption(counts: counts, excludedAll: excludedAll) else { return nil }
+        return caption + "。被排除的会话不会发送给模型或写入每日笔记"
+    }
+
+    // MARK: - 私有解析
+
+    private static func explicitCount(in line: String) -> Int? {
+        guard let value = firstCapture(
+            line,
+            pattern: "排除(?:[：:]|\\s+)\\s*(\\d+)\\s*个会话",
+            caseInsensitive: false
+        ) else { return nil }
+        return Int(value)
+    }
+
+    private static func source(in line: String) -> AgentSource? {
+        let patterns = [
+            "^\\s*([A-Za-z]+)\\s+·",
+            "的\\s+([A-Za-z]+)\\s+会话全部命中",
+            "^\\s*([A-Za-z]+)\\s*[：:]",
+        ]
+        for pattern in patterns {
+            if let token = firstCapture(line, pattern: pattern, caseInsensitive: true)?.lowercased(),
+               let source = AgentSource(rawValue: token) {
+                return source
+            }
+        }
+        let tokens = line.lowercased().split { !$0.isLetter }.map(String.init)
+        for token in tokens {
+            if let source = AgentSource(rawValue: token) { return source }
+        }
+        return nil
+    }
+
+    private static func stripANSI(_ text: String) -> String {
+        guard text.unicodeScalars.contains("\u{001B}") else { return text }
+        guard let regex = try? NSRegularExpression(pattern: "\u{001B}\\[[0-9;?]*[A-Za-z]") else {
+            return text
+        }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: nsRange, withTemplate: "")
+    }
+
+    private static func firstCapture(
+        _ text: String,
+        pattern: String,
+        caseInsensitive: Bool
+    ) -> String? {
+        replacing(in: text, pattern: pattern, caseInsensitive: caseInsensitive, group: 1)
+    }
+
+    private static func replacing(
+        in text: String,
+        pattern: String,
+        caseInsensitive: Bool,
+        group: Int
+    ) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: caseInsensitive ? [.caseInsensitive] : []
+        ) else { return nil }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: nsRange),
+              let range = Range(match.range(at: group), in: text) else { return nil }
+        return String(text[range])
+    }
+}
+
 /// 单个日期的只读覆盖加载状态：加载中 / 不可用 / 已加载。
 enum SummaryCoverageLoad: Equatable {
     case loading

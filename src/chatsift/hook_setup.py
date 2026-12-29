@@ -306,11 +306,13 @@ import { spawnSync } from "node:child_process"
 const COMMAND = __COMMAND__
 const INTERNAL_TITLE = "__TITLE__"
 
-function runHook(text) {
+function runHook(text, cwd) {
   try {
+    const payload = { last_assistant_message: text }
+    if (typeof cwd === "string" && cwd.length > 0) payload.cwd = cwd
     // 同步调用：opencode 不保证等待 event handler，异步子进程可能在退出时被带走
     spawnSync(COMMAND[0], COMMAND.slice(1), {
-      input: JSON.stringify({ last_assistant_message: text }),
+      input: JSON.stringify(payload),
       stdio: ["pipe", "ignore", "ignore"],
     })
   } catch {
@@ -350,7 +352,8 @@ export const ChatsiftHook = async ({ client }) => ({
       if (title.startsWith(INTERNAL_TITLE)) return
       const response = await client.session.messages({ path: { id: sessionID } })
       const text = lastAssistantText(response?.data || [])
-      if (text) runHook(text)
+      const cwd = session?.data?.directory
+      if (text) runHook(text, typeof cwd === "string" ? cwd : "")
     } catch {
       // 不让 hook 影响 opencode 本身
     }

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from chatsift import collect
+from chatsift import collect, exclusions
 from chatsift.hook import INTERNAL_RUN_ENV, is_summary, normalize_summary
 from chatsift.skills import render_body
 from chatsift.vault import data_root, note_path, save_daily_summary
@@ -626,9 +626,23 @@ def summarize(
     if source not in collect.SUPPORTED_SOURCES:
         raise SummarizeError(f"暂不支持 {source}，可选：{'、'.join(collect.SUPPORTED_SOURCES)}")
 
+    rules = exclusions.load_rules()
+    if rules.invalid:
+        first_error = rules.errors[0] if rules.errors else "配置无效"
+        raise SummarizeError(
+            f"本地会话排除配置无效（{rules.config_path}）：{first_error}；请修复或删除该文件后重试"
+        )
+
     stage(f"读取 {source} 在 {day.isoformat()} 的会话记录…")
-    materials = collect.extract(source, day)
+    materials = collect.extract(source, day, rules=rules)
+    if materials.excluded_sessions > 0:
+        exclusions.record_summarize(day, source, materials.excluded_sessions)
     if materials.empty:
+        if materials.excluded_sessions > 0:
+            raise EmptySourceError(
+                f"{day.isoformat()} 的 {source} 会话全部命中本地排除规则"
+                f"（{materials.excluded_sessions} 个），未调用模型"
+            )
         raise EmptySourceError(
             f"{day.isoformat()} 没有找到 {source} 的对话记录，换个来源或日期试试"
         )

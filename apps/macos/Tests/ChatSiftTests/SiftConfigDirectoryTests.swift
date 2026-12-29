@@ -54,6 +54,8 @@ struct SiftConfigDirectoryTests {
         #expect(defaultDir.envFileURL.path == home.path + "/.config/chatsift/.env")
         #expect(defaultDir.notificationsFileURL.path == home.path + "/.config/chatsift/notifications.json")
         #expect(defaultDir.scheduleLastRunURL.path == home.path + "/.config/chatsift/schedule-last-run.json")
+        #expect(defaultDir.exclusionsFileURL.path == home.path + "/.config/chatsift/exclusions.json")
+        #expect(defaultDir.exclusionsStateURL.path == home.path + "/.config/chatsift/exclusions-state.json")
 
         let xdgDir = SiftConfigDirectory(
             environment: ["XDG_CONFIG_HOME": xdg.path + "/"],
@@ -63,6 +65,8 @@ struct SiftConfigDirectoryTests {
         #expect(xdgDir.envFileURL.path == xdg.path + "/chatsift/.env")
         #expect(xdgDir.notificationsFileURL.path == xdg.path + "/chatsift/notifications.json")
         #expect(xdgDir.scheduleLastRunURL.path == xdg.path + "/chatsift/schedule-last-run.json")
+        #expect(xdgDir.exclusionsFileURL.path == xdg.path + "/chatsift/exclusions.json")
+        #expect(xdgDir.exclusionsStateURL.path == xdg.path + "/chatsift/exclusions-state.json")
         #expect(xdgDir.logDirectoryURL.path == xdg.path + "/chatsift/logs")
         #expect(!FileManager.default.fileExists(atPath: xdgDir.chatsiftDirectory.path))
     }
@@ -186,6 +190,59 @@ struct SiftConfigDirectoryTests {
         #expect(defaultDir.openTarget()?.path == home.path + "/.config")
         #expect(!fm.fileExists(atPath: defaultDir.chatsiftDirectory.path))
     }
+
+    @Test func openExclusionsTargetPrefersExclusionsFileThenDirectoryWithoutCreating() throws {
+        let root = try makeTempRoot("open-exclusions")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let fm = FileManager.default
+
+        // 1. 规则文件存在 → 打开文件（即使 .env 也存在也优先规则文件）
+        let xdgWithFile = root.appendingPathComponent("ex-with-file", isDirectory: true)
+        let fileDir = SiftConfigDirectory(
+            environment: ["XDG_CONFIG_HOME": xdgWithFile.path],
+            homeDirectory: home
+        )
+        try fm.createDirectory(at: fileDir.chatsiftDirectory, withIntermediateDirectories: true)
+        try "SIFT_API_MODEL=m\n".write(to: fileDir.envFileURL, atomically: true, encoding: .utf8)
+        try "{\"version\":1,\"rules\":[]}\n".write(
+            to: fileDir.exclusionsFileURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        #expect(fileDir.openExclusionsTarget()?.path == fileDir.exclusionsFileURL.path)
+        #expect(fileDir.openTarget()?.path == fileDir.envFileURL.path)
+
+        // 2. 规则文件不存在、chatsift 目录存在 → 打开目录，不创建 exclusions.json
+        let xdgWithDir = root.appendingPathComponent("ex-with-dir", isDirectory: true)
+        let dirOnly = SiftConfigDirectory(
+            environment: ["XDG_CONFIG_HOME": xdgWithDir.path],
+            homeDirectory: home
+        )
+        try fm.createDirectory(at: dirOnly.chatsiftDirectory, withIntermediateDirectories: true)
+        #expect(dirOnly.openExclusionsTarget()?.path == dirOnly.chatsiftDirectory.path)
+        #expect(!fm.fileExists(atPath: dirOnly.exclusionsFileURL.path))
+
+        // 3. 规则文件与 chatsift 目录都不存在 → 回退到已存在的 XDG 基目录
+        let xdgOnly = root.appendingPathComponent("ex-only-xdg", isDirectory: true)
+        try fm.createDirectory(at: xdgOnly, withIntermediateDirectories: true)
+        let baseOnly = SiftConfigDirectory(
+            environment: ["XDG_CONFIG_HOME": xdgOnly.path],
+            homeDirectory: home
+        )
+        #expect(baseOnly.openExclusionsTarget()?.path == xdgOnly.path)
+        #expect(!fm.fileExists(atPath: baseOnly.chatsiftDirectory.path))
+        #expect(!fm.fileExists(atPath: baseOnly.exclusionsFileURL.path))
+
+        // 4. XDG 目录也不存在 → 回退最近已存在上级，不创建任何目录 / 文件
+        let missingXDG = root.appendingPathComponent("missing/nested", isDirectory: true)
+        let fallback = SiftConfigDirectory(
+            environment: ["XDG_CONFIG_HOME": missingXDG.path],
+            homeDirectory: home
+        )
+        #expect(fallback.openExclusionsTarget()?.path == root.path)
+        #expect(!fm.fileExists(atPath: missingXDG.path))
+    }
 }
 
 @Suite("配置目录接线")
@@ -217,5 +274,67 @@ struct AppModelConfigDirectoryTests {
 
         #expect(opened.map(\.path) == [dir.envFileURL.path])
         #expect(!FileManager.default.fileExists(atPath: home.path + "/.config/chatsift/.env"))
+    }
+
+    @Test func openExclusionsFileUsesInjectedDirectoryAndOpenerWithoutCreating() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ChatSiftExclusionsConfig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "ChatSiftTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let fm = FileManager.default
+
+        // 存在规则文件 → 打开文件 URL
+        let xdgWithFile = root.appendingPathComponent("with-file", isDirectory: true)
+        let dirWithFile = SiftConfigDirectory(
+            environment: ["XDG_CONFIG_HOME": xdgWithFile.path],
+            homeDirectory: home
+        )
+        try fm.createDirectory(at: dirWithFile.chatsiftDirectory, withIntermediateDirectories: true)
+        try "{\"version\":1,\"rules\":[]}\n".write(
+            to: dirWithFile.exclusionsFileURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        let model = AppModel(defaults: defaults)
+        var opened: [URL] = []
+        model.configDirectoryProvider = { dirWithFile }
+        model.configTargetOpener = { opened.append($0) }
+        model.openExclusionsFile()
+        #expect(opened.map(\.path) == [dirWithFile.exclusionsFileURL.path])
+
+        // 不存在规则文件、目录存在 → 打开目录，不创建文件
+        let xdgWithDir = root.appendingPathComponent("with-dir", isDirectory: true)
+        let dirOnly = SiftConfigDirectory(
+            environment: ["XDG_CONFIG_HOME": xdgWithDir.path],
+            homeDirectory: home
+        )
+        try fm.createDirectory(at: dirOnly.chatsiftDirectory, withIntermediateDirectories: true)
+        opened.removeAll()
+        model.configDirectoryProvider = { dirOnly }
+        model.openExclusionsFile()
+        #expect(opened.map(\.path) == [dirOnly.chatsiftDirectory.path])
+        #expect(!fm.fileExists(atPath: dirOnly.exclusionsFileURL.path))
+
+        // chatsift 目录不存在、XDG 基目录存在 → 回退基目录；不创建缺失目录
+        let xdgOnly = root.appendingPathComponent("only-xdg", isDirectory: true)
+        try fm.createDirectory(at: xdgOnly, withIntermediateDirectories: true)
+        let baseOnly = SiftConfigDirectory(
+            environment: ["XDG_CONFIG_HOME": xdgOnly.path],
+            homeDirectory: home
+        )
+        opened.removeAll()
+        model.configDirectoryProvider = { baseOnly }
+        model.openExclusionsFile()
+        #expect(opened.map(\.path) == [xdgOnly.path])
+        #expect(!fm.fileExists(atPath: baseOnly.chatsiftDirectory.path))
+        #expect(!fm.fileExists(atPath: baseOnly.exclusionsFileURL.path))
     }
 }

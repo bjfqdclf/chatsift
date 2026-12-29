@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -82,6 +83,7 @@ class Materials:
     user_messages: int = 0
     assistant_messages: int = 0
     truncated: bool = False
+    excluded_sessions: int = 0
 
     @property
     def chars(self) -> int:
@@ -99,6 +101,8 @@ class Materials:
             f"用户 {self.user_messages} 条 / 助手 {self.assistant_messages} 条",
             f"{self.chars:,} 字符",
         ]
+        if self.excluded_sessions > 0:
+            parts.append(f"排除 {self.excluded_sessions} 个会话")
         return " · ".join(parts)
 
 
@@ -369,8 +373,31 @@ _OPENCODE_SQL = """
     ORDER BY m.time_created, m.id, p.ordinal
 """
 
+_OPENCODE_META_SQL = """
+    SELECT DISTINCT m.session_id, s.title, s.directory, p.worktree
+    FROM session_message m
+    LEFT JOIN session_v2 s ON s.id = m.session_id
+    LEFT JOIN project p ON p.id = s.project_id
+    WHERE m.type IN ('user', 'assistant')
+      AND m.time_created >= ? AND m.time_created < ?
+      AND (s.title IS NULL OR s.title NOT LIKE ?)
+"""
 
-def _opencode_rows(root: Path, day: date) -> tuple[list[Row], int]:
+_OPENCODE_COUNT_SQL = """
+    SELECT DISTINCT m.session_id
+    FROM session_message m
+    LEFT JOIN session_v2 s ON s.id = m.session_id
+    WHERE m.type IN ('user', 'assistant')
+      AND m.time_created >= ? AND m.time_created < ?
+      AND (s.title IS NULL OR s.title NOT LIKE ?)
+"""
+
+
+def _opencode_rows(
+    root: Path,
+    day: date,
+    rules: object | None = None,
+) -> tuple[list[Row], int, int]:
     """从 OpenCode 的 SQLite 库读一天的消息，返回 (行, 会话数)。
 
     OpenCode 把消息拆成 ``session_message``（user/assistant 主体）和
@@ -379,19 +406,61 @@ def _opencode_rows(root: Path, day: date) -> tuple[list[Row], int]:
     """
     db = root / "opencode.db"
     if not db.is_file():
-        return [], 0
+        return [], 0, 0
 
     start = int(datetime(day.year, day.month, day.day, tzinfo=TZ).timestamp() * 1000)
     end = start + 86_400_000
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
     except sqlite3.Error:
-        return [], 0
+        return [], 0, 0
 
     rows: list[Row] = []
     sessions: set[str] = set()
+    excluded_ids: set[str] = set()
+    excluded_count = 0
     try:
-        cursor = conn.execute(_OPENCODE_SQL, (start, end, f"{OPENCODE_INTERNAL_TITLE}%"))
+        active_rules = rules if rules is not None and not getattr(rules, "invalid", False) else None
+        if active_rules is not None:
+            identity = (start, end, f"{OPENCODE_INTERNAL_TITLE}%")
+            meta_rows: list[tuple] | None = None
+            try:
+                meta_rows = conn.execute(_OPENCODE_META_SQL, identity).fetchall()
+            except sqlite3.Error:
+                meta_rows = None
+            if active_rules.matches_source("opencode"):
+                if meta_rows is not None:
+                    excluded_count = len({str(item[0]) for item in meta_rows})
+                else:
+                    try:
+                        count_rows = conn.execute(_OPENCODE_COUNT_SQL, identity).fetchall()
+                        excluded_count = len({str(item[0]) for item in count_rows})
+                    except sqlite3.Error:
+                        excluded_count = 0
+                return [], 0, excluded_count
+            if meta_rows is not None:
+                for item in meta_rows:
+                    session_id, _title, directory, worktree = item
+                    project_paths = [
+                        value for value in (directory, worktree)
+                        if isinstance(value, str) and value
+                    ]
+                    if project_paths and active_rules.matches_project("opencode", project_paths):
+                        excluded_ids.add(str(session_id))
+                excluded_count = len(excluded_ids)
+
+        params: list[object] = [start, end, f"{OPENCODE_INTERNAL_TITLE}%"]
+        filters = ""
+        ordered_excluded = sorted(excluded_ids)
+        for offset in range(0, len(ordered_excluded), 500):
+            chunk = ordered_excluded[offset:offset + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            filters += f"      AND m.session_id NOT IN ({placeholders})\n"
+            params.extend(chunk)
+        sql = _OPENCODE_SQL
+        if filters:
+            sql = sql.replace("    ORDER BY", filters + "    ORDER BY", 1)
+        cursor = conn.execute(sql, params)
         for mid, session_id, kind, created, data, ordinal, part_data in cursor:
             ts = datetime.fromtimestamp(created / 1000, TZ)
             if kind == "user":
@@ -418,11 +487,11 @@ def _opencode_rows(root: Path, day: date) -> tuple[list[Row], int]:
                     Row(ts, "助手", _clip(cleaned, MAX_ASSISTANT_CHARS), f"{mid}#{ordinal}")
                 )
     except sqlite3.Error:
-        return [], 0
+        return [], 0, 0
     finally:
         conn.close()
 
-    return rows, len(sessions)
+    return rows, len(sessions), excluded_count
 
 
 def _json_dict(raw: object) -> dict:
@@ -436,6 +505,100 @@ def _json_dict(raw: object) -> dict:
     except json.JSONDecodeError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _read_json_lines(path: Path, limit: int) -> list[dict]:
+    """只读会话文件前 ``limit`` 行里的 JSON 对象；坏行 / 读取失败安全跳过。"""
+    items: list[dict] = []
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for index, line in enumerate(handle):
+                if index >= limit:
+                    break
+                try:
+                    item = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if isinstance(item, dict):
+                    items.append(item)
+    except (OSError, UnicodeError):
+        return items
+    return items
+
+
+def session_project_paths(source: str, path: Path) -> list[str]:
+    """只读会话元数据里的项目路径候选；不读正文、不抛异常。"""
+    try:
+        if source == "claude":
+            for item in _read_json_lines(path, 50):
+                cwd = item.get("cwd")
+                if isinstance(cwd, str) and cwd:
+                    return [cwd]
+            return []
+        if source == "codex":
+            items = _read_json_lines(path, 50)
+            found: list[str] = []
+            for item in items[:20]:
+                if item.get("type") != "session_meta":
+                    continue
+                payload = item.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                cwd = payload.get("cwd")
+                if isinstance(cwd, str) and cwd and cwd not in found:
+                    found.append(cwd)
+                roots = payload.get("runtime_workspace_roots")
+                if isinstance(roots, list):
+                    for root in roots:
+                        if isinstance(root, str) and root and root not in found:
+                            found.append(root)
+            if found:
+                return found
+            for item in items:
+                payload = item.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                cwd = payload.get("cwd")
+                if isinstance(cwd, str) and cwd:
+                    return [cwd]
+            return []
+        if source == "gemini":
+            project_root = path.parent.parent / ".project_root"
+            try:
+                lines = project_root.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError):
+                return []
+            for line in lines:
+                value = line.strip()
+                if not value:
+                    continue
+                expanded = os.path.expanduser(value)
+                if os.path.isabs(expanded):
+                    return [expanded]
+                return []
+            return []
+    except Exception:  # noqa: BLE001 - 元数据解析失败视为未知
+        return []
+    return []
+
+
+def _excluded_by_rules(
+    rules: object | None,
+    source: str,
+    path: Path,
+) -> bool:
+    """文件型来源是否命中排除规则；先看来源级与会话路径，再读项目元数据。"""
+    if rules is None or getattr(rules, "invalid", False):
+        return False
+    if rules.matches_source(source):
+        return True
+    absolute = path if path.is_absolute() else path.absolute()
+    if rules.matches_session(source, [str(absolute)]):
+        return True
+    projects = session_project_paths(source, path)
+    if projects and rules.matches_project(source, projects):
+        return True
+    return False
 
 
 def _session_files(root: Path, day: date, source: str) -> list[Path]:
@@ -471,10 +634,12 @@ def extract(
     *,
     max_chars: int = MAX_TOTAL_CHARS,
     root: Path | None = None,
+    rules: object | None = None,
 ) -> Materials:
     """提取某来源某天的对话文字。
 
     返回的 ``text`` 已经可以直接拼进提示词；超出 ``max_chars`` 会截断并标记。
+    ``rules=None`` 表示不过滤；命中排除规则的文件在解析消息前跳过并计数。
     """
     if source not in SUPPORTED_SOURCES:
         raise ValueError(f"暂不支持从 {source} 提取会话记录")
@@ -482,18 +647,25 @@ def extract(
     base = root or source_root(source)
     rows: list[Row] = []
     files = 0
+    excluded = 0
     if source == "opencode":
-        rows, files = _opencode_rows(base, day)
+        rows, files, excluded = _opencode_rows(base, day, rules=rules)
     elif source == "antigravity":
         roots = [base] if root is not None else _antigravity_roots()
         for folder in roots:
             for path in _session_files(folder, day, source):
+                if _excluded_by_rules(rules, source, path):
+                    excluded += 1
+                    continue
                 found = _antigravity_rows(path, day)
                 if found:
                     files += 1
                     rows.extend(found)
     else:
         for path in _session_files(base, day, source):
+            if _excluded_by_rules(rules, source, path):
+                excluded += 1
+                continue
             found = _gemini_rows(path, day) if source == "gemini" else _rows(path, day, source)
             if found:
                 files += 1
@@ -537,4 +709,5 @@ def extract(
         user_messages=user_count,
         assistant_messages=assistant_count,
         truncated=truncated,
+        excluded_sessions=excluded,
     )

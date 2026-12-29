@@ -809,6 +809,9 @@ def run_summary(source: str, day_iso: str, *, ask_open: bool = True) -> str:
         print(style.info(f"  备份：{result.backup}"))
     if counts:
         print(style.info("  条目：" + "  ".join(f"{key}={value}" for key, value in counts.items())))
+    excluded_sessions = getattr(getattr(result, "materials", None), "excluded_sessions", 0)
+    if excluded_sessions > 0:
+        print(style.info(f"  排除：{excluded_sessions} 个会话（命中本地排除规则）"))
 
     if ask_open and confirm("现在打开这篇笔记吗？"):
         try:

@@ -578,3 +578,209 @@ def test_summarize_wraps_write_failure_and_keeps_original(monkeypatch, tmp_path)
     assert note.read_text(encoding="utf-8") == "原笔记\n"
     assert note.stat().st_mode & 0o777 == 0o640
     assert _tmp_files(tmp_path) == []
+
+
+# ---------------------------------------------------------------- 排除规则
+
+
+def _write_claude_session(root, name, *, cwd, text, day=DAY):
+    import os
+    from datetime import datetime
+
+    from chatsift.collect import TZ
+
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / name
+    line = json.dumps(
+        {
+            "type": "user",
+            "timestamp": f"{day.isoformat()}T02:00:00Z",
+            "cwd": str(cwd),
+            "message": {"id": f"msg-{name}", "content": [{"type": "text", "text": text}]},
+        },
+        ensure_ascii=False,
+    )
+    path.write_text(line + "\n", encoding="utf-8")
+    stamp = datetime(day.year, day.month, day.day, 12, tzinfo=TZ).timestamp()
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _note(day=DAY, source="claude"):
+    return (
+        f"---\ndate: {day.isoformat()}\nsource: {source}\n---\n\n"
+        "## 今日完成\n- 做完了\n"
+    )
+
+
+def _setup_exclusion_env(tmp_path, monkeypatch, rules=None):
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    cfg = config_home / "chatsift" / "exclusions.json"
+    if rules is not None:
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+    return config_home, cfg
+
+
+def test_summarize_invalid_rules_fail_closed_without_model_or_write(tmp_path, monkeypatch):
+    config_home, cfg = _setup_exclusion_env(tmp_path, monkeypatch)
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text("{ bad json", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(summarize, "run", lambda *a, **k: calls.append("run"))
+    monkeypatch.setattr(
+        summarize.collect,
+        "extract",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应读取会话")),
+    )
+
+    with pytest.raises(summarize.SummarizeError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    message = str(excinfo.value)
+    assert str(cfg) in message
+    assert "JSON" in message or "无效" in message
+    assert "修复或删除" in message
+    assert calls == []
+    vault = tmp_path / "vault"
+    assert not (vault / "Daily").exists()
+    assert not (vault / ".backups").exists()
+    assert not (config_home / "chatsift" / "exclusions-state.json").exists()
+
+
+def test_summarize_excludes_sensitive_and_records_state(tmp_path, monkeypatch):
+    config_home, cfg = _setup_exclusion_env(tmp_path, monkeypatch)
+    sessions = tmp_path / "sessions"
+    secret = tmp_path / "secret-project"
+    normal = tmp_path / "normal-project"
+    _write_claude_session(sessions, "secret.jsonl", cwd=secret, text="SECRET_SENTINEL_PROMPT")
+    _write_claude_session(sessions, "normal.jsonl", cwd=normal, text="普通项目素材")
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        json.dumps(
+            {"version": 1, "rules": [{"source": "claude", "kind": "project", "value": str(secret)}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(summarize.collect, "source_root", lambda source: sessions)
+    captured = {}
+
+    def fake_run(source, prompt, **kwargs):
+        captured["prompt"] = prompt
+        return summarize.RunResult(_note(), 0, "", 1.0)
+
+    monkeypatch.setattr(summarize, "run", fake_run)
+
+    result = summarize.summarize("claude", DAY)
+
+    assert "SECRET_SENTINEL_PROMPT" not in captured["prompt"]
+    assert "普通项目素材" in captured["prompt"]
+    assert result.materials.excluded_sessions == 1
+    assert result.path.is_file()
+    state = json.loads((config_home / "chatsift" / "exclusions-state.json").read_text(encoding="utf-8"))
+    assert state["last_summarize"]["day"] == DAY.isoformat()
+    assert state["last_summarize"]["source"] == "claude"
+    assert state["last_summarize"]["excluded"] == 1
+    raw = (config_home / "chatsift" / "exclusions-state.json").read_text(encoding="utf-8")
+    assert "SECRET_SENTINEL_PROMPT" not in raw
+    assert str(secret) not in raw
+
+
+def test_summarize_all_excluded_raises_empty_without_model(tmp_path, monkeypatch):
+    config_home, cfg = _setup_exclusion_env(tmp_path, monkeypatch)
+    sessions = tmp_path / "sessions"
+    secret = tmp_path / "secret-project"
+    _write_claude_session(sessions, "secret.jsonl", cwd=secret, text="SECRET_SENTINEL_ALL")
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        json.dumps(
+            {"version": 1, "rules": [{"kind": "project", "value": str(secret)}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(summarize.collect, "source_root", lambda source: sessions)
+    calls = []
+    monkeypatch.setattr(summarize, "run", lambda *a, **k: calls.append("run"))
+
+    with pytest.raises(summarize.EmptySourceError) as excinfo:
+        summarize.summarize("claude", DAY)
+
+    message = str(excinfo.value)
+    assert "全部命中本地排除规则" in message
+    assert "1 个" in message
+    assert "未调用模型" in message
+    assert calls == []
+    vault = tmp_path / "vault"
+    assert not (vault / "Daily").exists()
+    assert not (vault / ".backups").exists()
+    state = json.loads((config_home / "chatsift" / "exclusions-state.json").read_text(encoding="utf-8"))
+    assert state["last_summarize"]["excluded"] == 1
+
+
+def test_summarize_empty_source_keeps_legacy_message(tmp_path, monkeypatch):
+    config_home, _cfg = _setup_exclusion_env(tmp_path, monkeypatch)
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    monkeypatch.setattr(summarize.collect, "source_root", lambda source: sessions)
+    with pytest.raises(summarize.EmptySourceError) as excinfo:
+        summarize.summarize("claude", DAY)
+    assert "没有找到" in str(excinfo.value)
+    assert "排除规则" not in str(excinfo.value)
+    assert not (config_home / "chatsift" / "exclusions-state.json").exists()
+
+
+def test_summarize_state_write_failure_does_not_block(tmp_path, monkeypatch):
+    config_home, cfg = _setup_exclusion_env(tmp_path, monkeypatch)
+    sessions = tmp_path / "sessions"
+    secret = tmp_path / "secret-project"
+    normal = tmp_path / "normal-project"
+    _write_claude_session(sessions, "secret.jsonl", cwd=secret, text="SECRET")
+    _write_claude_session(sessions, "normal.jsonl", cwd=normal, text="普通内容")
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        json.dumps({"version": 1, "rules": [{"kind": "project", "value": str(secret)}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(summarize.collect, "source_root", lambda source: sessions)
+    monkeypatch.setattr(
+        summarize,
+        "run",
+        lambda *a, **k: summarize.RunResult(_note(), 0, "", 1.0),
+    )
+
+    result = summarize.summarize("claude", DAY)
+    assert result.materials.excluded_sessions == 1
+
+
+def test_summarize_disabled_rules_restore_sensitive_content(tmp_path, monkeypatch):
+    config_home, cfg = _setup_exclusion_env(tmp_path, monkeypatch)
+    sessions = tmp_path / "sessions"
+    secret = tmp_path / "secret-project"
+    normal = tmp_path / "normal-project"
+    _write_claude_session(sessions, "secret.jsonl", cwd=secret, text="SECRET_SENTINEL_RESTORE")
+    _write_claude_session(sessions, "normal.jsonl", cwd=normal, text="普通项目素材")
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        json.dumps({"version": 1, "rules": [{"kind": "project", "value": str(secret)}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(summarize.collect, "source_root", lambda source: sessions)
+    prompts = []
+
+    def fake_run(source, prompt, **kwargs):
+        prompts.append(prompt)
+        return summarize.RunResult(_note(), 0, "", 1.0)
+
+    monkeypatch.setattr(summarize, "run", fake_run)
+    summarize.summarize("claude", DAY, write=False)
+    assert prompts and "SECRET_SENTINEL_RESTORE" not in prompts[-1]
+    assert "普通项目素材" in prompts[-1]
+
+    cfg.unlink()
+    summarize.summarize("claude", DAY, write=False)
+    assert len(prompts) == 2
+    assert "SECRET_SENTINEL_RESTORE" in prompts[-1]

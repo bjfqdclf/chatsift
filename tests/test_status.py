@@ -407,7 +407,7 @@ def test_recent_notes_orders_newest_first(tmp_path):
 
 def test_collect_returns_all_checks():
     checks = status.collect()
-    assert len(checks) == 21
+    assert len(checks) == 22
     assert all(check.level in (status.OK, status.WARN, status.FAIL) for check in checks)
 
 
@@ -1392,3 +1392,95 @@ def test_check_mcp_paths_warns_when_expected_empty(tmp_path, monkeypatch):
 
     assert check.level == status.WARN
     assert check.title == "MCP 库路径无法比对"
+
+
+def test_check_exclusions_unconfigured(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    check = status.check_exclusions()
+    assert check.level == status.OK
+    assert check.title == "会话排除规则：未配置（默认不生效）"
+    assert str(tmp_path / "chatsift" / "exclusions.json") in check.detail
+
+
+def test_check_exclusions_valid_with_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg = tmp_path / "chatsift" / "exclusions.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rules": [
+                    {"source": "claude", "kind": "project", "value": "/tmp/client-a"},
+                    {"source": "gemini"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = tmp_path / "chatsift" / "exclusions-state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "last_summarize": {
+                    "at": "2026-12-29T10:00:00+08:00",
+                    "day": "2026-12-29",
+                    "source": "claude",
+                    "excluded": 2,
+                },
+                "last_hook": {"at": "2026-12-29T10:05:00+08:00", "source": "codex"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    check = status.check_exclusions()
+    assert check.level == status.OK
+    assert check.title == "会话排除规则：2 条生效"
+    assert "配置：" in check.detail
+    assert "claude project /tmp/client-a" in check.detail
+    assert "gemini 来源级" in check.detail
+    assert "2026-12-29 claude 总结 2 个会话" in check.detail
+    assert "hook 1 次" in check.detail
+
+
+def test_check_exclusions_empty_rules_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg = tmp_path / "chatsift" / "exclusions.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"version": 1, "rules": []}), encoding="utf-8")
+    check = status.check_exclusions()
+    assert check.level == status.OK
+    assert check.title == "会话排除规则：0 条生效"
+    assert "规则：无" in check.detail
+    assert "暂无跳过记录" in check.detail
+
+
+def test_check_exclusions_invalid_warns(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg = tmp_path / "chatsift" / "exclusions.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("{bad", encoding="utf-8")
+    check = status.check_exclusions()
+    assert check.level == status.WARN
+    assert check.title == "会话排除配置无效（已阻止总结与 hook 写盘）"
+    assert str(cfg) in check.detail
+    assert "修复或删除" in check.detail
+
+
+def test_check_exclusions_corrupt_state_still_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg = tmp_path / "chatsift" / "exclusions.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        json.dumps({"version": 1, "rules": [{"source": "claude"}]}), encoding="utf-8"
+    )
+    (tmp_path / "chatsift" / "exclusions-state.json").write_text("broken", encoding="utf-8")
+    check = status.check_exclusions()
+    assert check.level == status.OK
+    assert "暂无跳过记录" in check.detail
+
+
+def test_collect_includes_exclusions_check():
+    checks = status.collect()
+    assert any(c.title.startswith("会话排除") for c in checks)

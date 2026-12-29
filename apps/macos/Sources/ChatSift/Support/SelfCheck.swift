@@ -22,6 +22,7 @@ enum SelfCheck {
         print(".env 路径   : \(configDirectory.envFileURL.path)")
         print("通知偏好    : \(configDirectory.notificationsFileURL.path)")
         print("定时摘要    : \(configDirectory.scheduleLastRunURL.path)")
+        print("排除规则    : \(configDirectory.exclusionsFileURL.path)")
         if let warning = configDirectory.xdgConfigHomeWarning {
             print("配置提示    : \(warning)")
         }

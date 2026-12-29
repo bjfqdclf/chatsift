@@ -114,6 +114,22 @@ sift search "配置" --scope wiki --json  # 只搜编译页，JSON 输出
 - **汇总和编译**会将笔记内容发送到你配置的模型接口，可能产生额外费用。
 - **在 AI 会话中使用 `sift-daily-summary`** 时，ChatSift 的 hook 只保存符合格式的总结，不扫描历史会话。普通回复会被跳过。
 
+- **本地会话排除规则（可选）**：默认不生效；不创建 `exclusions.json` 时总结与 hook 行为与旧版本一致。需要按项目或路径排除敏感会话时，手工创建 `~/.config/chatsift/exclusions.json`（遵循 `XDG_CONFIG_HOME`），例如：
+
+  ```json
+  {
+    "version": 1,
+    "rules": [
+      {"source": "claude", "kind": "project", "value": "~/dev/client-a"},
+      {"source": "codex", "kind": "project", "value": "/Users/me/work/**"},
+      {"kind": "session", "value": "~/.claude/projects/-Users-me-client-a/*.jsonl"},
+      {"source": "antigravity"}
+    ]
+  }
+  ```
+
+  规则只看来源、项目路径与会话路径（不扫描会话正文、不做内容级脱敏）；命中规则的会话不会进入总结提示词、不会发送给模型，也不会被 hook 自动写入每日笔记。配置文件写坏或含非法规则时会安全失败：总结报错停止，hook 拒绝写盘并在 stderr 提示，`sift doctor` 显示 WARN。OpenCode 需要重新运行 `sift setup-hooks --opencode` 以让插件传递 `cwd`，旧插件仍支持来源级规则；Antigravity 在 collect 侧没有项目元数据，只能按来源级或会话路径规则排除。删除规则文件或把 `rules` 清空即可恢复。完整字段与匹配语义见 [命令参考](docs/cli.md#会话排除规则)。
+
 ## 更多文档
 
 - [官网 sift.bjfqdclf.cn](https://sift.bjfqdclf.cn) · 特性总览、双端协同说明与完整文档中心

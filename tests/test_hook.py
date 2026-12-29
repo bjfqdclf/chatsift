@@ -428,3 +428,292 @@ def test_cmd_hook_antigravity_skips_internal_run_but_prints_json(
     captured = capsys.readouterr()
     assert captured.out.strip() == "{}"
     assert not (tmp_path / "Daily").exists()
+
+
+# ---------------------------------------------------------------- 排除规则
+
+
+def _rules_file(tmp_path, monkeypatch, rules):
+    import json as _json
+
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    cfg = config_home / "chatsift" / "exclusions.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(_json.dumps({"version": 1, "rules": rules}, ensure_ascii=False), encoding="utf-8")
+    from chatsift import exclusions
+
+    return exclusions.load_rules(cfg), cfg
+
+
+def test_payload_path_extraction():
+    from chatsift.hook import payload_project_paths, payload_session_paths, payload_source
+
+    payload = {
+        "cwd": "/a",
+        "directory": "/b",
+        "workspacePaths": ["/c", 1, "/a"],
+        "transcript_path": "/t1.jsonl",
+        "transcriptPath": "/t2.jsonl",
+        "source": "  Claude ",
+    }
+    assert payload_project_paths(payload) == ["/a", "/b", "/c"]
+    assert payload_session_paths(payload) == ["/t1.jsonl", "/t2.jsonl"]
+    assert payload_source(payload) == "claude"
+    assert payload_source({"source": "unknown-agent"}) is None
+    assert payload_source({}) is None
+
+
+def test_hook_excluded_source_session_project_and_unknown(tmp_path, monkeypatch):
+    from chatsift.hook import hook_excluded
+
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    session_file = tmp_path / "s.jsonl"
+    session_file.write_text("{}", encoding="utf-8")
+
+    rules, _ = _rules_file(
+        tmp_path,
+        monkeypatch,
+        [
+            {"source": "claude", "kind": "project", "value": str(secret)},
+            {"source": "codex", "kind": "session", "value": str(session_file)},
+            {"source": "gemini"},
+        ],
+    )
+    assert hook_excluded(rules, "claude", {"cwd": str(secret)})
+    assert hook_excluded(rules, "claude", {"workspacePaths": [str(secret / "sub")]})
+    assert not hook_excluded(rules, "claude", {"cwd": "/tmp/other"})
+    assert hook_excluded(rules, "codex", {"transcript_path": str(session_file)})
+    assert hook_excluded(rules, "gemini", {"cwd": "/tmp/other"})
+    # 未知来源：忽略 source 限定做保守匹配；来源级规则不判定
+    assert hook_excluded(rules, None, {"cwd": str(secret)})
+    assert hook_excluded(rules, None, {"transcriptPath": str(session_file)})
+    assert not hook_excluded(rules, None, {"cwd": "/tmp/other"})
+    assert not hook_excluded(rules, None, {})
+
+
+def test_hook_excluded_gemini_project_root_without_reading_transcript(tmp_path, monkeypatch):
+    from chatsift.hook import hook_excluded
+
+    chats = tmp_path / ".gemini" / "tmp" / "hash1" / "chats"
+    chats.mkdir(parents=True)
+    transcript = chats / "session-1.json"
+    transcript.write_text("SECRET_TRANSCRIPT_BODY", encoding="utf-8")
+    (tmp_path / ".gemini" / "tmp" / "hash1" / ".project_root").write_text(
+        "/Users/me/gemini-secret\n", encoding="utf-8"
+    )
+    rules, _ = _rules_file(
+        tmp_path,
+        monkeypatch,
+        [{"kind": "project", "value": "/Users/me/gemini-secret"}],
+    )
+    assert hook_excluded(rules, "gemini", {"transcript_path": str(transcript)})
+    assert not hook_excluded(rules, "gemini", {"cwd": "/tmp/other"})
+
+
+def test_cmd_hook_invalid_config_fails_closed(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    cfg = config_home / "chatsift" / "exclusions.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("{broken", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(cli, "extract_summary", lambda payload: calls.append("extract"))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: calls.append("reconcile"))
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "last_assistant_message": SUMMARY,
+    }
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook", "--source", "antigravity"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "{}"
+    assert "会话排除配置无效" in captured.err
+    assert str(cfg) in captured.err
+    assert calls == []
+    assert not (tmp_path / "vault").exists()
+    assert not (config_home / "chatsift" / "exclusions-state.json").exists()
+
+
+def test_cmd_hook_hit_skips_write_and_records_hook(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+
+    secret = tmp_path / "secret-project"
+    secret.mkdir()
+    rules, _cfg = _rules_file(
+        tmp_path,
+        monkeypatch,
+        [{"source": "claude", "kind": "project", "value": str(secret)}],
+    )
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    calls = []
+    monkeypatch.setattr(cli, "extract_summary", lambda payload: calls.append("extract"))
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: calls.append("reconcile"))
+    payload = {
+        "hook_event_name": "Stop",
+        "cwd": str(secret),
+        "workspacePaths": [str(secret / "sub")],
+        "last_assistant_message": SUMMARY,
+    }
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook", "--source", "claude"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "会话排除规则命中" in captured.err
+    assert str(secret) not in captured.err
+    assert "SECRET" not in captured.err
+    assert calls == []
+    assert not (tmp_path / "vault").exists()
+    state_path = tmp_path / "config" / "chatsift" / "exclusions-state.json"
+    state_text = state_path.read_text(encoding="utf-8")
+    state = json.loads(state_text)
+    assert state["last_hook"]["source"] == "claude"
+    assert str(secret) not in state_text
+    assert "excluded" not in state["last_hook"]
+
+
+def test_cmd_hook_hit_antigravity_prints_json_and_session_rule(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("SECRET_BODY_SHOULD_NOT_BE_READ", encoding="utf-8")
+    _rules_file(
+        tmp_path,
+        monkeypatch,
+        [{"source": "antigravity", "kind": "session", "value": str(transcript)}],
+    )
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    calls = []
+    monkeypatch.setattr(cli, "extract_summary", lambda payload: calls.append("extract"))
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "transcriptPath": str(transcript),
+        "last_assistant_message": SUMMARY,
+    }
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook", "--source", "antigravity"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "{}"
+    assert "会话排除规则命中" in captured.err
+    assert str(transcript) not in captured.err
+    assert calls == []
+    assert not (tmp_path / "vault").exists()
+
+
+def test_cmd_hook_unknown_source_frontmatter_recheck_skips_source_rule(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+
+    from chatsift import cli
+
+    _rules_file(tmp_path, monkeypatch, [{"source": "claude"}])
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    calls = []
+    monkeypatch.setattr(cli, "_hook_reconcile_todos", lambda *a, **k: calls.append("reconcile"))
+    payload = {"last_assistant_message": SUMMARY}
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook"])
+    args.func(args)
+
+    captured = capsys.readouterr()
+    assert "会话排除规则命中" in captured.err
+    assert calls == []
+    assert not (tmp_path / "vault").exists()
+    state = json.loads(
+        (tmp_path / "config" / "chatsift" / "exclusions-state.json").read_text(encoding="utf-8")
+    )
+    assert state["last_hook"]["source"] == "claude"
+
+
+def test_cmd_hook_unknown_source_no_path_match_normal_write(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    _rules_file(
+        tmp_path,
+        monkeypatch,
+        [{"source": "claude", "kind": "project", "value": str(secret)}],
+    )
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    payload = {"last_assistant_message": SUMMARY, "cwd": str(tmp_path / "ordinary")}
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook"])
+    args.func(args)
+
+    target = tmp_path / "vault" / "Daily" / "2026-11-30" / "claude.md"
+    assert target.is_file()
+    assert "已写入" in capsys.readouterr().err
+
+
+def test_cmd_hook_opencode_new_payload_cwd_matches_project(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+
+    secret = tmp_path / "oc-secret"
+    secret.mkdir()
+    _rules_file(
+        tmp_path,
+        monkeypatch,
+        [{"source": "opencode", "kind": "project", "value": str(secret)}],
+    )
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    calls = []
+    monkeypatch.setattr(cli, "extract_summary", lambda payload: calls.append("extract"))
+    summary = SUMMARY.replace("source: claude", "source: opencode")
+    payload = {"last_assistant_message": summary, "cwd": str(secret)}
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook", "--source", "opencode"])
+    args.func(args)
+    assert "会话排除规则命中" in capsys.readouterr().err
+    assert calls == []
+    assert not (tmp_path / "vault").exists()
+
+
+def test_cmd_hook_old_opencode_payload_only_source_rule(tmp_path, monkeypatch, capsys):
+    import io
+
+    from chatsift import cli
+
+    secret = tmp_path / "oc-secret"
+    secret.mkdir()
+    _rules_file(
+        tmp_path,
+        monkeypatch,
+        [
+            {"source": "opencode", "kind": "project", "value": str(secret)},
+            {"source": "opencode"},
+        ],
+    )
+    monkeypatch.setenv("SIFT_VAULT", str(tmp_path / "vault"))
+    calls = []
+    monkeypatch.setattr(cli, "extract_summary", lambda payload: calls.append("extract"))
+    payload = {"last_assistant_message": SUMMARY.replace("source: claude", "source: opencode")}
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(payload)))
+    args = cli.build_parser().parse_args(["hook", "--source", "opencode"])
+    args.func(args)
+    assert "会话排除规则命中" in capsys.readouterr().err
+    assert calls == []
+    assert not (tmp_path / "vault").exists()

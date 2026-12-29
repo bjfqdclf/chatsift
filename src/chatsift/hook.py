@@ -106,6 +106,101 @@ def is_internal_run(payload: dict) -> bool:
     return False
 
 
+def payload_project_paths(payload: dict) -> list[str]:
+    """从 hook 载荷收集项目路径候选（cwd / directory / workspacePaths），不读文件。"""
+    paths: list[str] = []
+    for key in ("cwd", "directory"):
+        value = payload.get(key)
+        if isinstance(value, str) and value and value not in paths:
+            paths.append(value)
+    workspaces = payload.get("workspacePaths")
+    if isinstance(workspaces, list):
+        for item in workspaces:
+            if isinstance(item, str) and item and item not in paths:
+                paths.append(item)
+    return paths
+
+
+def payload_session_paths(payload: dict) -> list[str]:
+    """从 hook 载荷收集会话路径候选（transcript_path / transcriptPath）。"""
+    paths: list[str] = []
+    for key in ("transcript_path", "transcriptPath"):
+        value = payload.get(key)
+        if isinstance(value, str) and value and value not in paths:
+            paths.append(value)
+    return paths
+
+
+def payload_source(payload: dict) -> str | None:
+    """载荷里显式给出的受支持来源；无效或缺失返回 None。"""
+    value = payload.get("source")
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    from chatsift.exclusions import SOURCES
+
+    return normalized if normalized in SOURCES else None
+
+
+def _gemini_project_roots(session_paths: list[str]) -> list[str]:
+    """从 Gemini transcript 路径推导同级 ``<hash>/.project_root`` 首行；只读小文件。"""
+    roots: list[str] = []
+    for raw in session_paths:
+        try:
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                continue
+            parts = path.parts
+            if ".gemini" not in parts:
+                continue
+            index = len(parts) - 1 - parts[::-1].index(".gemini")
+            if index + 3 >= len(parts):
+                continue
+            if parts[index + 1] != "tmp" or parts[index + 3] != "chats":
+                continue
+            project_root = Path(*parts[: index + 3]) / ".project_root"
+            try:
+                lines = project_root.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError):
+                continue
+            for line in lines:
+                value = line.strip()
+                if not value:
+                    continue
+                expanded = os.path.expanduser(value)
+                if os.path.isabs(expanded) and expanded not in roots:
+                    roots.append(expanded)
+                break
+        except (OSError, ValueError):
+            continue
+    return roots
+
+
+def hook_excluded(rules, source: str | None, payload: dict) -> bool:
+    """hook 载荷是否命中排除规则；只看载荷与 Gemini 元数据，不读 transcript 正文。"""
+    if rules is None or getattr(rules, "invalid", False):
+        return False
+    session_paths = payload_session_paths(payload)
+    project_paths = payload_project_paths(payload)
+    normalized = str(source).strip().lower() if source else None
+    if normalized not in ("claude", "codex", "opencode", "gemini", "antigravity"):
+        normalized = None
+    if normalized in (None, "gemini"):
+        for root in _gemini_project_roots(session_paths):
+            if root not in project_paths:
+                project_paths.append(root)
+    if normalized is None:
+        # 来源未知：忽略规则上的 source 限定做保守匹配；来源级规则由前端补查
+        return rules.matches_project(None, project_paths) or rules.matches_session(
+            None, session_paths
+        )
+    return rules.matches_any(
+        normalized,
+        project_paths=project_paths,
+        session_paths=session_paths,
+    )
+
+
 def last_assistant_from_transcript(path: str) -> str | None:
     """回退方案：读 transcript 文件，取最后一条 assistant 消息文本。"""
     p = Path(path)

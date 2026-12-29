@@ -2245,3 +2245,50 @@ def test_setup_hooks_accepts_antigravity_flag():
     assert _selected_agents(args) == {"antigravity"}
     args = build_parser().parse_args(["setup-hooks"])
     assert _selected_agents(args) == {"claude", "codex", "opencode", "gemini", "antigravity"}
+
+
+def test_cmd_summarize_prints_exclusion_line_only_when_excluded(monkeypatch, capsys):
+    from datetime import date
+    from pathlib import Path
+
+    from chatsift import cli, collect, summarize
+
+    result = summarize.SummaryResult(
+        source="claude",
+        day=date(2026, 12, 22),
+        path=Path("/tmp/new.md"),
+        materials=collect.Materials(source="claude", day=date(2026, 12, 22), text="素材", excluded_sessions=2),
+        prompt_chars=10,
+        output_chars=20,
+        elapsed=1.0,
+        counts={"done": 1},
+    )
+    monkeypatch.setattr(cli.summarize, "summarize", lambda *a, **k: result)
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22"]
+    )
+    args.func(args)
+    out = capsys.readouterr().out
+    assert "排除：2 个会话（命中本地排除规则）" in out
+    assert out.index("条目：") < out.index("排除：")
+
+
+def test_cmd_summarize_all_excluded_message_and_exit_3(monkeypatch, capsys):
+    import pytest
+
+    from chatsift import cli, summarize
+
+    def empty(*args, **kwargs):
+        raise summarize.EmptySourceError(
+            "2026-12-22 的 claude 会话全部命中本地排除规则（2 个），未调用模型"
+        )
+
+    monkeypatch.setattr(cli.summarize, "summarize", empty)
+    args = cli.build_parser().parse_args(
+        ["summarize", "--source", "claude", "--date", "2026-12-22"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 3
+    err = capsys.readouterr().err
+    assert "全部命中本地排除规则" in err

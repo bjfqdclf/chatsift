@@ -179,6 +179,8 @@ struct DoctorView: View {
             }
             Divider()
             Button("Agent 集成…") { model.section = .integrations }
+            Divider()
+            Button("打开会话排除规则…") { model.openExclusionsFile() }
         } label: {
             Label("更多体检操作", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)
@@ -187,7 +189,7 @@ struct DoctorView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(model.isRunning || model.binaryURL == nil)
-        .help("Wiki 体检与 Agent 集成")
+        .help("Wiki 体检、Agent 集成与会话排除规则")
     }
 
     private var emptyResults: some View {

@@ -1790,3 +1790,29 @@ def test_tui_lock_system_error_prints_and_returns(monkeypatch, tmp_path, capsys)
     tui.action_summarize()
     assert "无法获取操作锁" in capsys.readouterr().out
     assert calls == []
+
+
+def test_run_summary_prints_exclusion_line(monkeypatch, tmp_path, capsys):
+    from datetime import date
+
+    from chatsift import summarize
+
+    note = tmp_path / "2026-12-01-claude.md"
+    note.write_text("# 笔记", encoding="utf-8")
+    result = summarize.SummaryResult(
+        source="claude",
+        day=date(2026, 12, 1),
+        path=note,
+        materials=summarize.collect.Materials(
+            source="claude", day=date(2026, 12, 1), text="素材", excluded_sessions=3
+        ),
+        prompt_chars=100,
+        output_chars=200,
+        elapsed=12.5,
+        counts={"done": 3},
+    )
+    monkeypatch.setattr(summarize, "summarize", lambda *a, **k: result)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    assert tui.run_summary("claude", "2026-12-01") == "ok"
+    out = capsys.readouterr().out
+    assert "排除：3 个会话（命中本地排除规则）" in out
